@@ -38,6 +38,9 @@ pub struct ServerConfigFile {
     /// Optional port override (paired with `server_ip` in `server.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_port: Option<u16>,
+    /// Enable TCP Fast Open on Linux listeners.
+    #[serde(default)]
+    pub tcp_fast_open: bool,
     /// Expected proxy forwarding mode (`"modern"`, `"legacy"`, `"bungeeguard"`, or `"none"`).
     pub forwarding_mode: ServerForwardingMode,
     /// Shared secret for `modern` (Velocity) or `bungeeguard` forwarding.
@@ -224,6 +227,7 @@ impl Default for ServerConfigFile {
             bind_addr: "127.0.0.1:25567".into(),
             server_ip: None,
             server_port: None,
+            tcp_fast_open: false,
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadServer".into(),
@@ -270,6 +274,8 @@ impl Default for ServerConfigFile {
 pub struct ServerConfig {
     /// Parsed socket address to bind.
     pub bind_addr: SocketAddr,
+    /// Enable TCP Fast Open on Linux listeners.
+    pub tcp_fast_open: bool,
     /// Expected forwarding mode.
     pub forwarding_mode: ServerForwardingMode,
     /// Shared secret bytes.
@@ -443,6 +449,7 @@ impl ServerConfig {
         let difficulty = if file.hardcore { 3 } else { file.difficulty };
         Ok(Self {
             bind_addr,
+            tcp_fast_open: file.tcp_fast_open,
             forwarding_mode: file.forwarding_mode,
             forwarding_secret: file.forwarding_secret.into_bytes(),
             motd: file.motd,
@@ -634,6 +641,8 @@ config_version = {config_version}
 server_ip = {server_ip:?}
 # Port the server listens on.
 server_port = {server_port}
+# Enable TCP Fast Open on Linux listeners.
+tcp_fast_open = {tcp_fast_open}
 
 [status]
 # Message of the Day shown in the Minecraft server list.
@@ -710,6 +719,7 @@ play_read_timeout_secs = {play_timeout}
         config_version = file.config_version,
         server_ip = server_ip,
         server_port = server_port,
+        tcp_fast_open = file.tcp_fast_open,
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,
@@ -857,6 +867,7 @@ fn is_extra_property(key: &str) -> bool {
             | "welcome_message"
             | "lobby_server"
             | "max_packet_size"
+            | "tcp_fast_open"
             | "login_timeout_secs"
             | "forwarding_timeout_secs"
             | "configuration_timeout_secs"
@@ -882,6 +893,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 "Network limits and timeouts",
                 &[
                     "max_packet_size",
+                    "tcp_fast_open",
                     "login_timeout_secs",
                     "forwarding_timeout_secs",
                     "configuration_timeout_secs",

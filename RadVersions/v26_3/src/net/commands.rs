@@ -1663,6 +1663,7 @@ mod tests {
     fn test_server_state() -> ServerState {
         let cfg = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tcp_fast_open: false,
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: b"server-test-secret".to_vec(),
             motd: "RadServer Test".into(),

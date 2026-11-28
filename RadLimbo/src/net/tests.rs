@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
     LimboConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
+        tcp_fast_open: false,
         forwarding_mode: mode,
         forwarding_secret: b"limbo-test-secret".to_vec(),
         motd: "Limbo Test".into(),

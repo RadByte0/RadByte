@@ -136,6 +136,7 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
 
     rt.block_on(async move {
         let bind_addr = cfg.bind_addr;
+        let tcp_fast_open = cfg.tcp_fast_open;
         let forwarding = cfg.forwarding_mode;
         let tps = cfg.tps;
         let view_distance = cfg.view_distance;
@@ -149,7 +150,7 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let tick_handle = spawn_tick_loop_with_shutdown(Arc::clone(&state), shutdown_rx);
 
-        let listener = match TcpListener::bind(bind_addr).await {
+        let listener = match bind_server_listener(bind_addr, tcp_fast_open) {
             Ok(l) => l,
             Err(e) => {
                 error!(%bind_addr, error = %e, "failed to bind RadServer listener");
@@ -238,6 +239,30 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
         info!("shutdown: exiting");
         0
     })
+}
+
+fn bind_server_listener(
+    bind_addr: std::net::SocketAddr,
+    tcp_fast_open: bool,
+) -> std::io::Result<TcpListener> {
+    let domain = if bind_addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if tcp_fast_open {
+        let _ = sock.set_tcp_fastopen(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tcp_fast_open;
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    sock.listen(4096)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
 }
 
 #[cfg(test)]

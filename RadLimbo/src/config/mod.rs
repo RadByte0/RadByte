@@ -39,6 +39,9 @@ pub struct LimboConfigFile {
     /// Optional port override (paired with `server_ip` in `limbo.toml`).
     #[serde(default)]
     pub server_port: Option<u16>,
+    /// Enable TCP Fast Open on Linux listeners.
+    #[serde(default)]
+    pub tcp_fast_open: bool,
     /// Expected proxy forwarding mode (`"modern"`, `"legacy"`, `"bungeeguard"`, or `"none"`).
     pub forwarding_mode: LimboForwardingMode,
     /// Shared secret for `modern` (Velocity) or `bungeeguard` forwarding.
@@ -80,6 +83,7 @@ impl Default for LimboConfigFile {
             bind_addr: "127.0.0.1:25566".into(),
             server_ip: None,
             server_port: None,
+            tcp_fast_open: false,
             forwarding_mode: LimboForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadLimbo".into(),
@@ -103,6 +107,8 @@ impl Default for LimboConfigFile {
 pub struct LimboConfig {
     /// Parsed socket address to bind.
     pub bind_addr: SocketAddr,
+    /// Enable TCP Fast Open on Linux listeners.
+    pub tcp_fast_open: bool,
     /// Expected forwarding mode.
     pub forwarding_mode: LimboForwardingMode,
     /// Shared secret bytes.
@@ -158,6 +164,7 @@ impl LimboConfig {
         let bind_addr = SocketAddr::new(ip, port);
         Ok(Self {
             bind_addr,
+            tcp_fast_open: file.tcp_fast_open,
             forwarding_mode: file.forwarding_mode,
             forwarding_secret: file.forwarding_secret.into_bytes(),
             motd: file.motd,
@@ -230,10 +237,11 @@ fn parse_limbo_toml(raw: &str) -> Result<LimboConfigFile, String> {
     let mut table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
     for section in [
         "network",
+        "forwarding",
         "status",
         "waiting_room",
         "spawn",
-        "forwarding",
+        "timeouts",
         "limits",
     ] {
         if let Some(toml::Value::Table(sub)) = table.remove(section) {
@@ -285,6 +293,15 @@ config_version = {config_version}
 server_ip = {server_ip:?}
 # Port the limbo server listens on.
 server_port = {server_port}
+# Enable TCP Fast Open on Linux listeners.
+tcp_fast_open = {tcp_fast_open}
+
+[forwarding]
+# Forwarding expected from RadProxy / Velocity:
+#   "none" | "legacy" (BungeeCord) | "bungeeguard" | "modern" (Velocity)
+forwarding_mode = {forwarding:?}
+# Shared secret for "modern" or "bungeeguard" forwarding (must match proxy.toml).
+forwarding_secret = {forwarding_secret:?}
 
 [status]
 # Message of the Day shown if pinged directly.
@@ -305,20 +322,14 @@ spawn_x = {spawn_x}
 spawn_y = {spawn_y}
 spawn_z = {spawn_z}
 
-[forwarding]
-# Forwarding expected from RadProxy / Velocity:
-#   "none" | "legacy" (BungeeCord) | "bungeeguard" | "modern" (Velocity)
-forwarding_mode = {forwarding:?}
-# Shared secret for "modern" or "bungeeguard" forwarding (must match proxy.toml).
-forwarding_secret = {forwarding_secret:?}
-
-[limits]
+[timeouts]
 keep_alive_interval_secs = {keep_alive}
 max_packet_size = {max_packet_size}
 "#,
         config_version = file.config_version,
         server_ip = server_ip,
         server_port = server_port,
+        tcp_fast_open = file.tcp_fast_open,
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,

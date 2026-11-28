@@ -141,9 +141,10 @@ async fn async_main() {
 
     let bind_addr = cfg.bind_addr;
     let forwarding = cfg.forwarding_mode;
+    let tcp_fast_open = cfg.tcp_fast_open;
     let state = Arc::new(LimboState::with_registry_provider(cfg, registry_provider));
 
-    let listener = match TcpListener::bind(bind_addr).await {
+    let listener = match bind_limbo_listener(bind_addr, tcp_fast_open) {
         Ok(l) => l,
         Err(e) => {
             error!(%bind_addr, error = %e, "failed to bind RadLimbo listener");
@@ -199,7 +200,7 @@ async fn async_main() {
                     }
                     "" => {}
                     other => {
-                        info!(command = other, "unknown command (try: status, stop, help)");
+                        info!(command = other, "unknown command (try: status, update, stop, help)");
                     }
                 }
             }
@@ -222,4 +223,28 @@ async fn async_main() {
             }
         }
     }
+}
+
+fn bind_limbo_listener(
+    bind_addr: std::net::SocketAddr,
+    tcp_fast_open: bool,
+) -> std::io::Result<TcpListener> {
+    let domain = if bind_addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if tcp_fast_open {
+        let _ = sock.set_tcp_fastopen(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tcp_fast_open;
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    sock.listen(4096)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
 }
