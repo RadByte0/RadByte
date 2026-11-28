@@ -218,7 +218,7 @@ pub(super) async fn handle_login(
             };
             (backend_comp, buf, WireState::Configuration)
         } else {
-            let Some((backend_comp, buf)) = negotiate_initial_backend_login(
+            let Some((client_comp, backend_comp, buf)) = negotiate_initial_backend_login(
                 &mut client,
                 &mut backend,
                 peer_addr,
@@ -229,7 +229,7 @@ pub(super) async fn handle_login(
             else {
                 break;
             };
-            client_compression = backend_comp;
+            client_compression = client_comp;
             if legacy_protocol {
                 client_state = WireState::Play;
                 (backend_comp, buf, WireState::Play)
@@ -665,16 +665,21 @@ pub(super) async fn authenticate_online_client(
 /// Negotiates initial Login with the backend for all forwarding modes (`None`, `Legacy`,
 /// `BungeeGuard`, and `Modern`), tracking `SetCompression` until `LoginSuccess` or `LoginDisconnect`.
 ///
-/// Returns `Some((compression, leftover_backend_buf))` on `LoginSuccess`, or `None` if login failed.
+/// Returns `Some((client_compression, backend_compression, leftover_backend_buf))` on `LoginSuccess`, or `None` if login failed.
 pub(super) async fn negotiate_initial_backend_login(
     client: &mut EncryptedStream,
     backend: &mut TcpStream,
     peer_addr: SocketAddr,
     identity: &PlayerIdentity,
     config: &ProxyConfig,
-) -> Option<(Option<CompressionConfig>, BytesMut)> {
+) -> Option<(
+    Option<CompressionConfig>,
+    Option<CompressionConfig>,
+    BytesMut,
+)> {
     let mut backend_buf = BytesMut::with_capacity(1024);
-    let mut compression: Option<CompressionConfig> = None;
+    let mut client_compression: Option<CompressionConfig> = None;
+    let mut backend_compression: Option<CompressionConfig> = None;
 
     loop {
         let frame = match timeout(
@@ -683,7 +688,7 @@ pub(super) async fn negotiate_initial_backend_login(
                 backend,
                 &mut backend_buf,
                 config.max_packet_size,
-                compression,
+                backend_compression,
             ),
         )
         .await
@@ -719,7 +724,7 @@ pub(super) async fn negotiate_initial_backend_login(
                     if encode_packet_with_compression(
                         &resp,
                         &mut out,
-                        compression.map(|c| c.threshold),
+                        backend_compression.map(|c| c.threshold),
                     )
                     .is_err()
                         || backend.write_all(&out).await.is_err()
@@ -733,7 +738,7 @@ pub(super) async fn negotiate_initial_backend_login(
                         frame.id,
                         &frame.payload,
                         &mut out,
-                        compression.map(|c| c.threshold),
+                        client_compression.map(|c| c.threshold),
                     )
                     .is_err()
                         || client.write_all(&out).await.is_err()
@@ -747,31 +752,60 @@ pub(super) async fn negotiate_initial_backend_login(
                     return None;
                 };
                 let mut out = BytesMut::new();
-                if encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
-                    .is_err()
-                    || client.write_all(&out).await.is_err()
-                {
-                    return None;
-                }
-                if pkt.threshold.0 >= 0 {
-                    compression = Some(CompressionConfig::new(pkt.threshold.0 as usize));
-                }
-            }
-            LoginSuccess::ID | LoginDisconnect::ID => {
-                let is_disconnect = frame.id == LoginDisconnect::ID;
-                let mut out = BytesMut::new();
-                if encode_frame_with_compression(
-                    frame.id,
-                    &frame.payload,
+                if encode_packet_with_compression(
+                    &pkt,
                     &mut out,
-                    compression.map(|c| c.threshold),
+                    client_compression.map(|c| c.threshold),
                 )
                 .is_err()
                     || client.write_all(&out).await.is_err()
                 {
                     return None;
                 }
-                return (!is_disconnect).then_some((compression, backend_buf));
+                if pkt.threshold.0 >= 0 {
+                    let comp = Some(CompressionConfig::new(pkt.threshold.0 as usize));
+                    backend_compression = comp;
+                    client_compression = comp;
+                }
+            }
+            LoginSuccess::ID | LoginDisconnect::ID => {
+                let is_disconnect = frame.id == LoginDisconnect::ID;
+                if !is_disconnect
+                    && client_compression.is_none()
+                    && config.compression_threshold >= 0
+                {
+                    let thresh = config.compression_threshold;
+                    let mut comp_out = BytesMut::new();
+                    if encode_packet(
+                        &SetCompression {
+                            threshold: VarInt(thresh),
+                        },
+                        &mut comp_out,
+                    )
+                    .is_err()
+                        || client.write_all(&comp_out).await.is_err()
+                    {
+                        return None;
+                    }
+                    client_compression = Some(CompressionConfig::new(thresh as usize));
+                }
+                let mut out = BytesMut::new();
+                if encode_frame_with_compression(
+                    frame.id,
+                    &frame.payload,
+                    &mut out,
+                    client_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || client.write_all(&out).await.is_err()
+                {
+                    return None;
+                }
+                return (!is_disconnect).then_some((
+                    client_compression,
+                    backend_compression,
+                    backend_buf,
+                ));
             }
             EncryptionRequest::ID => {
                 warn!(
@@ -792,7 +826,7 @@ pub(super) async fn negotiate_initial_backend_login(
                     frame.id,
                     &frame.payload,
                     &mut out,
-                    compression.map(|c| c.threshold),
+                    client_compression.map(|c| c.threshold),
                 )
                 .is_err()
                     || client.write_all(&out).await.is_err()

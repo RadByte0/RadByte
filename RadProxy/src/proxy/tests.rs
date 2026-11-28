@@ -55,7 +55,7 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         read_timeout: Some(Duration::from_secs(30)),
         prevent_client_proxy_connections: false,
         announce_forge: false,
-        compression_threshold: 256,
+        compression_threshold: -1,
         compression_level: -1,
         tcp_fast_open: false,
         query_enabled: false,

@@ -32,6 +32,12 @@ pub struct ServerConfigFile {
     pub config_version: u32,
     /// Address and port to listen on (e.g., `"127.0.0.1:25567"`).
     pub bind_addr: String,
+    /// Optional IP address override (paired with `server_port` in `server.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ip: Option<String>,
+    /// Optional port override (paired with `server_ip` in `server.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_port: Option<u16>,
     /// Expected proxy forwarding mode (`"modern"`, `"legacy"`, `"bungeeguard"`, or `"none"`).
     pub forwarding_mode: ServerForwardingMode,
     /// Shared secret for `modern` (Velocity) or `bungeeguard` forwarding.
@@ -216,6 +222,8 @@ impl Default for ServerConfigFile {
         Self {
             config_version: SERVER_CONFIG_VERSION,
             bind_addr: "127.0.0.1:25567".into(),
+            server_ip: None,
+            server_port: None,
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadServer".into(),
@@ -351,10 +359,23 @@ impl ServerConfig {
         if !file.spawn_x.is_finite() || !file.spawn_y.is_finite() || !file.spawn_z.is_finite() {
             return Err("spawn coordinates must be finite".to_owned());
         }
-        let bind_addr: SocketAddr = file
+        let base_addr: SocketAddr = file
             .bind_addr
             .parse()
             .map_err(|e| format!("invalid bind_addr '{}': {e}", file.bind_addr))?;
+        let ip = match file
+            .server_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ip_str) => ip_str
+                .parse()
+                .map_err(|e| format!("invalid server_ip '{ip_str}': {e}"))?,
+            None => base_addr.ip(),
+        };
+        let port = file.server_port.unwrap_or_else(|| base_addr.port());
+        let bind_addr = SocketAddr::new(ip, port);
         let level_name = file.level_name.trim().to_owned();
         if level_name.is_empty()
             || level_name == "."
@@ -553,6 +574,18 @@ impl ServerConfig {
 }
 
 fn write_server_toml(file: &ServerConfigFile) -> String {
+    let base_addr: SocketAddr = file
+        .bind_addr
+        .parse()
+        .unwrap_or_else(|_| "127.0.0.1:25567".parse().unwrap());
+    let server_ip = file
+        .server_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| base_addr.ip().to_string());
+    let server_port = file.server_port.unwrap_or_else(|| base_addr.port());
     let forwarding = match file.forwarding_mode {
         ServerForwardingMode::None => "none",
         ServerForwardingMode::Legacy => "legacy",
@@ -576,8 +609,11 @@ config_version = {config_version}
 
 # === Server & Network =========================================================
 
-# IP address and port the server listens on.
-bind_addr = {bind_addr:?}
+# IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
+server_ip = {server_ip:?}
+
+# Port the server listens on.
+server_port = {server_port}
 
 # Message of the Day shown in the Minecraft server list.
 motd = {motd:?}
@@ -683,7 +719,8 @@ configuration_timeout_secs = {config_timeout}
 play_read_timeout_secs = {play_timeout}
 "#,
         config_version = file.config_version,
-        bind_addr = file.bind_addr,
+        server_ip = server_ip,
+        server_port = server_port,
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,

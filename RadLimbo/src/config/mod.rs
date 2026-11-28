@@ -33,6 +33,12 @@ pub struct LimboConfigFile {
     pub config_version: u32,
     /// Address and port to listen on (e.g., `"127.0.0.1:25566"`).
     pub bind_addr: String,
+    /// Optional IP address override (paired with `server_port` in `limbo.toml`).
+    #[serde(default)]
+    pub server_ip: Option<String>,
+    /// Optional port override (paired with `server_ip` in `limbo.toml`).
+    #[serde(default)]
+    pub server_port: Option<u16>,
     /// Expected proxy forwarding mode (`"modern"`, `"legacy"`, `"bungeeguard"`, or `"none"`).
     pub forwarding_mode: LimboForwardingMode,
     /// Shared secret for `modern` (Velocity) or `bungeeguard` forwarding.
@@ -72,6 +78,8 @@ impl Default for LimboConfigFile {
         Self {
             config_version: LIMBO_CONFIG_VERSION,
             bind_addr: "127.0.0.1:25566".into(),
+            server_ip: None,
+            server_port: None,
             forwarding_mode: LimboForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadLimbo".into(),
@@ -131,10 +139,23 @@ impl LimboConfig {
         if !file.spawn_x.is_finite() || !file.spawn_y.is_finite() || !file.spawn_z.is_finite() {
             return Err("spawn coordinates must be finite".to_owned());
         }
-        let bind_addr: SocketAddr = file
+        let base_addr: SocketAddr = file
             .bind_addr
             .parse()
             .map_err(|e| format!("invalid bind_addr '{}': {e}", file.bind_addr))?;
+        let ip = match file
+            .server_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ip_str) => ip_str
+                .parse()
+                .map_err(|e| format!("invalid server_ip '{ip_str}': {e}"))?,
+            None => base_addr.ip(),
+        };
+        let port = file.server_port.unwrap_or_else(|| base_addr.port());
+        let bind_addr = SocketAddr::new(ip, port);
         Ok(Self {
             bind_addr,
             forwarding_mode: file.forwarding_mode,
@@ -206,6 +227,18 @@ impl LimboConfig {
 }
 
 fn write_limbo_toml(file: &LimboConfigFile) -> String {
+    let base_addr: SocketAddr = file
+        .bind_addr
+        .parse()
+        .unwrap_or_else(|_| "127.0.0.1:25566".parse().unwrap());
+    let server_ip = file
+        .server_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| base_addr.ip().to_string());
+    let server_port = file.server_port.unwrap_or_else(|| base_addr.port());
     let forwarding = match file.forwarding_mode {
         LimboForwardingMode::None => "none",
         LimboForwardingMode::Legacy => "legacy",
@@ -229,8 +262,11 @@ config_version = {config_version}
 
 # === Server & Network =========================================================
 
-# IP address and port the limbo server listens on.
-bind_addr = {bind_addr:?}
+# IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
+server_ip = {server_ip:?}
+
+# Port the limbo server listens on.
+server_port = {server_port}
 
 # Message of the Day shown if pinged directly.
 motd = {motd:?}
@@ -269,7 +305,8 @@ keep_alive_interval_secs = {keep_alive}
 max_packet_size = {max_packet_size}
 "#,
         config_version = file.config_version,
-        bind_addr = file.bind_addr,
+        server_ip = server_ip,
+        server_port = server_port,
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,

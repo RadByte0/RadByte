@@ -65,6 +65,12 @@ pub struct ProxyConfigFile {
     pub config_version: u32,
     /// Address and port to listen on (e.g., `"0.0.0.0:25565"`).
     pub bind_addr: String,
+    /// Optional IP address override (paired with `server_port` in `proxy.toml`).
+    #[serde(default)]
+    pub server_ip: Option<String>,
+    /// Optional port override (paired with `server_ip` in `proxy.toml`).
+    #[serde(default)]
+    pub server_port: Option<u16>,
     /// Optional default backend server address (e.g., `"127.0.0.1:25566"`).
     pub backend_addr: Option<String>,
     /// Optional default server name from `[servers]` (used when `backend_addr` is unset).
@@ -224,7 +230,7 @@ fn default_read_timeout_ms() -> u64 {
 }
 
 fn default_compression_threshold() -> i32 {
-    256
+    -1
 }
 
 fn default_compression_level() -> i32 {
@@ -275,6 +281,8 @@ impl Default for ProxyConfigFile {
         Self {
             config_version: CONFIG_VERSION,
             bind_addr: "0.0.0.0:25565".into(),
+            server_ip: None,
+            server_port: None,
             backend_addr: None,
             default_server: Some("limbo".into()),
             servers,
@@ -515,10 +523,23 @@ impl ProxyConfig {
             );
         }
 
-        let bind_addr: SocketAddr = raw
+        let base_addr: SocketAddr = raw
             .bind_addr
             .parse()
             .map_err(|e| Error::InvalidString(format!("invalid bind_addr: {e}")))?;
+        let ip = match raw
+            .server_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ip_str) => ip_str
+                .parse()
+                .map_err(|e| Error::InvalidString(format!("invalid server_ip '{ip_str}': {e}")))?,
+            None => base_addr.ip(),
+        };
+        let port = raw.server_port.unwrap_or_else(|| base_addr.port());
+        let bind_addr = SocketAddr::new(ip, port);
 
         let mut servers = HashMap::with_capacity(raw.servers.len());
         for (name, addr_str) in raw.servers {
@@ -704,6 +725,18 @@ fn toml_str_list(items: &[String]) -> String {
 }
 
 fn write_proxy_toml(file: &ProxyConfigFile) -> String {
+    let base_addr: SocketAddr = file
+        .bind_addr
+        .parse()
+        .unwrap_or_else(|_| "0.0.0.0:25565".parse().unwrap());
+    let server_ip = file
+        .server_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| base_addr.ip().to_string());
+    let server_port = file.server_port.unwrap_or_else(|| base_addr.port());
     let forwarding = match file.forwarding_mode {
         ForwardingMode::None => "none",
         ForwardingMode::Legacy => "legacy",
@@ -737,8 +770,10 @@ fn write_proxy_toml(file: &ProxyConfigFile) -> String {
 config_version = {config_version}
 
 # === Network & Authentication =================================================
-# Address and port the proxy listens on.
-bind_addr = {bind_addr:?}
+# IP address to listen on ("0.0.0.0" = all interfaces).
+server_ip = {server_ip:?}
+# Port the proxy listens on.
+server_port = {server_port}
 # Verify players with Mojang (true = licensed only, false = offline/cracked).
 online_mode = {online_mode}
 # Pass client IP to Mojang hasJoined to block VPN/proxy connections (when online_mode = true).
@@ -761,7 +796,8 @@ forwarding_mode = {forwarding:?}
 forwarding_secret = {forwarding_secret:?}
 "#,
         config_version = file.config_version,
-        bind_addr = file.bind_addr,
+        server_ip = server_ip,
+        server_port = server_port,
         online_mode = file.online_mode,
         prevent_proxy = file.prevent_client_proxy_connections,
         haproxy_protocol = file.haproxy_protocol,
@@ -971,6 +1007,55 @@ query_show_plugins = {query_show_plugins}
     }
 
     out
+}
+
+/// Adds, updates, or removes a named backend server in `proxy.toml` or `proxy.properties`.
+///
+/// Returns `Ok(true)` if the server existed (on remove) or was updated/added.
+pub fn upsert_proxy_server(
+    config_path: &str,
+    name: &str,
+    addr: Option<SocketAddr>,
+) -> Result<bool> {
+    let path = Path::new(config_path);
+    let is_toml = path.extension().is_some_and(|ext| ext == "toml");
+    let content = fs::read_to_string(path)?;
+    let mut file = if is_toml {
+        toml::from_str::<ProxyConfigFile>(&content)
+            .map_err(|e| Error::InvalidString(format!("invalid {}: {e}", path.display())))?
+    } else {
+        read_proxy_properties(&content)
+            .map_err(|e| Error::InvalidString(format!("invalid {}: {e}", path.display())))?
+    };
+
+    let changed = match addr {
+        Some(a) => {
+            file.servers.insert(name.to_owned(), a.to_string());
+            if !file.try_servers.iter().any(|s| s == name) {
+                file.try_servers.push(name.to_owned());
+            }
+            true
+        }
+        None => {
+            let removed = file.servers.remove(name).is_some();
+            file.try_servers.retain(|s| s != name);
+            if file.default_server.as_deref() == Some(name) {
+                file.default_server = file.try_servers.first().cloned();
+            }
+            removed
+        }
+    };
+
+    if changed {
+        if is_toml {
+            fs::write(path, write_proxy_toml(&file))?;
+        } else {
+            let props = write_proxy_properties(&file)
+                .map_err(|e| Error::InvalidString(format!("invalid proxy config: {e}")))?;
+            fs::write(path, props)?;
+        }
+    }
+    Ok(changed)
 }
 
 fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String, String> {

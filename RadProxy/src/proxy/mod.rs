@@ -156,6 +156,12 @@ impl ProxyState {
         self
     }
 
+    /// Returns the active configuration file path.
+    #[must_use]
+    pub fn config_path(&self) -> &str {
+        &self.config_path
+    }
+
     /// Hot-reloads the configured proxy file (`--config` or `radproxy.toml`).
     pub fn reload_current(&self) -> Result<usize> {
         self.reload(&self.config_path)

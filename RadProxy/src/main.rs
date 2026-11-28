@@ -97,8 +97,7 @@ fn main() {
     let metrics_bind_addr = config.metrics_bind_addr;
     let query_enabled = config.query_enabled;
     let query_addr = std::net::SocketAddr::new(bind_addr.ip(), config.query_port);
-    let _tfo = config.tcp_fast_open;
-    let _comp_threshold = config.compression_threshold;
+    let _tcp_fast_open = config.tcp_fast_open;
     let _comp_level = config.compression_level;
     let radon_count = radons.len();
     let state = Arc::new(
@@ -344,7 +343,7 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
         "" => false,
         "help" => {
             info!(
-                "commands: status, glist, servers, radons, alert <msg>, send <player|all> <server>, kick <player> [reason], reload, stop"
+                "commands: status, glist, servers, addserver <name> <ip:port>, delserver <name>, radons, alert <msg>, send <player|all> <server>, kick <player> [reason], reload, stop"
             );
             false
         }
@@ -402,6 +401,43 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
             true
         }
         other => {
+            if let Some(rest) = other.strip_prefix("addserver ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(name), Some(addr_str)) = (parts.next(), parts.next()) {
+                    match addr_str.parse::<std::net::SocketAddr>() {
+                        Ok(addr) => {
+                            if let Err(err) =
+                                config::upsert_proxy_server(state.config_path(), name, Some(addr))
+                            {
+                                error!(%err, "failed to save server");
+                            } else if let Err(err) = state.reload_current() {
+                                error!(%err, "failed to reload proxy config");
+                            } else {
+                                info!(server = name, %addr, "added backend server and reloaded");
+                            }
+                        }
+                        Err(err) => info!(%err, "usage: addserver <name> <ip:port>"),
+                    }
+                    return false;
+                }
+            }
+            if let Some(rest) = other.strip_prefix("delserver ") {
+                let name = rest.trim();
+                if !name.is_empty() {
+                    match config::upsert_proxy_server(state.config_path(), name, None) {
+                        Ok(true) => {
+                            if let Err(err) = state.reload_current() {
+                                error!(%err, "failed to reload proxy config");
+                            } else {
+                                info!(server = name, "removed backend server and reloaded");
+                            }
+                        }
+                        Ok(false) => info!(server = name, "server not found in [servers]"),
+                        Err(err) => error!(%err, "failed to remove server"),
+                    }
+                    return false;
+                }
+            }
             if let Some(msg) = other.strip_prefix("alert ") {
                 let count = state.alert_all(&format!("[Alert] {}", msg.trim()));
                 info!(recipients = count, "sent global alert");
