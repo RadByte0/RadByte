@@ -476,12 +476,23 @@ pub fn apply_staged_binary_and_restart() -> Result<(), String> {
     }
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let child = std::process::Command::new(&exe)
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("Updated binary saved, but failed to relaunch: {e}"))?;
-    drop(child);
-    std::process::exit(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).args(args).exec();
+        Err(format!(
+            "Updated binary saved, but failed to exec relaunch: {err}"
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let child = std::process::Command::new(&exe)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("Updated binary saved, but failed to relaunch: {e}"))?;
+        drop(child);
+        std::process::exit(0);
+    }
 }
 
 /// Replaces the current executable on disk with `new_bytes`, spawns the updated binary, and exits.
