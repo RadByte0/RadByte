@@ -661,6 +661,236 @@ pub fn replace_current_binary_and_restart(new_bytes: &[u8]) -> Result<(), String
     apply_staged_binary_and_restart()
 }
 
+/// Fetches the latest GitHub release tag, falling back to the web redirect URL if `api.github.com` fails.
+#[cfg(feature = "updater")]
+pub fn fetch_latest_release_tag(
+    client: &reqwest::blocking::Client,
+    repo: &str,
+) -> Result<String, String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let api_err = match client
+        .get(&api_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<serde_json::Value>())
+    {
+        Ok(rel) => {
+            if let Some(tag) = rel["tag_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(tag.to_owned());
+            }
+            "missing tag_name in GitHub API response".to_owned()
+        }
+        Err(e) => e.to_string(),
+    };
+
+    let web_url = format!("https://github.com/{repo}/releases/latest");
+    match client
+        .get(&web_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(resp) => {
+            if let Some(tag) = extract_tag_from_release_url(resp.url().as_str()) {
+                return Ok(tag);
+            }
+            Err(format!(
+                "GitHub API failed ({api_err}); release URL did not resolve to a tag: {}",
+                resp.url()
+            ))
+        }
+        Err(e) => Err(format!(
+            "GitHub API failed ({api_err}); web fallback failed ({e})"
+        )),
+    }
+}
+
+/// Checks and downloads newer `.wasm` releases for Radons in `radons_dir`; returns `true` if any Radon was updated.
+#[cfg(feature = "updater")]
+pub fn check_and_update_radons(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+    radons_dir: &Path,
+) -> bool {
+    let mut updated_any = false;
+    for target in scan_radon_github_targets(radons_dir) {
+        if let Ok(latest_tag) = fetch_latest_release_tag(api_client, &target.repo)
+            && is_newer_version(&latest_tag, &target.version)
+        {
+            let asset_name = format!("{}.wasm", target.id);
+            let url = format!(
+                "https://github.com/{}/releases/download/{latest_tag}/{asset_name}",
+                target.repo
+            );
+            let wasm_dest = target
+                .manifest_path
+                .parent()
+                .unwrap_or(radons_dir)
+                .join(&asset_name);
+            if let Ok(resp) = dl_client
+                .get(&url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                && stream_reader_to_file(resp, &wasm_dest, 32 * 1024 * 1024, false).is_ok()
+                && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok()
+            {
+                updated_any = true;
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "auto-updated Radon from GitHub"
+                );
+            } else {
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "newer Radon release available on GitHub"
+                );
+            }
+        }
+    }
+    updated_any
+}
+
+/// Checks GitHub Releases and streams a newer launcher binary to `<current_exe>.new`.
+#[cfg(feature = "updater")]
+pub fn check_and_stage_launcher_update(
+    current_version: &str,
+    user_agent: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<Option<String>, String> {
+    let api_client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent(user_agent)
+        .build()
+        .unwrap_or_else(|_| api_client.clone());
+    check_and_stage_launcher_with_clients(
+        &api_client,
+        &dl_client,
+        current_version,
+        asset_prefix,
+        repo,
+    )
+}
+
+/// Checks GitHub Releases using pre-built clients and streams a newer launcher binary to `<current_exe>.new`.
+#[cfg(feature = "updater")]
+pub fn check_and_stage_launcher_with_clients(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+    current_version: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<Option<String>, String> {
+    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let latest_tag = fetch_latest_release_tag(api_client, repo)?;
+    if !is_newer_version(&latest_tag, current_version) {
+        cleanup_stale_staged_update(current_version);
+        return Ok(None);
+    }
+    let need_download = !has_staged_binary_update()
+        || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
+    if need_download {
+        let asset = format!("{asset_prefix}-{target}{exe_ext}");
+        let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
+        let resp = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
+        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
+    }
+    Ok(Some(latest_tag))
+}
+
+/// Spawns a background watcher thread that periodically checks for Radon and launcher updates.
+#[cfg(feature = "updater")]
+pub fn spawn_launcher_update_watcher(
+    cfg_path: std::path::PathBuf,
+    current_version: &'static str,
+    user_agent: &'static str,
+    asset_prefix: &'static str,
+    repo: &'static str,
+    update_hint: &'static str,
+    on_radon_updated: Option<Box<dyn Fn() + Send>>,
+) {
+    if !is_auto_update_enabled(&cfg_path) {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let Ok(api_client) = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent(user_agent)
+            .build()
+        else {
+            return;
+        };
+        let dl_client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent(user_agent)
+            .build()
+            .unwrap_or_else(|_| api_client.clone());
+        let radons_dir = cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("radons");
+        let mut last_notified_tag: Option<String> = None;
+        loop {
+            if !is_auto_update_enabled(&cfg_path) {
+                return;
+            }
+            if is_auto_update_radons_enabled(&cfg_path)
+                && check_and_update_radons(&api_client, &dl_client, &radons_dir)
+                && let Some(cb) = on_radon_updated.as_ref()
+            {
+                cb();
+            }
+            if is_auto_update_launcher_enabled(&cfg_path) {
+                match check_and_stage_launcher_with_clients(
+                    &api_client,
+                    &dl_client,
+                    current_version,
+                    asset_prefix,
+                    repo,
+                ) {
+                    Ok(Some(tag)) => {
+                        if last_notified_tag.as_deref() != Some(tag.as_str()) {
+                            tracing::info!(tag = %tag, "{update_hint}");
+                            last_notified_tag = Some(tag);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %e, "background update check failed");
+                    }
+                }
+            }
+            let mins = get_auto_update_interval_minutes(&cfg_path);
+            std::thread::sleep(std::time::Duration::from_secs(mins.saturating_mul(60)));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

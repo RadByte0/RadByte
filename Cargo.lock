@@ -1186,11 +1186,13 @@ dependencies = [
  "flate2",
  "hmac",
  "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 

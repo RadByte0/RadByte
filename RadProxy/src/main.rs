@@ -63,7 +63,6 @@ fn main() {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     auto_update::run_startup_auto_update(&rad_cfg_path, work_dir);
-    auto_update::spawn_background_watcher(rad_cfg_path.clone());
     let config = match ProxyConfig::load_or_create(&cfg_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -102,6 +101,17 @@ fn main() {
     let state = Arc::new(
         ProxyState::new(config, radons, keypair)
             .with_config_path(cfg_path.to_string_lossy().into_owned()),
+    );
+    let reload_state = Arc::clone(&state);
+    auto_update::spawn_background_watcher(
+        rad_cfg_path,
+        Some(Box::new(move || {
+            if let Err(err) = reload_state.reload_current() {
+                error!(%err, "failed to hot-reload updated Radon");
+            } else {
+                info!("hot-reloaded updated Radon(s)");
+            }
+        })),
     );
 
     if query_enabled {
@@ -182,8 +192,10 @@ fn run_thread_per_core(
     );
     println!("Done ({elapsed:.2}s)! For help, type \"help\"");
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     for idx in 0..workers {
         let state = Arc::clone(&state);
+        let mut worker_shutdown = shutdown_rx.clone();
         std::thread::Builder::new()
             .name(format!("rad-worker-{idx}"))
             .spawn(move || {
@@ -201,15 +213,20 @@ fn run_thread_per_core(
                         }
                     };
                     loop {
-                        match listener.accept().await {
-                            Ok((stream, peer_addr)) => {
-                                let state = Arc::clone(&state);
-                                tokio::task::spawn_local(async move {
-                                    handle_connection(stream, peer_addr, state).await;
-                                });
-                            }
-                            Err(err) => {
-                                error!(worker = idx, %err, "failed to accept connection");
+                        tokio::select! {
+                            _ = worker_shutdown.changed() => break,
+                            accepted = listener.accept() => {
+                                match accepted {
+                                    Ok((stream, peer_addr)) => {
+                                        let state = Arc::clone(&state);
+                                        tokio::task::spawn_local(async move {
+                                            handle_connection(stream, peer_addr, state).await;
+                                        });
+                                    }
+                                    Err(err) => {
+                                        error!(worker = idx, %err, "failed to accept connection");
+                                    }
+                                }
                             }
                         }
                     }
@@ -222,7 +239,7 @@ fn run_thread_per_core(
         .enable_all()
         .build()
         .expect("failed to build control runtime");
-    rt.block_on(run_control_loop(state));
+    rt.block_on(run_control_loop(state, shutdown_tx, None));
 }
 
 #[cfg(not(unix))]
@@ -261,28 +278,38 @@ fn run_multi_thread(
         );
         println!("Done ({elapsed:.2}s)! For help, type \"help\"");
 
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let accept_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        let accept_handle = tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, peer_addr)) => {
-                        let state = Arc::clone(&accept_state);
-                        tokio::spawn(async move {
-                            handle_connection(stream, peer_addr, state).await;
-                        });
-                    }
-                    Err(err) => {
-                        error!(%err, "failed to accept connection");
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, peer_addr)) => {
+                                let state = Arc::clone(&accept_state);
+                                tokio::spawn(async move {
+                                    handle_connection(stream, peer_addr, state).await;
+                                });
+                            }
+                            Err(err) => {
+                                error!(%err, "failed to accept connection");
+                            }
+                        }
                     }
                 }
             }
         });
 
-        run_control_loop(state).await;
+        run_control_loop(state, shutdown_tx, Some(accept_handle)).await;
     });
 }
 
-async fn run_control_loop(state: Arc<ProxyState>) {
+async fn run_control_loop(
+    state: Arc<ProxyState>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    accept_handle: Option<tokio::task::JoinHandle<()>>,
+) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     rad_core::console_ui::spawn_command_reader(move |line| cmd_tx.send(line).is_ok());
 
@@ -309,6 +336,10 @@ async fn run_control_loop(state: Arc<ProxyState>) {
                             info!("applying update and restarting RadProxy...");
                             state.kick_all("Proxy is restarting to apply an update.");
                             state.current_radons().disable_all();
+                            let _ = shutdown_tx.send(true);
+                            if let Some(handle) = accept_handle {
+                                let _ = handle.await;
+                            }
                             if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart()
                             {
                                 error!(error = %e, "failed to apply staged update");
@@ -325,6 +356,7 @@ async fn run_control_loop(state: Arc<ProxyState>) {
                 } else if handle_console_command(cmd, &state) {
                     state.kick_all("Proxy is shutting down.");
                     state.current_radons().disable_all();
+                    let _ = shutdown_tx.send(true);
                     break;
                 }
             }
@@ -332,6 +364,7 @@ async fn run_control_loop(state: Arc<ProxyState>) {
                 info!("shutting down RadProxy");
                 state.kick_all("Proxy is shutting down.");
                 state.current_radons().disable_all();
+                let _ = shutdown_tx.send(true);
                 break;
             }
         }

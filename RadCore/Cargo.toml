@@ -8,6 +8,7 @@ description = "Core zero-copy Minecraft protocol, framing, and shared primitives
 
 [features]
 default = []
+updater = ["dep:reqwest", "dep:tracing"]
 
 [dependencies]
 aes.workspace = true
@@ -15,11 +16,13 @@ bytes.workspace = true
 cfb8.workspace = true
 flate2.workspace = true
 hmac.workspace = true
+reqwest = { workspace = true, features = ["blocking"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tracing = { workspace = true, optional = true }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

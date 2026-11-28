@@ -11,7 +11,7 @@ default = []
 [dependencies]
 bytes = { workspace = true }
 mimalloc = { workspace = true }
-rad-core = { path = "../RadCore", default-features = false }
+rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
 reqwest = { workspace = true, features = ["blocking"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
