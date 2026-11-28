@@ -90,6 +90,20 @@ pub enum PlayerControl {
     SystemChat(String),
     /// Disconnect the player with a reason.
     Kick(String),
+    /// Transfer the player to `host:port` using Minecraft's native `Transfer` packet.
+    Transfer {
+        /// Target hostname or IP.
+        host: String,
+        /// Target TCP port.
+        port: u16,
+    },
+    /// Forward a BungeeCord plugin message payload to the player's current backend.
+    ForwardPluginMessage {
+        /// BungeeCord subchannel name.
+        channel: String,
+        /// Raw forwarded payload bytes.
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +111,9 @@ struct ActivePlayer {
     username: String,
     uuid: Uuid,
     server: Option<String>,
+    protocol_version: i32,
+    handshake_host: String,
+    handshake_port: u16,
     tx: mpsc::UnboundedSender<PlayerControl>,
 }
 
@@ -189,11 +206,15 @@ impl ProxyState {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_player(
         &self,
         username: String,
         uuid: Uuid,
         server: Option<String>,
+        protocol_version: i32,
+        handshake_host: String,
+        handshake_port: u16,
         tx: mpsc::UnboundedSender<PlayerControl>,
     ) {
         let mut guard = self.active_players.lock().expect("active_players poisoned");
@@ -203,6 +224,9 @@ impl ProxyState {
                 username,
                 uuid,
                 server,
+                protocol_version,
+                handshake_host,
+                handshake_port,
                 tx,
             },
         );
@@ -360,6 +384,70 @@ impl ProxyState {
         for player in guard.values() {
             let _ = player.tx.send(PlayerControl::Kick(reason.to_owned()));
         }
+    }
+
+    /// Transfers `1.20.5+` players back to the proxy host/port on restart, or kicks legacy clients.
+    pub fn transfer_or_kick_all(&self, kick_reason: &str) -> (usize, usize) {
+        let cfg = self.current_config();
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        let mut transferred = 0usize;
+        let mut kicked = 0usize;
+        for player in guard.values() {
+            let host = cfg
+                .transfer_host
+                .clone()
+                .unwrap_or_else(|| player.handshake_host.clone());
+            let port = cfg.transfer_port.unwrap_or(player.handshake_port);
+            if cfg.transfer_on_restart
+                && player.protocol_version >= 766
+                && !host.is_empty()
+                && port > 0
+            {
+                let _ = player.tx.send(PlayerControl::Transfer { host, port });
+                transferred += 1;
+            } else {
+                let _ = player.tx.send(PlayerControl::Kick(kick_reason.to_owned()));
+                kicked += 1;
+            }
+        }
+        (transferred, kicked)
+    }
+
+    fn player_uuid(&self, username: &str) -> Option<Uuid> {
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        guard.get(&username.to_ascii_lowercase()).map(|p| p.uuid)
+    }
+
+    fn forward_to_player(&self, username: &str, channel: &str, data: &[u8]) -> bool {
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
+            let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
+                channel: channel.to_owned(),
+                data: data.to_vec(),
+            });
+            return true;
+        }
+        false
+    }
+
+    fn forward_to_server(&self, server: &str, channel: &str, data: &[u8]) -> usize {
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        let all = server.eq_ignore_ascii_case("ALL") || server.eq_ignore_ascii_case("ONLINE");
+        let mut sent_servers = std::collections::HashSet::new();
+        let mut count = 0usize;
+        for player in guard.values() {
+            let Some(srv) = player.server.as_deref() else {
+                continue;
+            };
+            if (all || srv.eq_ignore_ascii_case(server)) && sent_servers.insert(srv.to_owned()) {
+                let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
+                    channel: channel.to_owned(),
+                    data: data.to_vec(),
+                });
+                count += 1;
+            }
+        }
+        count
     }
 
     fn sample_players(&self, limit: usize) -> Vec<PlayerSample> {

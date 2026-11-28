@@ -281,6 +281,33 @@ impl Packet for ConfigurationAcknowledged {
     }
 }
 
+/// Clientbound `Transfer` packet in Play state (`0x84` in protocol `777`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayTransfer {
+    /// Target hostname or IP address for the client to reconnect to.
+    pub host: String,
+    /// Target TCP port.
+    pub port: VarInt,
+}
+
+impl Packet for PlayTransfer {
+    const ID: i32 = 0x84;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            host: read_string(buf, 32767)?,
+            port: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        write_string(buf, &self.host, 32767)?;
+        self.port.encode(buf)
+    }
+}
+
 /// Serverbound `Chat Command` packet (`0x05` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatCommand {

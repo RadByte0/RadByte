@@ -52,6 +52,10 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         seamless_restart_poll_ms: 100,
         seamless_restart_freeze: true,
         seamless_restart_message: "Server is restarting, please wait...".into(),
+        transfer_on_restart: false,
+        transfer_host: None,
+        transfer_port: None,
+        auto_return_from_fallback: false,
         read_timeout: Some(Duration::from_secs(30)),
         prevent_client_proxy_connections: false,
         announce_forge: false,
@@ -1969,4 +1973,48 @@ async fn e2e_legacy_1_7_2_login_and_play_passthrough() {
     assert_eq!(play.id, 0x01);
     assert_eq!(&play.payload[..], b"\x00\x00\x00\x01");
     backend_task.await.unwrap();
+}
+
+#[test]
+fn transfer_or_kick_all_routes_by_protocol_version() {
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.transfer_on_restart = true;
+    cfg.transfer_host = Some("play.radbyte.xyz".into());
+    cfg.transfer_port = Some(25565);
+
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+    let (tx_modern, mut rx_modern) = mpsc::unbounded_channel();
+    let (tx_legacy, mut rx_legacy) = mpsc::unbounded_channel();
+
+    state.register_player(
+        "ModernPlayer".into(),
+        Uuid::new_v3(&Uuid::NAMESPACE_OID, b"ModernPlayer"),
+        Some("lobby".into()),
+        777,
+        "127.0.0.1".into(),
+        25565,
+        tx_modern,
+    );
+    state.register_player(
+        "LegacyPlayer".into(),
+        Uuid::new_v3(&Uuid::NAMESPACE_OID, b"LegacyPlayer"),
+        Some("lobby".into()),
+        765,
+        "127.0.0.1".into(),
+        25565,
+        tx_legacy,
+    );
+
+    let (transferred, kicked) = state.transfer_or_kick_all("Restarting");
+    assert_eq!(transferred, 1);
+    assert_eq!(kicked, 1);
+
+    assert!(matches!(
+        rx_modern.try_recv().unwrap(),
+        PlayerControl::Transfer { host, port } if host == "play.radbyte.xyz" && port == 25565
+    ));
+    assert!(matches!(
+        rx_legacy.try_recv().unwrap(),
+        PlayerControl::Kick(reason) if reason == "Restarting"
+    ));
 }

@@ -1026,6 +1026,33 @@ impl Packet for ConfigUpdateTags {
     }
 }
 
+/// Clientbound `Transfer` packet in Configuration state (`0x0C` in protocol `777`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigTransfer {
+    /// Target hostname or IP address for the client to reconnect to.
+    pub host: String,
+    /// Target TCP port.
+    pub port: VarInt,
+}
+
+impl Packet for ConfigTransfer {
+    const ID: i32 = 0x0C;
+    const STATE: ConnectionState = ConnectionState::Configuration;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            host: read_string(buf, MAX_IDENTIFIER_LEN)?,
+            port: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        write_string(buf, &self.host, MAX_IDENTIFIER_LEN)?;
+        self.port.encode(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;

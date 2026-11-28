@@ -24,6 +24,7 @@ pub(super) async fn proxy_with_server_switch(
     last_pos: &mut PlayerHoldPos,
     player_lang: &mut PlayerLocaleState,
     legacy_protocol: bool,
+    return_target: Option<&(String, SocketAddr)>,
     cfg: &ProxyConfig,
 ) -> ProxyExit {
     let is_admin = cfg.admins.contains(&username.to_ascii_lowercase());
@@ -85,6 +86,9 @@ pub(super) async fn proxy_with_server_switch(
     }
 
     let mut last_activity = tokio::time::Instant::now();
+    let mut auto_return_tick = tokio::time::interval(Duration::from_secs(5));
+    auto_return_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auto_return_tick.tick().await;
 
     loop {
         let read_deadline = cfg.read_timeout.map(|d| last_activity + d);
@@ -115,7 +119,47 @@ pub(super) async fn proxy_with_server_switch(
                             send_disconnect_for_state(client, *client_state, client_compression, &reason).await;
                             return ProxyExit::Closed;
                         }
+                        PlayerControl::Transfer { host, port } => {
+                            send_transfer_for_state(client, *client_state, client_compression, &host, port).await;
+                            return ProxyExit::Closed;
+                        }
+                        PlayerControl::ForwardPluginMessage { channel, data } => {
+                            if backend_state == WireState::Play {
+                                let mut payload = BytesMut::new();
+                                write_bungee_utf(&mut payload, &channel);
+                                plugin_msg::write_bungee_bytes(&mut payload, &data);
+                                let _ = send_bungee_reply(
+                                    backend,
+                                    "bungeecord:main",
+                                    payload.to_vec(),
+                                    backend_compression,
+                                )
+                                .await;
+                            }
+                        }
                     }
+                }
+            }
+            _ = auto_return_tick.tick(), if cfg.auto_return_from_fallback && return_target.is_some() && *client_state == WireState::Play && !legacy_protocol => {
+                if let Some((ret_name, ret_addr)) = return_target
+                    && tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(*ret_addr))
+                        .await
+                        .is_ok_and(|res| res.is_ok())
+                {
+                    let _ = send_system_chat(
+                        client,
+                        client_compression,
+                        format!("Server {ret_name} is back online, returning..."),
+                    )
+                    .await;
+                    if begin_server_switch(client, client_buf, client_compression, cfg).await.is_ok() {
+                        *client_state = WireState::Configuration;
+                        return ProxyExit::Switch {
+                            name: ret_name.clone(),
+                            addr: *ret_addr,
+                        };
+                    }
+                    return ProxyExit::Closed;
                 }
             }
             _ = async {
@@ -898,9 +942,85 @@ async fn dispatch_bungee_request(
         BungeeRequest::KickPlayer { player, reason } => {
             state.kick_player(&player, &reason);
         }
+        BungeeRequest::Uuid => {
+            if let Some(uuid) = state.player_uuid(username) {
+                let mut reply = BytesMut::new();
+                write_bungee_utf(&mut reply, "UUID");
+                write_bungee_utf(&mut reply, &uuid.simple().to_string());
+                let _ =
+                    send_bungee_reply(backend, channel, reply.to_vec(), backend_compression).await;
+            }
+        }
+        BungeeRequest::UuidOther { player } => {
+            if let Some(uuid) = state.player_uuid(&player) {
+                let mut reply = BytesMut::new();
+                write_bungee_utf(&mut reply, "UUIDOther");
+                write_bungee_utf(&mut reply, &player);
+                write_bungee_utf(&mut reply, &uuid.simple().to_string());
+                let _ =
+                    send_bungee_reply(backend, channel, reply.to_vec(), backend_compression).await;
+            }
+        }
+        BungeeRequest::ServerIp { server } => {
+            if let Some((_, addr)) = state.resolve_named_target(&server, cfg) {
+                let mut reply = BytesMut::new();
+                write_bungee_utf(&mut reply, "ServerIP");
+                write_bungee_utf(&mut reply, &server);
+                write_bungee_utf(&mut reply, &addr.ip().to_string());
+                reply.extend_from_slice(&addr.port().to_be_bytes());
+                let _ =
+                    send_bungee_reply(backend, channel, reply.to_vec(), backend_compression).await;
+            }
+        }
+        BungeeRequest::Forward {
+            server,
+            channel: fwd_channel,
+            data,
+        } => {
+            let _ = state.forward_to_server(&server, &fwd_channel, &data);
+        }
+        BungeeRequest::ForwardToPlayer {
+            player,
+            channel: fwd_channel,
+            data,
+        } => {
+            let _ = state.forward_to_player(&player, &fwd_channel, &data);
+        }
     }
     let _ = current_server;
     None
+}
+
+async fn send_transfer_for_state(
+    client: &mut EncryptedStream,
+    state: WireState,
+    compression: Option<CompressionConfig>,
+    host: &str,
+    port: u16,
+) {
+    let mut out = BytesMut::new();
+    let res = match state {
+        WireState::Configuration => encode_packet_with_compression(
+            &rad_core::packet::configuration::ConfigTransfer {
+                host: host.to_owned(),
+                port: VarInt(i32::from(port)),
+            },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+        WireState::Play => encode_packet_with_compression(
+            &rad_core::packet::play::PlayTransfer {
+                host: host.to_owned(),
+                port: VarInt(i32::from(port)),
+            },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+        _ => return,
+    };
+    if res.is_ok() {
+        let _ = client.write_all(&out).await;
+    }
 }
 
 #[allow(dead_code)]

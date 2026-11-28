@@ -145,6 +145,9 @@ pub(super) async fn handle_login(
         identity.username.clone(),
         identity.uuid,
         current_server.clone(),
+        handshake.protocol_version.0,
+        handshake.server_address.clone(),
+        handshake.server_port,
         control_tx.clone(),
     );
     state.online_players.fetch_add(1, Ordering::Relaxed);
@@ -158,6 +161,7 @@ pub(super) async fn handle_login(
     let mut last_pos = PlayerHoldPos::default();
     let mut player_lang = PlayerLocaleState::default();
     let mut preconnected_backend: Option<TcpStream> = None;
+    let mut return_target: Option<(String, SocketAddr)> = None;
 
     loop {
         let Some((connected_name, connected_addr, mut backend)) =
@@ -262,6 +266,7 @@ pub(super) async fn handle_login(
             &mut last_pos,
             &mut player_lang,
             legacy_protocol,
+            return_target.as_ref(),
             cfg,
         )
         .await;
@@ -272,6 +277,7 @@ pub(super) async fn handle_login(
 
         match exit {
             ProxyExit::Switch { name, addr } => {
+                return_target = None;
                 state
                     .metrics
                     .server_switches
@@ -353,6 +359,12 @@ pub(super) async fn handle_login(
                             pending_chat = Some(format!(
                                 "Disconnected from previous server ({reason_text}); moved to {fb_name}."
                             ));
+                        }
+                        if cfg.auto_return_from_fallback
+                            && let Some(prev_name) = current_server.clone()
+                            && prev_name != fb_name
+                        {
+                            return_target = Some((prev_name, backend_addr));
                         }
                         current_server = Some(fb_name);
                         backend_addr = fb_addr;

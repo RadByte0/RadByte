@@ -190,6 +190,18 @@ pub struct ProxyConfigFile {
     /// ActionBar/chat message shown to players while waiting for a restarting backend.
     #[serde(default = "default_seamless_restart_message")]
     pub seamless_restart_message: String,
+    /// Send native `Transfer` packet to `1.20.5+` clients on proxy `update` restart instead of kicking.
+    #[serde(default = "default_true")]
+    pub transfer_on_restart: bool,
+    /// Optional public host override for `Transfer` on proxy restart (`None` = use client handshake host).
+    #[serde(default)]
+    pub transfer_host: Option<String>,
+    /// Optional public port override for `Transfer` on proxy restart (`None` = use client handshake port).
+    #[serde(default)]
+    pub transfer_port: Option<u16>,
+    /// Automatically return players from fallback/Limbo when their previous server recovers.
+    #[serde(default = "default_true")]
+    pub auto_return_from_fallback: bool,
     /// Optional path to a file containing the forwarding secret (`forwarding.secret`).
     #[serde(default)]
     pub forwarding_secret_file: Option<String>,
@@ -327,6 +339,10 @@ impl Default for ProxyConfigFile {
             seamless_restart_poll_ms: default_seamless_restart_poll_ms(),
             seamless_restart_freeze: true,
             seamless_restart_message: default_seamless_restart_message(),
+            transfer_on_restart: true,
+            transfer_host: None,
+            transfer_port: None,
+            auto_return_from_fallback: true,
             forwarding_secret_file: None,
             read_timeout_ms: default_read_timeout_ms(),
             prevent_client_proxy_connections: false,
@@ -435,6 +451,14 @@ pub struct ProxyConfig {
     pub seamless_restart_freeze: bool,
     /// ActionBar/chat message shown to players while waiting for a restarting backend.
     pub seamless_restart_message: String,
+    /// Send native `Transfer` packet to `1.20.5+` clients on proxy `update` restart instead of kicking.
+    pub transfer_on_restart: bool,
+    /// Optional public host override for `Transfer` on proxy restart.
+    pub transfer_host: Option<String>,
+    /// Optional public port override for `Transfer` on proxy restart.
+    pub transfer_port: Option<u16>,
+    /// Automatically return players from fallback/Limbo when their previous server recovers.
+    pub auto_return_from_fallback: bool,
     /// Idle read timeout during active Play/Configuration (`None` = disabled).
     pub read_timeout: Option<Duration>,
     /// Pass client IP to Mojang `hasJoined` to block VPN/proxy connections.
@@ -683,6 +707,10 @@ impl ProxyConfig {
             } else {
                 raw.seamless_restart_message
             },
+            transfer_on_restart: raw.transfer_on_restart,
+            transfer_host: raw.transfer_host.filter(|s| !s.trim().is_empty()),
+            transfer_port: raw.transfer_port.filter(|&p| p > 0),
+            auto_return_from_fallback: raw.auto_return_from_fallback,
             read_timeout: (raw.read_timeout_ms > 0)
                 .then(|| Duration::from_millis(raw.read_timeout_ms)),
             prevent_client_proxy_connections: raw.prevent_client_proxy_connections,
@@ -1026,7 +1054,9 @@ seamless_restart_timeout_secs = {seamless_restart_timeout_secs}
 seamless_restart_poll_ms = {seamless_restart_poll_ms}
 seamless_restart_freeze = {seamless_restart_freeze}
 seamless_restart_message = {seamless_restart_message:?}
-
+transfer_on_restart = {transfer_on_restart}
+auto_return_from_fallback = {auto_return_from_fallback}
+{transfer_host_line}{transfer_port_line}
 [query]
 query_enabled = {query_enabled}
 query_port = {query_port}
@@ -1046,6 +1076,20 @@ max_packet_size = {max_packet_size}
         seamless_restart_poll_ms = file.seamless_restart_poll_ms,
         seamless_restart_freeze = file.seamless_restart_freeze,
         seamless_restart_message = file.seamless_restart_message,
+        transfer_on_restart = file.transfer_on_restart,
+        auto_return_from_fallback = file.auto_return_from_fallback,
+        transfer_host_line = file
+            .transfer_host
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || "# transfer_host = \"play.example.com\"\n".to_owned(),
+                |h| format!("transfer_host = {h:?}\n"),
+            ),
+        transfer_port_line = file.transfer_port.map_or_else(
+            || "# transfer_port = 25565\n".to_owned(),
+            |p| format!("transfer_port = {p}\n"),
+        ),
         query_enabled = file.query_enabled,
         query_port = file.query_port,
         query_map = file.query_map,
@@ -1061,13 +1105,9 @@ max_packet_size = {max_packet_size}
     out
 }
 
-/// Adds, updates, or removes a named backend server in `proxy.toml` or `proxy.properties`.
-///
-/// Returns `Ok(true)` if the server existed (on remove) or was updated/added.
-pub fn upsert_proxy_server(
+fn modify_proxy_config(
     config_path: &str,
-    name: &str,
-    addr: Option<SocketAddr>,
+    mutator: impl FnOnce(&mut ProxyConfigFile) -> bool,
 ) -> Result<bool> {
     let path = Path::new(config_path);
     let is_toml = path.extension().is_some_and(|ext| ext == "toml");
@@ -1080,7 +1120,46 @@ pub fn upsert_proxy_server(
             .map_err(|e| Error::InvalidString(format!("invalid {}: {e}", path.display())))?
     };
 
-    let changed = match addr {
+    let changed = mutator(&mut file);
+    if changed {
+        if is_toml {
+            fs::write(path, write_proxy_toml(&file))?;
+        } else {
+            let props = write_proxy_properties(&file)
+                .map_err(|e| Error::InvalidString(format!("invalid proxy config: {e}")))?;
+            fs::write(path, props)?;
+        }
+    }
+    Ok(changed)
+}
+
+fn mutate_ci_list(list: &mut Vec<String>, entry: &str, add: bool) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if add {
+        if list.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            return false;
+        }
+        list.push(trimmed.to_owned());
+        true
+    } else {
+        let before = list.len();
+        list.retain(|x| !x.eq_ignore_ascii_case(trimmed));
+        list.len() != before
+    }
+}
+
+/// Adds, updates, or removes a named backend server in `proxy.toml` or `proxy.properties`.
+///
+/// Returns `Ok(true)` if the server existed (on remove) or was updated/added.
+pub fn upsert_proxy_server(
+    config_path: &str,
+    name: &str,
+    addr: Option<SocketAddr>,
+) -> Result<bool> {
+    modify_proxy_config(config_path, |file| match addr {
         Some(a) => {
             file.servers.insert(name.to_owned(), a.to_string());
             if !file.try_servers.iter().any(|s| s == name) {
@@ -1096,18 +1175,40 @@ pub fn upsert_proxy_server(
             }
             removed
         }
-    };
+    })
+}
 
-    if changed {
-        if is_toml {
-            fs::write(path, write_proxy_toml(&file))?;
+/// Adds or removes a player username from `banned_players` in the proxy config.
+pub fn set_player_ban(config_path: &str, player: &str, ban: bool) -> Result<bool> {
+    modify_proxy_config(config_path, |file| {
+        mutate_ci_list(&mut file.banned_players, player, ban)
+    })
+}
+
+/// Adds or removes an IP address from `banned_ips` in the proxy config.
+pub fn set_ip_ban(config_path: &str, ip: &str, ban: bool) -> Result<bool> {
+    modify_proxy_config(config_path, |file| {
+        mutate_ci_list(&mut file.banned_ips, ip, ban)
+    })
+}
+
+/// Toggles `whitelist_enabled` in the proxy config.
+pub fn set_whitelist_enabled(config_path: &str, enabled: bool) -> Result<bool> {
+    modify_proxy_config(config_path, |file| {
+        if file.whitelist_enabled == enabled {
+            false
         } else {
-            let props = write_proxy_properties(&file)
-                .map_err(|e| Error::InvalidString(format!("invalid proxy config: {e}")))?;
-            fs::write(path, props)?;
+            file.whitelist_enabled = enabled;
+            true
         }
-    }
-    Ok(changed)
+    })
+}
+
+/// Adds or removes a player username from `whitelist` in the proxy config.
+pub fn set_whitelist_player(config_path: &str, player: &str, add: bool) -> Result<bool> {
+    modify_proxy_config(config_path, |file| {
+        mutate_ci_list(&mut file.whitelist, player, add)
+    })
 }
 
 fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String, String> {

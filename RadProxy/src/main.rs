@@ -334,7 +334,12 @@ async fn run_control_loop(
                     match ready {
                         Ok(true) => {
                             info!("applying update and restarting RadProxy...");
-                            state.kick_all("Proxy is restarting to apply an update.");
+                            let (transferred, kicked) =
+                                state.transfer_or_kick_all("Proxy is restarting to apply an update.");
+                            if transferred > 0 || kicked > 0 {
+                                info!(transferred, kicked, "notified online players before restart");
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
                             state.current_radons().disable_all();
                             let _ = shutdown_tx.send(true);
                             if let Some(handle) = accept_handle {
@@ -419,7 +424,7 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
         "" => false,
         "help" => {
             info!(
-                "commands: status, glist, servers, addserver <name> <ip:port>, delserver <name>, radons, alert <msg>, send <player|all> <server>, kick <player> [reason], reload, stop"
+                "commands: status, glist, servers, addserver <name> <ip:port>, delserver <name>, ban <player>, unban <player>, ban-ip <ip>, unban-ip <ip>, whitelist <on|off|add <player>|remove <player>|list>, radons, alert <msg>, send <player|all> <server>, kick <player> [reason], update, reload, stop"
             );
             false
         }
@@ -525,6 +530,128 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
                     }
                     return false;
                 }
+            }
+            if let Some(player) = other.strip_prefix("ban ") {
+                let player = player.trim();
+                if !player.is_empty() {
+                    match config::set_player_ban(state.config_path(), player, true) {
+                        Ok(true) => {
+                            let _ = state.reload_current();
+                            state.kick_player(player, "You are banned from this proxy.");
+                            info!(player, "banned player and saved config");
+                        }
+                        Ok(false) => info!(player, "player is already banned"),
+                        Err(err) => error!(%err, "failed to ban player"),
+                    }
+                    return false;
+                }
+            }
+            if let Some(player) = other.strip_prefix("unban ") {
+                let player = player.trim();
+                if !player.is_empty() {
+                    match config::set_player_ban(state.config_path(), player, false) {
+                        Ok(true) => {
+                            let _ = state.reload_current();
+                            info!(player, "unbanned player and saved config");
+                        }
+                        Ok(false) => info!(player, "player was not banned"),
+                        Err(err) => error!(%err, "failed to unban player"),
+                    }
+                    return false;
+                }
+            }
+            if let Some(ip) = other.strip_prefix("ban-ip ") {
+                let ip = ip.trim();
+                if !ip.is_empty() {
+                    match config::set_ip_ban(state.config_path(), ip, true) {
+                        Ok(true) => {
+                            let _ = state.reload_current();
+                            info!(ip, "banned IP and saved config");
+                        }
+                        Ok(false) => info!(ip, "IP is already banned"),
+                        Err(err) => error!(%err, "failed to ban IP"),
+                    }
+                    return false;
+                }
+            }
+            if let Some(ip) = other.strip_prefix("unban-ip ") {
+                let ip = ip.trim();
+                if !ip.is_empty() {
+                    match config::set_ip_ban(state.config_path(), ip, false) {
+                        Ok(true) => {
+                            let _ = state.reload_current();
+                            info!(ip, "unbanned IP and saved config");
+                        }
+                        Ok(false) => info!(ip, "IP was not banned"),
+                        Err(err) => error!(%err, "failed to unban IP"),
+                    }
+                    return false;
+                }
+            }
+            if let Some(rest) = other.strip_prefix("whitelist ") {
+                let mut parts = rest.split_whitespace();
+                match parts.next() {
+                    Some("on") => match config::set_whitelist_enabled(state.config_path(), true) {
+                        Ok(changed) => {
+                            if changed {
+                                let _ = state.reload_current();
+                            }
+                            info!("proxy whitelist enabled");
+                        }
+                        Err(err) => error!(%err, "failed to enable whitelist"),
+                    },
+                    Some("off") => {
+                        match config::set_whitelist_enabled(state.config_path(), false) {
+                            Ok(changed) => {
+                                if changed {
+                                    let _ = state.reload_current();
+                                }
+                                info!("proxy whitelist disabled");
+                            }
+                            Err(err) => error!(%err, "failed to disable whitelist"),
+                        }
+                    }
+                    Some("add") => {
+                        if let Some(player) = parts.next() {
+                            match config::set_whitelist_player(state.config_path(), player, true) {
+                                Ok(true) => {
+                                    let _ = state.reload_current();
+                                    info!(player, "added player to whitelist");
+                                }
+                                Ok(false) => info!(player, "player is already whitelisted"),
+                                Err(err) => error!(%err, "failed to add player to whitelist"),
+                            }
+                            return false;
+                        }
+                    }
+                    Some("remove") => {
+                        if let Some(player) = parts.next() {
+                            match config::set_whitelist_player(state.config_path(), player, false) {
+                                Ok(true) => {
+                                    let _ = state.reload_current();
+                                    info!(player, "removed player from whitelist");
+                                }
+                                Ok(false) => info!(player, "player was not whitelisted"),
+                                Err(err) => error!(%err, "failed to remove player from whitelist"),
+                            }
+                            return false;
+                        }
+                    }
+                    Some("list") => {
+                        let cfg = state.current_config();
+                        info!(
+                            enabled = cfg.whitelist_enabled,
+                            players = ?cfg.whitelist,
+                            "proxy whitelist"
+                        );
+                        return false;
+                    }
+                    _ => {
+                        info!("usage: whitelist <on|off|add <player>|remove <player>|list>");
+                        return false;
+                    }
+                }
+                return false;
             }
             if let Some(msg) = other.strip_prefix("alert ") {
                 let count = state.alert_all(&format!("[Alert] {}", msg.trim()));

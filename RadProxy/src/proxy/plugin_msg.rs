@@ -48,6 +48,36 @@ pub enum BungeeRequest {
         /// Disconnect reason.
         reason: String,
     },
+    /// Query the current player's UUID.
+    Uuid,
+    /// Query another online player's UUID.
+    UuidOther {
+        /// Target player username.
+        player: String,
+    },
+    /// Query a configured backend server's IP and port.
+    ServerIp {
+        /// Target server name.
+        server: String,
+    },
+    /// Forward a custom plugin message to another server (or `"ALL"` / `"ONLINE"`).
+    Forward {
+        /// Target server name or `"ALL"` / `"ONLINE"`.
+        server: String,
+        /// Subchannel name.
+        channel: String,
+        /// Payload bytes.
+        data: Vec<u8>,
+    },
+    /// Forward a custom plugin message to a specific online player's backend.
+    ForwardToPlayer {
+        /// Target player username.
+        player: String,
+        /// Subchannel name.
+        channel: String,
+        /// Payload bytes.
+        data: Vec<u8>,
+    },
 }
 
 fn read_bungee_utf(buf: &mut &[u8]) -> Option<String> {
@@ -64,11 +94,31 @@ fn read_bungee_utf(buf: &mut &[u8]) -> Option<String> {
     Some(s)
 }
 
+fn read_bungee_bytes(buf: &mut &[u8]) -> Option<Vec<u8>> {
+    if buf.remaining() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    buf.advance(2);
+    if buf.remaining() < len {
+        return None;
+    }
+    let bytes = buf[..len].to_vec();
+    buf.advance(len);
+    Some(bytes)
+}
+
 pub fn write_bungee_utf(buf: &mut BytesMut, s: &str) {
     let bytes = s.as_bytes();
     let len = bytes.len().min(u16::MAX as usize) as u16;
     buf.put_u16(len);
     buf.put_slice(&bytes[..len as usize]);
+}
+
+pub fn write_bungee_bytes(buf: &mut BytesMut, data: &[u8]) {
+    let len = data.len().min(u16::MAX as usize) as u16;
+    buf.put_u16(len);
+    buf.put_slice(&data[..len as usize]);
 }
 
 /// Parses a `bungeecord:main` / `BungeeCord` plugin message payload.
@@ -98,6 +148,23 @@ pub fn parse_bungee_request(mut data: &[u8]) -> Option<BungeeRequest> {
         "KickPlayer" => Some(BungeeRequest::KickPlayer {
             player: read_bungee_utf(&mut data)?,
             reason: read_bungee_utf(&mut data)?,
+        }),
+        "UUID" => Some(BungeeRequest::Uuid),
+        "UUIDOther" => Some(BungeeRequest::UuidOther {
+            player: read_bungee_utf(&mut data)?,
+        }),
+        "ServerIP" => Some(BungeeRequest::ServerIp {
+            server: read_bungee_utf(&mut data)?,
+        }),
+        "Forward" => Some(BungeeRequest::Forward {
+            server: read_bungee_utf(&mut data)?,
+            channel: read_bungee_utf(&mut data)?,
+            data: read_bungee_bytes(&mut data)?,
+        }),
+        "ForwardToPlayer" => Some(BungeeRequest::ForwardToPlayer {
+            player: read_bungee_utf(&mut data)?,
+            channel: read_bungee_utf(&mut data)?,
+            data: read_bungee_bytes(&mut data)?,
         }),
         _ => None,
     }
@@ -318,5 +385,46 @@ mod tests {
         // Colliding backend "server" was replaced by proxy's "server" with its `name` argument child.
         let server_idx = merged.nodes[0].children[1].0 as usize;
         assert_eq!(merged.nodes[server_idx].children.len(), 1);
+    }
+
+    #[test]
+    fn parses_extended_bungee_subchannels() {
+        let mut buf = BytesMut::new();
+        write_bungee_utf(&mut buf, "UUID");
+        assert_eq!(parse_bungee_request(&buf), Some(BungeeRequest::Uuid));
+
+        buf.clear();
+        write_bungee_utf(&mut buf, "UUIDOther");
+        write_bungee_utf(&mut buf, "Alex");
+        assert_eq!(
+            parse_bungee_request(&buf),
+            Some(BungeeRequest::UuidOther {
+                player: "Alex".into()
+            })
+        );
+
+        buf.clear();
+        write_bungee_utf(&mut buf, "ServerIP");
+        write_bungee_utf(&mut buf, "lobby");
+        assert_eq!(
+            parse_bungee_request(&buf),
+            Some(BungeeRequest::ServerIp {
+                server: "lobby".into()
+            })
+        );
+
+        buf.clear();
+        write_bungee_utf(&mut buf, "Forward");
+        write_bungee_utf(&mut buf, "ALL");
+        write_bungee_utf(&mut buf, "MyPlugin");
+        write_bungee_bytes(&mut buf, b"hello");
+        assert_eq!(
+            parse_bungee_request(&buf),
+            Some(BungeeRequest::Forward {
+                server: "ALL".into(),
+                channel: "MyPlugin".into(),
+                data: b"hello".to_vec()
+            })
+        );
     }
 }
