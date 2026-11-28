@@ -6,14 +6,57 @@ use std::time::Duration;
 
 use rad_core::api_runtime::{api_library_filename, api_release_asset_name, api_target_info};
 use rad_core::auto_update::{
-    cleanup_old_binary, format_newer_version_notice, get_auto_update_interval_minutes,
-    has_staged_binary_update, is_auto_update_enabled, is_auto_update_launcher_enabled,
-    is_auto_update_radapi_enabled, is_auto_update_radons_enabled, is_newer_version,
-    replace_current_binary_and_restart, scan_radon_github_targets, stage_binary_update,
+    cleanup_old_binary, extract_tag_from_release_url, format_newer_version_notice,
+    get_auto_update_interval_minutes, has_staged_binary_update, is_auto_update_enabled,
+    is_auto_update_launcher_enabled, is_auto_update_radapi_enabled, is_auto_update_radons_enabled,
+    is_newer_version, replace_current_binary_and_restart, scan_radon_github_targets,
+    stage_binary_update,
 };
 
 fn release_repo() -> &'static str {
     option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
+}
+
+fn fetch_latest_tag(client: &reqwest::blocking::Client, repo: &str) -> Result<String, String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let api_err = match client
+        .get(&api_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<serde_json::Value>())
+    {
+        Ok(rel) => {
+            if let Some(tag) = rel["tag_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(tag.to_owned());
+            }
+            "missing tag_name in GitHub API response".to_owned()
+        }
+        Err(e) => e.to_string(),
+    };
+
+    let web_url = format!("https://github.com/{repo}/releases/latest");
+    match client
+        .get(&web_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(resp) => {
+            if let Some(tag) = extract_tag_from_release_url(resp.url().as_str()) {
+                return Ok(tag);
+            }
+            Err(format!(
+                "GitHub API failed ({api_err}); release URL did not resolve to a tag: {}",
+                resp.url()
+            ))
+        }
+        Err(e) => Err(format!(
+            "GitHub API failed ({api_err}); web fallback failed ({e})"
+        )),
+    }
 }
 
 /// Checks GitHub Releases for newer `RadProxy` and `RadAPI` updates when enabled.
@@ -29,18 +72,11 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
             else {
                 return;
             };
-            if let Ok(rel) = client
-                .get(format!(
-                    "https://api.github.com/repos/{repo}/releases/latest"
-                ))
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.json::<serde_json::Value>())
-                && let Some(latest_tag) = rel["tag_name"].as_str()
+            if let Ok(latest_tag) = fetch_latest_tag(&client, repo)
                 && let Some(msg) = format_newer_version_notice(
                     "RadProxy",
                     env!("CARGO_PKG_VERSION"),
-                    latest_tag,
+                    &latest_tag,
                     repo,
                 )
             {
@@ -60,22 +96,16 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
     else {
         return;
     };
-    let Ok(rel) = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/releases/latest"
-        ))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json::<serde_json::Value>())
-    else {
-        return;
-    };
-    let Some(latest_tag) = rel["tag_name"].as_str() else {
-        return;
+    let latest_tag = match fetch_latest_tag(&client, repo) {
+        Ok(tag) => tag,
+        Err(e) => {
+            tracing::debug!(error = %e, "startup update check failed");
+            return;
+        }
     };
 
     let has_newer = if let Some(msg) =
-        format_newer_version_notice("RadProxy", env!("CARGO_PKG_VERSION"), latest_tag, repo)
+        format_newer_version_notice("RadProxy", env!("CARGO_PKG_VERSION"), &latest_tag, repo)
     {
         tracing::warn!("{msg}");
         true
@@ -136,7 +166,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
                 let dest = api_dir.join(local_name);
                 let tmp = api_dir.join(format!("api.tmp.{}", std::process::id()));
                 if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
-                    let _ = std::fs::write(&api_tag_marker, latest_tag);
+                    let _ = std::fs::write(&api_tag_marker, &latest_tag);
                     tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
                 } else {
                     let _ = std::fs::remove_file(&tmp);
@@ -152,19 +182,8 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
 
 fn check_radon_updates(client: &reqwest::blocking::Client, radons_dir: &Path) {
     for target in scan_radon_github_targets(radons_dir) {
-        let Ok(rel) = client
-            .get(format!(
-                "https://api.github.com/repos/{}/releases/latest",
-                target.repo
-            ))
-            .send()
-            .and_then(|r| r.error_for_status())
-            .and_then(|r| r.json::<serde_json::Value>())
-        else {
-            continue;
-        };
-        if let Some(latest_tag) = rel["tag_name"].as_str()
-            && is_newer_version(latest_tag, &target.version)
+        if let Ok(latest_tag) = fetch_latest_tag(client, &target.repo)
+            && is_newer_version(&latest_tag, &target.version)
         {
             tracing::info!(
                 radon = %target.id,
@@ -178,50 +197,51 @@ fn check_radon_updates(client: &reqwest::blocking::Client, radons_dir: &Path) {
 }
 
 /// Downloads and stages a newer `RadProxy` binary in the background while running.
-pub fn check_and_stage_in_background() -> Option<String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+pub fn check_and_stage_in_background() -> Result<Option<String>, String> {
+    let api_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
         .user_agent(concat!("RadProxy/", env!("CARGO_PKG_VERSION")))
         .build()
-        .ok()?;
-    check_and_stage_with_client(&client)
+        .map_err(|e| e.to_string())?;
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("RadProxy/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| api_client.clone());
+    check_and_stage_with_client(&api_client, &dl_client)
 }
 
-fn check_and_stage_with_client(client: &reqwest::blocking::Client) -> Option<String> {
-    let (target, _, _) = api_target_info().ok()?;
+fn check_and_stage_with_client(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+) -> Result<Option<String>, String> {
+    let (target, _, _) = api_target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let repo = release_repo();
-    let rel: serde_json::Value = client
-        .get(format!(
-            "https://api.github.com/repos/{repo}/releases/latest"
-        ))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .ok()?
-        .json()
-        .ok()?;
-    let latest_tag = rel["tag_name"].as_str()?.to_owned();
+    let latest_tag = fetch_latest_tag(api_client, repo)?;
     if !is_newer_version(&latest_tag, env!("CARGO_PKG_VERSION")) {
-        return None;
+        return Ok(None);
     }
     if !has_staged_binary_update() {
         let asset = format!("rad-proxy-{target}{exe_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        let resp = client
+        let resp = dl_client
             .get(&url)
             .send()
             .and_then(|r| r.error_for_status())
-            .ok()?;
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
         let mut bytes = Vec::new();
         resp.take(64 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
+            .map_err(|e| format!("failed reading update payload: {e}"))?;
         if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return None;
+            return Err("invalid update payload size".into());
         }
-        stage_binary_update(&bytes).ok()?;
+        stage_binary_update(&bytes)?;
     }
-    Some(latest_tag)
+    Ok(Some(latest_tag))
 }
 
 /// Spawns a background watcher that checks for updates at the configured interval while running.
@@ -231,13 +251,20 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(60));
-        let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
+        let Ok(api_client) = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
             .user_agent(concat!("RadProxy/", env!("CARGO_PKG_VERSION")))
             .build()
         else {
             return;
         };
+        let dl_client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .user_agent(concat!("RadProxy/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| api_client.clone());
         let radons_dir = cfg_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -248,16 +275,22 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
                 return;
             }
             if is_auto_update_radons_enabled(&cfg_path) {
-                check_radon_updates(&client, &radons_dir);
+                check_radon_updates(&api_client, &radons_dir);
             }
-            if is_auto_update_launcher_enabled(&cfg_path)
-                && let Some(tag) = check_and_stage_with_client(&client)
-            {
-                tracing::info!(
-                    tag = %tag,
-                    "update downloaded in background; type 'update' to restart and apply"
-                );
-                return;
+            if is_auto_update_launcher_enabled(&cfg_path) {
+                match check_and_stage_with_client(&api_client, &dl_client) {
+                    Ok(Some(tag)) => {
+                        tracing::info!(
+                            tag = %tag,
+                            "update downloaded in background; type 'update' to restart and apply"
+                        );
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %e, "background update check failed");
+                    }
+                }
             }
             let mins = get_auto_update_interval_minutes(&cfg_path);
             std::thread::sleep(Duration::from_secs(mins.saturating_mul(60)));

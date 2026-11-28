@@ -24,6 +24,17 @@ pub fn is_newer_version(latest_tag: &str, current_version: &str) -> bool {
     }
 }
 
+/// Extracts the release tag from a resolved GitHub release URL (`/releases/tag/<tag>`).
+#[must_use]
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let tag = after.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
 /// Returns a console notice string when `latest_tag` is newer than `current_version`.
 #[must_use]
 pub fn format_newer_version_notice(
@@ -559,5 +570,25 @@ mod tests {
         assert_eq!(targets[0].version, "0.1.0");
         assert_eq!(targets[0].repo, "RadByte0/HelloRadon");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_tag_from_release_url_parses_redirect_targets() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/RadByte0/RadByte/releases/tag/v0.5.4")
+                .as_deref(),
+            Some("v0.5.4")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/RadByte0/RadByte/releases/tag/v0.5.4?foo=1#bar"
+            )
+            .as_deref(),
+            Some("v0.5.4")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/RadByte0/RadByte/releases/latest"),
+            None
+        );
     }
 }
