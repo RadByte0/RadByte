@@ -61,7 +61,7 @@ pub mod prelude {
     pub use crate::codec::{
         CompressionConfig, DEFAULT_MAX_PACKET_SIZE, DEFAULT_MAX_UNCOMPRESSED_SIZE, RawPacket,
         decode_frame, decode_frame_with_compression, encode_frame, encode_frame_with_compression,
-        encode_packet, encode_packet_with_compression,
+        encode_frame_with_compression_level, encode_packet, encode_packet_with_compression,
     };
     pub use crate::crypto::{MinecraftCipher, offline_player_uuid};
     pub use crate::error::{Error, Result};

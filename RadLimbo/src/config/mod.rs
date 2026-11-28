@@ -191,7 +191,7 @@ impl LimboConfig {
                         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                     migrated
                 } else {
-                    toml::from_str::<LimboConfigFile>(&raw)
+                    parse_limbo_toml(&raw)
                         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
                 }
             } else {
@@ -224,6 +224,27 @@ impl LimboConfig {
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
         Self::from_file_struct(parsed)
     }
+}
+
+fn parse_limbo_toml(raw: &str) -> Result<LimboConfigFile, String> {
+    let mut table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
+    for section in [
+        "network",
+        "status",
+        "waiting_room",
+        "spawn",
+        "forwarding",
+        "limits",
+    ] {
+        if let Some(toml::Value::Table(sub)) = table.remove(section) {
+            for (k, v) in sub {
+                table.insert(k, v);
+            }
+        }
+    }
+    toml::Value::Table(table)
+        .try_into::<LimboConfigFile>()
+        .map_err(|e| e.to_string())
 }
 
 fn write_limbo_toml(file: &LimboConfigFile) -> String {
@@ -259,48 +280,39 @@ fn write_limbo_toml(file: &LimboConfigFile) -> String {
 # Internal config schema version (do not edit manually).
 config_version = {config_version}
 
-
-# === Server & Network =========================================================
-
+[network]
 # IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
 server_ip = {server_ip:?}
-
 # Port the limbo server listens on.
 server_port = {server_port}
 
+[status]
 # Message of the Day shown if pinged directly.
 motd = {motd:?}
-
 # Maximum players reported in Status / PlayLogin.
 max_players = {max_players}
 
-
-# === Waiting Room & Spawn =====================================================
-
+[waiting_room]
 # Game mode: 0 = Survival, 1 = Creative, 2 = Adventure, 3 = Spectator.
 game_mode = {game_mode}
-
 # Client view distance in chunks.
 view_distance = {view_distance}
+# Server brand shown on the client F3 debug screen.
+brand = {brand:?}
 
-# Waiting room spawn coordinates.
+[spawn]
 spawn_x = {spawn_x}
 spawn_y = {spawn_y}
 spawn_z = {spawn_z}
 
-# Server brand shown on the client F3 debug screen.
-brand = {brand:?}
-
-
-# === Proxy Forwarding & Limits ================================================
-
+[forwarding]
 # Forwarding expected from RadProxy / Velocity:
 #   "none" | "legacy" (BungeeCord) | "bungeeguard" | "modern" (Velocity)
 forwarding_mode = {forwarding:?}
-
 # Shared secret for "modern" or "bungeeguard" forwarding (must match proxy.toml).
 forwarding_secret = {forwarding_secret:?}
 
+[limits]
 keep_alive_interval_secs = {keep_alive}
 max_packet_size = {max_packet_size}
 "#,

@@ -503,7 +503,7 @@ impl ServerConfig {
                         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                     migrated
                 } else {
-                    toml::from_str::<ServerConfigFile>(&raw)
+                    parse_server_toml(&raw)
                         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
                 }
             } else {
@@ -573,6 +573,29 @@ impl ServerConfig {
     }
 }
 
+fn parse_server_toml(raw: &str) -> Result<ServerConfigFile, String> {
+    let mut table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
+    for section in [
+        "network",
+        "status",
+        "world",
+        "gameplay",
+        "spawn",
+        "players",
+        "forwarding",
+        "timeouts",
+    ] {
+        if let Some(toml::Value::Table(sub)) = table.remove(section) {
+            for (k, v) in sub {
+                table.insert(k, v);
+            }
+        }
+    }
+    toml::Value::Table(table)
+        .try_into::<ServerConfigFile>()
+        .map_err(|e| e.to_string())
+}
+
 fn write_server_toml(file: &ServerConfigFile) -> String {
     let base_addr: SocketAddr = file
         .bind_addr
@@ -606,112 +629,78 @@ fn write_server_toml(file: &ServerConfigFile) -> String {
 # Internal config schema version (do not edit manually).
 config_version = {config_version}
 
-
-# === Server & Network =========================================================
-
+[network]
 # IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
 server_ip = {server_ip:?}
-
 # Port the server listens on.
 server_port = {server_port}
 
+[status]
 # Message of the Day shown in the Minecraft server list.
 motd = {motd:?}
-
 # Maximum number of players allowed online at once.
 max_players = {max_players}
-
 # Respond to server list ping requests (false hides server status).
 enable_status = {enable_status}
-
 # Hide online player count and player list sample in server list pings.
 hide_online_players = {hide_online_players}
 
-
-# === World & Gameplay =========================================================
-
+[world]
 # World folder name (vanilla: level-name).
 level_name = {level_name:?}
-
 # World generator: "flat" or "seeded".
 world_type = {world_type:?}
-
 # Seed used when world_type = "seeded" (0 = random/default).
 world_seed = {world_seed}
-
 # Maximum world border radius in blocks (1..=29999984).
 max_world_size = {max_world_size}
-
 # Render distance sent to clients in chunks (2..=16).
 view_distance = {view_distance}
+# Periodic world autosave interval in seconds (0 = disabled).
+autosave_interval_secs = {autosave}
 
+[gameplay]
 # Default game mode: 0 = Survival, 1 = Creative, 2 = Adventure, 3 = Spectator.
 game_mode = {game_mode}
-
 # Force players back into the default game_mode on every join.
 force_gamemode = {force_gamemode}
-
 # Game difficulty: 0 = Peaceful, 1 = Easy, 2 = Normal, 3 = Hard.
 difficulty = {difficulty}
-
 # Hardcore mode (forces Hard difficulty and switches dead players to Spectator).
 hardcore = {hardcore}
-
 # Allow player-versus-player combat.
 pvp = {pvp}
-
 # Protected radius around spawn for non-operators in blocks (0 = disabled).
 spawn_protection = {spawn_protection}
+# Target server tick rate (vanilla default = 20).
+tps = {tps}
+# Maximum number of active mobs in the world.
+max_mobs = {max_mobs}
 
-
-# === Spawn & Simulation =======================================================
-
-# Default world spawn coordinates.
+[spawn]
 spawn_x = {spawn_x}
 spawn_y = {spawn_y}
 spawn_z = {spawn_z}
 
-# Target server tick rate (vanilla default = 20).
-tps = {tps}
-
-# Maximum number of active mobs in the world.
-max_mobs = {max_mobs}
-
-# Periodic world autosave interval in seconds (0 = disabled).
-autosave_interval_secs = {autosave}
-
-
-# === Players, Permissions & Branding ==========================================
+[players]
 # Note: Manage operators in-game or via console with `/op <player>` (ops.json).
-
 # Kick online non-whitelisted players when the whitelist is enabled or reloaded.
 enforce_whitelist = {enforce_whitelist}
-
 # Default operator permission level (1..=4).
 op_permission_level = {op_level}
-
 # Minutes before an idle player is kicked (0 = disabled).
 player_idle_timeout = {idle_timeout}
-
 # Server brand shown on the client F3 debug screen.
 brand = {brand:?}
 
-
-# === Proxy Forwarding =========================================================
-
+[forwarding]
 # Forwarding expected from RadProxy / Velocity:
-#   "none"        - Direct connections (no proxy forwarding)
-#   "legacy"      - BungeeCord IP/UUID forwarding
-#   "bungeeguard" - BungeeGuard token forwarding
-#   "modern"      - Velocity Modern Forwarding (HMAC-SHA256)
+#   "none" | "legacy" (BungeeCord) | "bungeeguard" | "modern" (Velocity)
 forwarding_mode = {forwarding:?}
-
 # Shared secret for "modern" or "bungeeguard" forwarding (must match proxy.toml).
 forwarding_secret = {forwarding_secret:?}
 
-
-# === Advanced & Timeouts ======================================================
-
+[timeouts]
 max_packet_size = {max_packet_size}
 login_timeout_secs = {login_timeout}
 forwarding_timeout_secs = {forwarding_timeout}

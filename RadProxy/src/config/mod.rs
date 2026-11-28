@@ -476,7 +476,7 @@ impl ProxyConfig {
                     info!(path = %path.display(), "converted initial setup to proxy.toml");
                     parsed
                 } else {
-                    toml::from_str::<ProxyConfigFile>(&content).map_err(|e| {
+                    parse_proxy_toml(&content).map_err(|e| {
                         Error::InvalidString(format!("invalid {}: {e}", path.display()))
                     })?
                 }
@@ -719,6 +719,45 @@ fn load_favicon(path_str: &str) -> Option<String> {
     }
 }
 
+fn parse_proxy_toml(raw: &str) -> std::result::Result<ProxyConfigFile, String> {
+    let mut table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
+    for section in [
+        "network",
+        "forwarding",
+        "status",
+        "routing",
+        "security",
+        "logging",
+        "restart",
+        "query",
+        "timeouts",
+    ] {
+        if let Some(toml::Value::Table(sub)) = table.remove(section) {
+            for (k, v) in sub {
+                table.insert(k, v);
+            }
+        }
+    }
+    if let Some(toml::Value::Table(servers)) = table.get_mut("servers") {
+        for (name, val) in servers.iter_mut() {
+            if let toml::Value::Table(ep) = val {
+                let ip = ep
+                    .get("ip")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("servers.{name} missing string 'ip'"))?;
+                let port = ep
+                    .get("port")
+                    .and_then(|v| v.as_integer())
+                    .ok_or_else(|| format!("servers.{name} missing integer 'port'"))?;
+                *val = toml::Value::String(format!("{ip}:{port}"));
+            }
+        }
+    }
+    toml::Value::Table(table)
+        .try_into::<ProxyConfigFile>()
+        .map_err(|e| e.to_string())
+}
+
 fn toml_str_list(items: &[String]) -> String {
     let quoted: Vec<String> = items.iter().map(|s| format!("{:?}", s)).collect();
     format!("[{}]", quoted.join(", "))
@@ -769,7 +808,7 @@ fn write_proxy_toml(file: &ProxyConfigFile) -> String {
 # Configuration schema version (do not change manually).
 config_version = {config_version}
 
-# === Network & Authentication =================================================
+[network]
 # IP address to listen on ("0.0.0.0" = all interfaces).
 server_ip = {server_ip:?}
 # Port the proxy listens on.
@@ -785,7 +824,7 @@ haproxy_trusted_proxies = {haproxy_trusted}
 # Enable TCP Fast Open on Linux listeners.
 tcp_fast_open = {tcp_fast_open}
 
-# === Forwarding & Plugin Messaging ============================================
+[forwarding]
 # Player info forwarding to backend servers:
 #   "none"        - No IP/UUID forwarding (backend must have online-mode=false)
 #   "legacy"      - BungeeCord IP/UUID forwarding (best for 1.7.2 – 1.12.2)
@@ -833,7 +872,7 @@ forwarding_secret = {forwarding_secret:?}
     ));
 
     out.push_str(&format!(
-        r#"# === Server List (MOTD & Ping) ================================================
+        r#"[status]
 motd = {motd:?}
 # Rotating MOTDs (overrides motd when non-empty):
 motds = {motds}
@@ -845,28 +884,7 @@ ping_passthrough = {passthrough:?}
 sample_players_in_ping = {sample_players}  # Show online player names on hover
 announce_forge = {announce_forge}          # Advertise Forge FML support in ping
 
-# === Timeouts, Compression & Anti-Bot Limits ==================================
-handshake_timeout_ms = {handshake_timeout_ms}
-connect_timeout_ms = {connect_timeout_ms}
-read_timeout_ms = {read_timeout_ms}        # Idle read timeout in Play/Config (0 = disabled)
-compression_threshold = {compression_threshold}
-compression_level = {compression_level}
-max_packet_size = {max_packet_size}
-max_connections_per_ip = {max_connections_per_ip}
-rate_limit_per_sec = {rate_limit_per_sec}
-kick_existing_players = {kick_existing_players}
-
-# === Access Control & Permissions =============================================
-whitelist_enabled = {whitelist_enabled}
-whitelist = {whitelist}
-banned_players = {banned_players}
-banned_ips = {banned_ips}
-# Admins can run /send, /alert, /find, /kick, /radproxy and bypass whitelist/limits.
-admins = {admins}
-
-# === Logging, Metrics & Plugins (Radons) ======================================
-log_player_connections = {log_player_connections}
-log_command_executions = {log_command_executions}
+[routing]
 "#,
         motd = file.motd,
         motds = toml_str_list(&file.motds),
@@ -876,62 +894,6 @@ log_command_executions = {log_command_executions}
         passthrough = passthrough,
         sample_players = file.sample_players_in_ping,
         announce_forge = file.announce_forge,
-        handshake_timeout_ms = file.handshake_timeout_ms,
-        connect_timeout_ms = file.connect_timeout_ms,
-        read_timeout_ms = file.read_timeout_ms,
-        compression_threshold = file.compression_threshold,
-        compression_level = file.compression_level,
-        max_packet_size = file.max_packet_size,
-        max_connections_per_ip = file.max_connections_per_ip,
-        rate_limit_per_sec = file.rate_limit_per_sec,
-        kick_existing_players = file.kick_existing_players,
-        whitelist_enabled = file.whitelist_enabled,
-        whitelist = toml_str_list(&file.whitelist),
-        banned_players = toml_str_list(&file.banned_players),
-        banned_ips = toml_str_list(&file.banned_ips),
-        admins = toml_str_list(&file.admins),
-        log_player_connections = file.log_player_connections,
-        log_command_executions = file.log_command_executions,
-    ));
-
-    if let Some(ref metrics) = file.metrics_bind_addr {
-        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
-    } else {
-        out.push_str(
-            "# metrics_bind_addr = \"127.0.0.1:9100\"  # Optional Prometheus /metrics endpoint\n",
-        );
-    }
-    out.push_str(&format!(
-        "radons_dir = {:?}\nradonfigs_dir = {:?}\n\n",
-        file.radons_dir, file.radonfigs_dir
-    ));
-
-    out.push_str(&format!(
-        r#"# === Seamless Restart (1.20.2+) ===============================================
-# Hold players in-world and reconnect automatically when a backend restarts.
-seamless_restart = {seamless_restart}
-seamless_restart_timeout_secs = {seamless_restart_timeout_secs}
-seamless_restart_poll_ms = {seamless_restart_poll_ms}
-seamless_restart_freeze = {seamless_restart_freeze}
-seamless_restart_message = {seamless_restart_message:?}
-
-# === GameSpy4 UDP Query =======================================================
-query_enabled = {query_enabled}
-query_port = {query_port}
-query_map = {query_map:?}
-query_show_plugins = {query_show_plugins}
-
-# === Routing & Backend Servers ================================================
-"#,
-        seamless_restart = file.seamless_restart,
-        seamless_restart_timeout_secs = file.seamless_restart_timeout_secs,
-        seamless_restart_poll_ms = file.seamless_restart_poll_ms,
-        seamless_restart_freeze = file.seamless_restart_freeze,
-        seamless_restart_message = file.seamless_restart_message,
-        query_enabled = file.query_enabled,
-        query_port = file.query_port,
-        query_map = file.query_map,
-        query_show_plugins = file.query_show_plugins,
     ));
 
     if let Some(ref backend) = file.backend_addr {
@@ -954,20 +916,29 @@ query_show_plugins = {query_show_plugins}
         "load_balance_strategy = {lb_strategy:?}  # \"least_players\" | \"round_robin\"\n\n"
     ));
 
-    out.push_str("[servers]\n");
     if file.servers.is_empty() {
-        out.push_str("# lobby = \"127.0.0.1:25566\"\n# survival = \"127.0.0.1:25567\"\n");
+        out.push_str(
+            "# Add backend servers as [servers.<name>] with ip and port (or use `addserver <name> <ip> <port>`):\n# [servers.lobby]\n# ip = \"127.0.0.1\"\n# port = 25567\n\n",
+        );
     } else {
         let mut keys: Vec<_> = file.servers.keys().collect();
         keys.sort();
         for k in keys {
             if let Some(v) = file.servers.get(k) {
-                out.push_str(&format!("{k} = {v:?}\n"));
+                if let Ok(sock) = v.parse::<SocketAddr>() {
+                    out.push_str(&format!(
+                        "[servers.{k}]\nip = {:?}\nport = {}\n\n",
+                        sock.ip().to_string(),
+                        sock.port()
+                    ));
+                } else {
+                    out.push_str(&format!("[servers]\n{k} = {v:?}\n\n"));
+                }
             }
         }
     }
 
-    out.push_str("\n[server_groups]\n");
+    out.push_str("[server_groups]\n");
     if file.server_groups.is_empty() {
         out.push_str("# hub = [\"lobby-1\", \"lobby-2\"]\n");
     } else {
@@ -1006,6 +977,87 @@ query_show_plugins = {query_show_plugins}
         }
     }
 
+    out.push_str(&format!(
+        r#"
+[security]
+whitelist_enabled = {whitelist_enabled}
+whitelist = {whitelist}
+banned_players = {banned_players}
+banned_ips = {banned_ips}
+# Admins can run /send, /alert, /find, /kick, /radproxy and bypass whitelist/limits.
+admins = {admins}
+max_connections_per_ip = {max_connections_per_ip}
+rate_limit_per_sec = {rate_limit_per_sec}
+kick_existing_players = {kick_existing_players}
+
+[logging]
+log_player_connections = {log_player_connections}
+log_command_executions = {log_command_executions}
+"#,
+        whitelist_enabled = file.whitelist_enabled,
+        whitelist = toml_str_list(&file.whitelist),
+        banned_players = toml_str_list(&file.banned_players),
+        banned_ips = toml_str_list(&file.banned_ips),
+        admins = toml_str_list(&file.admins),
+        max_connections_per_ip = file.max_connections_per_ip,
+        rate_limit_per_sec = file.rate_limit_per_sec,
+        kick_existing_players = file.kick_existing_players,
+        log_player_connections = file.log_player_connections,
+        log_command_executions = file.log_command_executions,
+    ));
+
+    if let Some(ref metrics) = file.metrics_bind_addr {
+        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_bind_addr = \"127.0.0.1:9100\"  # Optional Prometheus /metrics endpoint\n",
+        );
+    }
+    out.push_str(&format!(
+        "radons_dir = {:?}\nradonfigs_dir = {:?}\n\n",
+        file.radons_dir, file.radonfigs_dir
+    ));
+
+    out.push_str(&format!(
+        r#"[restart]
+# Hold players in-world and reconnect automatically when a backend restarts (1.20.2+).
+seamless_restart = {seamless_restart}
+seamless_restart_timeout_secs = {seamless_restart_timeout_secs}
+seamless_restart_poll_ms = {seamless_restart_poll_ms}
+seamless_restart_freeze = {seamless_restart_freeze}
+seamless_restart_message = {seamless_restart_message:?}
+
+[query]
+query_enabled = {query_enabled}
+query_port = {query_port}
+query_map = {query_map:?}
+query_show_plugins = {query_show_plugins}
+
+[timeouts]
+handshake_timeout_ms = {handshake_timeout_ms}
+connect_timeout_ms = {connect_timeout_ms}
+read_timeout_ms = {read_timeout_ms}        # Idle read timeout in Play/Config (0 = disabled)
+compression_threshold = {compression_threshold}  # -1 = inherit from backend
+compression_level = {compression_level}          # -1 = default, 0..=9
+max_packet_size = {max_packet_size}
+"#,
+        seamless_restart = file.seamless_restart,
+        seamless_restart_timeout_secs = file.seamless_restart_timeout_secs,
+        seamless_restart_poll_ms = file.seamless_restart_poll_ms,
+        seamless_restart_freeze = file.seamless_restart_freeze,
+        seamless_restart_message = file.seamless_restart_message,
+        query_enabled = file.query_enabled,
+        query_port = file.query_port,
+        query_map = file.query_map,
+        query_show_plugins = file.query_show_plugins,
+        handshake_timeout_ms = file.handshake_timeout_ms,
+        connect_timeout_ms = file.connect_timeout_ms,
+        read_timeout_ms = file.read_timeout_ms,
+        compression_threshold = file.compression_threshold,
+        compression_level = file.compression_level,
+        max_packet_size = file.max_packet_size,
+    ));
+
     out
 }
 
@@ -1021,7 +1073,7 @@ pub fn upsert_proxy_server(
     let is_toml = path.extension().is_some_and(|ext| ext == "toml");
     let content = fs::read_to_string(path)?;
     let mut file = if is_toml {
-        toml::from_str::<ProxyConfigFile>(&content)
+        parse_proxy_toml(&content)
             .map_err(|e| Error::InvalidString(format!("invalid {}: {e}", path.display())))?
     } else {
         read_proxy_properties(&content)

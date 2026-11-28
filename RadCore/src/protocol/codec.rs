@@ -250,6 +250,18 @@ pub fn encode_frame_with_compression(
     dst: &mut BytesMut,
     compression_threshold: Option<usize>,
 ) -> Result<()> {
+    encode_frame_with_compression_level(packet_id, payload, dst, compression_threshold, None)
+}
+
+/// Encodes a raw packet ID and payload into `dst`, optionally compressing with `zlib`
+/// using the specified compression level (`0..=9`, or `None` for fast default).
+pub fn encode_frame_with_compression_level(
+    packet_id: i32,
+    payload: &[u8],
+    dst: &mut BytesMut,
+    compression_threshold: Option<usize>,
+    compression_level: Option<u32>,
+) -> Result<()> {
     let id = VarInt(packet_id);
     let uncompressed_len = id.encoded_size() + payload.len();
 
@@ -288,7 +300,8 @@ pub fn encode_frame_with_compression(
         max: DEFAULT_MAX_PACKET_SIZE,
     })?;
 
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(uncompressed_len), Compression::fast());
+    let comp = compression_level.map_or_else(Compression::fast, |l| Compression::new(l.min(9)));
+    let mut encoder = ZlibEncoder::new(Vec::with_capacity(uncompressed_len), comp);
     let mut id_buf = [0u8; VarInt::MAX_BYTES];
     let mut id_slice = &mut id_buf[..];
     id.encode(&mut id_slice)?;

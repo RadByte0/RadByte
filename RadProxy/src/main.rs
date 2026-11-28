@@ -97,8 +97,7 @@ fn main() {
     let metrics_bind_addr = config.metrics_bind_addr;
     let query_enabled = config.query_enabled;
     let query_addr = std::net::SocketAddr::new(bind_addr.ip(), config.query_port);
-    let _tcp_fast_open = config.tcp_fast_open;
-    let _comp_level = config.compression_level;
+    let tcp_fast_open = config.tcp_fast_open;
     let radon_count = radons.len();
     let state = Arc::new(
         ProxyState::new(config, radons, keypair)
@@ -137,16 +136,31 @@ fn main() {
     }
 
     #[cfg(unix)]
-    run_thread_per_core(bind_addr, online_mode, radon_count, server_count, state);
+    run_thread_per_core(
+        bind_addr,
+        online_mode,
+        tcp_fast_open,
+        radon_count,
+        server_count,
+        state,
+    );
 
     #[cfg(not(unix))]
-    run_multi_thread(bind_addr, online_mode, radon_count, server_count, state);
+    run_multi_thread(
+        bind_addr,
+        online_mode,
+        tcp_fast_open,
+        radon_count,
+        server_count,
+        state,
+    );
 }
 
 #[cfg(unix)]
 fn run_thread_per_core(
     bind_addr: std::net::SocketAddr,
     online_mode: bool,
+    tcp_fast_open: bool,
     radon_count: usize,
     server_count: usize,
     state: Arc<ProxyState>,
@@ -179,7 +193,7 @@ fn run_thread_per_core(
                     .expect("failed to build worker runtime");
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(async move {
-                    let listener = match bind_reuseport_listener(bind_addr) {
+                    let listener = match bind_reuseport_listener(bind_addr, tcp_fast_open) {
                         Ok(l) => l,
                         Err(err) => {
                             error!(%bind_addr, worker = idx, %err, "failed to bind TCP listener");
@@ -215,6 +229,7 @@ fn run_thread_per_core(
 fn run_multi_thread(
     bind_addr: std::net::SocketAddr,
     online_mode: bool,
+    _tcp_fast_open: bool,
     radon_count: usize,
     server_count: usize,
     state: Arc<ProxyState>,
@@ -306,7 +321,11 @@ async fn run_control_loop(state: Arc<ProxyState>) {
 }
 
 #[cfg(unix)]
-fn bind_reuseport_listener(bind_addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+#[cfg(unix)]
+fn bind_reuseport_listener(
+    bind_addr: std::net::SocketAddr,
+    tcp_fast_open: bool,
+) -> std::io::Result<TcpListener> {
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -315,6 +334,12 @@ fn bind_reuseport_listener(bind_addr: std::net::SocketAddr) -> std::io::Result<T
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     sock.set_reuse_port(true)?;
+    #[cfg(target_os = "linux")]
+    if tcp_fast_open {
+        let _ = sock.set_tcp_fastopen(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tcp_fast_open;
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     sock.listen(4096)?;
@@ -403,23 +428,35 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
         other => {
             if let Some(rest) = other.strip_prefix("addserver ") {
                 let mut parts = rest.split_whitespace();
-                if let (Some(name), Some(addr_str)) = (parts.next(), parts.next()) {
-                    match addr_str.parse::<std::net::SocketAddr>() {
-                        Ok(addr) => {
-                            if let Err(err) =
-                                config::upsert_proxy_server(state.config_path(), name, Some(addr))
-                            {
-                                error!(%err, "failed to save server");
-                            } else if let Err(err) = state.reload_current() {
-                                error!(%err, "failed to reload proxy config");
-                            } else {
-                                info!(server = name, %addr, "added backend server and reloaded");
-                            }
-                        }
-                        Err(err) => info!(%err, "usage: addserver <name> <ip:port>"),
+                let parsed = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(name), Some(ip), Some(port)) => format!("{ip}:{port}")
+                        .parse::<std::net::SocketAddr>()
+                        .map(|addr| (name, addr)),
+                    (Some(name), Some(addr_str), None) => addr_str
+                        .parse::<std::net::SocketAddr>()
+                        .map(|addr| (name, addr)),
+                    _ => {
+                        info!(
+                            "usage: addserver <name> <ip> <port>  (or addserver <name> <ip:port>)"
+                        );
+                        return false;
                     }
-                    return false;
+                };
+                match parsed {
+                    Ok((name, addr)) => {
+                        if let Err(err) =
+                            config::upsert_proxy_server(state.config_path(), name, Some(addr))
+                        {
+                            error!(%err, "failed to save server");
+                        } else if let Err(err) = state.reload_current() {
+                            error!(%err, "failed to reload proxy config");
+                        } else {
+                            info!(server = name, %addr, "added backend server and reloaded");
+                        }
+                    }
+                    Err(err) => info!(%err, "usage: addserver <name> <ip> <port>"),
                 }
+                return false;
             }
             if let Some(rest) = other.strip_prefix("delserver ") {
                 let name = rest.trim();

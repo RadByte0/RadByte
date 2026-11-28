@@ -324,11 +324,12 @@ async fn process_client_buf(
 
         if same_compression {
             out.extend_from_slice(frame);
-        } else if encode_frame_with_compression(
+        } else if encode_frame_with_compression_level(
             pkt.id,
             &pkt.payload,
             out,
             backend_compression.map(|c| c.threshold),
+            (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
         )
         .is_err()
         {
@@ -763,11 +764,12 @@ async fn process_backend_buf(
 
         if same_compression {
             out.extend_from_slice(frame);
-        } else if encode_frame_with_compression(
+        } else if encode_frame_with_compression_level(
             pkt.id,
             &pkt.payload,
             out,
             client_compression.map(|c| c.threshold),
+            (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
         )
         .is_err()
         {
