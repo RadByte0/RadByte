@@ -17,6 +17,7 @@ fn test_server_config(mode: ServerForwardingMode) -> ServerConfig {
         forwarding_mode: mode,
         forwarding_secret: b"server-test-secret".to_vec(),
         motd: "RadServer Test".into(),
+        favicon: None,
         max_players: 50,
         view_distance: 2,
         simulation_distance: 2,

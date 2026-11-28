@@ -1179,6 +1179,7 @@ name = "rad-core"
 version = "0.5.8"
 dependencies = [
  "aes",
+ "base64 0.22.1",
  "bytes",
  "cfb8",
  "criterion",

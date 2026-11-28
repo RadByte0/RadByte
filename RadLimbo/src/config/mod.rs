@@ -48,6 +48,9 @@ pub struct LimboConfigFile {
     pub forwarding_secret: String,
     /// Server list MOTD (used when pinged directly).
     pub motd: String,
+    /// Optional path to a 64x64 PNG server icon (`server-icon.png`).
+    #[serde(default = "default_favicon_path")]
+    pub favicon_path: String,
     /// Maximum players reported in Status / PlayLogin.
     pub max_players: i32,
     /// Client view distance in chunks.
@@ -76,6 +79,10 @@ fn default_config_version() -> u32 {
     LIMBO_CONFIG_VERSION
 }
 
+fn default_favicon_path() -> String {
+    "server-icon.png".into()
+}
+
 impl Default for LimboConfigFile {
     fn default() -> Self {
         Self {
@@ -87,6 +94,7 @@ impl Default for LimboConfigFile {
             forwarding_mode: LimboForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadLimbo".into(),
+            favicon_path: default_favicon_path(),
             max_players: 1000,
             view_distance: 2,
             game_mode: 3,
@@ -115,6 +123,8 @@ pub struct LimboConfig {
     pub forwarding_secret: Vec<u8>,
     /// Server list MOTD.
     pub motd: String,
+    /// Pre-encoded `data:image/png;base64,...` favicon if present.
+    pub favicon: Option<String>,
     /// Maximum players reported.
     pub max_players: i32,
     /// View distance in chunks.
@@ -168,6 +178,7 @@ impl LimboConfig {
             forwarding_mode: file.forwarding_mode,
             forwarding_secret: file.forwarding_secret.into_bytes(),
             motd: file.motd,
+            favicon: rad_core::load_favicon_data_uri(&file.favicon_path),
             max_players: file.max_players.max(1),
             view_distance: file.view_distance.clamp(2, 32),
             game_mode: file.game_mode.min(3),
@@ -306,6 +317,8 @@ forwarding_secret = {forwarding_secret:?}
 [status]
 # Message of the Day shown if pinged directly.
 motd = {motd:?}
+# Optional path to a 64x64 PNG server icon (server-icon.png).
+favicon_path = {favicon_path:?}
 # Maximum players reported in Status / PlayLogin.
 max_players = {max_players}
 
@@ -333,6 +346,7 @@ max_packet_size = {max_packet_size}
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,
+        favicon_path = file.favicon_path,
         max_players = file.max_players,
         view_distance = file.view_distance,
         game_mode = file.game_mode,

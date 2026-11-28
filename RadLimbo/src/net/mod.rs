@@ -135,12 +135,15 @@ async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &
     }
 
     let online = state.online_players.load(Ordering::Relaxed);
-    let payload = json!({
+    let mut payload_obj = json!({
         "version": { "name": MINECRAFT_VERSION, "protocol": PROTOCOL_VERSION },
         "players": { "max": state.config.max_players, "online": online },
         "description": { "text": state.config.motd },
-    })
-    .to_string();
+    });
+    if let Some(ref fav) = state.config.favicon {
+        payload_obj["favicon"] = json!(fav);
+    }
+    let payload = payload_obj.to_string();
 
     if send_packet(stream, &StatusResponse { json: payload })
         .await

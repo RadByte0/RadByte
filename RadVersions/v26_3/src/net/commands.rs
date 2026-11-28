@@ -1667,6 +1667,7 @@ mod tests {
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: b"server-test-secret".to_vec(),
             motd: "RadServer Test".into(),
+            favicon: None,
             max_players: 50,
             view_distance: 2,
             simulation_distance: 2,

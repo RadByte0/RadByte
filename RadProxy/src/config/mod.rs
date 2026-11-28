@@ -6,8 +6,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use rad_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -731,20 +729,11 @@ impl ProxyConfig {
 }
 
 fn load_favicon(path_str: &str) -> Option<String> {
-    let path = Path::new(path_str);
-    if !path.exists() {
-        return None;
+    let encoded = rad_core::load_favicon_data_uri(path_str);
+    if encoded.is_some() {
+        info!(path = %path_str, "loaded server favicon");
     }
-    match fs::read(path) {
-        Ok(bytes) => {
-            info!(path = %path.display(), bytes = bytes.len(), "loaded server favicon");
-            Some(format!("data:image/png;base64,{}", BASE64.encode(&bytes)))
-        }
-        Err(err) => {
-            warn!(path = %path.display(), %err, "failed to read server favicon");
-            None
-        }
-    }
+    encoded
 }
 
 fn parse_proxy_toml(raw: &str) -> std::result::Result<ProxyConfigFile, String> {

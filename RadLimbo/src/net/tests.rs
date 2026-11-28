@@ -10,6 +10,7 @@ fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
         forwarding_mode: mode,
         forwarding_secret: b"limbo-test-secret".to_vec(),
         motd: "Limbo Test".into(),
+        favicon: None,
         max_players: 100,
         view_distance: 2,
         game_mode: 3,

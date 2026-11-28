@@ -12,6 +12,7 @@ updater = ["dep:reqwest", "dep:tracing"]
 
 [dependencies]
 aes.workspace = true
+base64.workspace = true
 bytes.workspace = true
 cfb8.workspace = true
 flate2.workspace = true

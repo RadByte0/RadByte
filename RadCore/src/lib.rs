@@ -79,6 +79,23 @@ pub mod prelude {
     pub use crate::{MINECRAFT_VERSION, PROTOCOL_VERSION};
 }
 
+/// Loads a PNG server icon from `path_str` and returns a `data:image/png;base64,...` URI if present.
+#[must_use]
+pub fn load_favicon_data_uri(path_str: &str) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+}
+
 /// Enables Linux TCP Fast Open (`TCP_FASTOPEN`) on a listening TCP socket descriptor.
 #[cfg(target_os = "linux")]
 pub fn enable_tcp_fastopen(fd: std::os::fd::BorrowedFd<'_>) {

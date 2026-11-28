@@ -47,6 +47,9 @@ pub struct ServerConfigFile {
     pub forwarding_secret: String,
     /// Server list MOTD.
     pub motd: String,
+    /// Optional path to a 64x64 PNG server icon (`server-icon.png`).
+    #[serde(default = "default_favicon_path")]
+    pub favicon_path: String,
     /// Maximum players reported.
     pub max_players: i32,
     /// View distance in chunks (`2..=16`).
@@ -179,6 +182,10 @@ fn default_max_world_size() -> i32 {
     29_999_984
 }
 
+fn default_favicon_path() -> String {
+    "server-icon.png".into()
+}
+
 fn deserialize_difficulty<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -231,6 +238,7 @@ impl Default for ServerConfigFile {
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadServer".into(),
+            favicon_path: default_favicon_path(),
             max_players: 200,
             view_distance: 12,
             simulation_distance: Some(8),
@@ -282,6 +290,8 @@ pub struct ServerConfig {
     pub forwarding_secret: Vec<u8>,
     /// Server list MOTD.
     pub motd: String,
+    /// Pre-encoded `data:image/png;base64,...` favicon if present.
+    pub favicon: Option<String>,
     /// Maximum players reported.
     pub max_players: i32,
     /// View distance in chunks (`2..=16`).
@@ -453,6 +463,7 @@ impl ServerConfig {
             forwarding_mode: file.forwarding_mode,
             forwarding_secret: file.forwarding_secret.into_bytes(),
             motd: file.motd,
+            favicon: rad_core::load_favicon_data_uri(&file.favicon_path),
             max_players: file.max_players.max(1),
             view_distance,
             simulation_distance,
@@ -647,6 +658,8 @@ tcp_fast_open = {tcp_fast_open}
 [status]
 # Message of the Day shown in the Minecraft server list.
 motd = {motd:?}
+# Optional path to a 64x64 PNG server icon (server-icon.png).
+favicon_path = {favicon_path:?}
 # Maximum number of players allowed online at once.
 max_players = {max_players}
 # Respond to server list ping requests (false hides server status).
@@ -723,6 +736,7 @@ play_read_timeout_secs = {play_timeout}
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,
+        favicon_path = file.favicon_path,
         max_players = file.max_players,
         enable_status = file.enable_status,
         hide_online_players = file.hide_online_players,
@@ -918,6 +932,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 "Server list",
                 &[
                     "motd",
+                    "favicon_path",
                     "enable_status",
                     "hide_online_players",
                     "max_players",
