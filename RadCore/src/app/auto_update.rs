@@ -410,6 +410,20 @@ pub fn set_auto_update_setting(cfg_path: &Path, enabled: bool) -> std::io::Resul
     write_properties(cfg_path, &[("auto-update", value)])
 }
 
+fn staged_update_paths()
+-> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut new_os = exe.as_os_str().to_owned();
+    new_os.push(".new");
+    let new_path = std::path::PathBuf::from(new_os);
+
+    let mut tag_os = new_path.as_os_str().to_owned();
+    tag_os.push(".tag");
+    let tag_path = std::path::PathBuf::from(tag_os);
+
+    Ok((exe, new_path, tag_path))
+}
+
 /// Removes any leftover `.old` executable left behind by a previous Windows self-update.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
@@ -422,37 +436,120 @@ pub fn cleanup_old_binary() {
     }
 }
 
-/// Writes `new_bytes` to `<current_exe>.new` so it can be applied on graceful restart.
-pub fn stage_binary_update(new_bytes: &[u8]) -> Result<std::path::PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut new_os = exe.as_os_str().to_owned();
-    new_os.push(".new");
-    let new_path = std::path::PathBuf::from(new_os);
-    std::fs::write(&new_path, new_bytes).map_err(|e| format!("Failed to stage update: {e}"))?;
+/// Removes a staged `.new` update if its recorded tag is not newer than `current_version`.
+pub fn cleanup_stale_staged_update(current_version: &str) {
+    let Ok((_, new_path, tag_path)) = staged_update_paths() else {
+        return;
+    };
+    if !new_path.is_file() {
+        let _ = std::fs::remove_file(&tag_path);
+        return;
+    }
+    if let Ok(tag) = std::fs::read_to_string(&tag_path)
+        && !is_newer_version(tag.trim(), current_version)
+    {
+        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(&tag_path);
+    }
+}
+
+/// Returns the tag recorded for a staged `<current_exe>.new` binary, if any.
+#[must_use]
+pub fn staged_binary_update_tag() -> Option<String> {
+    let (_, new_path, tag_path) = staged_update_paths().ok()?;
+    if !new_path.is_file() {
+        return None;
+    }
+    let tag = std::fs::read_to_string(tag_path).ok()?;
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Streams `reader` directly to `<current_exe>.new` in bounded 64 KiB chunks without buffering the full binary in RAM.
+pub fn stage_binary_update_from_reader<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+    tag: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+
+    let (_, new_path, tag_path) = staged_update_paths()?;
+    let mut tmp_os = new_path.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    let file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0usize;
+
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Failed reading update payload: {e}"));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
+        if total > max_bytes {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Invalid update payload size".into());
+        }
+        if let Err(e) = writer.write_all(&buf[..read]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed writing staged update: {e}"));
+        }
+    }
+    if total == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Empty update payload".into());
+    }
+    if let Err(e) = writer.flush() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed flushing staged update: {e}"));
+    }
+    drop(writer);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &new_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize staged update: {e}"));
+    }
+    if let Some(tag) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = std::fs::write(&tag_path, tag);
+    } else {
+        let _ = std::fs::remove_file(&tag_path);
     }
     Ok(new_path)
+}
+
+/// Writes `new_bytes` to `<current_exe>.new` so it can be applied on graceful restart.
+pub fn stage_binary_update(new_bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    stage_binary_update_from_reader(std::io::Cursor::new(new_bytes), new_bytes.len(), None)
 }
 
 /// Returns `true` when a staged `<current_exe>.new` binary is ready to apply.
 #[must_use]
 pub fn has_staged_binary_update() -> bool {
-    std::env::current_exe().is_ok_and(|exe| {
-        let mut new_os = exe.as_os_str().to_owned();
-        new_os.push(".new");
-        std::path::Path::new(&new_os).is_file()
-    })
+    staged_update_paths().is_ok_and(|(_, new_path, _)| new_path.is_file())
 }
 
 /// Applies a staged `<current_exe>.new` binary, spawns the updated binary, and exits.
 pub fn apply_staged_binary_and_restart() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut new_os = exe.as_os_str().to_owned();
-    new_os.push(".new");
-    let new_path = std::path::PathBuf::from(new_os);
+    let (exe, new_path, tag_path) = staged_update_paths()?;
     if !new_path.is_file() {
         return Err("No staged update binary found".into());
     }
@@ -474,6 +571,7 @@ pub fn apply_staged_binary_and_restart() -> Result<(), String> {
         let _ = std::fs::rename(&old_path, &exe);
         return Err(format!("Failed to install updated executable: {e}"));
     }
+    let _ = std::fs::remove_file(&tag_path);
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]

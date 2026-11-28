@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use rad_core::api_runtime::{api_library_filename, api_release_asset_name, api_target_info};
 use rad_core::auto_update::{
-    cleanup_old_binary, extract_tag_from_release_url, format_newer_version_notice,
-    get_auto_update_interval_minutes, has_staged_binary_update, is_auto_update_enabled,
-    is_auto_update_launcher_enabled, is_auto_update_radapi_enabled, is_auto_update_radons_enabled,
-    is_auto_update_versions_enabled, is_newer_version, replace_current_binary_and_restart,
-    scan_radon_github_targets, stage_binary_update,
+    apply_staged_binary_and_restart, cleanup_old_binary, cleanup_stale_staged_update,
+    extract_tag_from_release_url, format_newer_version_notice, get_auto_update_interval_minutes,
+    has_staged_binary_update, is_auto_update_enabled, is_auto_update_launcher_enabled,
+    is_auto_update_radapi_enabled, is_auto_update_radons_enabled, is_auto_update_versions_enabled,
+    is_newer_version, scan_radon_github_targets, stage_binary_update_from_reader,
+    staged_binary_update_tag,
 };
 use sha2::{Digest, Sha256};
 
@@ -83,6 +84,7 @@ fn download_bytes(
 /// Checks GitHub Releases for newer launcher, version library, and `RadAPI` updates when enabled.
 pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &Path) {
     cleanup_old_binary();
+    cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
     let repo = release_repo();
     if !is_auto_update_enabled(cfg_path) {
         std::thread::spawn(move || {
@@ -143,11 +145,21 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
             .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| client.clone());
-        match download_bytes(&dl_client, &url, 64 * 1024 * 1024) {
-            Ok(bytes) => {
-                tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
-                if let Err(e) = replace_current_binary_and_restart(&bytes) {
-                    tracing::warn!(error = %e, "RadServer self-update failed");
+        match dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(resp) => {
+                if let Err(e) =
+                    stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))
+                {
+                    tracing::warn!(error = %e, "RadServer update download failed");
+                } else {
+                    tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
+                    if let Err(e) = apply_staged_binary_and_restart() {
+                        tracing::warn!(error = %e, "RadServer self-update failed");
+                    }
                 }
             }
             Err(e) => {
@@ -259,13 +271,20 @@ fn check_and_stage_with_client(
     let repo = release_repo();
     let latest_tag = fetch_latest_tag(api_client, repo)?;
     if !is_newer_version(&latest_tag, env!("CARGO_PKG_VERSION")) {
+        cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
         return Ok(None);
     }
-    if !has_staged_binary_update() {
+    let need_download = !has_staged_binary_update()
+        || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
+    if need_download {
         let asset = format!("rad-server-{target}{exe_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        let bytes = download_bytes(dl_client, &url, 64 * 1024 * 1024)?;
-        stage_binary_update(&bytes)?;
+        let resp = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
+        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
     }
     Ok(Some(latest_tag))
 }
@@ -296,6 +315,7 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join("radons");
+        let mut last_notified_tag: Option<String> = None;
         loop {
             if !is_auto_update_enabled(&cfg_path) {
                 return;
@@ -306,11 +326,13 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
             if is_auto_update_launcher_enabled(&cfg_path) {
                 match check_and_stage_with_client(&api_client, &dl_client) {
                     Ok(Some(tag)) => {
-                        tracing::info!(
-                            tag = %tag,
-                            "update downloaded in background; type 'update' to save world and restart"
-                        );
-                        return;
+                        if last_notified_tag.as_deref() != Some(tag.as_str()) {
+                            tracing::info!(
+                                tag = %tag,
+                                "update downloaded in background; type 'update' to save world and restart"
+                            );
+                            last_notified_tag = Some(tag);
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {

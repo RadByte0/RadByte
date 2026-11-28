@@ -1,15 +1,15 @@
 //! Automatic startup updater for `RadLimbo`.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
 use rad_core::api_runtime::api_target_info;
 use rad_core::auto_update::{
-    cleanup_old_binary, extract_tag_from_release_url, format_newer_version_notice,
-    get_auto_update_interval_minutes, has_staged_binary_update, is_auto_update_enabled,
-    is_auto_update_launcher_enabled, is_auto_update_radons_enabled, is_newer_version,
-    replace_current_binary_and_restart, scan_radon_github_targets, stage_binary_update,
+    apply_staged_binary_and_restart, cleanup_old_binary, cleanup_stale_staged_update,
+    extract_tag_from_release_url, format_newer_version_notice, get_auto_update_interval_minutes,
+    has_staged_binary_update, is_auto_update_enabled, is_auto_update_launcher_enabled,
+    is_auto_update_radons_enabled, is_newer_version, scan_radon_github_targets,
+    stage_binary_update_from_reader, staged_binary_update_tag,
 };
 
 fn release_repo() -> &'static str {
@@ -61,6 +61,7 @@ fn fetch_latest_tag(client: &reqwest::blocking::Client, repo: &str) -> Result<St
 /// Checks GitHub Releases for a newer `RadLimbo` launcher when enabled.
 pub fn run_startup_auto_update(cfg_path: &Path) {
     cleanup_old_binary();
+    cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
     let repo = release_repo();
     if !is_auto_update_enabled(cfg_path) {
         std::thread::spawn(move || {
@@ -125,16 +126,15 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
             .and_then(|r| r.error_for_status())
         {
             Ok(resp) => {
-                let mut bytes = Vec::new();
-                if let Err(e) = resp.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
+                if let Err(e) =
+                    stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))
+                {
                     tracing::warn!(error = %e, "RadLimbo update download failed");
-                } else if !bytes.is_empty() && bytes.len() <= 64 * 1024 * 1024 {
+                } else {
                     tracing::info!(tag = %latest_tag, "auto-updated RadLimbo; restarting");
-                    if let Err(e) = replace_current_binary_and_restart(&bytes) {
+                    if let Err(e) = apply_staged_binary_and_restart() {
                         tracing::warn!(error = %e, "RadLimbo self-update failed");
                     }
-                } else {
-                    tracing::warn!(size = bytes.len(), "RadLimbo update payload invalid size");
                 }
             }
             Err(e) => {
@@ -195,9 +195,12 @@ fn check_and_stage_with_client(
     let repo = release_repo();
     let latest_tag = fetch_latest_tag(api_client, repo)?;
     if !is_newer_version(&latest_tag, env!("CARGO_PKG_VERSION")) {
+        cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
         return Ok(None);
     }
-    if !has_staged_binary_update() {
+    let need_download = !has_staged_binary_update()
+        || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
+    if need_download {
         let asset = format!("rad-limbo-{target}{exe_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
         let resp = dl_client
@@ -205,14 +208,7 @@ fn check_and_stage_with_client(
             .send()
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("failed to download {url}: {e}"))?;
-        let mut bytes = Vec::new();
-        resp.take(64 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("failed reading update payload: {e}"))?;
-        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return Err("invalid update payload size".into());
-        }
-        stage_binary_update(&bytes)?;
+        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
     }
     Ok(Some(latest_tag))
 }
@@ -243,6 +239,7 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join("radons");
+        let mut last_notified_tag: Option<String> = None;
         loop {
             if !is_auto_update_enabled(&cfg_path) {
                 return;
@@ -253,11 +250,13 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
             if is_auto_update_launcher_enabled(&cfg_path) {
                 match check_and_stage_with_client(&api_client, &dl_client) {
                     Ok(Some(tag)) => {
-                        tracing::info!(
-                            tag = %tag,
-                            "update downloaded in background; type 'update' to restart and apply"
-                        );
-                        return;
+                        if last_notified_tag.as_deref() != Some(tag.as_str()) {
+                            tracing::info!(
+                                tag = %tag,
+                                "update downloaded in background; type 'update' to restart and apply"
+                            );
+                            last_notified_tag = Some(tag);
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
