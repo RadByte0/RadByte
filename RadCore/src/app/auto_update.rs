@@ -113,6 +113,8 @@ pub struct RadonUpdateTarget {
     pub version: String,
     /// Normalized GitHub `"owner/repo"`.
     pub repo: String,
+    /// Path to the radon `.toml` manifest on disk.
+    pub manifest_path: std::path::PathBuf,
 }
 
 /// Normalizes `"owner/repo"` or `"https://github.com/owner/repo(.git)"` into `"owner/repo"`.
@@ -200,7 +202,12 @@ pub fn scan_radon_github_targets(radons_dir: &Path) -> Vec<RadonUpdateTarget> {
                 .or(repository.as_deref())
                 .and_then(parse_github_repo),
         ) {
-            targets.push(RadonUpdateTarget { id, version, repo });
+            targets.push(RadonUpdateTarget {
+                id,
+                version,
+                repo,
+                manifest_path: path,
+            });
         }
     }
     targets
@@ -469,22 +476,27 @@ pub fn staged_binary_update_tag() -> Option<String> {
     }
 }
 
-/// Streams `reader` directly to `<current_exe>.new` in bounded 64 KiB chunks without buffering the full binary in RAM.
-pub fn stage_binary_update_from_reader<R: std::io::Read>(
+/// Streams `reader` directly to `dest` via a temporary file in bounded 64 KiB chunks and returns `(size_bytes, sha256_hex)`.
+pub fn stream_reader_to_file<R: std::io::Read>(
     mut reader: R,
+    dest: &Path,
     max_bytes: usize,
-    tag: Option<&str>,
-) -> Result<std::path::PathBuf, String> {
+    executable: bool,
+) -> Result<(u64, String), String> {
+    use sha2::{Digest, Sha256};
     use std::io::Write;
 
-    let (_, new_path, tag_path) = staged_update_paths()?;
-    let mut tmp_os = new_path.as_os_str().to_owned();
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut tmp_os = dest.as_os_str().to_owned();
     tmp_os.push(format!(".tmp.{}", std::process::id()));
     let tmp_path = std::path::PathBuf::from(tmp_os);
 
     let file = std::fs::File::create(&tmp_path)
         .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
     let mut writer = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0usize;
 
@@ -504,6 +516,7 @@ pub fn stage_binary_update_from_reader<R: std::io::Read>(
             let _ = std::fs::remove_file(&tmp_path);
             return Err("Invalid update payload size".into());
         }
+        hasher.update(&buf[..read]);
         if let Err(e) = writer.write_all(&buf[..read]) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("Failed writing staged update: {e}"));
@@ -520,14 +533,63 @@ pub fn stage_binary_update_from_reader<R: std::io::Read>(
     drop(writer);
 
     #[cfg(unix)]
-    {
+    if executable {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
     }
-    if let Err(e) = std::fs::rename(&tmp_path, &new_path) {
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to finalize staged update: {e}"));
     }
+
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+    Ok((total as u64, sha256))
+}
+
+/// Updates the `version = "..."` field inside a Radon `.toml` manifest after downloading a newer binary.
+pub fn update_radon_manifest_version(
+    manifest_path: &Path,
+    new_version: &str,
+) -> Result<(), String> {
+    let raw = std::fs::read_to_string(manifest_path).map_err(|e| e.to_string())?;
+    let clean = new_version.trim().trim_start_matches(['v', 'V']);
+    let mut updated = String::with_capacity(raw.len() + 16);
+    let mut replaced = false;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && trimmed.starts_with("version") && trimmed[7..].trim_start().starts_with('=')
+        {
+            updated.push_str(&format!("version = \"{clean}\"\n"));
+            replaced = true;
+        } else {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+    }
+    if !replaced {
+        return Err("version field not found in radon manifest".into());
+    }
+    std::fs::write(manifest_path, updated).map_err(|e| e.to_string())
+}
+
+/// Streams `reader` directly to `<current_exe>.new` in bounded 64 KiB chunks without buffering the full binary in RAM.
+pub fn stage_binary_update_from_reader<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+    tag: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let (_, new_path, tag_path) = staged_update_paths()?;
+    stream_reader_to_file(reader, &new_path, max_bytes, true)?;
     if let Some(tag) = tag.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = std::fs::write(&tag_path, tag);
     } else {

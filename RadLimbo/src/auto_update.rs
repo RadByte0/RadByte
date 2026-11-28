@@ -9,7 +9,8 @@ use rad_core::auto_update::{
     extract_tag_from_release_url, format_newer_version_notice, get_auto_update_interval_minutes,
     has_staged_binary_update, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radons_enabled, is_newer_version, scan_radon_github_targets,
-    stage_binary_update_from_reader, staged_binary_update_tag,
+    stage_binary_update_from_reader, staged_binary_update_tag, stream_reader_to_file,
+    update_radon_manifest_version,
 };
 
 fn release_repo() -> &'static str {
@@ -111,15 +112,16 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
     } else {
         false
     };
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("RadLimbo/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+
     if is_auto_update_launcher_enabled(cfg_path) && has_newer {
         let asset = format!("rad-limbo-{target}{exe_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        let dl_client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .user_agent(concat!("RadLimbo/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| client.clone());
         match dl_client
             .get(&url)
             .send()
@@ -149,22 +151,52 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join("radons");
-        check_radon_updates(&client, &radons_dir);
+        check_radon_updates(&client, &dl_client, &radons_dir);
     }
 }
 
-fn check_radon_updates(client: &reqwest::blocking::Client, radons_dir: &Path) {
+fn check_radon_updates(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+    radons_dir: &Path,
+) {
     for target in scan_radon_github_targets(radons_dir) {
-        if let Ok(latest_tag) = fetch_latest_tag(client, &target.repo)
+        if let Ok(latest_tag) = fetch_latest_tag(api_client, &target.repo)
             && is_newer_version(&latest_tag, &target.version)
         {
-            tracing::info!(
-                radon = %target.id,
-                current = %target.version,
-                latest = %latest_tag,
-                repo = %target.repo,
-                "newer Radon release available on GitHub"
+            let asset_name = format!("{}.wasm", target.id);
+            let url = format!(
+                "https://github.com/{}/releases/download/{latest_tag}/{asset_name}",
+                target.repo
             );
+            let wasm_dest = target
+                .manifest_path
+                .parent()
+                .unwrap_or(radons_dir)
+                .join(&asset_name);
+            if let Ok(resp) = dl_client
+                .get(&url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                && stream_reader_to_file(resp, &wasm_dest, 32 * 1024 * 1024, false).is_ok()
+                && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok()
+            {
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "auto-updated Radon from GitHub"
+                );
+            } else {
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "newer Radon release available on GitHub"
+                );
+            }
         }
     }
 }
@@ -245,7 +277,7 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
                 return;
             }
             if is_auto_update_radons_enabled(&cfg_path) {
-                check_radon_updates(&api_client, &radons_dir);
+                check_radon_updates(&api_client, &dl_client, &radons_dir);
             }
             if is_auto_update_launcher_enabled(&cfg_path) {
                 match check_and_stage_with_client(&api_client, &dl_client) {

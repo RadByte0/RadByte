@@ -85,40 +85,66 @@ pub fn fetch_available_releases() -> Result<Vec<AvailableRelease>, String> {
         .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let releases: Vec<serde_json::Value> = client
+    let mut out = Vec::new();
+    match client
         .get(format!(
             "https://api.github.com/repos/{repo}/releases?per_page=15"
         ))
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Cannot fetch GitHub releases: {e}"))?
-        .json()
-        .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::new();
-    for rel in releases {
-        if rel["draft"].as_bool() == Some(true) {
-            continue;
+        .and_then(|r| r.json::<Vec<serde_json::Value>>())
+    {
+        Ok(releases) => {
+            for rel in releases {
+                if rel["draft"].as_bool() == Some(true) {
+                    continue;
+                }
+                let Some(tag) = rel["tag_name"].as_str() else {
+                    continue;
+                };
+                let Some(assets) = rel["assets"].as_array() else {
+                    continue;
+                };
+                for asset in assets {
+                    let Some(name) = asset["name"].as_str() else {
+                        continue;
+                    };
+                    if let Some(rest) = name.strip_prefix("rad-version-")
+                        && let Some(ver) = rest.strip_suffix(&suffix)
+                        && !ver.is_empty()
+                    {
+                        out.push(AvailableRelease {
+                            tag: tag.to_owned(),
+                            game_version: ver.to_owned(),
+                        });
+                        break;
+                    }
+                }
+            }
         }
-        let Some(tag) = rel["tag_name"].as_str() else {
-            continue;
-        };
-        let Some(assets) = rel["assets"].as_array() else {
-            continue;
-        };
-        for asset in assets {
-            let Some(name) = asset["name"].as_str() else {
-                continue;
-            };
-            if let Some(rest) = name.strip_prefix("rad-version-")
-                && let Some(ver) = rest.strip_suffix(&suffix)
-                && !ver.is_empty()
+        Err(api_err) => {
+            let web_resp = client
+                .get(format!("https://github.com/{repo}/releases/latest"))
+                .send()
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| {
+                    format!("Cannot fetch GitHub releases: {api_err}; web fallback failed: {e}")
+                })?;
+            let tag = rad_core::auto_update::extract_tag_from_release_url(web_resp.url().as_str())
+                .ok_or_else(|| format!("Cannot fetch GitHub releases: {api_err}"))?;
+            let check_url = format!(
+                "https://github.com/{repo}/releases/download/{tag}/rad-version-26.3{suffix}"
+            );
+            if client
+                .head(&check_url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .is_ok()
             {
                 out.push(AvailableRelease {
-                    tag: tag.to_owned(),
-                    game_version: ver.to_owned(),
+                    tag,
+                    game_version: "26.3".to_owned(),
                 });
-                break;
             }
         }
     }
@@ -209,22 +235,6 @@ fn install_with_source(
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
         .ok_or("Release has no SHA-256 for the library.")?;
-    let response = client
-        .get(format!(
-            "https://github.com/{repo}/releases/download/{tag}/{name}"
-        ))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Cannot download version library: {e}"))?;
-    let mut library = Vec::new();
-    response
-        .take(256 * 1024 * 1024 + 1)
-        .read_to_end(&mut library)
-        .map_err(|e| e.to_string())?;
-    let hash = format!("{:x}", Sha256::digest(&library));
-    if library.is_empty() || library.len() > 256 * 1024 * 1024 || hash != expected {
-        return Err("Downloaded library failed SHA-256 verification.".into());
-    }
     std::fs::create_dir_all(versions).map_err(|e| e.to_string())?;
     let destination = versions.join("26.3");
     if destination.exists() {
@@ -235,6 +245,32 @@ fn install_with_source(
     }
     let stage = versions.join(format!(".rad-install-{}", std::process::id()));
     std::fs::create_dir(&stage).map_err(|e| format!("Cannot create staging directory: {e}"))?;
+    let response = client
+        .get(format!(
+            "https://github.com/{repo}/releases/download/{tag}/{name}"
+        ))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage);
+            format!("Cannot download version library: {e}")
+        })?;
+    let (library_size, hash) = match rad_core::auto_update::stream_reader_to_file(
+        response,
+        &stage.join(&name),
+        256 * 1024 * 1024,
+        false,
+    ) {
+        Ok(res) if res.1 == expected => res,
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err("Downloaded library failed SHA-256 verification.".into());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
     let result = (|| -> Result<(), String> {
         std::fs::create_dir(stage.join("data")).map_err(|e| e.to_string())?;
         let mut files = Vec::new();
@@ -291,7 +327,6 @@ fn install_with_source(
                 entry_count: count,
             });
         }
-        std::fs::write(stage.join(&name), &library).map_err(|e| e.to_string())?;
         let manifest = VersionManifest {
             schema_version: 1,
             game_version: "26.3".into(),
@@ -306,7 +341,7 @@ fn install_with_source(
                 abi_version: 1,
                 target_os: std::env::consts::OS.into(),
                 target_arch: std::env::consts::ARCH.into(),
-                size_bytes: library.len() as u64,
+                size_bytes: library_size,
                 sha256: hash,
             }),
             files,

@@ -1,6 +1,5 @@
 //! Automatic startup updater for `RadServer`, version modules, and `RadAPI` runtimes.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,9 +10,8 @@ use rad_core::auto_update::{
     has_staged_binary_update, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radapi_enabled, is_auto_update_radons_enabled, is_auto_update_versions_enabled,
     is_newer_version, scan_radon_github_targets, stage_binary_update_from_reader,
-    staged_binary_update_tag,
+    staged_binary_update_tag, stream_reader_to_file, update_radon_manifest_version,
 };
-use sha2::{Digest, Sha256};
 
 fn release_repo() -> &'static str {
     option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
@@ -59,26 +57,6 @@ fn fetch_latest_tag(client: &reqwest::blocking::Client, repo: &str) -> Result<St
             "GitHub API failed ({api_err}); web fallback failed ({e})"
         )),
     }
-}
-
-fn download_bytes(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    resp.take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.is_empty() || bytes.len() > max_bytes {
-        return Err("Invalid download payload size".into());
-    }
-    Ok(bytes)
 }
 
 /// Checks GitHub Releases for newer launcher, version library, and `RadAPI` updates when enabled.
@@ -136,15 +114,16 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     } else {
         false
     };
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+
     if is_auto_update_launcher_enabled(cfg_path) && has_newer {
         let asset = format!("rad-server-{target}{exe_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        let dl_client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| client.clone());
         match dl_client
             .get(&url)
             .send()
@@ -183,21 +162,23 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     {
         let asset = format!("rad-version-{active_ver}-{target}.{lib_ext}");
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        if let Ok(bytes) = download_bytes(&client, &url, 64 * 1024 * 1024) {
+        if let Ok(resp) = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+        {
             let lib_path = ver_dir.join(&asset);
-            let tmp = ver_dir.join(format!("{asset}.tmp.{}", std::process::id()));
-            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &lib_path).is_ok() {
-                let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            if let Ok((size_bytes, sha256)) =
+                stream_reader_to_file(resp, &lib_path, 64 * 1024 * 1024, false)
+            {
                 json["library"]["path"] = serde_json::Value::String(asset);
-                json["library"]["size_bytes"] = serde_json::Value::from(bytes.len() as u64);
+                json["library"]["size_bytes"] = serde_json::Value::from(size_bytes);
                 json["library"]["sha256"] = serde_json::Value::String(sha256);
                 if let Ok(updated) = serde_json::to_string_pretty(&json) {
                     let _ = std::fs::write(&manifest_path, updated);
                     let _ = std::fs::write(&tag_marker, &latest_tag);
                     tracing::info!(version = %active_ver, tag = %latest_tag, "auto-updated version library");
                 }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -212,35 +193,66 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
         && let (Ok(asset), Ok(local_name)) = (api_release_asset_name(1), api_library_filename(1))
     {
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        if let Ok(bytes) = download_bytes(&client, &url, 32 * 1024 * 1024) {
+        if let Ok(resp) = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+        {
             let dest = api_dir.join(local_name);
-            let tmp = api_dir.join(format!("api.tmp.{}", std::process::id()));
-            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok() {
+            if stream_reader_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
                 let _ = std::fs::write(&api_tag_marker, &latest_tag);
                 tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
-            } else {
-                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
 
     if is_auto_update_radons_enabled(cfg_path) {
-        check_radon_updates(&client, &work_dir.join("radons"));
+        check_radon_updates(&client, &dl_client, &work_dir.join("radons"));
     }
 }
 
-fn check_radon_updates(client: &reqwest::blocking::Client, radons_dir: &Path) {
+fn check_radon_updates(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+    radons_dir: &Path,
+) {
     for target in scan_radon_github_targets(radons_dir) {
-        if let Ok(latest_tag) = fetch_latest_tag(client, &target.repo)
+        if let Ok(latest_tag) = fetch_latest_tag(api_client, &target.repo)
             && is_newer_version(&latest_tag, &target.version)
         {
-            tracing::info!(
-                radon = %target.id,
-                current = %target.version,
-                latest = %latest_tag,
-                repo = %target.repo,
-                "newer Radon release available on GitHub"
+            let asset_name = format!("{}.wasm", target.id);
+            let url = format!(
+                "https://github.com/{}/releases/download/{latest_tag}/{asset_name}",
+                target.repo
             );
+            let wasm_dest = target
+                .manifest_path
+                .parent()
+                .unwrap_or(radons_dir)
+                .join(&asset_name);
+            if let Ok(resp) = dl_client
+                .get(&url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                && stream_reader_to_file(resp, &wasm_dest, 32 * 1024 * 1024, false).is_ok()
+                && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok()
+            {
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "auto-updated Radon from GitHub"
+                );
+            } else {
+                tracing::info!(
+                    radon = %target.id,
+                    current = %target.version,
+                    latest = %latest_tag,
+                    repo = %target.repo,
+                    "newer Radon release available on GitHub"
+                );
+            }
         }
     }
 }
@@ -321,7 +333,7 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
                 return;
             }
             if is_auto_update_radons_enabled(&cfg_path) {
-                check_radon_updates(&api_client, &radons_dir);
+                check_radon_updates(&api_client, &dl_client, &radons_dir);
             }
             if is_auto_update_launcher_enabled(&cfg_path) {
                 match check_and_stage_with_client(&api_client, &dl_client) {
