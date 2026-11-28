@@ -1185,6 +1185,7 @@ dependencies = [
  "fastnbt",
  "flate2",
  "hmac",
+ "libc",
  "serde",
  "serde_json",
  "sha1",

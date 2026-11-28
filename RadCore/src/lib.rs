@@ -78,3 +78,19 @@ pub mod prelude {
     pub use crate::version::{GameVersion, ProtocolVersion};
     pub use crate::{MINECRAFT_VERSION, PROTOCOL_VERSION};
 }
+
+/// Enables Linux TCP Fast Open (`TCP_FASTOPEN`) on a listening TCP socket descriptor.
+#[cfg(target_os = "linux")]
+pub fn enable_tcp_fastopen(fd: std::os::fd::BorrowedFd<'_>) {
+    let qlen: libc::c_int = 128;
+    // SAFETY: `fd` is a valid borrowed socket descriptor and `qlen` is a valid `c_int` option value.
+    unsafe {
+        let _ = libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            (&raw const qlen).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}

@@ -336,7 +336,7 @@ fn bind_reuseport_listener(
     sock.set_reuse_port(true)?;
     #[cfg(target_os = "linux")]
     if tcp_fast_open {
-        let _ = sock.set_tcp_fastopen(true);
+        rad_core::enable_tcp_fastopen(std::os::fd::AsFd::as_fd(&sock));
     }
     #[cfg(not(target_os = "linux"))]
     let _ = tcp_fast_open;
