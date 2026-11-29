@@ -114,6 +114,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Manage scoreboard objectives and player scores",
     },
     CommandSpec {
+        name: "advancement",
+        min_level: 2,
+        description: "Grant, revoke, or query player advancements",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -1970,6 +1975,84 @@ async fn handle_server_command_inner(
                 "Usage: /scoreboard <objectives|players> ...".into(),
             ),
         }
+    } else if cmd.eq_ignore_ascii_case("advancement")
+        || cmd.to_ascii_lowercase().starts_with("advancement ")
+    {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /advancement.".into());
+            return;
+        }
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if parts.len() < 4 {
+            reply_cmd(
+                tx,
+                "Usage: /advancement <grant|revoke|test> <player> <everything|advancement_id>"
+                    .into(),
+            );
+            return;
+        }
+        let action = parts[1].to_ascii_lowercase();
+        let targets = resolve_target_entity_ids(state, tx, parts[2]).await;
+        if targets.is_empty() {
+            reply_cmd(tx, "No matching player found for /advancement.".into());
+            return;
+        }
+        let adv_arg = parts[3];
+        let mut target_uuids = Vec::new();
+        {
+            let players = state.players.read().await;
+            for eid in targets {
+                if let Some(p) = players.get(&eid) {
+                    target_uuids.push((p.uuid, p.username.clone()));
+                }
+            }
+        }
+        let mut adv_map = state.advancements.write().await;
+        for (puuid, pname) in target_uuids {
+            let tracker = adv_map.entry(puuid).or_default();
+            match action.as_str() {
+                "grant" if adv_arg.eq_ignore_ascii_case("everything") => {
+                    let n = tracker.grant_all();
+                    reply_cmd(tx, format!("Granted {n} advancement(s) to {pname}."));
+                }
+                "grant" => {
+                    if tracker.grant(adv_arg) {
+                        reply_cmd(tx, format!("Granted [{adv_arg}] to {pname}."));
+                    } else {
+                        reply_cmd(tx, format!("{pname} already has [{adv_arg}]."));
+                    }
+                }
+                "revoke" if adv_arg.eq_ignore_ascii_case("everything") => {
+                    let n = tracker.revoke_all();
+                    reply_cmd(tx, format!("Revoked {n} advancement(s) from {pname}."));
+                }
+                "revoke" => {
+                    if tracker.revoke(adv_arg) {
+                        reply_cmd(tx, format!("Revoked [{adv_arg}] from {pname}."));
+                    } else {
+                        reply_cmd(tx, format!("{pname} does not have [{adv_arg}]."));
+                    }
+                }
+                "test" => {
+                    let has = tracker.is_granted(adv_arg);
+                    reply_cmd(
+                        tx,
+                        format!(
+                            "{pname} {} [{adv_arg}].",
+                            if has { "has" } else { "does not have" }
+                        ),
+                    );
+                }
+                _ => {
+                    reply_cmd(
+                        tx,
+                        "Usage: /advancement <grant|revoke|test> <player> <everything|advancement_id>"
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        }
     } else if cmd.eq_ignore_ascii_case("difficulty")
         || cmd.to_ascii_lowercase().starts_with("difficulty ")
     {
@@ -2423,6 +2506,24 @@ mod tests {
         assert_eq!(
             state.scoreboard.read().await.get_score("points", "Tester"),
             Some(12)
+        );
+
+        handle_server_command(
+            &state,
+            &tx,
+            "Tester",
+            "advancement grant Tester minecraft:story/root",
+            Some(&inv),
+        )
+        .await;
+        assert!(
+            state
+                .advancements
+                .read()
+                .await
+                .get(&uuid)
+                .unwrap()
+                .is_granted("minecraft:story/root")
         );
     }
 }

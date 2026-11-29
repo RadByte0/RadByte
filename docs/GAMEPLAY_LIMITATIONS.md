@@ -16,7 +16,7 @@ This document states which gameplay systems are verified for the basic survival 
 - **Redstone & physics:** Core redstone wire, levers, lamps, repeaters, pistons, TNT, and scheduled fluid/gravity ticks exist; full vanilla redstone comparator/observer/quasi-connectivity parity is not implemented.
 
 ## 3. Unsupported Systems
-- Live villager AI/pathfinding and vehicle/boss entity packet loops (core engines for Anvil, Smithing Table, Stonecutter, Brewing Stand, Enchanting Table, Villager trading/restocking, Scoreboards + `/scoreboard`, and vanilla XP levels/`/xp` persistence are implemented and unit-tested; live screen/scoreboard/merchant wire packet sync and world XP orb entities remain partial).
+- Full vanilla structure generation, loot-table/predicate/function datapacks, and live entity/UI packet loops for advanced workstations (core engines for Anvil, Smithing Table, Stonecutter, Brewing Stand, Enchanting Table, Villager trading/restocking, Vehicles/Bosses/dimension mobs, Advancements + `/advancement`, Scoreboards + `/scoreboard`, and vanilla XP levels/`/xp` persistence are implemented and unit-tested; live screen/entity/scoreboard wire sync and world XP orb entities remain partial).
 - Vanilla structure generation (villages, strongholds, monuments, trial chambers).
 - Vanilla advancements, recipe book unlocks, scoreboards, and full vanilla command/selector syntax.
 - Vanilla datapack loot tables, predicates, and worldgen JSON packs.
