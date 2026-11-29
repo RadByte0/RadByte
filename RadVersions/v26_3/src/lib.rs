@@ -311,8 +311,23 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
                         let total = state.total_connections.load(Ordering::Relaxed);
                         let radons = state.radons.read().await.list().len();
                         let tps_target = state.config.tps;
+                        let ticks = state.tick_count.load(Ordering::Relaxed);
+                        let last_tick_us = state.last_tick_us.load(Ordering::Relaxed);
+                        let max_tick_us = state.max_tick_us.load(Ordering::Relaxed);
+                        let last_tick_ms = last_tick_us as f64 / 1000.0;
+                        let max_tick_ms = max_tick_us as f64 / 1000.0;
+                        let uptime_secs = state.boot_instant.elapsed().as_secs_f64();
+                        let tps_actual = if uptime_secs >= 0.05 && ticks > 0 {
+                            (ticks as f64 / uptime_secs).min(f64::from(tps_target))
+                        } else {
+                            f64::from(tps_target)
+                        };
+                        let loaded_chunks = state.world.read().await.cached_chunk_count();
+                        let saves_total = state.saves_total.load(Ordering::Relaxed);
+                        let save_errors_total = state.save_errors_total.load(Ordering::Relaxed);
+                        let last_save_ms = state.last_save_ms.load(Ordering::Relaxed);
                         let body = format!(
-                            "# HELP radserver_online_players Current players on RadServer.\n# TYPE radserver_online_players gauge\nradserver_online_players {online}\n# HELP radserver_total_connections Total accepted TCP connections.\n# TYPE radserver_total_connections counter\nradserver_total_connections {total}\n# HELP radserver_radons_loaded Number of loaded server Radons.\n# TYPE radserver_radons_loaded gauge\nradserver_radons_loaded {radons}\n# HELP radserver_tps_target Configured target ticks per second.\n# TYPE radserver_tps_target gauge\nradserver_tps_target {tps_target}\n"
+                            "# HELP radserver_online_players Current players on RadServer.\n# TYPE radserver_online_players gauge\nradserver_online_players {online}\n# HELP radserver_total_connections Total accepted TCP connections.\n# TYPE radserver_total_connections counter\nradserver_total_connections {total}\n# HELP radserver_radons_loaded Number of loaded server Radons.\n# TYPE radserver_radons_loaded gauge\nradserver_radons_loaded {radons}\n# HELP radserver_tps_target Configured target ticks per second.\n# TYPE radserver_tps_target gauge\nradserver_tps_target {tps_target}\n# HELP radserver_tps_actual Measured ticks per second (capped at target).\n# TYPE radserver_tps_actual gauge\nradserver_tps_actual {tps_actual:.2}\n# HELP radserver_ticks_total Total executed server ticks.\n# TYPE radserver_ticks_total counter\nradserver_ticks_total {ticks}\n# HELP radserver_tick_duration_ms Last server tick duration in milliseconds.\n# TYPE radserver_tick_duration_ms gauge\nradserver_tick_duration_ms {last_tick_ms:.3}\n# HELP radserver_tick_duration_max_ms Maximum observed server tick duration in milliseconds.\n# TYPE radserver_tick_duration_max_ms gauge\nradserver_tick_duration_max_ms {max_tick_ms:.3}\n# HELP radserver_loaded_chunks Number of currently cached chunks across dimensions.\n# TYPE radserver_loaded_chunks gauge\nradserver_loaded_chunks {loaded_chunks}\n# HELP radserver_saves_total Total completed periodic world saves.\n# TYPE radserver_saves_total counter\nradserver_saves_total {saves_total}\n# HELP radserver_save_errors_total Total failed periodic world save attempts.\n# TYPE radserver_save_errors_total counter\nradserver_save_errors_total {save_errors_total}\n# HELP radserver_last_save_duration_ms Duration of the last periodic world save in milliseconds.\n# TYPE radserver_last_save_duration_ms gauge\nradserver_last_save_duration_ms {last_save_ms}\n"
                         );
                         ("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
                     }

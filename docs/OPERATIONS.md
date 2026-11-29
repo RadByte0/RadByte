@@ -1,0 +1,39 @@
+# RadByte Operations Guide (`v0.6.0`)
+
+## 1. Hot-Reloadable Settings vs Restart-Required Settings
+
+| Service | Reload Command | Reloadable Without Restart | Requires Process Restart |
+|---|---|---|---|
+| **RadProxy** | `reload` (console) / `/radproxy reload` (in-game) | `motd`, `motds`, `favicon`, `max_players`, `enforce_max_players`, `ping_passthrough`, `sample_players_in_ping`, `servers`, `try_servers`, `server_groups`, `forced_hosts`, `restricted_servers`, `load_balance_strategy`, `whitelist_enabled`, `whitelist`, `banned_players`, `banned_ips`, `admins`, `seamless_restart*`, `transfer_on_restart`, `radons/` & `radonfigs/` | `bind_addr`, `metrics_bind_addr`, `haproxy_protocol`, `query_enabled`, `query_port` |
+| **RadLimbo** | `reload` (console) | `motd`, `max_players`, `view_distance`, `game_mode`, `spawn_*`, `brand`, `welcome_message`, `reconnect_server`, `keep_alive_interval_secs`, `forwarding_mode`, `forwarding_secret` | `bind_addr`, `metrics_bind_addr` |
+| **RadServer** | `reload` (console) / `/reload` (in-game) | `radons/` & `radonfigs/`, datapack recipes (`datapacks/recipes/*.json`), `ops.json`, `whitelist.json`, `banned-players.json`, `banned-ips.json` (also manageable live via `/op`, `/deop`, `/whitelist`, `/ban`, `/pardon`) | `bind_addr`, `metrics_bind_addr`, `tps`, `view_distance`, `simulation_distance`, `world_dir`, `world_type`, `world_seed`, `forwarding_mode`, `forwarding_secret` |
+
+> **Note on RadLimbo & Radons:** `RadLimbo` includes a `radons` console command that scans `radons/` for update manifests (`radon.toml`) so `auto-update-radons` can keep them up to date, but **`RadLimbo` does not execute WASM Radons**.
+
+---
+
+## 2. Metrics & Health Endpoints
+
+Each service exposes an optional HTTP endpoint when `metrics_bind_addr` is set (e.g. `127.0.0.1:9100`, `127.0.0.1:9101`, `127.0.0.1:9102`):
+- `GET /health` → `200 OK` (`ok\n`)
+- `GET /metrics` → Prometheus text format (`version=0.0.4`):
+  - **RadServer:** `radserver_online_players`, `radserver_total_connections`, `radserver_radons_loaded`, `radserver_tps_target`, `radserver_tps_actual`, `radserver_ticks_total`, `radserver_tick_duration_ms`, `radserver_tick_duration_max_ms`, `radserver_loaded_chunks`, `radserver_saves_total`, `radserver_save_errors_total`, `radserver_last_save_duration_ms`.
+  - **RadProxy / RadLimbo:** online players, total connections, status pings, and proxy switch/restart/filter counters.
+
+---
+
+## 3. Secure Setup & Forwarding
+
+- **Standalone `RadServer`:** Set `online_mode = true` (or `forwarding_mode = "none"` on trusted private LANs).
+- **Behind `RadProxy`:**
+  1. Set `online_mode = true` on `RadProxy` (`rad.properties`).
+  2. Set `forwarding_mode = "modern"` and a strong random `forwarding_secret` (same value on `RadProxy`, `RadLimbo`, and `RadServer`).
+  3. Bind `RadServer` and `RadLimbo` to `127.0.0.1:<port>` (or firewall their ports from external traffic) so clients cannot bypass `RadProxy` with spoofed forwarding headers.
+
+---
+
+## 4. Backup, Restore & Upgrades
+
+- **Backup:** Run `save` in `RadServer` console (or `stop` for a clean quiescent backup), then copy the `world/` directory (`level.dat`, `region/`, `entities/`, `DIM-1/`, `DIM1/`, `playerdata/`), `rad.properties`, `server.toml`, `ops.json`, `whitelist.json`, `banned-players.json`, and `banned-ips.json` (see `dist/scripts/Backup-RadByte.ps1`).
+- **Restore:** Stop `RadServer`, restore the backed-up `world/` and config files into the target directory, and start `RadServer`. Clean `.tmp.*` files left from an abrupt crash are ignored on load.
+- **Upgrades & Rollback:** Auto-update stages new binaries atomically (`*.tmp.<pid>` → `*.new`) and preserves the previous binary as `*.old` on restart; if a download is interrupted or oversized, the existing binary is left untouched.

@@ -361,6 +361,16 @@ pub struct ServerState {
     save_mutex: tokio::sync::Mutex<()>,
     /// Last tick duration in microseconds.
     pub last_tick_us: AtomicU64,
+    /// Maximum observed tick duration in microseconds.
+    pub max_tick_us: AtomicU64,
+    /// Total completed world autosave/manual saves.
+    pub saves_total: AtomicU64,
+    /// Total failed world save attempts.
+    pub save_errors_total: AtomicU64,
+    /// Duration of the last world save in milliseconds.
+    pub last_save_ms: AtomicU64,
+    /// Server boot timestamp for uptime/TPS calculation.
+    pub boot_instant: std::time::Instant,
     /// Active players keyed by `entity_id`.
     pub players: RwLock<HashMap<i32, PlayerSession>>,
     /// Per-player `(portal_ticks, portal_cooldown_ticks)` for Nether/End portal transitions.
@@ -551,6 +561,11 @@ impl ServerState {
             last_saved_tick: AtomicU64::new(0),
             save_mutex: tokio::sync::Mutex::new(()),
             last_tick_us: AtomicU64::new(0),
+            max_tick_us: AtomicU64::new(0),
+            saves_total: AtomicU64::new(0),
+            save_errors_total: AtomicU64::new(0),
+            last_save_ms: AtomicU64::new(0),
+            boot_instant: std::time::Instant::now(),
             players: RwLock::new(HashMap::new()),
             portal_state: RwLock::new(HashMap::new()),
             loaded_extra_chunks: RwLock::new(loaded_extra_chunks),

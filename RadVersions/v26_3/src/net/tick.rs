@@ -184,15 +184,26 @@ pub fn spawn_tick_loop_with_shutdown(
             if !tick_actions.is_empty() {
                 state.execute_radon_actions(tick_actions).await;
             }
-            if autosave_every_ticks > 0
-                && tick_num.is_multiple_of(autosave_every_ticks)
-                && let Err(e) = state.save_all().await
-            {
-                tracing::warn!(error = %e, "periodic world autosave failed");
+            if autosave_every_ticks > 0 && tick_num.is_multiple_of(autosave_every_ticks) {
+                let save_t0 = Instant::now();
+                match state.save_all().await {
+                    Ok(_) => {
+                        state.saves_total.fetch_add(1, Ordering::Relaxed);
+                        state.last_save_ms.store(
+                            u64::try_from(save_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    Err(e) => {
+                        state.save_errors_total.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(error = %e, "periodic world autosave failed");
+                    }
+                }
             }
 
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             state.last_tick_us.store(elapsed_us, Ordering::Relaxed);
+            state.max_tick_us.fetch_max(elapsed_us, Ordering::Relaxed);
         }
     })
 }
