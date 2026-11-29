@@ -182,3 +182,34 @@ pub fn create(data: &Path, library: &Path, versions: &Path) -> Result<(), String
     println!("Installed version package: {}", dest.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_rejects_existing_destination_and_missing_inputs() {
+        let dir = std::env::temp_dir().join("radtools_pkg_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let versions = dir.join("versions");
+        let existing = versions.join("26.3");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("sentinel.txt"), "keep").unwrap();
+
+        let err = create(&dir.join("data"), &dir.join("lib.dll"), &versions).unwrap_err();
+        assert!(err.contains("already exists"));
+        assert_eq!(
+            std::fs::read_to_string(existing.join("sentinel.txt")).unwrap(),
+            "keep"
+        );
+
+        let _ = std::fs::remove_dir_all(&existing);
+        assert!(create(&dir.join("data"), &dir.join("missing.dll"), &versions).is_err());
+
+        let empty_lib = dir.join("empty.dll");
+        std::fs::write(&empty_lib, b"").unwrap();
+        assert!(create(&dir.join("data"), &empty_lib, &versions).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

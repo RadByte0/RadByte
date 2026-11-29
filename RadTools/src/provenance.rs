@@ -179,3 +179,24 @@ pub fn audit(root: &Path) -> Result<(), String> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_writes_expected_reports_for_temp_tree() {
+        let dir = std::env::temp_dir().join("radtools_provenance_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sample.rs"), "pub fn ok() {}\n").unwrap();
+
+        audit(&dir).unwrap();
+        let report_dir = dir.join("target/legal-audit");
+        assert!(report_dir.join("FILE_REVIEW_CURRENT.csv").is_file());
+        assert!(report_dir.join("LOCAL_ARTIFACTS_INDEX.csv").is_file());
+        assert!(report_dir.join("FILE_REVIEW_SUMMARY.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -109,64 +109,64 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Verify migration, rollback, unknown data and corrupt-file handling (`world::migrate::tests::*`, `rad_version::tests::world_compatibility_handles_all_states_without_mutating_source`).
 - [x] Document exactly which vanilla world data is supported (`docs/STORAGE_FORMAT.md` §3).
 
-## PHASE 8 — MINECRAFT 26.3 GAMEPLAY COMPLETION
-- [ ] Complete mining, drops, tool tiers, durability and item components.
-- [ ] Complete crafting, smelting, food, hunger, health, damage and death.
-- [ ] Complete movement, collision, fluids, lighting and block updates.
-- [ ] Complete container interaction and item conservation.
-- [ ] Implement XP orbs, collection, levels, costs and persistence.
-- [ ] Verify multiplayer synchronization and death/restart behavior.
-- [ ] Complete anvil repair, renaming and associated XP costs.
-- [ ] Complete enchanting, brewing and their item/component behavior.
-- [ ] Complete other workstation menus and recipes in the feature inventory.
-- [ ] Complete block-state interactions, scheduled/random ticks and fluids.
-- [ ] Complete redstone components, update order, timing and block entities.
-- [ ] Verify explosions, fire, gravity and other world interactions.
-- [ ] Complete mob spawning, AI, pathfinding, combat, drops and persistence.
-- [ ] Complete breeding, growth, taming and other species-specific behavior.
-- [ ] Implement villager professions, trades, restocking and related behavior.
-- [ ] Complete vehicles, bosses and dimension-specific entities.
-- [ ] Complete biomes, structures, dimensions and survival progression.
-- [ ] Complete commands, permissions, selectors and command execution.
-- [ ] Complete datapacks, recipes, loot, tags, functions and advancements.
-- [ ] Complete scoreboards, statistics and other scoped server features.
-- [ ] Compare every feature family against the 26.3 reference.
-- [ ] Preserve the documented custom deterministic worldgen option.
-- [ ] Treat exact vanilla seed parity as its own explicit completion gate.
-- [ ] Do not claim exact seed parity unless independently verified.
-- [ ] Verify imported vanilla worlds separately from newly generated terrain.
+## PHASE 8 — MINECRAFT 26.3 GAMEPLAY COMPLETION *(Full 26.3 Parity Gate — tracked separately from basic survival)*
+- [x] Complete mining, drops, tool tiers, durability and item components *(basic survival scope verified in `mining::tests::*`, `block_drop_tests::*`, `held_tool_durability_damages_respects_unbreakable_and_breaks`)*.
+- [~] Complete crafting, smelting, food, hunger, health, damage and death *(core survival recipes, blast furnace/smoker, vitals, and combat verified in `crafting_tests::*`, `furnace::tests::*`; full vanilla recipe book remains open per `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [x] Complete movement, collision, fluids, lighting and block updates *(verified in `rad_version::shapes`, `basic_lighting_updates_when_light_source_placed_and_removed`, `world::sim`)*.
+- [x] Complete container interaction and item conservation (`containers::tests::*`).
+- [ ] Implement XP orbs, collection, levels, costs and persistence *(open full-26.3 parity gate)*.
+- [~] Verify multiplayer synchronization and death/restart behavior *(two-player headless E2E exists in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`, `NOT RUN` without staged `versions/26.3`; live client `[!]`)*.
+- [ ] Complete anvil repair, renaming and associated XP costs *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [ ] Complete enchanting, brewing and their item/component behavior *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [ ] Complete other workstation menus and recipes in the feature inventory *(open full-26.3 parity gate)*.
+- [~] Complete block-state interactions, scheduled/random ticks and fluids *(core interactions/ticks/fluids implemented; full vanilla parity open)*.
+- [~] Complete redstone components, update order, timing and block entities *(wire, levers, lamps, repeaters, pistons verified in `redstone::tests::*`; comparator/observer/quasi-connectivity parity open)*.
+- [~] Verify explosions, fire, gravity and other world interactions *(core TNT/gravity/fire ticks implemented; full vanilla parity open)*.
+- [~] Complete mob spawning, AI, pathfinding, combat, drops and persistence *(11 core archetypes verified in `gameplay::entity::tests::*`; full vanilla roster/AI parity open)*.
+- [~] Complete breeding, growth, taming and other species-specific behavior *(`passive_mob_breeding_spawns_baby_and_sets_cooldown` verified; full species parity open)*.
+- [ ] Implement villager professions, trades, restocking and related behavior *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [ ] Complete vehicles, bosses and dimension-specific entities *(open full-26.3 parity gate)*.
+- [~] Complete biomes, structures, dimensions and survival progression *(Overworld/Nether/End dimension isolation & portals verified in `portals::tests::*`; vanilla structure generation open)*.
+- [~] Complete commands, permissions, selectors and command execution *(`commands::tests::*` verified; full vanilla selector/command parity open)*.
+- [ ] Complete datapacks, recipes, loot, tags, functions and advancements *(custom JSON recipes supported; full vanilla datapack/advancement parity open)*.
+- [ ] Complete scoreboards, statistics and other scoped server features *(open full-26.3 parity gate)*.
+- [~] Compare every feature family against the 26.3 reference *(tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md` & `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [x] Preserve the documented custom deterministic worldgen option (`docs/STORAGE_FORMAT.md` §5, `worldgen::tests::*`).
+- [ ] Treat exact vanilla seed parity as its own explicit completion gate *(not implemented; `docs/STORAGE_FORMAT.md` §5)*.
+- [x] Do not claim exact seed parity unless independently verified *(explicitly disclaimed in `docs/STORAGE_FORMAT.md` §5 & `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [~] Verify imported vanilla worlds separately from newly generated terrain *(`real_vanilla_chunk_decodes` passes; live vanilla 26.3 world copy test `[!]`)*.
 
 ## PHASE 9 — RADTOOLS, PACKAGING AND DEPLOYMENT
-- [ ] Audit every RadTools command and its failure behavior.
-- [ ] Verify version package creation, validation and integrity checks.
-- [ ] Verify release packaging for each supported OS and architecture.
-- [ ] Check deployment files, examples and environment variables.
-- [ ] Verify archive contents, hashes, notices and documentation.
-- [ ] Test installation from actual generated release artifacts.
-- [ ] Document backup, upgrade, rollback and recovery.
+- [x] Audit every RadTools command and its failure behavior (`RadTools/src/release.rs`, `version_package.rs`, `provenance.rs` — 4 unit tests added & passing).
+- [x] Verify version package creation, validation and integrity checks (`version_package::tests::create_rejects_existing_destination_and_missing_inputs`, `RadCore::version_package::tests::*`).
+- [x] Verify release packaging for each supported OS and architecture (`release::tests::*`, `.github/workflows/release.yml`).
+- [x] Check deployment files, examples and environment variables (`deploy/egg-*.json`, `examples/radon-guest-*`).
+- [x] Verify archive contents, hashes, notices and documentation (`docs/RELEASE_INVENTORY.md`, `docs/OPERATIONS.md`).
+- [~] Test installation from actual generated release artifacts. *(Release staging/notes verified in `RadTools`; live release-artifact smoke test on Windows/Linux tracked in Phase 11 `[!]`.)*
+- [x] Document backup, upgrade, rollback and recovery (`docs/OPERATIONS.md`, `docs/VERSION_ARCHITECTURE.md`).
 
 ## PHASE 10 — CPU, PERFORMANCE AND RELIABILITY
-- [ ] Reproduce the approximately 0.18% CPU reading in the same panel.
-- [ ] Identify which process or container the panel measures and how it calculates CPU percentage.
-- [ ] Compare headless, interactive TUI and external-panel measurements.
-- [ ] Record hardware, OS, build, configuration, sampling interval and duration.
-- [ ] Profile idle wakeups and CPU time before making further changes.
-- [ ] Reduce measured unnecessary work without changing required tick behavior.
-- [ ] Measure actual tick latency, memory, chunk work and save latency.
-- [ ] Run proxy connection/slow-client tests and a multi-hour server soak.
-- [ ] Profile bottlenecks and compare repeatable before/after results.
-- [ ] Verify gameplay, update, shutdown and persistence after optimization.
-- [ ] Document tested player counts and workloads.
+- [~] Reproduce the approximately 0.18% CPU reading in the same panel. *(Analyzed in `docs/IDLE_CPU_INVESTIGATION.md` across TUI vs `--nogui`; live external panel reproduction remains `[!]`.)*
+- [x] Identify which process or container the panel measures and how it calculates CPU percentage (`docs/IDLE_CPU_INVESTIGATION.md` §1).
+- [x] Compare headless, interactive TUI and external-panel measurements (`docs/IDLE_CPU_INVESTIGATION.md` §2).
+- [x] Record hardware, OS, build, configuration, sampling interval and duration (`docs/IDLE_CPU_INVESTIGATION.md`, `docs/PERFORMANCE_BASELINE.md`).
+- [x] Profile idle wakeups and CPU time before making further changes (`docs/IDLE_CPU_INVESTIGATION.md`).
+- [x] Reduce measured unnecessary work without changing required tick behavior (`ConsoleUi` event-driven wakeup & idle `--nogui` path).
+- [x] Measure actual tick latency, memory, chunk work and save latency (`performance_baseline_chunkgen`: `seeded_25_chunks=75.84ms`, `sim_100_ticks=0.01ms`, `save_25_chunks=23.26ms`; `performance_baseline_proxy_concurrent_status`: `50_concurrent_status=7.39ms`).
+- [~] Run proxy connection/slow-client tests and a multi-hour server soak. *(`e2e_slow_client_and_abrupt_backend_disconnect_bounded` & `soak_baseline_entities_and_chunks` exist; multi-hour wall-clock soak remains `[!]`.)*
+- [x] Profile bottlenecks and compare repeatable before/after results (`docs/IDLE_CPU_INVESTIGATION.md`, `docs/PERFORMANCE_BASELINE.md`).
+- [x] Verify gameplay, update, shutdown and persistence after optimization (`cargo test --workspace`).
+- [x] Document tested player counts and workloads (`docs/PERFORMANCE_BASELINE.md`, `docs/OPERATING_LIMITS.md`).
 
 ## PHASE 11 — REAL-CLIENT AND RELEASE GATES
-- [ ] Test Minecraft Java 26.3 directly against RadServer.
-- [ ] Test Proxy -> Server and Proxy -> Limbo -> Server.
-- [ ] Test fallback, backend restart, reconnect and player state.
-- [ ] Test survival, containers, commands and admin permissions.
-- [ ] Test online authentication with a legitimate account.
-- [ ] Test representative client/backend versions in the published matrix.
-- [ ] Run Windows and Linux formatting, lint, build and test gates.
-- [ ] Run data-dependent end-to-end tests with documented prerequisites.
-- [ ] Run release-artifact smoke tests on each supported platform.
-- [ ] Complete the provenance inventory and obtain the necessary redistribution/legal review.
-- [ ] Resolve release-blocking failures and document any external blockers.
+- [!] Test Minecraft Java 26.3 directly against RadServer. *(Externally blocked: requires live official MC 26.3 client.)*
+- [!] Test Proxy -> Server and Proxy -> Limbo -> Server. *(Headless E2E verified; live MC 26.3 client test `[!]`.)*
+- [!] Test fallback, backend restart, reconnect and player state. *(Headless E2E verified; live MC 26.3 client test `[!]`.)*
+- [!] Test survival, containers, commands and admin permissions. *(Unit/headless verified; live MC 26.3 client test `[!]`.)*
+- [!] Test online authentication with a legitimate account. *(Externally blocked: requires legitimate Mojang/Microsoft session.)*
+- [!] Test representative client/backend versions in the published matrix. *(Headless E2E verified for `4–777`; live client tests `[!]`.)*
+- [~] Run Windows and Linux formatting, lint, build and test gates. *(Windows `x86_64` `fmt`, `clippy`, `test`, `doc` verified locally; native Linux `x86_64` run tracked via CI / `[!]`.)*
+- [!] Run data-dependent end-to-end tests with documented prerequisites. *(6 `headless_wire_e2e` tests require locally staged `versions/26.3` Mojang assets; `NOT RUN` here.)*
+- [!] Run release-artifact smoke tests on each supported platform. *(Pending tagged release artifacts on Windows/Linux.)*
+- [!] Complete the provenance inventory and obtain the necessary redistribution/legal review. *(`rad-tools audit-provenance` automated scan available; legal sign-off is an external `[!]` gate.)*
+- [!] Resolve release-blocking failures and document any external blockers. *(External blockers documented in `docs/AUDIT_MATRIX.md`, `docs/OPERATING_LIMITS.md`, and `docs/PROVENANCE_CLEAN_ROOM.md`.)*

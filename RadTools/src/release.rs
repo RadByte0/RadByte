@@ -146,3 +146,64 @@ pub fn notes(repository: &str, tag: &str, assets: &Path, output: &Path) -> Resul
     }
     std::fs::write(output, text).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_validates_target_and_copies_expected_artifacts() {
+        let dir = std::env::temp_dir().join("radtools_stage_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let build = dir.join("build");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&build).unwrap();
+
+        assert!(stage("unknown-target", &build, &out).is_err());
+        assert!(stage("x86_64-pc-windows-msvc", &build, &out).is_err());
+
+        for f in [
+            "rad-server.exe",
+            "rad-proxy.exe",
+            "rad-limbo.exe",
+            "rad_version_26_3.dll",
+            "rad_api.dll",
+        ] {
+            std::fs::write(build.join(f), b"bin").unwrap();
+        }
+        stage("x86_64-pc-windows-msvc", &build, &out).unwrap();
+        assert!(out.join("rad-server-x86_64-pc-windows-msvc.exe").is_file());
+        assert!(
+            out.join("rad-version-26.3-x86_64-pc-windows-msvc.dll")
+                .is_file()
+        );
+        assert!(out.join("rad-api-v1-x86_64-pc-windows-msvc.dll").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_rejects_invalid_inputs_and_renders_when_assets_present() {
+        let dir = std::env::temp_dir().join("radtools_notes_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("assets");
+        let out = dir.join("notes.md");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        assert!(notes("bad repo!", "v0.6.2", &assets, &out).is_err());
+        assert!(notes("RadByte0/RadByte", "v0.6.2", &assets, &out).is_err());
+
+        for info in &TARGETS {
+            for svc in ["server", "proxy", "limbo"] {
+                let name = format!("rad-{svc}-{}{}", info.triple, info.exe);
+                std::fs::write(assets.join(name), b"ok").unwrap();
+            }
+        }
+        notes("RadByte0/RadByte", "v0.6.2", &assets, &out).unwrap();
+        let rendered = std::fs::read_to_string(&out).unwrap();
+        assert!(rendered.contains("RadServer"));
+        assert!(rendered.contains("rad-proxy-x86_64-unknown-linux-gnu"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
