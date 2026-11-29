@@ -4,6 +4,7 @@ pub mod anvil;
 pub mod brewing;
 pub mod enchanting;
 mod recipes;
+pub mod workstations;
 
 pub use recipes::{DataPackRecipe, load_custom_recipes_from_dir, match_custom_recipe};
 

@@ -118,13 +118,13 @@ Complete and verify the agreed scope of every RadByte project:
 - [~] Verify multiplayer synchronization and death/restart behavior *(two-player headless E2E exists in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`, `NOT RUN` without staged `versions/26.3`; live client `[!]`)*.
 - [~] Complete anvil repair, renaming and associated XP costs *(core `anvil::compute_anvil_result` & `apply_anvil_craft` engine with 12% combine bonus, material repair, renaming, prior-work penalty, 39-level cap, and XP level consumption implemented & unit-tested; live `AnvilMenu` packet wiring remains open)*.
 - [~] Complete enchanting, brewing and their item/component behavior *(core `brewing::BrewingStandState` 400-tick cycle/fuel/recipes & `enchanting::compute_enchant_offers` bookshelf scaling/lapis/XP cost engines implemented & unit-tested; live menu packet wiring remains open)*.
-- [ ] Complete other workstation menus and recipes in the feature inventory *(open full-26.3 parity gate)*.
+- [~] Complete other workstation menus and recipes in the feature inventory *(`workstations::match_smithing_upgrade` Netherite upgrades & `stonecutter_outputs`/`craft_stonecutter` implemented & unit-tested; live menu packet wiring remains open)*.
 - [~] Complete block-state interactions, scheduled/random ticks and fluids *(core interactions/ticks/fluids implemented; full vanilla parity open)*.
 - [~] Complete redstone components, update order, timing and block entities *(wire, levers, lamps, repeaters, pistons verified in `redstone::tests::*`; comparator/observer/quasi-connectivity parity open)*.
 - [~] Verify explosions, fire, gravity and other world interactions *(core TNT/gravity/fire ticks implemented; full vanilla parity open)*.
 - [~] Complete mob spawning, AI, pathfinding, combat, drops and persistence *(11 core archetypes verified in `gameplay::entity::tests::*`; full vanilla roster/AI parity open)*.
 - [~] Complete breeding, growth, taming and other species-specific behavior *(`passive_mob_breeding_spawns_baby_and_sets_cooldown` verified; full species parity open)*.
-- [ ] Implement villager professions, trades, restocking and related behavior *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [~] Implement villager professions, trades, restocking and related behavior *(`villager::VillagerMerchant` professions, trade offers, XP leveling, and restocking implemented & unit-tested; live merchant entity/screen wiring remains open)*.
 - [ ] Complete vehicles, bosses and dimension-specific entities *(open full-26.3 parity gate)*.
 - [~] Complete biomes, structures, dimensions and survival progression *(Overworld/Nether/End dimension isolation & portals verified in `portals::tests::*`; vanilla structure generation open)*.
 - [~] Complete commands, permissions, selectors and command execution *(`commands::tests::*` verified; full vanilla selector/command parity open)*.
