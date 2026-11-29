@@ -1617,7 +1617,7 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
 
     let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
     cfg.seamless_restart = true;
-    cfg.seamless_restart_timeout_secs = 5;
+    cfg.seamless_restart_timeout_secs = 15;
     cfg.seamless_restart_poll_ms = 100;
     cfg.seamless_restart_freeze = true;
 

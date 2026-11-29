@@ -80,5 +80,5 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [ ] Expand mob spawning, AI, combat, breeding and trading.
 - [ ] Implement remaining survival systems and advanced workstations.
 - [ ] Expand commands, datapacks, advancements and structures.
-- [ ] Decide whether world generation must match vanilla seeds exactly.
+- [x] Decide whether world generation must match vanilla seeds exactly. *(Decision documented in `docs/STORAGE_FORMAT.md` §5: deterministic custom seeded worldgen; exact vanilla terrain via Anvil world import)*
 - [ ] Compare implemented behavior with the matching Minecraft version.

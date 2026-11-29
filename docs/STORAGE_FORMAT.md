@@ -44,3 +44,8 @@ When loading and saving a copy of a vanilla 26.3 world:
 
 Gzip-compressed NBT written atomically via `.tmp` + `sync_all()` + `rename`:
 - `Pos`, `Rotation`, `Dimension`, `Health`, `foodLevel`, `foodSaturationLevel`, `playerGameType`, `SelectedItemSlot`, `Inventory` (46 slots with item IDs and component patches), and `radbyte_stats`.
+
+## 5. World Generation & Seed Parity Policy
+
+- **Decision:** `RadServer` (`RadVersions/v26_3`) does **not** aim to reproduce vanilla Minecraft `26.3` world generation 1:1 from a numeric seed. Instead, it uses its own deterministic seeded Overworld, Nether, and End generator (`WorldgenPalette` + `generate_seeded_chunk`).
+- **Exact Vanilla Terrain:** Operators who require exact vanilla terrain should pre-generate or import a vanilla `26.3` Anvil world copy; `RadServer` preserves imported chunks and marks corrupt/foreign entries protected.
