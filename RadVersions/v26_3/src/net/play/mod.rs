@@ -1457,6 +1457,14 @@ pub(super) async fn run_play(
                                                 }
                                             }
                                         }
+                                        if broken_name.as_deref() == Some("minecraft:brewing_stand")
+                                        {
+                                            state
+                                                .brewing_stands
+                                                .write()
+                                                .await
+                                                .remove_stand(cur_dim, pos.x, pos.y, pos.z);
+                                        }
                                         if broken_name.as_deref() == Some("minecraft:chest") {
                                             let removed = state
                                                 .containers
