@@ -68,7 +68,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [x] Repeat correctness tests after each significant optimization. *(Repeated `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` after the batched Anvil write optimization)*
 - [~] Run Windows and Linux build and test gates. *(Windows `fmt`/`clippy`/`test`/`release` & `headless_wire_e2e` verified locally on `v0.6.1`; Linux + Windows matrix enabled in `.github/workflows/ci.yml`)*
 - [x] Review authentication, forwarding secrets and backend exposure. *(Reviewed & documented in `docs/OPERATING_LIMITS.md` §1; enforced by `authenticated_forwarding_requires_nonempty_secret`)*
-- [~] Inventory release contents and continue the provenance audit. *(Release binaries & version package staged in `dist/`; provenance audit in `docs/PROVENANCE_CLEAN_ROOM.md` remains open)*
+- [~] Inventory release contents and continue the provenance audit. *(Release binary & script inventory with SHA-256 hashes documented in `docs/RELEASE_INVENTORY.md`; legal/redistribution provenance review in `docs/PROVENANCE_CLEAN_ROOM.md` requires external legal review)*
 - [x] Test installation and startup from the actual release artifacts. *(Verified `dist/` fresh-dir startup for `rad-limbo.exe`, `rad-server.exe`, and `rad-proxy.exe`)*
 - [x] Publish documented operating limits and unresolved issues. *(Published in `docs/OPERATING_LIMITS.md` §§2–3 and `docs/GAMEPLAY_LIMITATIONS.md`)*
 
