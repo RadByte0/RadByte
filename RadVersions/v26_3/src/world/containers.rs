@@ -413,4 +413,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn containers_are_isolated_by_dimension_and_conserve_items() {
+        let mut store = ContainerStore::default();
+        store.ensure_chest_in(DimensionId::Overworld, 10, 64, 10);
+        store.ensure_chest_in(DimensionId::Nether, 10, 64, 10);
+        store.ensure_chest_in(DimensionId::End, 10, 64, 10);
+
+        store
+            .get_chest_mut_in(DimensionId::Overworld, 10, 64, 10)
+            .unwrap()[0] = SimpleSlot {
+            count: 5,
+            item_id: 1,
+        };
+        store
+            .get_chest_mut_in(DimensionId::Nether, 10, 64, 10)
+            .unwrap()[0] = SimpleSlot {
+            count: 9,
+            item_id: 2,
+        };
+
+        assert_eq!(
+            store
+                .get_chest_mut_in(DimensionId::End, 10, 64, 10)
+                .unwrap()[0]
+                .count,
+            0
+        );
+        let removed = store
+            .remove_chest_in(DimensionId::Nether, 10, 64, 10)
+            .unwrap();
+        assert_eq!(removed[0].count, 9);
+        assert_eq!(
+            store
+                .get_chest_mut_in(DimensionId::Overworld, 10, 64, 10)
+                .unwrap()[0]
+                .count,
+            5
+        );
+    }
 }

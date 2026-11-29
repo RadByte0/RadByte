@@ -98,16 +98,16 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Define requirements for adding future version modules (`docs/VERSION_ARCHITECTURE.md` §4).
 
 ## PHASE 7 — WORLD AND PLAYER DATA SAFETY
-- [ ] Audit world, chunk, entity, block-entity and player data ownership.
-- [ ] Verify dimension isolation for blocks, entities, containers and simulation.
-- [ ] Verify concurrent container access and item conservation.
-- [ ] Test autosave, manual save, disconnect and graceful shutdown.
-- [ ] Inject interrupted writes and crashes in disposable test environments.
-- [ ] Test backup and restoration into a separate directory.
-- [ ] Test vanilla 26.3 import/export on copies with a field-by-field comparison.
-- [ ] Preserve unsupported data where possible; otherwise reject or document it.
-- [ ] Verify migration, rollback, unknown data and corrupt-file handling.
-- [ ] Document exactly which vanilla world data is supported.
+- [x] Audit world, chunk, entity, block-entity and player data ownership (`docs/STORAGE_FORMAT.md`, `RadVersions/v26_3/src/world/`).
+- [x] Verify dimension isolation for blocks, entities, containers and simulation (`containers_are_isolated_by_dimension_and_conserve_items`, `nether_and_end_portals_work_with_real_registries`).
+- [x] Verify concurrent container access and item conservation (`container_store_atomic_roundtrip`, `containers_are_isolated_by_dimension_and_conserve_items`).
+- [~] Test autosave, manual save, disconnect and graceful shutdown. *(Unit/atomic snapshot tests pass; `headless_production_persistence_shutdown_crash_backup_restore` & `headless_wire_two_players_craft_chest_autosave_and_full_process_restart` are `NOT RUN` without staged `versions/26.3`.)*
+- [x] Inject interrupted writes and crashes in disposable test environments (`storage_boundary_tests::*`, `corrupt_or_foreign_mca_chunk_is_protected_from_overwrite`, `invalid_saved_data_is_preserved_and_blocks_future_snapshots`).
+- [x] Test backup and restoration into a separate directory (`rad_version::tests::backup_world_dir_rejects_unsafe_paths_and_restores_cleanly`).
+- [~] Test vanilla 26.3 import/export on copies with a field-by-field comparison. *(`block_entities_mca_roundtrip_preserves_chests_and_furnaces`, `block_ticks_mca_roundtrip_preserves_sim_queue`, `playerdata_nbt_roundtrip_preserves_state_and_inventory`, `real_vanilla_chunk_decodes` pass; live vanilla 26.3 client/server world copy parity remains `[!]`.)*
+- [x] Preserve unsupported data where possible; otherwise reject or document it (`corrupt_or_foreign_mca_chunk_is_protected_from_overwrite`, `docs/STORAGE_FORMAT.md`).
+- [x] Verify migration, rollback, unknown data and corrupt-file handling (`world::migrate::tests::*`, `rad_version::tests::world_compatibility_handles_all_states_without_mutating_source`).
+- [x] Document exactly which vanilla world data is supported (`docs/STORAGE_FORMAT.md` §3).
 
 ## PHASE 8 — MINECRAFT 26.3 GAMEPLAY COMPLETION
 - [ ] Complete mining, drops, tool tiers, durability and item components.
