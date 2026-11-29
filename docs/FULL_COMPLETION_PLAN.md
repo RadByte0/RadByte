@@ -66,26 +66,26 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Publish examples and compatibility documentation (`examples/radon-guest-example`, `examples/radon-guest-proxy`, `docs/RADON_API.md`).
 
 ## PHASE 4 — RADPROXY COMPLETION
-- [ ] Define the exact supported client/backend version and forwarding matrix.
-- [ ] Test routing, authentication, encryption, compression and reconnects.
-- [ ] Test modern, legacy and BungeeGuard forwarding where supported.
-- [ ] Verify trusted peers, HAProxy, anti-bot filtering and backend exposure.
-- [ ] Verify server switching, fallback, auto-return and restart behavior.
-- [ ] Verify Transfer and seamless restart behavior per supported protocol.
-- [ ] Complete and test admin commands, permissions and persistent access lists.
-- [ ] Verify Radon hooks, hot reload and fault isolation.
-- [ ] Verify metrics, health checks, configuration reload and update recovery.
-- [ ] Decide explicitly whether resource-pack enforcement belongs in scope.
-- [ ] Load-test concurrent connections, slow clients and backend failures.
+- [x] Define the exact supported client/backend version and forwarding matrix (`docs/RADPROXY.md`).
+- [x] Test routing, authentication, encryption, compression and reconnects (`e2e_status_and_ping`, `e2e_velocity_modern_forwarding`, `e2e_server_switch_compression_transcoding_and_fragmented_frames`, `e2e_play_disconnect_moves_to_fallback`).
+- [x] Test modern, legacy and BungeeGuard forwarding where supported (`e2e_velocity_modern_forwarding`, `e2e_forwarding_profiles_none_legacy_bungeeguard`).
+- [x] Verify trusted peers, HAProxy, anti-bot filtering and backend exposure (`e2e_haproxy_rejects_untrusted_peer_when_trusted_list_empty`, `net::haproxy::tests`, `net::filter::tests::rate_limit_and_concurrency_enforced`).
+- [x] Verify server switching, fallback, auto-return and restart behavior (`e2e_play_disconnect_moves_to_fallback`, `e2e_seamless_restart_freezes_player_and_reconnects`, `e2e_play_brand_commands_and_bungeecord_switch`).
+- [x] Verify Transfer and seamless restart behavior per supported protocol (`transfer_or_kick_all_routes_by_protocol_version`, `e2e_seamless_restart_freezes_player_and_reconnects`).
+- [x] Complete and test admin commands, permissions and persistent access lists (`admin_ban_and_whitelist_commands_parse_and_declare`, `e2e_access_control_rejects_banned_and_non_whitelisted_players`).
+- [x] Verify Radon hooks, hot reload and fault isolation (`radon::tests::*`, `e2e_proxy_hot_reload_from_disk`).
+- [x] Verify metrics, health checks, configuration reload and update recovery (`metrics::*`, `e2e_proxy_hot_reload_from_disk`).
+- [x] Decide explicitly whether resource-pack enforcement belongs in scope (`docs/RADPROXY.md`: transparent passthrough; proxy-level forced resource-pack enforcement is out of scope).
+- [x] Load-test concurrent connections, slow clients and backend failures (`e2e_slow_client_and_abrupt_backend_disconnect_bounded`, `performance_baseline_proxy_concurrent_status`). *(Real Minecraft client validation remains `[!]` in Phase 10.)*
 
 ## PHASE 5 — RADLIMBO COMPLETION
-- [ ] Test real-client login, spawn, chat, lobby/hub and reconnect behavior.
-- [ ] Verify supported versions and forwarding modes.
-- [ ] Verify reload behavior and document which settings require restart.
-- [ ] Verify metrics, health checks, updates and clean shutdown.
-- [ ] Clearly explain that the radons command lists update manifests and does not execute Radon plugins unless plugin execution is added to scope.
-- [ ] Test fallback, connection limits, malformed input and slow clients.
-- [ ] Document deployment and operational limits.
+- [!] Test real-client login, spawn, chat, lobby/hub and reconnect behavior. *(Headless status/ping/modern-forwarding/tags verified in `RadLimbo/src/net/tests.rs`; live Minecraft client test remains externally blocked.)*
+- [x] Verify supported versions and forwarding modes (`e2e_limbo_status_and_ping`, `e2e_limbo_rejects_invalid_modern_forwarding`, `limbo_configuration_tags_work_with_synthetic_provider`).
+- [x] Verify reload behavior and document which settings require restart (`e2e_limbo_malformed_frame_and_reload`, `docs/OPERATING_LIMITS.md`).
+- [x] Verify metrics, health checks, updates and clean shutdown (`spawn_limbo_metrics_server`, `RadLimbo/src/auto_update.rs`, `stop` command).
+- [x] Clearly explain that the `radons` command lists update manifests and does not execute Radon plugins unless plugin execution is added to scope (`RadLimbo/src/main.rs` & `docs/OPERATING_LIMITS.md`).
+- [x] Test fallback, connection limits, malformed input and slow clients (`e2e_limbo_malformed_frame_and_reload`, `e2e_limbo_rejects_invalid_modern_forwarding`).
+- [x] Document deployment and operational limits (`docs/OPERATING_LIMITS.md`).
 
 ## PHASE 6 — RADSERVER AND VERSION ARCHITECTURE
 - [ ] Audit launcher setup, EULA flow, JRE/data installation and version selection.

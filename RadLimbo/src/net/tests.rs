@@ -217,3 +217,65 @@ async fn e2e_limbo_refuses_configuration_without_real_tags() {
         ConfigUpdateTags::for_registries_with_provider(&registries, &NoTagsProvider).unwrap_err();
     assert!(matches!(err, RegistryProviderError::MissingData(_)));
 }
+
+#[tokio::test]
+async fn e2e_limbo_malformed_frame_and_reload() {
+    use rad_core::prelude::Encode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(LimboState::new(test_limbo_config(
+        LimboForwardingMode::None,
+    )));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, peer)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                handle_connection(sock, peer, st).await;
+            });
+        }
+    });
+
+    // 1. Send malformed oversized frame length -> server closes cleanly.
+    let mut bad_client = TcpStream::connect(addr).await.unwrap();
+    let mut bad_bytes = BytesMut::new();
+    VarInt(999_999_999).encode(&mut bad_bytes).unwrap();
+    bad_client.write_all(&bad_bytes).await.unwrap();
+    let mut drain = [0u8; 64];
+    let n = bad_client.read(&mut drain).await.unwrap();
+    assert_eq!(n, 0);
+
+    // 2. Reload config from disk -> new MOTD is served on next status ping.
+    let dir = std::env::temp_dir().join("radlimbo_reload_e2e");
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("limbo.properties");
+    std::fs::write(&cfg_path, "motd=Reloaded Limbo!\nmax-players=42\n").unwrap();
+    state.reload_from_disk(&cfg_path).unwrap();
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    send_packet(
+        &mut client,
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Status,
+        },
+    )
+    .await
+    .unwrap();
+    send_packet(&mut client, &StatusRequest).await.unwrap();
+    let mut buf = BytesMut::new();
+    let resp: StatusResponse = read_typed_packet(&mut client, &mut buf, 65536)
+        .await
+        .unwrap();
+    assert!(resp.json.contains("Reloaded Limbo!"));
+
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir(&dir);
+}
