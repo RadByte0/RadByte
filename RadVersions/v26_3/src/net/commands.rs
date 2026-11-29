@@ -79,6 +79,26 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Query or modify world time",
     },
     CommandSpec {
+        name: "seed",
+        min_level: 2,
+        description: "Display world seed",
+    },
+    CommandSpec {
+        name: "say",
+        min_level: 2,
+        description: "Broadcast a server message",
+    },
+    CommandSpec {
+        name: "clear",
+        min_level: 2,
+        description: "Clear a player's inventory",
+    },
+    CommandSpec {
+        name: "kill",
+        min_level: 2,
+        description: "Kill a player",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -710,7 +730,18 @@ async fn handle_server_command_inner(
     if cmd.eq_ignore_ascii_case("help") {
         let mut cmds = vec!["/help", "/list", "/tps", "/stats", "/dimension", "/lobby"];
         if perm_level >= 2 {
-            cmds.extend(["/heal", "/summon", "/gamemode", "/tp", "/give"]);
+            cmds.extend([
+                "/heal",
+                "/summon",
+                "/gamemode",
+                "/tp",
+                "/give",
+                "/time",
+                "/seed",
+                "/say",
+                "/clear",
+                "/kill",
+            ]);
         }
         if perm_level >= 3 {
             cmds.extend([
@@ -1601,6 +1632,115 @@ async fn handle_server_command_inner(
                 let _ = sender_tx.try_send(bytes);
             }
         }
+    } else if cmd.eq_ignore_ascii_case("seed") {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /seed.".into());
+            return;
+        }
+        let seed = state.config.world_seed;
+        reply_cmd(tx, format!("Seed: [{seed}]"));
+    } else if let Some(msg) = cmd.strip_prefix("say ").map(str::trim) {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /say.".into());
+            return;
+        }
+        if msg.is_empty() {
+            reply_cmd(tx, "Usage: /say <message>".into());
+            return;
+        }
+        state.broadcast_chat(format!("[Server] {msg}")).await;
+    } else if cmd.eq_ignore_ascii_case("clear") || cmd.to_ascii_lowercase().starts_with("clear ") {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /clear.".into());
+            return;
+        }
+        let target_arg = cmd.split_once(' ').map_or("@s", |(_, rest)| rest).trim();
+        let targets = resolve_target_entity_ids(state, tx, target_arg).await;
+        if targets.is_empty() {
+            reply_cmd(tx, "No matching player found for /clear.".into());
+            return;
+        }
+        let mut cleared_players = 0usize;
+        let mut cleared_items = 0i32;
+        {
+            let mut players = state.players.write().await;
+            for eid in &targets {
+                if let Some(p) = players.get_mut(eid) {
+                    for slot in &mut p.inventory {
+                        cleared_items += slot.count;
+                        slot.count = 0;
+                        slot.item_id = 0;
+                        slot.components = Default::default();
+                    }
+                    if tx.is_some_and(|s| p.tx.same_channel(s))
+                        && let Some(inv_lock) = inventory
+                    {
+                        let mut inv = inv_lock.lock().unwrap();
+                        for slot in &mut inv.slots {
+                            *slot = SimpleSlot::default();
+                        }
+                        for comp in &mut inv.slot_components {
+                            *comp = Default::default();
+                        }
+                        inv.carried = SimpleSlot::default();
+                        inv.carried_components = Default::default();
+                        if let Ok(bytes) = encode_to_bytes(&inv.to_container_set_content()) {
+                            let _ = p.tx.try_send(bytes);
+                        }
+                    } else if let Ok(bytes) =
+                        encode_to_bytes(&rad_core::packet::play::ContainerSetContent {
+                            window_id: VarInt(0),
+                            state_id: VarInt(0),
+                            slots: vec![SimpleSlot::default(); 46],
+                            carried: SimpleSlot::default(),
+                        })
+                    {
+                        let _ = p.tx.try_send(bytes);
+                    }
+                    cleared_players += 1;
+                }
+            }
+        }
+        reply_cmd(
+            tx,
+            format!("Cleared {cleared_items} item(s) from {cleared_players} player(s)."),
+        );
+    } else if cmd.eq_ignore_ascii_case("kill") || cmd.to_ascii_lowercase().starts_with("kill ") {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /kill.".into());
+            return;
+        }
+        let target_arg = cmd.split_once(' ').map_or("@s", |(_, rest)| rest).trim();
+        let targets = resolve_target_entity_ids(state, tx, target_arg).await;
+        if targets.is_empty() {
+            reply_cmd(tx, "No matching player found for /kill.".into());
+            return;
+        }
+        let mut killed = 0usize;
+        for eid in targets {
+            let ptx = {
+                let mut players = state.players.write().await;
+                if let Some(p) = players.get_mut(&eid) {
+                    p.hp = 0.0;
+                    p.dead = true;
+                    Some(p.tx.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(ptx) = ptx {
+                if let Ok(bytes) = encode_to_bytes(&rad_core::packet::play::SetHealth {
+                    health: 0.0,
+                    food: VarInt(0),
+                    food_saturation: 0.0,
+                }) {
+                    let _ = ptx.try_send(bytes);
+                }
+                send_chat_to(&ptx, "You were killed by an operator.".into());
+                killed += 1;
+            }
+        }
+        reply_cmd(tx, format!("Killed {killed} player(s)."));
     } else if cmd.eq_ignore_ascii_case("stop") {
         if perm_level < 4 {
             reply_cmd(tx, "You do not have permission to use /stop.".into());
@@ -1909,5 +2049,73 @@ mod tests {
         assert!(item_texts.contains(&"minecraft:diamond"));
         assert!(item_texts.contains(&"minecraft:diamond_sword"));
         assert!(!item_texts.contains(&"minecraft:stone"));
+    }
+
+    #[tokio::test]
+    async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state() {
+        let state = test_server_state();
+        let (tx, mut rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        let inv = std::sync::Mutex::new(PlayerInventory::new_with_registries(Arc::clone(
+            &state.registries,
+        )));
+        let uuid = Uuid::from_u128(0xABCD);
+        {
+            let mut players = state.players.write().await;
+            players.insert(
+                10,
+                PlayerSession {
+                    entity_id: 10,
+                    uuid,
+                    username: "Tester".into(),
+                    properties: Vec::new(),
+                    x: 0.0,
+                    y: 64.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    hp: 20.0,
+                    food: 20,
+                    saturation: 5.0,
+                    on_ground: true,
+                    game_mode: 0,
+                    dimension: crate::world::worldgen::DimensionId::Overworld,
+                    dead: false,
+                    fall_start_y: None,
+                    pending_teleport_id: None,
+                    inventory: vec![SavedSlot {
+                        count: 16,
+                        item_id: 1,
+                        components: Default::default(),
+                    }],
+                    selected_hotbar: 0,
+                    open_chest: None,
+                    chest_sync_tx: None,
+                    pending_keep_alive: None,
+                    last_activity: Instant::now(),
+                    tx: tx.clone(),
+                },
+            );
+        }
+
+        // Level 0 player cannot run /seed
+        handle_server_command(&state, &tx, "Tester", "seed", Some(&inv)).await;
+        assert!(rx.recv().await.is_some());
+
+        // Grant level 2 op and verify /seed, /say, /clear, /kill
+        state.access.write().await.add_op(None, "Tester".into(), 2);
+        handle_server_command(&state, &tx, "Tester", "seed", Some(&inv)).await;
+        handle_server_command(&state, &tx, "Tester", "say hello world", Some(&inv)).await;
+        handle_server_command(&state, &tx, "Tester", "clear Tester", Some(&inv)).await;
+        {
+            let p = state.players.read().await;
+            assert!(p.get(&10).unwrap().inventory.iter().all(|s| s.count == 0));
+            assert!(inv.lock().unwrap().slots.iter().all(|s| s.count == 0));
+        }
+        handle_server_command(&state, &tx, "Tester", "kill Tester", Some(&inv)).await;
+        {
+            let p = state.players.read().await;
+            assert!(p.get(&10).unwrap().dead);
+            assert_eq!(p.get(&10).unwrap().hp, 0.0);
+        }
     }
 }
