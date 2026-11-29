@@ -186,6 +186,84 @@ impl PlayerInventory {
         Ok(cost)
     }
 
+    /// Crafts a Stonecutter recipe from `input_idx` into `out_idx` for `selected_output` (e.g. `"minecraft:stone_slab"`).
+    pub fn stonecutter_craft_slots(
+        &mut self,
+        input_idx: usize,
+        out_idx: usize,
+        selected_output: &str,
+    ) -> Option<SimpleSlot> {
+        if input_idx == out_idx || input_idx >= self.slots.len() || out_idx >= self.slots.len() {
+            return None;
+        }
+        let mut input = self.slots[input_idx];
+        let input_name = self.registries.item_name_by_id(input.item_id)?.to_owned();
+        let out_id = self.registries.item_by_name(selected_output)?;
+        let out =
+            workstations::craft_stonecutter(&mut input, &input_name, selected_output, out_id)?;
+        self.slots[input_idx] = input;
+        if input.count == 0 {
+            self.slot_components[input_idx] = ItemComponentPatch::default();
+        }
+        self.slots[out_idx] = out;
+        self.slot_components[out_idx] = ItemComponentPatch::default();
+        self.state_id = self.state_id.wrapping_add(1);
+        Some(out)
+    }
+
+    /// Upgrades a Diamond tool/armor in `base_idx` using `template_idx` and `addition_idx`, writing to `out_idx`.
+    pub fn smithing_upgrade_slots(
+        &mut self,
+        template_idx: usize,
+        base_idx: usize,
+        addition_idx: usize,
+        out_idx: usize,
+    ) -> Option<SimpleSlot> {
+        let indices = [template_idx, base_idx, addition_idx, out_idx];
+        if indices.iter().any(|&i| i >= self.slots.len())
+            || template_idx == base_idx
+            || base_idx == addition_idx
+            || template_idx == addition_idx
+        {
+            return None;
+        }
+        let tmpl = self.slots[template_idx];
+        let base = self.slots[base_idx];
+        let add = self.slots[addition_idx];
+        if tmpl.count <= 0 || base.count <= 0 || add.count <= 0 {
+            return None;
+        }
+        let tmpl_name = self.registries.item_name_by_id(tmpl.item_id)?;
+        let base_name = self.registries.item_name_by_id(base.item_id)?;
+        let add_name = self.registries.item_name_by_id(add.item_id)?;
+        let base_comp = &self.slot_components[base_idx];
+
+        let (result_name, out_comp) =
+            workstations::match_smithing_upgrade(tmpl_name, base_name, add_name, base_comp)?;
+        let result_id = self.registries.item_by_name(result_name)?;
+
+        self.slots[template_idx].count -= 1;
+        if self.slots[template_idx].count == 0 {
+            self.slots[template_idx] = SimpleSlot::default();
+            self.slot_components[template_idx] = ItemComponentPatch::default();
+        }
+        self.slots[base_idx] = SimpleSlot::default();
+        self.slot_components[base_idx] = ItemComponentPatch::default();
+        self.slots[addition_idx].count -= 1;
+        if self.slots[addition_idx].count == 0 {
+            self.slots[addition_idx] = SimpleSlot::default();
+            self.slot_components[addition_idx] = ItemComponentPatch::default();
+        }
+        let out_slot = SimpleSlot {
+            count: 1,
+            item_id: result_id,
+        };
+        self.slots[out_idx] = out_slot;
+        self.slot_components[out_idx] = out_comp;
+        self.state_id = self.state_id.wrapping_add(1);
+        Some(out_slot)
+    }
+
     /// Builds a [`ContainerSetContent`] packet for syncing the player inventory.
     #[must_use]
     pub fn to_container_set_content(&self) -> ContainerSetContent {
@@ -2441,5 +2519,17 @@ mod crafting_tests {
         );
         assert_eq!(inv.slots[36].count, 0);
         assert_eq!(inv.slots[38].count, 1);
+
+        // Stonecutter craft on PlayerInventory slots
+        if let Some(cobble_id) = registries.item_by_name("minecraft:cobblestone") {
+            inv.slots[39] = SimpleSlot {
+                count: 2,
+                item_id: cobble_id,
+            };
+            if let Some(slab) = inv.stonecutter_craft_slots(39, 40, "minecraft:cobblestone_slab") {
+                assert_eq!(slab.count, 2);
+                assert_eq!(inv.slots[39].count, 1);
+            }
+        }
     }
 }

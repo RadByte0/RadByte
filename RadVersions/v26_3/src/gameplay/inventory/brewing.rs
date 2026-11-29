@@ -294,6 +294,50 @@ impl BrewingStandState {
     }
 }
 
+/// Dimension-keyed store of active Brewing Stands.
+#[derive(Debug, Default)]
+pub struct BrewingStandStore {
+    stands: std::collections::HashMap<
+        (crate::world::worldgen::DimensionId, i32, i32, i32),
+        BrewingStandState,
+    >,
+}
+
+impl BrewingStandStore {
+    /// Returns a mutable reference to the Brewing Stand at `(dim, x, y, z)`, creating one if absent.
+    pub fn ensure_stand(
+        &mut self,
+        dim: crate::world::worldgen::DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> &mut BrewingStandState {
+        self.stands.entry((dim, x, y, z)).or_default()
+    }
+
+    /// Removes the Brewing Stand at `(dim, x, y, z)` when broken.
+    pub fn remove_stand(
+        &mut self,
+        dim: crate::world::worldgen::DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<BrewingStandState> {
+        self.stands.remove(&(dim, x, y, z))
+    }
+
+    /// Advances all active Brewing Stands by one tick, returning how many completed a brew.
+    pub fn tick_all(&mut self) -> usize {
+        let mut completed = 0;
+        for stand in self.stands.values_mut() {
+            if stand.tick() {
+                completed += 1;
+            }
+        }
+        completed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
