@@ -180,9 +180,11 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
             trimmed.is_empty() || cmd_tx.send(trimmed).is_ok()
         });
 
+        let rad_cfg_path = rad_core::auto_update::rad_properties_path_for(cfg_path);
         let stop_file = PathBuf::from(".radserver.stop");
         let _ = std::fs::remove_file(&stop_file);
         let mut signal_poll = tokio::time::interval(std::time::Duration::from_millis(200));
+        let mut poll_ticks: u64 = 0;
         let mut session_tasks = tokio::task::JoinSet::new();
         let console_shutdown = shutdown_signal();
         tokio::pin!(console_shutdown);
@@ -195,10 +197,21 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
                     break;
                 }
                 _ = signal_poll.tick() => {
+                    poll_ticks = poll_ticks.wrapping_add(1);
                     if stop_file.exists() {
                         let _ = std::fs::remove_file(&stop_file);
                         info!("shutting down RadServer (stop signal), disconnecting players and saving world/playerdata");
                         break;
+                    }
+                    if poll_ticks.is_multiple_of(5)
+                        && rad_core::auto_update::has_staged_binary_update()
+                    {
+                        let online = state.players.read().await.len();
+                        if rad_core::auto_update::should_auto_restart_now(&rad_cfg_path, online) {
+                            info!(online_players = online, "auto-update threshold met; saving world and restarting to apply update...");
+                            let _ = std::fs::write(".radserver.update", b"1");
+                            break;
+                        }
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {

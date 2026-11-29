@@ -73,6 +73,12 @@ pub const DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES: u64 = 30;
 pub const MIN_AUTO_UPDATE_INTERVAL_MINUTES: u64 = 1;
 /// Maximum allowed background update check interval in minutes (7 days).
 pub const MAX_AUTO_UPDATE_INTERVAL_MINUTES: u64 = 10_080;
+/// Default maximum online players allowed for automatic update restart (`0` = empty server only).
+pub const DEFAULT_AUTO_UPDATE_MAX_PLAYERS: u64 = 0;
+/// Default delay in seconds after detecting/staging an update before automatic restart.
+pub const DEFAULT_AUTO_UPDATE_DELAY_SECS: u64 = 300;
+/// Maximum configurable delay in seconds after detecting an update (24 hours).
+pub const MAX_AUTO_UPDATE_DELAY_SECS: u64 = 86_400;
 
 /// Granular auto-update configuration persisted in `rad.properties`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +95,12 @@ pub struct AutoUpdateSettings {
     pub versions: bool,
     /// Check Radons in `radons/` that declare a GitHub repo (`auto-update-radons`).
     pub radons: bool,
+    /// Automatically stop, apply staged update, and restart (`auto-update-auto-restart`).
+    pub auto_restart: bool,
+    /// Maximum online players allowed before automatic update restart (`auto-update-max-players`).
+    pub max_players: u64,
+    /// Seconds to wait after staging an update before automatic restart (`auto-update-delay-secs`).
+    pub delay_secs: u64,
 }
 
 impl Default for AutoUpdateSettings {
@@ -100,6 +112,9 @@ impl Default for AutoUpdateSettings {
             radapi: true,
             versions: true,
             radons: true,
+            auto_restart: true,
+            max_players: DEFAULT_AUTO_UPDATE_MAX_PLAYERS,
+            delay_secs: DEFAULT_AUTO_UPDATE_DELAY_SECS,
         }
     }
 }
@@ -343,6 +358,30 @@ pub fn is_auto_update_radons_enabled(cfg_path: &Path) -> bool {
     read_bool_property(cfg_path, "auto-update-radons", true)
 }
 
+/// Returns `true` when automatic restart to apply a staged launcher update is enabled.
+#[must_use]
+pub fn is_auto_update_auto_restart_enabled(cfg_path: &Path) -> bool {
+    read_bool_property(cfg_path, "auto-update-auto-restart", true)
+}
+
+/// Returns the maximum online players allowed before automatic update restart (`auto-update-max-players`).
+#[must_use]
+pub fn get_auto_update_max_players(cfg_path: &Path) -> u64 {
+    read_property(cfg_path, "auto-update-max-players")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_AUTO_UPDATE_MAX_PLAYERS)
+}
+
+/// Returns the delay in seconds after staging an update before automatic restart (`auto-update-delay-secs`).
+#[must_use]
+pub fn get_auto_update_delay_secs(cfg_path: &Path) -> u64 {
+    read_property(cfg_path, "auto-update-delay-secs")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(DEFAULT_AUTO_UPDATE_DELAY_SECS, |s| {
+            s.min(MAX_AUTO_UPDATE_DELAY_SECS)
+        })
+}
+
 /// Loads all granular auto-update settings from `cfg_path` (`rad.properties`).
 #[must_use]
 pub fn load_auto_update_settings(cfg_path: &Path) -> AutoUpdateSettings {
@@ -353,6 +392,9 @@ pub fn load_auto_update_settings(cfg_path: &Path) -> AutoUpdateSettings {
         radapi: is_auto_update_radapi_enabled(cfg_path),
         versions: is_auto_update_versions_enabled(cfg_path),
         radons: is_auto_update_radons_enabled(cfg_path),
+        auto_restart: is_auto_update_auto_restart_enabled(cfg_path),
+        max_players: get_auto_update_max_players(cfg_path),
+        delay_secs: get_auto_update_delay_secs(cfg_path),
     }
 }
 
@@ -365,6 +407,7 @@ pub fn save_auto_update_settings(
         MIN_AUTO_UPDATE_INTERVAL_MINUTES,
         MAX_AUTO_UPDATE_INTERVAL_MINUTES,
     );
+    let delay_secs = settings.delay_secs.min(MAX_AUTO_UPDATE_DELAY_SECS);
     let b = |v: bool| if v { "true" } else { "false" }.to_owned();
     write_properties(
         cfg_path,
@@ -375,6 +418,9 @@ pub fn save_auto_update_settings(
             ("auto-update-radapi", b(settings.radapi)),
             ("auto-update-versions", b(settings.versions)),
             ("auto-update-radons", b(settings.radons)),
+            ("auto-update-auto-restart", b(settings.auto_restart)),
+            ("auto-update-max-players", settings.max_players.to_string()),
+            ("auto-update-delay-secs", delay_secs.to_string()),
         ],
     )
 }
@@ -393,8 +439,9 @@ pub fn rad_properties_path_for(service_cfg_path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// Ensures `rad.properties` exists with default auto-update settings; if `service_cfg_path` does not exist
-/// yet and `rad.properties` contains legacy service keys (`markers`), copies them to `service_cfg_path`.
+/// Ensures `rad.properties` exists with default auto-update settings (and backfills any missing
+/// keys on existing files); if `service_cfg_path` does not exist yet and `rad.properties` contains
+/// legacy service keys (`markers`), copies them to `service_cfg_path`.
 pub fn ensure_rad_and_migrate_legacy(
     service_cfg_path: &Path,
     rad_cfg_path: &Path,
@@ -402,12 +449,21 @@ pub fn ensure_rad_and_migrate_legacy(
 ) {
     if !rad_cfg_path.exists() {
         let _ = save_auto_update_settings(rad_cfg_path, &AutoUpdateSettings::default());
-    } else if !service_cfg_path.exists()
+        return;
+    }
+    if !service_cfg_path.exists()
         && service_cfg_path != rad_cfg_path
         && let Ok(legacy) = std::fs::read_to_string(rad_cfg_path)
         && legacy_markers.iter().any(|m| legacy.contains(m))
     {
         let _ = std::fs::write(service_cfg_path, legacy);
+    }
+    let missing_new_keys = read_property(rad_cfg_path, "auto-update-auto-restart").is_none()
+        || read_property(rad_cfg_path, "auto-update-max-players").is_none()
+        || read_property(rad_cfg_path, "auto-update-delay-secs").is_none();
+    if missing_new_keys {
+        let settings = load_auto_update_settings(rad_cfg_path);
+        let _ = save_auto_update_settings(rad_cfg_path, &settings);
     }
 }
 
@@ -607,6 +663,54 @@ pub fn stage_binary_update(new_bytes: &[u8]) -> Result<std::path::PathBuf, Strin
 #[must_use]
 pub fn has_staged_binary_update() -> bool {
     staged_update_paths().is_ok_and(|(_, new_path, _)| new_path.is_file())
+}
+
+/// Returns how many seconds have elapsed since `<current_exe>.new` was staged.
+#[must_use]
+pub fn staged_binary_age_secs() -> Option<u64> {
+    let (_, new_path, _) = staged_update_paths().ok()?;
+    if !new_path.is_file() {
+        return None;
+    }
+    let modified = std::fs::metadata(&new_path).ok()?.modified().ok()?;
+    Some(modified.elapsed().map_or(0, |d| d.as_secs()))
+}
+
+/// Pure policy check deciding whether an automatic update restart should trigger right now.
+#[must_use]
+pub fn should_trigger_auto_restart(
+    auto_restart: bool,
+    max_players: u64,
+    delay_secs: u64,
+    elapsed_secs: u64,
+    online_players: usize,
+) -> bool {
+    auto_restart
+        && elapsed_secs >= delay_secs
+        && u64::try_from(online_players).unwrap_or(u64::MAX) <= max_players
+}
+
+/// Returns `true` when a staged launcher update is ready, `auto-update-auto-restart` is enabled,
+/// `auto-update-delay-secs` have elapsed since staging, and `online_players <= auto-update-max-players`.
+#[must_use]
+pub fn should_auto_restart_now(cfg_path: &Path, online_players: usize) -> bool {
+    if !is_auto_update_enabled(cfg_path)
+        || !is_auto_update_launcher_enabled(cfg_path)
+        || !has_staged_binary_update()
+    {
+        return false;
+    }
+    let settings = load_auto_update_settings(cfg_path);
+    let Some(elapsed_secs) = staged_binary_age_secs() else {
+        return false;
+    };
+    should_trigger_auto_restart(
+        settings.auto_restart,
+        settings.max_players,
+        settings.delay_secs,
+        elapsed_secs,
+        online_players,
+    )
 }
 
 /// Applies a staged `<current_exe>.new` binary, spawns the updated binary, and exits.
@@ -932,6 +1036,9 @@ mod tests {
             radapi: true,
             versions: false,
             radons: true,
+            auto_restart: true,
+            max_players: 10,
+            delay_secs: 120,
         };
         save_auto_update_settings(&cfg, &custom).unwrap();
         let loaded = load_auto_update_settings(&cfg);
@@ -941,6 +1048,9 @@ mod tests {
         assert!(is_auto_update_radapi_enabled(&cfg));
         assert!(!is_auto_update_versions_enabled(&cfg));
         assert!(is_auto_update_radons_enabled(&cfg));
+        assert!(is_auto_update_auto_restart_enabled(&cfg));
+        assert_eq!(get_auto_update_max_players(&cfg), 10);
+        assert_eq!(get_auto_update_delay_secs(&cfg), 120);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1044,6 +1154,46 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftover, vec!["rad_version.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_restart_policy_respects_player_threshold_and_delay() {
+        assert!(!should_trigger_auto_restart(false, 10, 0, 999, 0));
+        assert!(!should_trigger_auto_restart(true, 10, 60, 59, 0));
+        assert!(should_trigger_auto_restart(true, 0, 60, 60, 0));
+        assert!(!should_trigger_auto_restart(true, 0, 60, 60, 1));
+        assert!(should_trigger_auto_restart(true, 10, 300, 300, 10));
+        assert!(!should_trigger_auto_restart(true, 10, 300, 300, 11));
+    }
+
+    #[test]
+    fn ensure_rad_backfills_auto_restart_keys() {
+        let dir = std::env::temp_dir().join(format!("rad-auto-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rad_cfg = dir.join("rad.properties");
+        let svc_cfg = dir.join("server.properties");
+        std::fs::write(&svc_cfg, "server-port=25565\n").unwrap();
+        std::fs::write(
+            &rad_cfg,
+            "auto-update=true\nauto-update-interval-minutes=15\n",
+        )
+        .unwrap();
+
+        ensure_rad_and_migrate_legacy(&svc_cfg, &rad_cfg, &["server-port="]);
+
+        let loaded = load_auto_update_settings(&rad_cfg);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.interval_minutes, 15);
+        assert!(loaded.auto_restart);
+        assert_eq!(loaded.max_players, DEFAULT_AUTO_UPDATE_MAX_PLAYERS);
+        assert_eq!(loaded.delay_secs, DEFAULT_AUTO_UPDATE_DELAY_SECS);
+        let written = std::fs::read_to_string(&rad_cfg).unwrap();
+        assert!(written.contains("auto-update-auto-restart=true"));
+        assert!(written.contains("auto-update-max-players=0"));
+        assert!(written.contains("auto-update-delay-secs=300"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

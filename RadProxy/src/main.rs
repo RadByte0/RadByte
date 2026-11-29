@@ -104,7 +104,7 @@ fn main() {
     );
     let reload_state = Arc::clone(&state);
     auto_update::spawn_background_watcher(
-        rad_cfg_path,
+        rad_cfg_path.clone(),
         Some(Box::new(move || {
             if let Err(err) = reload_state.reload_current() {
                 error!(%err, "failed to hot-reload updated Radon");
@@ -153,6 +153,7 @@ fn main() {
         radon_count,
         server_count,
         state,
+        rad_cfg_path,
     );
 
     #[cfg(not(unix))]
@@ -163,6 +164,7 @@ fn main() {
         radon_count,
         server_count,
         state,
+        rad_cfg_path,
     );
 }
 
@@ -174,6 +176,7 @@ fn run_thread_per_core(
     radon_count: usize,
     server_count: usize,
     state: Arc<ProxyState>,
+    rad_cfg_path: std::path::PathBuf,
 ) {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -239,7 +242,7 @@ fn run_thread_per_core(
         .enable_all()
         .build()
         .expect("failed to build control runtime");
-    rt.block_on(run_control_loop(state, shutdown_tx, None));
+    rt.block_on(run_control_loop(state, shutdown_tx, None, rad_cfg_path));
 }
 
 #[cfg(not(unix))]
@@ -250,6 +253,7 @@ fn run_multi_thread(
     radon_count: usize,
     server_count: usize,
     state: Arc<ProxyState>,
+    rad_cfg_path: std::path::PathBuf,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -301,20 +305,55 @@ fn run_multi_thread(
             }
         });
 
-        run_control_loop(state, shutdown_tx, Some(accept_handle)).await;
+        run_control_loop(state, shutdown_tx, Some(accept_handle), rad_cfg_path).await;
     });
+}
+
+async fn apply_proxy_update_and_restart(
+    state: &ProxyState,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    accept_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    let (transferred, kicked) =
+        state.transfer_or_kick_all("Proxy is restarting to apply an update.");
+    if transferred > 0 || kicked > 0 {
+        info!(
+            transferred,
+            kicked, "notified online players before restart"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    state.current_radons().disable_all();
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = accept_handle {
+        let _ = handle.await;
+    }
+    if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
+        error!(error = %e, "failed to apply staged update");
+    }
 }
 
 async fn run_control_loop(
     state: Arc<ProxyState>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    accept_handle: Option<tokio::task::JoinHandle<()>>,
+    mut accept_handle: Option<tokio::task::JoinHandle<()>>,
+    rad_cfg_path: std::path::PathBuf,
 ) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     rad_core::console_ui::spawn_command_reader(move |line| cmd_tx.send(line).is_ok());
+    let mut auto_restart_poll = tokio::time::interval(std::time::Duration::from_secs(2));
+    auto_restart_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = auto_restart_poll.tick() => {
+                let online_players = usize::try_from(state.online_players.load(Ordering::Relaxed)).unwrap_or(0);
+                if rad_core::auto_update::should_auto_restart_now(&rad_cfg_path, online_players) {
+                    info!(online_players, "auto-update threshold met; restarting RadProxy to apply update...");
+                    apply_proxy_update_and_restart(&state, &shutdown_tx, accept_handle.take()).await;
+                    break;
+                }
+            }
             Some(line) = cmd_rx.recv() => {
                 let cmd = line.trim();
                 ConsoleUi::echo_command(cmd);
@@ -334,21 +373,7 @@ async fn run_control_loop(
                     match ready {
                         Ok(true) => {
                             info!("applying update and restarting RadProxy...");
-                            let (transferred, kicked) =
-                                state.transfer_or_kick_all("Proxy is restarting to apply an update.");
-                            if transferred > 0 || kicked > 0 {
-                                info!(transferred, kicked, "notified online players before restart");
-                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                            }
-                            state.current_radons().disable_all();
-                            let _ = shutdown_tx.send(true);
-                            if let Some(handle) = accept_handle {
-                                let _ = handle.await;
-                            }
-                            if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart()
-                            {
-                                error!(error = %e, "failed to apply staged update");
-                            }
+                            apply_proxy_update_and_restart(&state, &shutdown_tx, accept_handle.take()).await;
                             break;
                         }
                         Ok(false) => {

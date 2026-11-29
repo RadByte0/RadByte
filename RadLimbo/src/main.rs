@@ -172,9 +172,24 @@ async fn async_main() {
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     rad_core::console_ui::spawn_command_reader(move |line| cmd_tx.send(line).is_ok());
+    let mut auto_restart_poll = tokio::time::interval(std::time::Duration::from_secs(2));
+    auto_restart_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = auto_restart_poll.tick() => {
+                let online_players = state
+                    .online_players
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if rad_core::auto_update::should_auto_restart_now(&rad_cfg_path, online_players) {
+                    info!(online_players, "auto-update threshold met; restarting RadLimbo to apply update...");
+                    drop(listener);
+                    if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
+                        error!(error = %e, "failed to apply staged update");
+                    }
+                    break;
+                }
+            }
             Some(line) = cmd_rx.recv() => {
                 let cmd = line.trim();
                 ConsoleUi::echo_command(cmd);
