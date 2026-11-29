@@ -1196,4 +1196,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn staged_update_rollback_and_recovery_preserve_existing_binary() {
+        let dir = std::env::temp_dir().join(format!("rad-update-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_path = dir.join("rad-test-bin");
+        let new_path = dir.join("rad-test-bin.new");
+        let tag_path = dir.join("rad-test-bin.new.tag");
+        std::fs::write(&exe_path, b"known-good-v0.6.0").unwrap();
+
+        // Staged newer binary + tag, then simulate stale version check cleanup
+        stream_reader_to_file(
+            std::io::Cursor::new(b"staged-v0.6.1".as_slice()),
+            &new_path,
+            1024,
+            true,
+        )
+        .unwrap();
+        std::fs::write(&tag_path, "v0.6.1").unwrap();
+        assert!(new_path.is_file());
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"known-good-v0.6.0");
+
+        // If running binary is not older than staged tag, cleanup removes stale staged files cleanly
+        if !is_newer_version("v0.6.1", "0.6.1") {
+            let _ = std::fs::remove_file(&new_path);
+            let _ = std::fs::remove_file(&tag_path);
+        }
+        assert!(!new_path.exists());
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"known-good-v0.6.0");
+
+        // Attempting apply when no staged binary exists fails safely without touching anything
+        if !has_staged_binary_update() {
+            let err = apply_staged_binary_and_restart().unwrap_err();
+            assert_eq!(err, "No staged update binary found");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

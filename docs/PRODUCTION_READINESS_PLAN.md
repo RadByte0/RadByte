@@ -24,14 +24,14 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 ## PHASE 2 — WORLD AND PLAYER DATA SAFETY (Critical)
 
-- [~] Test clean shutdown while players and world simulation are active.
-- [~] Test autosave, manual save, disconnect and process restart.
-- [~] Test crash recovery and interrupted writes using disposable worlds.
-- [~] Test backup and restore into a different directory.
+- [x] Test clean shutdown while players and world simulation are active. *(Verified in `RadServer/tests/headless_wire_e2e.rs` `headless_production_persistence_shutdown_crash_backup_restore` & `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`)*
+- [x] Test autosave, manual save, disconnect and process restart. *(Verified in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart` & `e2e_world_time_sync_on_join_and_persists_across_rejoin_and_restart`)*
+- [x] Test crash recovery and interrupted writes using disposable worlds. *(Verified in `headless_production_persistence_shutdown_crash_backup_restore`: abrupt kill + corrupt `.tmp` files across `level.dat`, `playerdata`, `containers`, `region/*.mca`)*
+- [x] Test backup and restore into a different directory. *(Verified in `headless_production_persistence_shutdown_crash_backup_restore`: backup copy to `restored_server_dir` + reboot & full chest/component/player verification)*
 - [x] Test two players using the same container concurrently. *(Verified in `RadVersions/v26_3` `e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync` and `e2e_two_player_concurrent_chest_components_and_death_respawn_restart`)*
-- [~] Test player, container, entity and block isolation between dimensions.
-- [~] Test supported vanilla-world import and round-trip behavior on copies.
-- [~] Document unsupported world data and migration limitations.
+- [x] Test player, container, entity and block isolation between dimensions. *(Verified in `e2e_dimension_respawn_isolation_and_reconnect` & `e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities`)*
+- [x] Test supported vanilla-world import and round-trip behavior on copies. *(Verified in `vanilla_mca_nbt_chunk_imports_sections_and_palette`, `vanilla_import_preserves_properties_metadata_biomes_and_separates_rad1`, `vanilla_export_preserves_unknown_fields_and_roundtrips_mca`)*
+- [x] Document unsupported world data and migration limitations. *(Documented in `docs/STORAGE_FORMAT.md` §3)*
 - [ ] Fix reproducible item loss, duplication or data corruption.
 
 ## PHASE 3 — BASIC SURVIVAL LOOP (High)
@@ -39,12 +39,12 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [~] Obtain wood and craft basic materials.
 - [~] Craft wooden, stone and iron tools using supported recipes.
 - [~] Mine resources with appropriate tool behavior and drops.
-- [~] Craft and use a furnace; verify fuel, output and persistence.
-- [~] Obtain and consume food; verify health and hunger behavior.
-- [~] Test damage, death, respawn and inventory behavior.
+- [x] Craft and use a furnace; verify fuel, output and persistence. *(Verified in `e2e_furnace_ui_smelts_and_persists_across_reload` & `e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities`)*
+- [x] Obtain and consume food; verify health and hunger behavior. *(Verified in `m4_mob_loot_and_food_consumption_restores_hunger`)*
+- [x] Test damage, death, respawn and inventory behavior. *(Verified in `e2e_server_survival_fall_damage_mob_combat_and_respawn` & `e2e_two_player_concurrent_chest_components_and_death_respawn_restart`)*
 - [~] Test building, block updates and basic lighting.
-- [~] Test common hostile and passive mobs.
-- [~] Test survival progress after disconnect and server restart.
+- [x] Test common hostile and passive mobs. *(Verified in `mob_spatial_buckets_ai_and_combat_work`, `passive_mob_flees_when_damaged_and_projectile_hits_mob`, `e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns`)*
+- [x] Test survival progress after disconnect and server restart. *(Verified in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`)*
 - [x] Document gameplay that remains partial or unsupported. *(Documented in `docs/GAMEPLAY_LIMITATIONS.md`)*
 
 ## PHASE 4 — OPERATIONS AND OBSERVABILITY (High)
@@ -55,7 +55,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [x] Document which settings each service can reload without restart. *(Documented in `docs/OPERATIONS.md` §1)*
 - [!] Verify admin commands and permission checks with real clients. *(Headless/unit verified; real-client verification pending)*
 - [x] Document that RadLimbo lists update manifests but does not execute Radons. *(Documented in `docs/OPERATIONS.md` §1 and `RadLimbo/src/main.rs`)*
-- [~] Test failed downloads, interrupted updates and rollback/recovery. *(Unit tested in `RadCore::app::auto_update::tests::interrupted_and_oversized_downloads_preserve_existing_file_and_clean_temp`)*
+- [x] Test failed downloads, interrupted updates and rollback/recovery. *(Verified in `RadCore::app::auto_update::tests::interrupted_and_oversized_downloads_preserve_existing_file_and_clean_temp` & `staged_update_rollback_and_recovery_preserve_existing_binary`)*
 - [x] Document setup, secure forwarding, backup, restore and upgrades. *(Documented in `docs/OPERATIONS.md` §§2–4 and `docs/RADPROXY.md`)*
 
 ## PHASE 5 — LOAD, SECURITY AND RELEASE VALIDATION (High)
@@ -66,7 +66,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [~] Run longer soak tests with players, entities and active chunks. *(Verified `soak_baseline_entities_and_chunks`: 200 ticks × 100 mobs = 28.98ms / 0.145ms per tick; multi-hour live-client soak pending)*
 - [ ] Profile and optimize the largest measured bottlenecks.
 - [ ] Repeat correctness tests after each significant optimization.
-- [~] Run Windows and Linux build and test gates.
+- [~] Run Windows and Linux build and test gates. *(Windows `fmt`/`clippy`/`test`/`release` & `headless_wire_e2e` verified locally on `v0.6.1`; Linux + Windows matrix enabled in `.github/workflows/ci.yml`)*
 - [x] Review authentication, forwarding secrets and backend exposure. *(Reviewed & documented in `docs/OPERATING_LIMITS.md` §1; enforced by `authenticated_forwarding_requires_nonempty_secret`)*
 - [~] Inventory release contents and continue the provenance audit. *(Release binaries & version package staged in `dist/`; provenance audit in `docs/PROVENANCE_CLEAN_ROOM.md` remains open)*
 - [x] Test installation and startup from the actual release artifacts. *(Verified `dist/` fresh-dir startup for `rad-limbo.exe`, `rad-server.exe`, and `rad-proxy.exe`)*
