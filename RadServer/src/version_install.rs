@@ -959,7 +959,7 @@ fn ensure_eula_accepted(work_dir: &Path, import_dir: &Path) -> Result<(), String
             "To automatically download the official Minecraft 26.3 server.jar and generate registry data,"
         );
         println!("you must agree to the Minecraft EULA: {MINECRAFT_EULA_URL}");
-        print!("Do you agree to the Minecraft EULA? [yes/no]: ");
+        print!("Do you agree to the Minecraft EULA? ");
         let _ = std::io::stdout().flush();
 
         let mut line = String::new();
@@ -1088,7 +1088,8 @@ fn install_version_from_mojang_with_progress(
         let reports_out = work.join("gen");
         tracing::info!("running Mojang data generator (--reports) to build local registry tables");
         on_progress("Running Mojang data generator (--reports)...");
-        let mut java_cmd = Command::new(&java_bin);
+        let abs_java_bin = std::fs::canonicalize(&java_bin).unwrap_or_else(|_| java_bin.clone());
+        let mut java_cmd = Command::new(&abs_java_bin);
         hide_console_window(&mut java_cmd);
         let mut child = java_cmd
             .current_dir(&work)
