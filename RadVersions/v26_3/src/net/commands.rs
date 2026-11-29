@@ -119,6 +119,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Grant, revoke, or query player advancements",
     },
     CommandSpec {
+        name: "function",
+        min_level: 2,
+        description: "Run a datapack .mcfunction file",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -2053,6 +2058,53 @@ async fn handle_server_command_inner(
                 }
             }
         }
+    } else if cmd.eq_ignore_ascii_case("function")
+        || cmd.to_ascii_lowercase().starts_with("function ")
+    {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /function.".into());
+            return;
+        }
+        let arg = cmd.split_once(' ').map_or("", |(_, rest)| rest).trim();
+        if arg.is_empty() {
+            reply_cmd(tx, "Usage: /function <namespace:path>".into());
+            return;
+        }
+        let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
+        let Some(world_dir) = world_dir else {
+            reply_cmd(
+                tx,
+                "No persistent world directory configured for /function.".into(),
+            );
+            return;
+        };
+        let Some(path) = crate::gameplay::loot_functions::resolve_mcfunction_path(&world_dir, arg)
+        else {
+            reply_cmd(tx, format!("Invalid function name '{arg}'."));
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            reply_cmd(tx, format!("Function '{arg}' not found."));
+            return;
+        };
+        let lines = crate::gameplay::loot_functions::parse_mcfunction(&raw);
+        let mut ran = 0usize;
+        for line in lines {
+            if line.eq_ignore_ascii_case("function")
+                || line.to_ascii_lowercase().starts_with("function ")
+            {
+                continue;
+            }
+            Box::pin(handle_server_command_inner(
+                state, tx, _username, &line, inventory, perm_level,
+            ))
+            .await;
+            ran += 1;
+        }
+        reply_cmd(
+            tx,
+            format!("Executed {ran} command(s) from function [{arg}]."),
+        );
     } else if cmd.eq_ignore_ascii_case("difficulty")
         || cmd.to_ascii_lowercase().starts_with("difficulty ")
     {

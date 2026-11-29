@@ -931,6 +931,11 @@ pub(super) async fn run_play(
                                 let _ = tx.try_send(bytes);
                             }
                         }
+                        state.scoreboard.write().await.increment_criteria(
+                            "totalKillCount",
+                            &username,
+                            1,
+                        );
                         state
                             .broadcast_in_dimension_except(
                                 cur_dim,

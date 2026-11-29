@@ -128,7 +128,7 @@ Complete and verify the agreed scope of every RadByte project:
 - [~] Complete vehicles, bosses and dimension-specific entities *(`vehicles_bosses::VehicleState`, `BossState` for EnderDragon/Wither, and `DimensionMobKind` spawn rules implemented & unit-tested; live entity spawn/packet loop wiring remains open)*.
 - [~] Complete biomes, structures, dimensions and survival progression *(Overworld/Nether/End dimension isolation & portals verified in `portals::tests::*`; vanilla structure generation open)*.
 - [~] Complete commands, permissions, selectors and command execution *(`commands::tests::*` verified; full vanilla selector/command parity open)*.
-- [~] Complete datapacks, recipes, loot, tags, functions and advancements *(custom JSON recipes, `AdvancementTracker`, and `/advancement` command implemented & unit-tested; full vanilla datapack/loot/function parity remains open)*.
+- [~] Complete datapacks, recipes, loot, tags, functions and advancements *(custom JSON recipes, `loot_functions::LootTable`, `parse_mcfunction` + `/function` command, `AdvancementTracker` + `/advancement` command implemented & unit-tested; full vanilla datapack/predicate parity remains open)*.
 - [~] Complete scoreboards, statistics and other scoped server features *(`ScoreboardState` objectives/scores/display slots, `/scoreboard` command, and `PlayerStats` implemented & unit-tested; clientbound scoreboard display packets remain open)*.
 - [~] Compare every feature family against the 26.3 reference *(tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md` & `docs/GAMEPLAY_LIMITATIONS.md`)*.
 - [x] Preserve the documented custom deterministic worldgen option (`docs/STORAGE_FORMAT.md` §5, `worldgen::tests::*`).
