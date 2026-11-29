@@ -76,7 +76,7 @@ Question: *"The monitoring graph shows approximately 0.18% CPU. Which process an
 ## PHASE 6 — VANILLA PARITY BY VERSION (Ongoing)
 
 - [x] Maintain a version-specific feature and verification matrix. *(Tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md`)*
-- [~] Expand recipes, item components and containers.
+- [~] Expand recipes, item components and containers. *(Added `blast_furnace`, `smoker`, `bone_meal`, `white_bed`, `oak_door`, `oak_trapdoor`, `oak_fence_gate`, `stone_pressure_plate`, `oak_pressure_plate`, and `redstone_torch` crafting; full vanilla recipe book pending)*
 - [~] Expand fluids, lighting, redstone and block behavior. *(Added fluids, redstone repeaters/pistons/lamps/doors/levers/buttons, block lighting, and `bone_meal` crop growth; broader redstone/fluid parity pending)*
 - [~] Expand mob AI, spawning, breeding and villager trading. *(Added passive mob breeding via `Interact`, `love_ticks`, `breed_cooldown`, baby growth, and `SpawnEntity` broadcast; villager trading pending)*
 - [~] Add advanced workstations and remaining survival systems. *(Added `BlastFurnace` & `Smoker` workstations with 2× cook/fuel rates, category filtering, crafting recipes, UI opening, persistence, plus Overworld `*_bed` respawn points; `Anvil`/`Enchanting`/`Brewing` pending)*

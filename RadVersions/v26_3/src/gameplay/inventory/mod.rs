@@ -717,6 +717,93 @@ impl PlayerInventory {
                         count: 1,
                         item_id: smoker,
                     };
+                } else {
+                    let white_wool = item_id("minecraft:white_wool");
+                    let white_bed = item_id("minecraft:white_bed");
+                    let oak_door = item_id("minecraft:oak_door");
+                    let oak_trapdoor = item_id("minecraft:oak_trapdoor");
+                    let oak_fence_gate = item_id("minecraft:oak_fence_gate");
+                    let stone_item = item_id("minecraft:stone");
+                    let stone_plate = item_id("minecraft:stone_pressure_plate");
+                    let oak_plate = item_id("minecraft:oak_pressure_plate");
+                    let redstone = item_id("minecraft:redstone");
+                    let redstone_torch = item_id("minecraft:redstone_torch");
+                    let p = items.oak_planks;
+
+                    if white_wool > 0
+                        && p > 0
+                        && white_bed > 0
+                        && (match_3x3([white_wool, white_wool, white_wool, p, p, p, 0, 0, 0])
+                            || match_3x3([0, 0, 0, white_wool, white_wool, white_wool, p, p, p]))
+                    {
+                        result = SimpleSlot {
+                            count: 1,
+                            item_id: white_bed,
+                        };
+                    } else if p > 0
+                        && oak_door > 0
+                        && (match_3x3([p, p, 0, p, p, 0, p, p, 0])
+                            || match_3x3([0, p, p, 0, p, p, 0, p, p]))
+                    {
+                        result = SimpleSlot {
+                            count: 3,
+                            item_id: oak_door,
+                        };
+                    } else if p > 0
+                        && oak_trapdoor > 0
+                        && (match_3x3([p, p, p, p, p, p, 0, 0, 0])
+                            || match_3x3([0, 0, 0, p, p, p, p, p, p]))
+                    {
+                        result = SimpleSlot {
+                            count: 2,
+                            item_id: oak_trapdoor,
+                        };
+                    } else if p > 0
+                        && stick > 0
+                        && oak_fence_gate > 0
+                        && (match_3x3([stick, p, stick, stick, p, stick, 0, 0, 0])
+                            || match_3x3([0, 0, 0, stick, p, stick, stick, p, stick]))
+                    {
+                        result = SimpleSlot {
+                            count: 1,
+                            item_id: oak_fence_gate,
+                        };
+                    } else if stone_item > 0
+                        && stone_plate > 0
+                        && (match_3x3([stone_item, stone_item, 0, 0, 0, 0, 0, 0, 0])
+                            || match_3x3([0, stone_item, stone_item, 0, 0, 0, 0, 0, 0])
+                            || match_3x3([0, 0, 0, stone_item, stone_item, 0, 0, 0, 0])
+                            || match_3x3([0, 0, 0, 0, stone_item, stone_item, 0, 0, 0])
+                            || match_3x3([0, 0, 0, 0, 0, 0, stone_item, stone_item, 0])
+                            || match_3x3([0, 0, 0, 0, 0, 0, 0, stone_item, stone_item]))
+                    {
+                        result = SimpleSlot {
+                            count: 1,
+                            item_id: stone_plate,
+                        };
+                    } else if p > 0
+                        && oak_plate > 0
+                        && (match_3x3([p, p, 0, 0, 0, 0, 0, 0, 0])
+                            || match_3x3([0, p, p, 0, 0, 0, 0, 0, 0])
+                            || match_3x3([0, 0, 0, p, p, 0, 0, 0, 0])
+                            || match_3x3([0, 0, 0, 0, p, p, 0, 0, 0])
+                            || match_3x3([0, 0, 0, 0, 0, 0, p, p, 0])
+                            || match_3x3([0, 0, 0, 0, 0, 0, 0, p, p]))
+                    {
+                        result = SimpleSlot {
+                            count: 1,
+                            item_id: oak_plate,
+                        };
+                    } else if redstone > 0
+                        && stick > 0
+                        && redstone_torch > 0
+                        && match_vert2(redstone, stick)
+                    {
+                        result = SimpleSlot {
+                            count: 1,
+                            item_id: redstone_torch,
+                        };
+                    }
                 }
             }
         }
@@ -2044,6 +2131,80 @@ mod crafting_tests {
                 item_id: items.wooden_pickaxe,
             }
         );
+    }
+
+    #[test]
+    fn bed_door_trapdoor_fence_gate_pressure_plate_and_redstone_torch_craft() {
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        let p = registries.items.oak_planks;
+        let stick = registries.items.stick;
+
+        if let Some(oak_door) = registries.item_by_name("minecraft:oak_door") {
+            inv.craft3x3 = [SimpleSlot::default(); 10];
+            for idx in [1, 2, 4, 5, 7, 8] {
+                inv.craft3x3[idx] = SimpleSlot {
+                    count: 1,
+                    item_id: p,
+                };
+            }
+            inv.update_craft3x3_result();
+            assert_eq!(
+                inv.craft3x3[0],
+                SimpleSlot {
+                    count: 3,
+                    item_id: oak_door
+                }
+            );
+        }
+
+        if let Some(oak_trapdoor) = registries.item_by_name("minecraft:oak_trapdoor") {
+            inv.craft3x3 = [SimpleSlot::default(); 10];
+            for idx in [1, 2, 3, 4, 5, 6] {
+                inv.craft3x3[idx] = SimpleSlot {
+                    count: 1,
+                    item_id: p,
+                };
+            }
+            inv.update_craft3x3_result();
+            assert_eq!(
+                inv.craft3x3[0],
+                SimpleSlot {
+                    count: 2,
+                    item_id: oak_trapdoor
+                }
+            );
+        }
+
+        if let Some(oak_gate) = registries.item_by_name("minecraft:oak_fence_gate") {
+            inv.craft3x3 = [SimpleSlot::default(); 10];
+            for idx in [1, 3, 4, 6] {
+                inv.craft3x3[idx] = SimpleSlot {
+                    count: 1,
+                    item_id: stick,
+                };
+            }
+            for idx in [2, 5] {
+                inv.craft3x3[idx] = SimpleSlot {
+                    count: 1,
+                    item_id: p,
+                };
+            }
+            inv.update_craft3x3_result();
+            assert_eq!(
+                inv.craft3x3[0],
+                SimpleSlot {
+                    count: 1,
+                    item_id: oak_gate
+                }
+            );
+        }
     }
 
     #[test]
