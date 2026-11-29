@@ -161,6 +161,7 @@ pub(super) async fn run_play(
     let mut inventory = PlayerInventory::new_with_registries(Arc::clone(&state.registries));
     let mut open_chest_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
     let mut open_furnace_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
+    let mut _anvil_rename: Option<String> = None;
     let mut last_projectile_tick: Option<u64> = None;
     inventory.custom_recipes = state.recipes.read().await.clone();
     if let Some(ref s) = saved {
@@ -1895,6 +1896,7 @@ pub(super) async fn run_play(
             }
         } else if frame.id == ContainerClose::ID {
             if let Ok(close) = frame.decode_as::<ContainerClose>() {
+                _anvil_rename = None;
                 containers::handle_container_close(
                     &state,
                     entity_id,
@@ -1905,6 +1907,36 @@ pub(super) async fn run_play(
                     close,
                 )
                 .await;
+            }
+        } else if frame.id == rad_core::packet::play::RenameItem::ID {
+            if let Ok(rename) = frame.decode_as::<rad_core::packet::play::RenameItem>() {
+                _anvil_rename = Some(rename.name);
+            }
+        } else if frame.id == rad_core::packet::play::ContainerButtonClick::ID {
+            if let Ok(btn) = frame.decode_as::<rad_core::packet::play::ContainerButtonClick>()
+                && btn.window_id.0 == 5
+                && (0..=2).contains(&btn.button_id.0)
+            {
+                let seed = state.tick_count.load(Ordering::Relaxed);
+                let offers =
+                    crate::gameplay::inventory::enchanting::compute_enchant_offers(15, seed);
+                let offer = offers[btn.button_id.0 as usize];
+                let mut players = state.players.write().await;
+                if let Some(p) = players.get_mut(&entity_id) {
+                    let is_creative = p.game_mode == 1;
+                    let mut lapis = 64;
+                    if crate::gameplay::inventory::enchanting::apply_enchant_offer(
+                        offer,
+                        &mut p.xp,
+                        &mut lapis,
+                        is_creative,
+                    )
+                    .is_ok()
+                        && let Ok(bytes) = encode_to_bytes(&p.xp.as_packet())
+                    {
+                        let _ = tx.try_send(bytes);
+                    }
+                }
             }
         } else if frame.id == ServerboundChat::ID {
             if let Ok(chat) = frame.decode_as::<ServerboundChat>() {

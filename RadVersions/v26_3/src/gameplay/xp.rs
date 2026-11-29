@@ -157,4 +157,84 @@ mod tests {
         assert_eq!(xp.total_xp, 0);
         assert!(xp.progress.abs() < 1e-6);
     }
+
+    #[test]
+    fn xp_orb_collection_awards_xp_and_removes_nearby_orbs() {
+        let mut orbs = vec![
+            XpOrb {
+                entity_id: 1,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+                x: 0.5,
+                y: 64.0,
+                z: 0.5,
+                xp_value: 7,
+            },
+            XpOrb {
+                entity_id: 2,
+                dimension: crate::world::worldgen::DimensionId::Nether,
+                x: 0.5,
+                y: 64.0,
+                z: 0.5,
+                xp_value: 10,
+            },
+        ];
+        let mut xp = PlayerXpState::default();
+        let collected = collect_nearby_xp_orbs(
+            &mut orbs,
+            crate::world::worldgen::DimensionId::Overworld,
+            0.0,
+            64.0,
+            0.0,
+            &mut xp,
+        );
+        assert_eq!(collected, vec![1]);
+        assert_eq!(orbs.len(), 1);
+        assert_eq!(xp.level, 1);
+        assert_eq!(xp.total_xp, 7);
+    }
+}
+
+/// World XP orb entity awaiting player pickup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XpOrb {
+    /// Server-assigned entity ID.
+    pub entity_id: i32,
+    /// Dimension containing the orb.
+    pub dimension: crate::world::worldgen::DimensionId,
+    /// X coordinate.
+    pub x: f64,
+    /// Y coordinate.
+    pub y: f64,
+    /// Z coordinate.
+    pub z: f64,
+    /// Experience points granted on pickup.
+    pub xp_value: i32,
+}
+
+/// Collects all [`XpOrb`]s within `2.0` blocks of `(px, py, pz)` in `dim`, returning collected entity IDs.
+pub fn collect_nearby_xp_orbs(
+    orbs: &mut Vec<XpOrb>,
+    dim: crate::world::worldgen::DimensionId,
+    px: f64,
+    py: f64,
+    pz: f64,
+    xp: &mut PlayerXpState,
+) -> Vec<i32> {
+    let mut collected = Vec::new();
+    orbs.retain(|orb| {
+        if orb.dimension != dim {
+            return true;
+        }
+        let dx = orb.x - px;
+        let dy = orb.y - py;
+        let dz = orb.z - pz;
+        if dx * dx + dy * dy + dz * dz <= 4.0 {
+            xp.add_points(orb.xp_value.max(0));
+            collected.push(orb.entity_id);
+            false
+        } else {
+            true
+        }
+    });
+    collected
 }
