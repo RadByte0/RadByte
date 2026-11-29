@@ -392,6 +392,8 @@ pub struct ServerState {
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
     pub recipes: RwLock<Vec<crate::gameplay::inventory::DataPackRecipe>>,
+    /// Total TCP connections accepted since boot.
+    pub total_connections: std::sync::atomic::AtomicU64,
     /// Validated runtime Minecraft version package (`versions/26.3/`).
     pub version_package: Arc<rad_core::version_package::LoadedVersionPackage>,
     /// Pre-resolved 26.3 registries backed by `version_package`.
@@ -567,6 +569,7 @@ impl ServerState {
             player_stats: RwLock::new(HashMap::new()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),
+            total_connections: std::sync::atomic::AtomicU64::new(0),
             version_package,
             registries,
         }

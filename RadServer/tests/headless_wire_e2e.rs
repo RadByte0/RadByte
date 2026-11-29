@@ -812,11 +812,18 @@ fn stage_version_package(dir: &Path) {
     if dst.join("version.json").exists() && dst.join(lib_name).exists() {
         return;
     }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("workspace root")
-        .join("versions")
-        .join("26.3");
+        .expect("workspace root");
+    let primary = root.join("versions").join("26.3");
+    let src = if primary.join("version.json").exists() {
+        primary
+    } else {
+        root.join("dist")
+            .join("RadServer")
+            .join("versions")
+            .join("26.3")
+    };
     std::fs::create_dir_all(dst.join("data")).expect("create versions/26.3/data");
     std::fs::copy(src.join("version.json"), dst.join("version.json")).expect("copy version.json");
     std::fs::copy(src.join(lib_name), dst.join(lib_name)).expect("copy version library");

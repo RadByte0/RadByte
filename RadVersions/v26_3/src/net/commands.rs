@@ -129,6 +129,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Reload server radons and custom recipes",
     },
     CommandSpec {
+        name: "radons",
+        min_level: 4,
+        description: "List loaded server radons",
+    },
+    CommandSpec {
         name: "stop",
         min_level: 4,
         description: "Stop the server",
@@ -187,7 +192,7 @@ pub(super) fn build_declare_commands_for_level(perm_level: u8) -> DeclareCommand
         no_arg.push("ops");
     }
     if perm_level >= 4 {
-        no_arg.extend(["save", "save-all", "reload", "stop"]);
+        no_arg.extend(["save", "save-all", "reload", "radons", "stop"]);
     }
     for name in no_arg {
         let idx = push_node(&mut nodes, CommandNode::literal(name, true, Vec::new()));
@@ -1508,6 +1513,25 @@ async fn handle_server_command_inner(
             tx,
             format!("Reloaded server radons and {rcount} custom recipe(s)."),
         );
+    } else if cmd.eq_ignore_ascii_case("radons") {
+        if perm_level < 4 {
+            reply_cmd(tx, "Permission denied.".into());
+            return;
+        }
+        let radons = state.radons.read().await;
+        let names = radons.list();
+        if names.is_empty() {
+            reply_cmd(tx, "No server radons loaded in radons/.".into());
+        } else {
+            reply_cmd(
+                tx,
+                format!(
+                    "Loaded server radons ({}): {}",
+                    names.len(),
+                    names.join(", ")
+                ),
+            );
+        }
     } else if cmd.eq_ignore_ascii_case("stats") {
         let Some(sender_tx) = tx else {
             reply_cmd(tx, "Stats are only available to players.".into());
@@ -1695,6 +1719,7 @@ mod tests {
             force_gamemode: false,
             white_list: None,
             enforce_whitelist: false,
+            metrics_bind_addr: None,
             op_permission_level: 4,
             spawn_protection: 0,
             enable_status: true,

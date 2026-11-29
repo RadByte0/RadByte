@@ -1201,6 +1201,7 @@ dependencies = [
 name = "rad-limbo"
 version = "0.5.8"
 dependencies = [
+ "arc-swap",
  "bytes",
  "mimalloc",
  "rad-core",

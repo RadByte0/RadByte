@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{BufMut, BytesMut};
@@ -41,12 +41,16 @@ use crate::config::{LimboConfig, LimboForwardingMode};
 
 /// Shared runtime state for `RadLimbo`.
 pub struct LimboState {
-    /// Active configuration.
-    pub config: LimboConfig,
+    /// Active configuration (hot-reloadable).
+    pub config: arc_swap::ArcSwap<LimboConfig>,
     /// Per-boot server session UUID sent in `login_finished`.
     pub server_session_id: Uuid,
     /// Number of players currently inside the Limbo Play state.
     pub online_players: AtomicUsize,
+    /// Total TCP connections handled since boot.
+    pub total_connections: AtomicU64,
+    /// Total status ping requests served since boot.
+    pub status_pings: AtomicU64,
     /// Optional registry/tag provider for Configuration state.
     pub registry_provider: Option<Arc<dyn RegistryProvider>>,
 }
@@ -73,11 +77,26 @@ impl LimboState {
                 .map_or(0, |d| d.as_nanos())
         );
         Self {
-            config,
+            config: arc_swap::ArcSwap::from_pointee(config),
             server_session_id: Uuid::new_v3(&Uuid::NAMESPACE_OID, boot_seed.as_bytes()),
             online_players: AtomicUsize::new(0),
+            total_connections: AtomicU64::new(0),
+            status_pings: AtomicU64::new(0),
             registry_provider,
         }
+    }
+
+    /// Returns a lock-free guard to the active [`LimboConfig`].
+    #[must_use]
+    pub fn current_config(&self) -> arc_swap::Guard<Arc<LimboConfig>> {
+        self.config.load()
+    }
+
+    /// Reloads runtime-safe configuration fields from `path`.
+    pub fn reload_from_disk(&self, path: &std::path::Path) -> Result<(), String> {
+        let new_cfg = LimboConfig::load_or_create(path)?;
+        self.config.store(Arc::new(new_cfg));
+        Ok(())
     }
 }
 
@@ -98,8 +117,12 @@ pub async fn handle_connection(
     state: Arc<LimboState>,
 ) {
     let _ = stream.set_nodelay(true);
+    state.total_connections.fetch_add(1, Ordering::Relaxed);
     let mut read_buf = BytesMut::with_capacity(4096);
-    let max_packet = state.config.max_packet_size.max(DEFAULT_MAX_PACKET_SIZE);
+    let max_packet = state
+        .current_config()
+        .max_packet_size
+        .max(DEFAULT_MAX_PACKET_SIZE);
 
     let hs = match timeout(
         Duration::from_secs(5),
@@ -121,7 +144,8 @@ pub async fn handle_connection(
 }
 
 async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &LimboState) {
-    let max_packet = state.config.max_packet_size;
+    let cfg = state.current_config();
+    let max_packet = cfg.max_packet_size;
     if timeout(
         Duration::from_secs(5),
         read_typed_packet::<StatusRequest>(stream, read_buf, max_packet),
@@ -134,13 +158,14 @@ async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &
         return;
     }
 
+    state.status_pings.fetch_add(1, Ordering::Relaxed);
     let online = state.online_players.load(Ordering::Relaxed);
     let mut payload_obj = json!({
         "version": { "name": MINECRAFT_VERSION, "protocol": PROTOCOL_VERSION },
-        "players": { "max": state.config.max_players, "online": online },
-        "description": { "text": state.config.motd },
+        "players": { "max": cfg.max_players, "online": online },
+        "description": { "text": cfg.motd },
     });
-    if let Some(ref fav) = state.config.favicon {
+    if let Some(ref fav) = cfg.favicon {
         payload_obj["favicon"] = json!(fav);
     }
     let payload = payload_obj.to_string();
@@ -175,7 +200,7 @@ async fn handle_login_and_play(
     hs: &Handshake,
     state: &LimboState,
 ) {
-    let cfg = &state.config;
+    let cfg = state.current_config();
     let login_start = match timeout(
         Duration::from_secs(10),
         read_typed_packet::<LoginStart>(stream, read_buf, cfg.max_packet_size),
@@ -187,7 +212,7 @@ async fn handle_login_and_play(
     };
 
     let (player_uuid, username) =
-        match verify_forwarding(stream, read_buf, hs, &login_start, cfg).await {
+        match verify_forwarding(stream, read_buf, hs, &login_start, &cfg).await {
             Ok(identity) => identity,
             Err(reason) => {
                 warn!(%peer_addr, player = %login_start.username, %reason, "rejected limbo login");
@@ -233,7 +258,7 @@ async fn handle_login_and_play(
         return;
     }
 
-    if !run_configuration(stream, read_buf, cfg, state.registry_provider.as_deref()).await {
+    if !run_configuration(stream, read_buf, &cfg, state.registry_provider.as_deref()).await {
         return;
     }
 
@@ -446,7 +471,7 @@ async fn run_play(
     username: &str,
     state: &LimboState,
 ) {
-    let cfg = &state.config;
+    let cfg = state.current_config();
     state.online_players.fetch_add(1, Ordering::Relaxed);
     let _guard = OnlineGuard {
         counter: &state.online_players,

@@ -73,6 +73,9 @@ pub struct LimboConfigFile {
     pub keep_alive_interval_secs: u64,
     /// Maximum allowed uncompressed packet size in bytes.
     pub max_packet_size: usize,
+    /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9101"`).
+    #[serde(default)]
+    pub metrics_bind_addr: Option<String>,
 }
 
 fn default_config_version() -> u32 {
@@ -106,6 +109,7 @@ impl Default for LimboConfigFile {
             reconnect_server: Some("lobby".into()),
             keep_alive_interval_secs: 15,
             max_packet_size: 2 * 1024 * 1024,
+            metrics_bind_addr: None,
         }
     }
 }
@@ -147,6 +151,8 @@ pub struct LimboConfig {
     pub keep_alive_interval: Duration,
     /// Maximum uncompressed packet size.
     pub max_packet_size: usize,
+    /// Optional HTTP bind address for Prometheus `/metrics`.
+    pub metrics_bind_addr: Option<SocketAddr>,
 }
 
 impl LimboConfig {
@@ -172,6 +178,18 @@ impl LimboConfig {
         };
         let port = file.server_port.unwrap_or_else(|| base_addr.port());
         let bind_addr = SocketAddr::new(ip, port);
+        let metrics_bind_addr = match file
+            .metrics_bind_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid metrics_bind_addr '{raw}': {e}"))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             bind_addr,
             tcp_fast_open: file.tcp_fast_open,
@@ -190,6 +208,7 @@ impl LimboConfig {
             reconnect_server: file.reconnect_server,
             keep_alive_interval: Duration::from_secs(file.keep_alive_interval_secs.max(1)),
             max_packet_size: file.max_packet_size.max(4096),
+            metrics_bind_addr,
         })
     }
 
@@ -213,7 +232,15 @@ impl LimboConfig {
                         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
                 }
             } else {
-                let defaults = LimboConfigFile::default();
+                let legacy = path.with_file_name("radlimbo.toml");
+                let defaults = if legacy.exists() {
+                    let raw = std::fs::read_to_string(&legacy)
+                        .map_err(|e| format!("failed to read {}: {e}", legacy.display()))?;
+                    parse_limbo_toml(&raw)
+                        .map_err(|e| format!("failed to parse {}: {e}", legacy.display()))?
+                } else {
+                    LimboConfigFile::default()
+                };
                 std::fs::write(path, write_limbo_toml(&defaults))
                     .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                 defaults
@@ -366,6 +393,11 @@ max_packet_size = {max_packet_size}
         out.push_str(&format!("reconnect_server = {srv:?}\n"));
     } else {
         out.push_str("# reconnect_server = \"lobby\"\n");
+    }
+    if let Some(ref metrics) = file.metrics_bind_addr {
+        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
+    } else {
+        out.push_str("# metrics_bind_addr = \"127.0.0.1:9101\"\n");
     }
     out
 }

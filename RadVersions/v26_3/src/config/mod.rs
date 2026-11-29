@@ -119,6 +119,9 @@ pub struct ServerConfigFile {
     /// Kick online non-whitelisted non-op players when whitelist is enabled or reloaded (`enforce-whitelist`).
     #[serde(default)]
     pub enforce_whitelist: bool,
+    /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9102"`).
+    #[serde(default)]
+    pub metrics_bind_addr: Option<String>,
     /// Default operator permission level (`1..=4`, vanilla `op-permission-level`, default `4`).
     #[serde(default = "default_op_permission_level")]
     pub op_permission_level: u8,
@@ -266,6 +269,7 @@ impl Default for ServerConfigFile {
             force_gamemode: false,
             white_list: Some(false),
             enforce_whitelist: false,
+            metrics_bind_addr: None,
             op_permission_level: default_op_permission_level(),
             spawn_protection: default_spawn_protection(),
             enable_status: true,
@@ -346,6 +350,8 @@ pub struct ServerConfig {
     pub white_list: Option<bool>,
     /// Kick online non-whitelisted non-ops when whitelist is enabled or reloaded.
     pub enforce_whitelist: bool,
+    /// Optional HTTP bind address for Prometheus `/metrics`.
+    pub metrics_bind_addr: Option<SocketAddr>,
     /// Default operator permission level (`1..=4`).
     pub op_permission_level: u8,
     /// Spawn protection radius in blocks (`0` disables).
@@ -456,6 +462,18 @@ impl ServerConfig {
                 file.player_idle_timeout
             ));
         }
+        let metrics_bind_addr = match file
+            .metrics_bind_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                raw.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid metrics_bind_addr '{raw}': {e}"))?,
+            ),
+            None => None,
+        };
         let difficulty = if file.hardcore { 3 } else { file.difficulty };
         Ok(Self {
             bind_addr,
@@ -495,6 +513,7 @@ impl ServerConfig {
             force_gamemode: file.force_gamemode,
             white_list: file.white_list,
             enforce_whitelist: file.enforce_whitelist,
+            metrics_bind_addr,
             op_permission_level: file.op_permission_level,
             spawn_protection: file.spawn_protection,
             enable_status: file.enable_status,
@@ -525,7 +544,15 @@ impl ServerConfig {
                         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
                 }
             } else {
-                let file = ServerConfigFile::default();
+                let legacy = path.with_file_name("radserver.toml");
+                let file = if legacy.exists() {
+                    let raw = std::fs::read_to_string(&legacy)
+                        .map_err(|e| format!("failed to read {}: {e}", legacy.display()))?;
+                    parse_server_toml(&raw)
+                        .map_err(|e| format!("failed to parse {}: {e}", legacy.display()))?
+                } else {
+                    ServerConfigFile::default()
+                };
                 std::fs::write(path, write_server_toml(&file))
                     .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                 file
@@ -767,6 +794,11 @@ play_read_timeout_secs = {play_timeout}
         config_timeout = file.configuration_timeout_secs,
         play_timeout = file.play_read_timeout_secs,
     );
+    if let Some(ref metrics) = file.metrics_bind_addr {
+        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
+    } else {
+        out.push_str("# metrics_bind_addr = \"127.0.0.1:9102\"\n");
+    }
     if !file.admins.is_empty() {
         let admins: Vec<String> = file.admins.iter().map(|a| format!("{a:?}")).collect();
         out.push_str(&format!("admins = [{}]\n", admins.join(", ")));
@@ -882,6 +914,7 @@ fn is_extra_property(key: &str) -> bool {
             | "lobby_server"
             | "max_packet_size"
             | "tcp_fast_open"
+            | "metrics_bind_addr"
             | "login_timeout_secs"
             | "forwarding_timeout_secs"
             | "configuration_timeout_secs"
@@ -908,6 +941,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 &[
                     "max_packet_size",
                     "tcp_fast_open",
+                    "metrics_bind_addr",
                     "login_timeout_secs",
                     "forwarding_timeout_secs",
                     "configuration_timeout_secs",

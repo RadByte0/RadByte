@@ -9,6 +9,7 @@ description = "Ultra-lightweight Minecraft 26.3 (protocol 777) Limbo server for 
 default = []
 
 [dependencies]
+arc-swap = { workspace = true }
 bytes = { workspace = true }
 mimalloc = { workspace = true }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }

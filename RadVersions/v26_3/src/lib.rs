@@ -137,6 +137,7 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
     rt.block_on(async move {
         let bind_addr = cfg.bind_addr;
         let tcp_fast_open = cfg.tcp_fast_open;
+        let metrics_bind_addr = cfg.metrics_bind_addr;
         let forwarding = cfg.forwarding_mode;
         let tps = cfg.tps;
         let view_distance = cfg.view_distance;
@@ -149,6 +150,9 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
         ));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let tick_handle = spawn_tick_loop_with_shutdown(Arc::clone(&state), shutdown_rx);
+        if let Some(metrics_addr) = metrics_bind_addr {
+            spawn_server_metrics_server(metrics_addr, Arc::clone(&state));
+        }
 
         let listener = match bind_server_listener(bind_addr, tcp_fast_open) {
             Ok(l) => l,
@@ -211,6 +215,9 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer_addr)) => {
+                            state
+                                .total_connections
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let st = Arc::clone(&state);
                             session_tasks.spawn(async move {
                                 handle_connection(stream, peer_addr, st).await;
@@ -263,6 +270,66 @@ fn bind_server_listener(
     sock.listen(4096)?;
     let std_listener: std::net::TcpListener = sock.into();
     TcpListener::from_std(std_listener)
+}
+
+fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<ServerState>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::spawn(async move {
+        let listener = match TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                error!(%bind_addr, %err, "failed to bind RadServer Prometheus metrics endpoint");
+                return;
+            }
+        };
+        info!(%bind_addr, "RadServer Prometheus /metrics endpoint listening");
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                else {
+                    return;
+                };
+                let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
+                    "/metrics" => {
+                        let online = state.players.read().await.len();
+                        let total = state.total_connections.load(Ordering::Relaxed);
+                        let radons = state.radons.read().await.list().len();
+                        let tps_target = state.config.tps;
+                        let body = format!(
+                            "# HELP radserver_online_players Current players on RadServer.\n# TYPE radserver_online_players gauge\nradserver_online_players {online}\n# HELP radserver_total_connections Total accepted TCP connections.\n# TYPE radserver_total_connections counter\nradserver_total_connections {total}\n# HELP radserver_radons_loaded Number of loaded server Radons.\n# TYPE radserver_radons_loaded gauge\nradserver_radons_loaded {radons}\n# HELP radserver_tps_target Configured target ticks per second.\n# TYPE radserver_tps_target gauge\nradserver_tps_target {tps_target}\n"
+                        );
+                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+                    }
+                    _ => (
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        "not found\n".to_owned(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
 }
 
 #[cfg(test)]

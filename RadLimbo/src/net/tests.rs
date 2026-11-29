@@ -22,6 +22,7 @@ fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
         reconnect_server: Some("lobby".into()),
         keep_alive_interval: Duration::from_secs(30),
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+        metrics_bind_addr: None,
     }
 }
 

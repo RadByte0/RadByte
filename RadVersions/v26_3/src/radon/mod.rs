@@ -417,6 +417,12 @@ impl ServerRadonManager {
         self.radons.push(radon);
     }
 
+    /// Returns the names of all loaded server Radons.
+    #[must_use]
+    pub fn list(&self) -> Vec<&str> {
+        self.radons.iter().map(|r| r.name()).collect()
+    }
+
     /// Dispatches `on_player_join`.
     pub fn dispatch_join(&self, player: &ServerPlayerContext) -> Vec<ServerCommandAction> {
         let mut actions = Vec::new();

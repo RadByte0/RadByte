@@ -45,6 +45,7 @@ fn test_server_config(mode: ServerForwardingMode) -> ServerConfig {
         force_gamemode: false,
         white_list: None,
         enforce_whitelist: false,
+        metrics_bind_addr: None,
         op_permission_level: 4,
         spawn_protection: 0,
         enable_status: true,

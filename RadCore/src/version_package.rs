@@ -338,7 +338,10 @@ impl LoadedVersionPackage {
         ensure_not_symlink(&manifest_path, "version.json")?;
         let manifest_bytes =
             read_bounded_file(&manifest_path, MAX_VERSION_MANIFEST_BYTES, "version.json")?;
-        let manifest: VersionManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        let manifest_slice = manifest_bytes
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(&manifest_bytes);
+        let manifest: VersionManifest = serde_json::from_slice(manifest_slice).map_err(|e| {
             VersionPackageError::new(&manifest_path, format!("invalid version.json: {e}"))
         })?;
 

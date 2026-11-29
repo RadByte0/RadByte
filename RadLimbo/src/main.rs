@@ -96,7 +96,11 @@ async fn async_main() {
         error!(%err, "limbo setup cancelled");
         exit_with_pause(1);
     }
-    auto_update::run_startup_auto_update(&rad_cfg_path);
+    let rad_cfg_for_update = rad_cfg_path.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        auto_update::run_startup_auto_update(&rad_cfg_for_update);
+    })
+    .await;
     auto_update::spawn_background_watcher(rad_cfg_path.clone());
     let cfg = match LimboConfig::load_or_create(&cfg_path) {
         Ok(c) => c,
@@ -142,7 +146,12 @@ async fn async_main() {
     let bind_addr = cfg.bind_addr;
     let forwarding = cfg.forwarding_mode;
     let tcp_fast_open = cfg.tcp_fast_open;
+    let metrics_bind_addr = cfg.metrics_bind_addr;
     let state = Arc::new(LimboState::with_registry_provider(cfg, registry_provider));
+
+    if let Some(metrics_addr) = metrics_bind_addr {
+        spawn_limbo_metrics_server(metrics_addr, Arc::clone(&state));
+    }
 
     let listener = match bind_limbo_listener(bind_addr, tcp_fast_open) {
         Ok(l) => l,
@@ -175,7 +184,44 @@ async fn async_main() {
                         break;
                     }
                     "status" => {
-                        info!(%bind_addr, ?forwarding, "RadLimbo online");
+                        let online = state
+                            .online_players
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let total_connections = state
+                            .total_connections
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let status_pings = state
+                            .status_pings
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        info!(
+                            %bind_addr,
+                            ?forwarding,
+                            online,
+                            total_connections,
+                            status_pings,
+                            "RadLimbo online"
+                        );
+                    }
+                    "reload" => {
+                        match state.reload_from_disk(&cfg_path) {
+                            Ok(()) => info!(config = %cfg_path.display(), "reloaded RadLimbo configuration"),
+                            Err(e) => error!(error = %e, "failed to reload RadLimbo configuration"),
+                        }
+                    }
+                    "radons" => {
+                        let radons_dir = cfg_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("radons");
+                        let targets = rad_core::auto_update::scan_radon_github_targets(&radons_dir);
+                        if targets.is_empty() {
+                            info!("RadLimbo does not execute WASM Radons (no Radon update manifests in {})", radons_dir.display());
+                        } else {
+                            for t in targets {
+                                info!(id = %t.id, version = %t.version, repo = %t.repo, "radon manifest (update-tracked only; RadLimbo does not execute WASM Radons)");
+                            }
+                        }
                     }
                     "update" => {
                         let ready = if rad_core::auto_update::has_staged_binary_update() {
@@ -212,11 +258,11 @@ async fn async_main() {
                         }
                     }
                     "help" | "?" => {
-                        info!("commands: status, update, stop, help");
+                        info!("commands: status, reload, radons, update, stop, help");
                     }
                     "" => {}
                     other => {
-                        info!(command = other, "unknown command (try: status, update, stop, help)");
+                        info!(command = other, "unknown command (try: status, reload, radons, update, stop, help)");
                     }
                 }
             }
@@ -263,4 +309,63 @@ fn bind_limbo_listener(
     sock.listen(4096)?;
     let std_listener: std::net::TcpListener = sock.into();
     TcpListener::from_std(std_listener)
+}
+
+fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboState>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::spawn(async move {
+        let listener = match TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                error!(%bind_addr, %err, "failed to bind RadLimbo Prometheus metrics endpoint");
+                return;
+            }
+        };
+        info!(%bind_addr, "RadLimbo Prometheus /metrics endpoint listening");
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                else {
+                    return;
+                };
+                let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = match path {
+                    "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
+                    "/metrics" => {
+                        let online = state.online_players.load(Ordering::Relaxed);
+                        let total = state.total_connections.load(Ordering::Relaxed);
+                        let pings = state.status_pings.load(Ordering::Relaxed);
+                        let body = format!(
+                            "# HELP radlimbo_online_players Current players in RadLimbo.\n# TYPE radlimbo_online_players gauge\nradlimbo_online_players {online}\n# HELP radlimbo_total_connections Total accepted TCP connections.\n# TYPE radlimbo_total_connections counter\nradlimbo_total_connections {total}\n# HELP radlimbo_status_pings Total status ping requests.\n# TYPE radlimbo_status_pings counter\nradlimbo_status_pings {pings}\n"
+                        );
+                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+                    }
+                    _ => (
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        "not found\n".to_owned(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
 }
