@@ -155,6 +155,30 @@ impl MobKind {
     }
 }
 
+impl MobKind {
+    /// Returns `true` when `item_name` puts this mob species into breeding love mode.
+    #[must_use]
+    pub fn accepts_breeding_item(self, item_name: &str) -> bool {
+        match self {
+            Self::Pig => matches!(
+                item_name,
+                "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
+            ),
+            Self::Cow | Self::Sheep => item_name == "minecraft:wheat",
+            Self::Chicken => matches!(
+                item_name,
+                "minecraft:wheat_seeds"
+                    | "minecraft:pumpkin_seeds"
+                    | "minecraft:melon_seeds"
+                    | "minecraft:beetroot_seeds"
+                    | "minecraft:torchflower_seeds"
+                    | "minecraft:pitcher_pod"
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Active mob instance in the world.
 #[derive(Debug, Clone)]
 pub struct MobEntity {
@@ -192,6 +216,14 @@ pub struct MobEntity {
     pub wander_angle: f64,
     /// Remaining panic-flee ticks after taking damage (for passive mobs).
     pub flee_ticks: u16,
+    /// Remaining breeding love-mode ticks (`> 0` when fed).
+    pub love_ticks: u16,
+    /// Remaining cooldown ticks before this mob can breed again.
+    pub breed_cooldown: u16,
+    /// Whether this mob is currently a baby.
+    pub baby: bool,
+    /// Age counter in ticks (`-24000..0` while growing up).
+    pub age_ticks: i32,
 }
 
 /// Supported projectile archetypes.
@@ -568,6 +600,10 @@ impl EntityManager {
             wander_ticks: 0,
             wander_angle: 0.0,
             flee_ticks: 0,
+            love_ticks: 0,
+            breed_cooldown: 0,
+            baby: false,
+            age_ticks: 0,
         };
         let chunk = mob.chunk_coords();
         self.chunk_buckets.entry(chunk).or_default().push(entity_id);
@@ -586,6 +622,80 @@ impl EntityManager {
         z: f64,
     ) -> &MobEntity {
         self.spawn_mob_in(DimensionId::Overworld, entity_id, kind, x, y, z)
+    }
+
+    /// Feeds a passive mob with `item_name`, entering love mode if eligible. Returns `true` if consumed.
+    pub fn try_feed_mob(&mut self, entity_id: i32, item_name: &str) -> bool {
+        let Some(mob) = self.mobs.get_mut(&entity_id) else {
+            return false;
+        };
+        if mob.baby
+            || mob.breed_cooldown > 0
+            || mob.love_ticks > 0
+            || !mob.kind.accepts_breeding_item(item_name)
+        {
+            return false;
+        }
+        mob.love_ticks = 600;
+        true
+    }
+
+    /// Pairs nearby in-love mobs of the same species and spawns baby mobs, returning spawned metadata.
+    #[allow(clippy::type_complexity)]
+    pub fn step_breeding(
+        &mut self,
+        mut alloc_entity_id: impl FnMut() -> i32,
+    ) -> Vec<(DimensionId, i32, Uuid, MobKind, f64, f64, f64)> {
+        let candidates: Vec<(i32, DimensionId, MobKind, f64, f64, f64)> = self
+            .mobs
+            .values()
+            .filter(|m| !m.baby && m.love_ticks > 0 && m.breed_cooldown == 0)
+            .map(|m| (m.entity_id, m.dimension, m.kind, m.x, m.y, m.z))
+            .collect();
+        if candidates.len() < 2 {
+            return Vec::new();
+        }
+        let mut paired = std::collections::HashSet::new();
+        let mut spawned = Vec::new();
+        for i in 0..candidates.len() {
+            let (id_a, dim_a, kind_a, ax, ay, az) = candidates[i];
+            if paired.contains(&id_a) {
+                continue;
+            }
+            for &(id_b, dim_b, kind_b, bx, by, bz) in &candidates[i + 1..] {
+                if paired.contains(&id_b) || dim_a != dim_b || kind_a != kind_b {
+                    continue;
+                }
+                let dx = ax - bx;
+                let dy = ay - by;
+                let dz = az - bz;
+                if dx * dx + dy * dy + dz * dz <= 3.5 * 3.5 {
+                    paired.insert(id_a);
+                    paired.insert(id_b);
+                    if let Some(a) = self.mobs.get_mut(&id_a) {
+                        a.love_ticks = 0;
+                        a.breed_cooldown = 6000;
+                    }
+                    if let Some(b) = self.mobs.get_mut(&id_b) {
+                        b.love_ticks = 0;
+                        b.breed_cooldown = 6000;
+                    }
+                    let cx = (ax + bx) * 0.5;
+                    let cy = (ay + by) * 0.5;
+                    let cz = (az + bz) * 0.5;
+                    let child_id = alloc_entity_id();
+                    let child = self.spawn_mob_in(dim_a, child_id, kind_a, cx, cy, cz);
+                    let child_uuid = child.uuid;
+                    if let Some(cm) = self.mobs.get_mut(&child_id) {
+                        cm.baby = true;
+                        cm.age_ticks = -24_000;
+                    }
+                    spawned.push((dim_a, child_id, child_uuid, kind_a, cx, cy, cz));
+                    break;
+                }
+            }
+        }
+        spawned
     }
 
     /// Spawns a projectile with `entity_id` in `dimension` at `pos` and velocity `vel`.
@@ -832,6 +942,18 @@ impl EntityManager {
             }
             if mob.attack_cooldown > 0 {
                 mob.attack_cooldown -= 1;
+            }
+            if mob.love_ticks > 0 {
+                mob.love_ticks -= 1;
+            }
+            if mob.breed_cooldown > 0 {
+                mob.breed_cooldown -= 1;
+            }
+            if mob.baby {
+                mob.age_ticks += 1;
+                if mob.age_ticks >= 0 {
+                    mob.baby = false;
+                }
             }
 
             let old_x = mob.x;
@@ -1567,6 +1689,10 @@ fn decode_entities_chunk_payload(
                 wander_ticks: 0,
                 wander_angle: 0.0,
                 flee_ticks: 0,
+                love_ticks: 0,
+                breed_cooldown: 0,
+                baby: false,
+                age_ticks: 0,
             });
         }
     }
@@ -2003,6 +2129,10 @@ mod tests {
             wander_ticks: 0,
             wander_angle: 0.0,
             flee_ticks: 0,
+            love_ticks: 0,
+            breed_cooldown: 0,
+            baby: false,
+            age_ticks: 0,
         }];
 
         write_entities_to_world_mca(&dir, &[], &mobs, &regs).unwrap();
@@ -2017,5 +2147,32 @@ mod tests {
         assert!((loaded_mobs[0].x - 12.25).abs() < f64::EPSILON);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn passive_mob_breeding_spawns_baby_and_sets_cooldown() {
+        let mut mgr = EntityManager::default();
+        mgr.spawn_mob(1, MobKind::Cow, 0.0, 64.0, 0.0);
+        mgr.spawn_mob(2, MobKind::Cow, 2.0, 64.0, 0.0);
+
+        // Wrong food does not trigger love mode; wheat does
+        assert!(!mgr.try_feed_mob(1, "minecraft:carrot"));
+        assert!(mgr.try_feed_mob(1, "minecraft:wheat"));
+        assert!(!mgr.try_feed_mob(1, "minecraft:wheat")); // already in love
+        assert!(mgr.try_feed_mob(2, "minecraft:wheat"));
+
+        let mut next_id = 100;
+        let babies = mgr.step_breeding(|| {
+            next_id += 1;
+            next_id
+        });
+        assert_eq!(babies.len(), 1);
+        assert_eq!(babies[0].3, MobKind::Cow);
+        let child = mgr.get(babies[0].1).unwrap();
+        assert!(child.baby);
+        assert_eq!(child.age_ticks, -24_000);
+        assert_eq!(mgr.get(1).unwrap().love_ticks, 0);
+        assert_eq!(mgr.get(1).unwrap().breed_cooldown, 6000);
+        assert!(!mgr.try_feed_mob(1, "minecraft:wheat")); // on cooldown
     }
 }

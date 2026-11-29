@@ -78,7 +78,7 @@ Question: *"The monitoring graph shows approximately 0.18% CPU. Which process an
 - [x] Maintain a version-specific feature and verification matrix. *(Tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md`)*
 - [~] Expand recipes, item components and containers.
 - [ ] Expand fluids, lighting, redstone and block behavior.
-- [ ] Expand mob AI, spawning, breeding and villager trading.
+- [~] Expand mob AI, spawning, breeding and villager trading. *(Added passive mob breeding via `Interact`, `love_ticks`, `breed_cooldown`, baby growth, and `SpawnEntity` broadcast; villager trading pending)*
 - [~] Add advanced workstations and remaining survival systems. *(Added `BlastFurnace` & `Smoker` workstations with 2× cook/fuel rates, category filtering, crafting recipes, UI opening, and persistence; `Anvil`/`Enchanting`/`Brewing` pending)*
 - [~] Expand commands, datapacks, advancements and structures. *(Added `/seed`, `/say`, `/clear`, `/kill` with permission checks and `DeclareCommands` registration; advancements/structures pending)*
 - [ ] Test each feature against the matching Minecraft version.

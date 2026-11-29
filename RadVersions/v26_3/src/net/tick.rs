@@ -328,11 +328,39 @@ pub async fn step_world_tick_in_area(
             .collect()
     };
 
-    let events = {
+    let (events, bred_babies) = {
         let mut world = state.world.write().await;
         let mut entities = state.entities.write().await;
-        entities.tick_in_area(&mut world, &player_targets, sim_area)
+        let evs = entities.tick_in_area(&mut world, &player_targets, sim_area);
+        let babies = if !sim_area.is_empty() {
+            entities.step_breeding(|| state.next_entity_id.fetch_add(1, Ordering::Relaxed))
+        } else {
+            Vec::new()
+        };
+        (evs, babies)
     };
+
+    for (dim, child_id, child_uuid, kind, x, y, z) in bred_babies {
+        state
+            .broadcast_in_dimension_except(
+                dim,
+                &rad_core::packet::play::SpawnEntity {
+                    entity_id: VarInt(child_id),
+                    uuid: child_uuid,
+                    entity_type: VarInt(kind.entity_type_id_with(&state.registries.entities)),
+                    x,
+                    y,
+                    z,
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: VarInt(0),
+                    velocity: rad_core::types::LpVec3::ZERO,
+                },
+                None,
+            )
+            .await;
+    }
 
     for event in events {
         match event {

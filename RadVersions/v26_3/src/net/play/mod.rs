@@ -787,6 +787,66 @@ pub(super) async fn run_play(
                 )
                 .await;
             }
+        } else if frame.id == rad_core::packet::play::Interact::ID {
+            if let Ok(interact) = frame.decode_as::<rad_core::packet::play::Interact>() {
+                let (cur_dim, game_mode) = {
+                    let players = state.players.read().await;
+                    players
+                        .get(&entity_id)
+                        .map_or((crate::world::worldgen::DimensionId::Overworld, 0), |p| {
+                            (p.dimension, p.game_mode)
+                        })
+                };
+                let slot_idx = if interact.hand.0 == 1 {
+                    45usize
+                } else {
+                    36usize + usize::from(inventory.lock().unwrap().selected_hotbar)
+                };
+                let held_id = inventory.lock().unwrap().slots[slot_idx].item_id;
+                if held_id > 0
+                    && let Some(item_name) = state.registries.item_name_by_id(held_id)
+                {
+                    let fed = {
+                        let mut entities = state.entities.write().await;
+                        if let Some(mob) = entities.get(interact.entity_id.0)
+                            && mob.dimension == cur_dim
+                        {
+                            let dx = mob.x - cur_x;
+                            let dy = mob.y - cur_y;
+                            let dz = mob.z - cur_z;
+                            if dx * dx + dy * dy + dz * dz <= 36.0 {
+                                entities.try_feed_mob(interact.entity_id.0, item_name)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if fed && game_mode != 1 {
+                        let (state_id, updated_slot) = {
+                            let mut inv = inventory.lock().unwrap();
+                            inv.slots[slot_idx].count -= 1;
+                            if inv.slots[slot_idx].count <= 0 {
+                                inv.slots[slot_idx] = rad_core::packet::play::SimpleSlot::default();
+                                inv.slot_components[slot_idx] = Default::default();
+                            }
+                            inv.state_id = inv.state_id.wrapping_add(1);
+                            (inv.state_id, inv.slots[slot_idx])
+                        };
+                        if let Ok(bytes) =
+                            encode_to_bytes(&rad_core::packet::play::ContainerSetSlot {
+                                window_id: VarInt(0),
+                                state_id: VarInt(state_id),
+                                slot: slot_idx as i16,
+                                item: updated_slot,
+                            })
+                        {
+                            let _ = tx.try_send(bytes);
+                        }
+                    }
+                }
+            }
         } else if frame.id == Attack::ID {
             let target_id = frame.decode_as::<Attack>().ok().map(|a| a.entity_id.0);
             if let Some(target_id) = target_id {
