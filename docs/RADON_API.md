@@ -30,11 +30,22 @@ route_to = "127.0.0.1:25568"
 The proxy and `RadServer` execute each `.wasm` module within a `wasmi` sandbox with a fuel limit of `WASM_HOOK_FUEL = 100_000` instructions per hook invocation and `StoreLimits` (`16 MiB` linear memory, `10_000` table elements, `4` instances, `2` memories, `4` tables).
 
 ### Exports That `.wasm` Can Implement
+
+**`RadProxy` hooks:**
 - `radon_on_handshake(protocol_version: i32, server_port: i32, next_state: i32) -> i32`
   - `next_state`: `1` = `Status`, `2` = `Login`, `3` = `Transfer`.
   - Return `1` to reject the connection (`RadonAction::Deny`), or `0` to allow it.
 - `radon_on_login(online_players: i32) -> i32`
   - Return `1` to reject the login (`RadonAction::Deny`), or `0` to allow it.
+
+**`RadServer` (`v26_3`) hooks:**
+- `radon_on_player_join(entity_id: i32)`
+- `radon_on_player_quit(entity_id: i32)`
+- `radon_on_player_chat(entity_id: i32) -> i32` (`0` = Allow, `1` = Cancel)
+- `radon_on_block_break(x: i32, y: i32, z: i32, state_id: i32) -> i32` (`0` = Allow, `1` = Cancel)
+- `radon_on_block_place(x: i32, y: i32, z: i32, state_id: i32) -> i32` (`0` = Allow, `1` = Cancel)
+- `radon_on_player_damage(entity_id: i32, amount: f32) -> i32` (`0` = Allow, `1` = Cancel)
+- `radon_on_server_tick(tick: i64)`
 
 ### Host Functions (namespace `"radbyte"`)
 | Function | Availability | Signature | Description |
@@ -83,5 +94,21 @@ Copy `.wasm` into `radons/`, and its configuration (if needed) into `radonfigs/<
 Shared interfaces are maintained in a dedicated library crate [`RadAPI`](../RadAPI/src/lib.rs) (`rad-api`) with Cargo features for each version:
 - `rad-api = { path = "../RadAPI", default-features = false, features = ["v1"] }` — loads **only `v1`** (ideal for lightweight `.wasm` radons).
 - `rad-api = { path = "../RadAPI", default-features = false, features = ["v2"] }` — loads **only `v2`** (reserved for future API revisions).
-- `rad_api::v1` (`API_VERSION = 1`) — `ProxyRadon`, `RadonContext`, `RadonAction`, `RadonManifest`, `RadonTarget`, and `rad_api::v1::wasm`.
+- `rad_api::v1` (`API_VERSION = 1`) — `ProxyRadon`, `RadonContext`, `RadonAction`, `RadonManifest`, `RadonTarget`, `ServerRadon`, `ServerPlayerContext`, `ServerCommandAction`, `ServerEventResult`, and `rad_api::v1::wasm`.
 - `rad_api::latest` — alias to the currently active/enabled API version.
+
+---
+
+## 4. Service Execution Matrix & C-ABI Compatibility
+
+| Service | Radon Execution | Manifest Tracking | Notes |
+|---|---|---|---|
+| `RadProxy` | Yes (`*.toml` routes, `*.wasm`, native `ProxyRadon`) | Yes | Fuel-metered (`WASM_HOOK_FUEL = 100_000`) & memory-capped (`16 MiB`) `wasmi` sandbox |
+| `RadServer` (`v26_3`) | Yes (`*.wasm`, native `ServerRadon`) | Yes | Fuel-metered & memory-capped `wasmi` sandbox; hot-reloadable via `reload` |
+| `RadLimbo` | No | Yes (`radons` command) | Lists installed manifests in `radons/` only; does not execute WASM/native hooks |
+
+### C-ABI Exports (`rad_api::ffi`)
+For dynamic shared-library loading, `rad-api` exports:
+- `rad_api_abi_version() -> u32` (currently `1`)
+- `rad_api_supported_versions(out_ptr: *mut u32, cap: usize) -> usize`
+- `rad_api_package_version() -> *const c_char`

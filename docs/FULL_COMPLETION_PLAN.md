@@ -55,15 +55,15 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Document public APIs, supported versions and limitations *(`#![warn(missing_docs)]` passes with zero warnings)*.
 
 ## PHASE 3 — RADAPI AND RADON COMPLETION
-- [ ] Inventory ABI exports, WASM interfaces, hooks, capabilities and versions.
-- [ ] Define the complete stable API surface for Proxy and Server.
-- [ ] Implement missing lifecycle, player, server and gameplay events/actions required by the agreed scope.
-- [ ] Verify ABI compatibility, version negotiation and error handling.
-- [ ] Verify permissions, host-action validation, memory/fuel limits and traps.
-- [ ] Test loading, unloading, reload, failure isolation and shutdown.
-- [ ] Test real compiled guest plugins against both supported hosts.
-- [ ] Document which services execute Radons and which only track manifests.
-- [ ] Publish examples and compatibility documentation.
+- [x] Inventory ABI exports, WASM interfaces, hooks, capabilities and versions (`RadAPI/src/ffi.rs`, `RadAPI/src/v1/`, `RadAPI/src/v2/`).
+- [x] Define the complete stable API surface for Proxy and Server (`RadAPI/src/v1/mod.rs`, `RadAPI/src/v1/wasm.rs`, `docs/RADON_API.md`).
+- [x] Implement missing lifecycle, player, server and gameplay events/actions required by the agreed scope (`ProxyRadon`, `ServerRadon`, `WasmProxyRadon`, `WasmServerRadon`).
+- [x] Verify ABI compatibility, version negotiation and error handling (`ffi::tests::ffi_exports_report_abi_and_supported_versions`, `cargo test -p rad-api --all-features`).
+- [x] Verify permissions, host-action validation, memory/fuel limits and traps (`wasm_radon_enforces_memory_limits`, `wasm_radon_executes_fuel_metered_hook`, `wasm_server_radon_enforces_memory_limits_and_reads_config`).
+- [x] Test loading, unloading, reload, failure isolation and shutdown (`RadonManager` / `ServerRadonManager`).
+- [x] Test real compiled guest plugins against both supported hosts (`rad_proxy::radon::tests::compiled_wasm32_guest_radon_works` & `rad_version_26_3::radon::tests::compiled_wasm32_guest_radon_works`).
+- [x] Document which services execute Radons and which only track manifests (`docs/RADON_API.md` §4).
+- [x] Publish examples and compatibility documentation (`examples/radon-guest-example`, `examples/radon-guest-proxy`, `docs/RADON_API.md`).
 
 ## PHASE 4 — RADPROXY COMPLETION
 - [ ] Define the exact supported client/backend version and forwarding matrix.
