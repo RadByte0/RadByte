@@ -136,6 +136,56 @@ impl PlayerInventory {
         self.slots.get(idx).copied().unwrap_or_default()
     }
 
+    /// Executes an Anvil craft using `left_idx` and `right_idx` inventory slots, writing the result to `out_idx`.
+    pub fn anvil_craft_slots(
+        &mut self,
+        left_idx: usize,
+        right_idx: usize,
+        out_idx: usize,
+        rename_text: Option<&str>,
+        xp: &mut crate::gameplay::xp::PlayerXpState,
+        is_creative: bool,
+    ) -> Result<i32, anvil::AnvilError> {
+        if left_idx == right_idx
+            || left_idx >= self.slots.len()
+            || right_idx >= self.slots.len()
+            || out_idx >= self.slots.len()
+        {
+            return Err(anvil::AnvilError::InvalidInputs);
+        }
+
+        let mut left = self.slots[left_idx];
+        let mut left_comp = self.slot_components[left_idx].clone();
+        let mut right = self.slots[right_idx];
+        let mut right_comp = self.slot_components[right_idx].clone();
+
+        let max_dur = self
+            .registries
+            .item_name_by_id(left.item_id)
+            .and_then(tool_max_durability);
+
+        let (result, out_comp, cost) = anvil::apply_anvil_craft(
+            &mut left,
+            &mut left_comp,
+            &mut right,
+            &mut right_comp,
+            rename_text,
+            max_dur,
+            false,
+            xp,
+            is_creative,
+        )?;
+
+        self.slots[left_idx] = left;
+        self.slot_components[left_idx] = left_comp;
+        self.slots[right_idx] = right;
+        self.slot_components[right_idx] = right_comp;
+        self.slots[out_idx] = result;
+        self.slot_components[out_idx] = out_comp;
+        self.state_id = self.state_id.wrapping_add(1);
+        Ok(cost)
+    }
+
     /// Builds a [`ContainerSetContent`] packet for syncing the player inventory.
     #[must_use]
     pub fn to_container_set_content(&self) -> ContainerSetContent {
@@ -2375,6 +2425,21 @@ mod crafting_tests {
             ..Default::default()
         };
         assert!(inv.damage_held_tool(1).is_none());
-        assert_eq!(inv.slots[36].count, 1);
+
+        // Anvil craft across inventory slots renames and consumes XP
+        let mut xp = crate::gameplay::xp::PlayerXpState::default();
+        xp.add_levels(3);
+        inv.slots[37] = SimpleSlot::default();
+        let cost = inv
+            .anvil_craft_slots(36, 37, 38, Some("Starter Pick"), &mut xp, false)
+            .unwrap();
+        assert_eq!(cost, 1);
+        assert_eq!(xp.level, 2);
+        assert_eq!(
+            inv.slot_components[38].custom_name.as_deref(),
+            Some("Starter Pick")
+        );
+        assert_eq!(inv.slots[36].count, 0);
+        assert_eq!(inv.slots[38].count, 1);
     }
 }
