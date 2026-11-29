@@ -2,9 +2,65 @@
 
 use super::*;
 
+/// Variant of a furnace-family workstation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FurnaceKind {
+    /// Standard furnace (`200` ticks per smelt, accepts all smeltables).
+    #[default]
+    Furnace,
+    /// Blast furnace (`100` ticks per smelt, ores and raw metals only).
+    BlastFurnace,
+    /// Smoker (`100` ticks per smelt, food items only).
+    Smoker,
+}
+
+impl FurnaceKind {
+    /// Resolves a block registry name into a [`FurnaceKind`].
+    #[must_use]
+    pub fn from_block_name(name: &str) -> Option<Self> {
+        match name {
+            "minecraft:furnace" => Some(Self::Furnace),
+            "minecraft:blast_furnace" => Some(Self::BlastFurnace),
+            "minecraft:smoker" => Some(Self::Smoker),
+            _ => None,
+        }
+    }
+
+    /// Ticks required per completed smelt/cook operation.
+    #[must_use]
+    pub const fn cook_ticks(self) -> u16 {
+        match self {
+            Self::Furnace => 200,
+            Self::BlastFurnace | Self::Smoker => 100,
+        }
+    }
+
+    /// Fuel burn divisor (`2` = 2× faster fuel consumption on blast furnace & smoker).
+    #[must_use]
+    pub const fn fuel_divisor(self) -> u16 {
+        match self {
+            Self::Furnace => 1,
+            Self::BlastFurnace | Self::Smoker => 2,
+        }
+    }
+
+    /// Default UI screen title for this workstation.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Furnace => "Furnace",
+            Self::BlastFurnace => "Blast Furnace",
+            Self::Smoker => "Smoker",
+        }
+    }
+}
+
 /// Persistent furnace block-entity state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FurnaceEntity {
+    /// Workstation variant (`Furnace`, `BlastFurnace`, or `Smoker`).
+    #[serde(default)]
+    pub kind: FurnaceKind,
     /// Input item slot.
     pub input_item: i32,
     /// Input item count.
@@ -19,7 +75,7 @@ pub struct FurnaceEntity {
     pub output_count: i32,
     /// Remaining burn ticks.
     pub burn_time: u16,
-    /// Current smelt progress (`0..200`).
+    /// Current smelt progress (`0..cook_ticks`).
     pub cook_progress: u16,
 }
 
@@ -30,33 +86,76 @@ impl FurnaceEntity {
         input_item: i32,
         provider: &dyn rad_core::registry_provider::RegistryProvider,
     ) -> Option<i32> {
-        let out_name = match provider.item_name_by_id(input_item)? {
-            "minecraft:cobblestone" => "minecraft:stone",
-            "minecraft:cobbled_deepslate" => "minecraft:deepslate",
-            "minecraft:sand" | "minecraft:red_sand" => "minecraft:glass",
-            "minecraft:oak_log"
-            | "minecraft:spruce_log"
-            | "minecraft:birch_log"
-            | "minecraft:jungle_log"
-            | "minecraft:acacia_log"
-            | "minecraft:dark_oak_log" => "minecraft:charcoal",
-            "minecraft:raw_iron" | "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" => {
-                "minecraft:iron_ingot"
-            }
-            "minecraft:raw_copper" | "minecraft:copper_ore" | "minecraft:deepslate_copper_ore" => {
-                "minecraft:copper_ingot"
-            }
-            "minecraft:raw_gold" | "minecraft:gold_ore" | "minecraft:deepslate_gold_ore" => {
-                "minecraft:gold_ingot"
-            }
-            "minecraft:porkchop" => "minecraft:cooked_porkchop",
-            "minecraft:beef" => "minecraft:cooked_beef",
-            "minecraft:chicken" => "minecraft:cooked_chicken",
-            "minecraft:mutton" => "minecraft:cooked_mutton",
-            "minecraft:potato" => "minecraft:baked_potato",
-            "minecraft:clay_ball" => "minecraft:brick",
-            "minecraft:netherrack" => "minecraft:nether_brick",
-            _ => return None,
+        Self::smelt_result_for_kind(FurnaceKind::Furnace, input_item, provider)
+    }
+
+    /// Returns the smelted output item ID for `input_item` in a specific `kind` workstation.
+    #[must_use]
+    pub fn smelt_result_for_kind(
+        kind: FurnaceKind,
+        input_item: i32,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+    ) -> Option<i32> {
+        let in_name = provider.item_name_by_id(input_item)?;
+        let out_name = match kind {
+            FurnaceKind::BlastFurnace => match in_name {
+                "minecraft:raw_iron" | "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" => {
+                    "minecraft:iron_ingot"
+                }
+                "minecraft:raw_copper"
+                | "minecraft:copper_ore"
+                | "minecraft:deepslate_copper_ore" => "minecraft:copper_ingot",
+                "minecraft:raw_gold" | "minecraft:gold_ore" | "minecraft:deepslate_gold_ore" => {
+                    "minecraft:gold_ingot"
+                }
+                "minecraft:ancient_debris" => "minecraft:netherite_scrap",
+                _ => return None,
+            },
+            FurnaceKind::Smoker => match in_name {
+                "minecraft:porkchop" => "minecraft:cooked_porkchop",
+                "minecraft:beef" => "minecraft:cooked_beef",
+                "minecraft:chicken" => "minecraft:cooked_chicken",
+                "minecraft:mutton" => "minecraft:cooked_mutton",
+                "minecraft:rabbit" => "minecraft:cooked_rabbit",
+                "minecraft:cod" => "minecraft:cooked_cod",
+                "minecraft:salmon" => "minecraft:cooked_salmon",
+                "minecraft:potato" => "minecraft:baked_potato",
+                "minecraft:kelp" => "minecraft:dried_kelp",
+                _ => return None,
+            },
+            FurnaceKind::Furnace => match in_name {
+                "minecraft:cobblestone" => "minecraft:stone",
+                "minecraft:cobbled_deepslate" => "minecraft:deepslate",
+                "minecraft:sand" | "minecraft:red_sand" => "minecraft:glass",
+                "minecraft:oak_log"
+                | "minecraft:spruce_log"
+                | "minecraft:birch_log"
+                | "minecraft:jungle_log"
+                | "minecraft:acacia_log"
+                | "minecraft:dark_oak_log" => "minecraft:charcoal",
+                "minecraft:raw_iron" | "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" => {
+                    "minecraft:iron_ingot"
+                }
+                "minecraft:raw_copper"
+                | "minecraft:copper_ore"
+                | "minecraft:deepslate_copper_ore" => "minecraft:copper_ingot",
+                "minecraft:raw_gold" | "minecraft:gold_ore" | "minecraft:deepslate_gold_ore" => {
+                    "minecraft:gold_ingot"
+                }
+                "minecraft:ancient_debris" => "minecraft:netherite_scrap",
+                "minecraft:porkchop" => "minecraft:cooked_porkchop",
+                "minecraft:beef" => "minecraft:cooked_beef",
+                "minecraft:chicken" => "minecraft:cooked_chicken",
+                "minecraft:mutton" => "minecraft:cooked_mutton",
+                "minecraft:rabbit" => "minecraft:cooked_rabbit",
+                "minecraft:cod" => "minecraft:cooked_cod",
+                "minecraft:salmon" => "minecraft:cooked_salmon",
+                "minecraft:potato" => "minecraft:baked_potato",
+                "minecraft:kelp" => "minecraft:dried_kelp",
+                "minecraft:clay_ball" => "minecraft:brick",
+                "minecraft:netherrack" => "minecraft:nether_brick",
+                _ => return None,
+            },
         };
         provider.item_by_name(out_name)
     }
@@ -82,9 +181,11 @@ impl FurnaceEntity {
     ) -> bool {
         let mut changed = false;
         let can_smelt = self.input_count > 0
-            && Self::smelt_result_with(self.input_item, provider).is_some_and(|out_id| {
-                self.output_count == 0 || (self.output_item == out_id && self.output_count < 64)
-            });
+            && Self::smelt_result_for_kind(self.kind, self.input_item, provider).is_some_and(
+                |out_id| {
+                    self.output_count == 0 || (self.output_item == out_id && self.output_count < 64)
+                },
+            );
 
         if self.burn_time > 0 {
             self.burn_time -= 1;
@@ -100,16 +201,18 @@ impl FurnaceEntity {
             if self.fuel_count == 0 {
                 self.fuel_item = 0;
             }
-            self.burn_time = ticks;
+            self.burn_time = (ticks / self.kind.fuel_divisor()).max(1);
             changed = true;
         }
 
         if self.burn_time > 0 && can_smelt {
             self.cook_progress += 1;
             changed = true;
-            if self.cook_progress >= 200 {
+            if self.cook_progress >= self.kind.cook_ticks() {
                 self.cook_progress = 0;
-                if let Some(out_id) = Self::smelt_result_with(self.input_item, provider) {
+                if let Some(out_id) =
+                    Self::smelt_result_for_kind(self.kind, self.input_item, provider)
+                {
                     self.input_count -= 1;
                     if self.input_count == 0 {
                         self.input_item = 0;
@@ -364,5 +467,108 @@ impl FurnaceStore {
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn blast_furnace_and_smoker_smelt_at_2x_speed_and_filter_categories() {
+        let provider = Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let reg = crate::registries::Version26_3Registries::from_provider(provider.clone(), true)
+            .unwrap();
+        let raw_iron = reg.item_by_name("minecraft:raw_iron");
+        let iron_ingot = reg.item_by_name("minecraft:iron_ingot");
+        let beef = reg.item_by_name("minecraft:beef");
+        let cooked_beef = reg.item_by_name("minecraft:cooked_beef");
+        let coal = reg.item_by_name("minecraft:coal");
+
+        if let (Some(raw_iron), Some(iron_ingot), Some(coal)) = (raw_iron, iron_ingot, coal) {
+            let mut bf = FurnaceEntity {
+                kind: FurnaceKind::BlastFurnace,
+                input_item: raw_iron,
+                input_count: 1,
+                fuel_item: coal,
+                fuel_count: 1,
+                ..Default::default()
+            };
+            for _ in 0..100 {
+                bf.tick_with(provider.as_ref());
+            }
+            assert_eq!(bf.output_item, iron_ingot);
+            assert_eq!(bf.output_count, 1);
+            assert_eq!(bf.burn_time, 700); // 1600 / 2 - 100
+        }
+
+        if let (Some(beef), Some(cooked_beef), Some(coal)) = (beef, cooked_beef, coal) {
+            // Blast furnace rejects food
+            assert!(
+                FurnaceEntity::smelt_result_for_kind(
+                    FurnaceKind::BlastFurnace,
+                    beef,
+                    provider.as_ref()
+                )
+                .is_none()
+            );
+            // Smoker cooks food in 100 ticks
+            let mut sm = FurnaceEntity {
+                kind: FurnaceKind::Smoker,
+                input_item: beef,
+                input_count: 1,
+                fuel_item: coal,
+                fuel_count: 1,
+                ..Default::default()
+            };
+            for _ in 0..100 {
+                sm.tick_with(provider.as_ref());
+            }
+            assert_eq!(sm.output_item, cooked_beef);
+            assert_eq!(sm.output_count, 1);
+        }
+
+        // Persistence round-trip preserves FurnaceKind
+        let dir = std::env::temp_dir().join(format!("rad_furnace_kind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FurnaceStore::default();
+        store.insert_in(
+            DimensionId::Overworld,
+            1,
+            64,
+            1,
+            FurnaceEntity {
+                kind: FurnaceKind::BlastFurnace,
+                ..Default::default()
+            },
+        );
+        store.insert_in(
+            DimensionId::Overworld,
+            2,
+            64,
+            1,
+            FurnaceEntity {
+                kind: FurnaceKind::Smoker,
+                ..Default::default()
+            },
+        );
+        FurnaceStore::write_snapshot_atomic(&dir, &store.all_furnaces()).unwrap();
+        let loaded = FurnaceStore::load_from_dir(&dir);
+        assert_eq!(
+            loaded
+                .get_in(DimensionId::Overworld, 1, 64, 1)
+                .unwrap()
+                .kind,
+            FurnaceKind::BlastFurnace
+        );
+        assert_eq!(
+            loaded
+                .get_in(DimensionId::Overworld, 2, 64, 1)
+                .unwrap()
+                .kind,
+            FurnaceKind::Smoker
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

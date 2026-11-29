@@ -320,7 +320,11 @@ pub(super) async fn handle_use_item_on(
                 )
                 .await;
         }
-    } else if !dead && mode != 3 && clicked_within_reach && clicked_name == "minecraft:furnace" {
+    } else if !dead
+        && mode != 3
+        && clicked_within_reach
+        && let Some(clicked_kind) = crate::world::sim::FurnaceKind::from_block_name(&clicked_name)
+    {
         *open_chest_pos = None;
         let fpos = (
             cur_dim,
@@ -331,17 +335,22 @@ pub(super) async fn handle_use_item_on(
         *open_furnace_pos = Some(fpos);
         let fsnap = {
             let mut furnaces = state.furnaces.write().await;
-            furnaces
-                .ensure_get_mut_in(fpos.0, fpos.1, fpos.2, fpos.3)
-                .clone()
+            let ent = furnaces.ensure_get_mut_in(fpos.0, fpos.1, fpos.2, fpos.3);
+            ent.kind = clicked_kind;
+            ent.clone()
         };
         let mut batch = BytesMut::with_capacity(512);
         let wid = VarInt(crate::gameplay::inventory::FURNACE_WINDOW_ID);
+        let window_type = match clicked_kind {
+            crate::world::sim::FurnaceKind::Furnace => state.registries.menus.furnace,
+            crate::world::sim::FurnaceKind::BlastFurnace => state.registries.menus.blast_furnace,
+            crate::world::sim::FurnaceKind::Smoker => state.registries.menus.smoker,
+        };
         let _ = encode_packet(
             &OpenScreen {
                 window_id: wid,
-                window_type: VarInt(state.registries.menus.furnace),
-                title: rad_core::nbt::NbtTag::String("Furnace".into()),
+                window_type: VarInt(window_type),
+                title: rad_core::nbt::NbtTag::String(clicked_kind.title().into()),
             },
             &mut batch,
         );
@@ -388,7 +397,7 @@ pub(super) async fn handle_use_item_on(
             &rad_core::packet::play::ContainerSetData {
                 window_id: wid,
                 property: 3,
-                value: 200,
+                value: fsnap.kind.cook_ticks() as i16,
             },
             &mut batch,
         );
@@ -811,13 +820,19 @@ pub(super) async fn handle_use_item_on(
                         .or_default()
                         .blocks_placed += 1;
                     let placed_name = state.registries.block_by_state(block_state).map(|b| b.name);
-                    if placed_name.as_deref() == Some("minecraft:furnace") {
+                    if let Some(kind) = placed_name
+                        .as_deref()
+                        .and_then(crate::world::sim::FurnaceKind::from_block_name)
+                    {
                         state.furnaces.write().await.insert_in(
                             cur_dim,
                             place_pos.x,
                             place_pos.y,
                             place_pos.z,
-                            crate::world::sim::FurnaceEntity::default(),
+                            crate::world::sim::FurnaceEntity {
+                                kind,
+                                ..Default::default()
+                            },
                         );
                     }
                     if placed_name.as_deref() == Some("minecraft:chest") {

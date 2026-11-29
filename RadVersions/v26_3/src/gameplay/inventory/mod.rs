@@ -665,6 +665,50 @@ impl PlayerInventory {
                     count: 1,
                     item_id: shield,
                 };
+            } else {
+                let smooth_stone = item_id("minecraft:smooth_stone");
+                let blast_furnace = item_id("minecraft:blast_furnace");
+                let smoker = item_id("minecraft:smoker");
+                if iron > 0
+                    && items.furnace > 0
+                    && smooth_stone > 0
+                    && blast_furnace > 0
+                    && match_3x3([
+                        iron,
+                        iron,
+                        iron,
+                        iron,
+                        items.furnace,
+                        iron,
+                        smooth_stone,
+                        smooth_stone,
+                        smooth_stone,
+                    ])
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: blast_furnace,
+                    };
+                } else if items.oak_log > 0
+                    && items.furnace > 0
+                    && smoker > 0
+                    && match_3x3([
+                        0,
+                        items.oak_log,
+                        0,
+                        items.oak_log,
+                        items.furnace,
+                        items.oak_log,
+                        0,
+                        items.oak_log,
+                        0,
+                    ])
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: smoker,
+                    };
+                }
             }
         }
 

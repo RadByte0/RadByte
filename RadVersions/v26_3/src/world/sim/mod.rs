@@ -3,8 +3,7 @@
 mod furnace;
 mod redstone;
 
-pub use furnace::FurnaceEntity;
-pub use furnace::FurnaceStore;
+pub use furnace::{FurnaceEntity, FurnaceKind, FurnaceStore};
 pub use redstone::{RedstoneWireState, WireConnection};
 use redstone::{
     button_is_powered_with, button_toggle_state_with, is_block_strongly_powered_at,

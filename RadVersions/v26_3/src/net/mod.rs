@@ -2477,6 +2477,7 @@ mod playerdata_nbt_tests {
             64,
             7,
             crate::world::sim::FurnaceEntity {
+                kind: crate::world::sim::FurnaceKind::Furnace,
                 input_item: item_id,
                 input_count: 8,
                 fuel_item: item_id,

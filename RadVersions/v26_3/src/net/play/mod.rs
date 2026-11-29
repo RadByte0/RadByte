@@ -1288,7 +1288,10 @@ pub(super) async fn run_play(
                                                     .await;
                                             }
                                         }
-                                        if broken_name.as_deref() == Some("minecraft:furnace") {
+                                        if broken_name.as_deref().is_some_and(|n| {
+                                            crate::world::sim::FurnaceKind::from_block_name(n)
+                                                .is_some()
+                                        }) {
                                             let removed = state
                                                 .furnaces
                                                 .write()

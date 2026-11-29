@@ -60,7 +60,7 @@ Question: *"The monitoring graph shows approximately 0.18% CPU. Which process an
 - [~] Verify common mob interactions and basic lighting. *(Headless/E2E verified; real-client verification `[!]`)*
 - [~] Verify multiplayer containers and progression after restart. *(Headless/E2E verified; real-client verification `[!]`)*
 - [ ] Fix discrepancies discovered during the playtest.
-- [ ] Record remaining vanilla differences. *(See `docs/GAMEPLAY_LIMITATIONS.md`)*
+- [x] Record remaining vanilla differences. *(Documented in `docs/GAMEPLAY_LIMITATIONS.md`)*
 
 ## PHASE 5 — PRODUCTION LOAD AND RELEASE CHECKS (High)
 
@@ -79,6 +79,6 @@ Question: *"The monitoring graph shows approximately 0.18% CPU. Which process an
 - [~] Expand recipes, item components and containers.
 - [ ] Expand fluids, lighting, redstone and block behavior.
 - [ ] Expand mob AI, spawning, breeding and villager trading.
-- [ ] Add advanced workstations and remaining survival systems.
+- [~] Add advanced workstations and remaining survival systems. *(Added `BlastFurnace` & `Smoker` workstations with 2× cook/fuel rates, category filtering, crafting recipes, UI opening, and persistence; `Anvil`/`Enchanting`/`Brewing` pending)*
 - [ ] Expand commands, datapacks, advancements and structures.
 - [ ] Test each feature against the matching Minecraft version.

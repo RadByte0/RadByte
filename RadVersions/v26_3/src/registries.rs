@@ -180,6 +180,10 @@ pub struct MenuIds {
     pub crafting: i32,
     /// `minecraft:furnace`
     pub furnace: i32,
+    /// `minecraft:blast_furnace` (falls back to `furnace` in minimal fixtures)
+    pub blast_furnace: i32,
+    /// `minecraft:smoker` (falls back to `furnace` in minimal fixtures)
+    pub smoker: i32,
 }
 
 /// Resolved 26.3 registries backed by a [`RegistryProvider`].
@@ -321,9 +325,16 @@ impl Version26_3Registries {
             zombie,
         };
 
+        let furnace_menu = require_menu(provider.as_ref(), "minecraft:furnace")?;
         let menus = MenuIds {
             crafting: require_menu(provider.as_ref(), "minecraft:crafting")?,
-            furnace: require_menu(provider.as_ref(), "minecraft:furnace")?,
+            furnace: furnace_menu,
+            blast_furnace: provider
+                .menu_by_name("minecraft:blast_furnace")
+                .unwrap_or(furnace_menu),
+            smoker: provider
+                .menu_by_name("minecraft:smoker")
+                .unwrap_or(furnace_menu),
         };
 
         Ok(Self {
