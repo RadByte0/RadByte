@@ -813,6 +813,14 @@ async fn handle_server_command_inner(
                 }
             };
             if let Some((eid, spawn_pkt)) = spawn_result {
+                if matches!(kind, MobKind::Villager) {
+                    state.villagers.write().await.insert(
+                        eid,
+                        crate::gameplay::villager::VillagerMerchant::new(
+                            crate::gameplay::villager::VillagerProfession::Farmer,
+                        ),
+                    );
+                }
                 state.broadcast_except(&spawn_pkt, None).await;
                 reply_cmd(tx, format!("Summoned {mob_name} (id={eid})."));
             } else {
@@ -821,8 +829,55 @@ async fn handle_server_command_inner(
                     format!("Mob cap reached ({} max mobs).", state.config.max_mobs),
                 );
             }
+        } else if mob_name.eq_ignore_ascii_case("wither")
+            || mob_name.eq_ignore_ascii_case("minecraft:wither")
+            || mob_name.eq_ignore_ascii_case("ender_dragon")
+            || mob_name.eq_ignore_ascii_case("minecraft:ender_dragon")
+        {
+            let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+            let kind = if mob_name.to_ascii_lowercase().contains("dragon") {
+                crate::gameplay::vehicles_bosses::BossKind::EnderDragon
+            } else {
+                crate::gameplay::vehicles_bosses::BossKind::Wither
+            };
+            state.bosses.write().await.insert(
+                eid,
+                crate::gameplay::vehicles_bosses::BossState::new(
+                    kind,
+                    crate::world::worldgen::DimensionId::Overworld,
+                ),
+            );
+            reply_cmd(tx, format!("Summoned boss {mob_name} (id={eid})."));
+        } else if mob_name.eq_ignore_ascii_case("boat")
+            || mob_name.eq_ignore_ascii_case("oak_boat")
+            || mob_name.eq_ignore_ascii_case("minecart")
+        {
+            let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+            let kind = if mob_name.to_ascii_lowercase().contains("minecart") {
+                crate::gameplay::vehicles_bosses::VehicleKind::Minecart
+            } else {
+                crate::gameplay::vehicles_bosses::VehicleKind::Boat
+            };
+            state.vehicles.write().await.insert(
+                eid,
+                crate::gameplay::vehicles_bosses::VehicleState {
+                    entity_id: eid,
+                    kind,
+                    dimension: crate::world::worldgen::DimensionId::Overworld,
+                    x: state.config.spawn_x + 2.0,
+                    y: state.config.spawn_y,
+                    z: state.config.spawn_z + 2.0,
+                    vx: 0.0,
+                    vz: 0.0,
+                    passenger_id: None,
+                },
+            );
+            reply_cmd(tx, format!("Summoned vehicle {mob_name} (id={eid})."));
         } else {
-            reply_cmd(tx, "Unknown mob. Try: zombie, pig, skeleton".into());
+            reply_cmd(
+                tx,
+                "Unknown entity. Try: zombie, pig, skeleton, villager, wither, ender_dragon, boat, minecart".into(),
+            );
         }
     } else if cmd.eq_ignore_ascii_case("heal") {
         if perm_level < 2 {
@@ -2622,6 +2677,13 @@ mod tests {
                 .get_score("fn_score", "Tester"),
             Some(77)
         );
+
+        handle_server_command(&state, &tx, "Tester", "summon villager", None).await;
+        handle_server_command(&state, &tx, "Tester", "summon wither", None).await;
+        handle_server_command(&state, &tx, "Tester", "summon boat", None).await;
+        assert_eq!(state.villagers.read().await.len(), 1);
+        assert_eq!(state.bosses.read().await.len(), 1);
+        assert_eq!(state.vehicles.read().await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
