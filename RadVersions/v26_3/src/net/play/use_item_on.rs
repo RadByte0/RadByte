@@ -117,6 +117,41 @@ pub(super) async fn handle_use_item_on(
     } else if !dead
         && mode != 3
         && clicked_within_reach
+        && let Some((win_id, menu_name, title)) = match clicked_name.as_str() {
+            "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil" => {
+                Some((4, "minecraft:anvil", "Repair & Name"))
+            }
+            "minecraft:enchanting_table" => Some((5, "minecraft:enchantment", "Enchant")),
+            "minecraft:brewing_stand" => Some((6, "minecraft:brewing_stand", "Brewing Stand")),
+            "minecraft:stonecutter" => Some((7, "minecraft:stonecutter", "Stonecutter")),
+            "minecraft:smithing_table" => Some((8, "minecraft:smithing", "Upgrade Gear")),
+            _ => None,
+        }
+        && let Some(window_type) = state.registries.provider().menu_by_name(menu_name)
+    {
+        *open_chest_pos = None;
+        *open_furnace_pos = None;
+        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+            p.open_chest = None;
+        }
+        if clicked_name == "minecraft:brewing_stand" {
+            state.brewing_stands.write().await.ensure_stand(
+                cur_dim,
+                use_on.location.x,
+                use_on.location.y,
+                use_on.location.z,
+            );
+        }
+        if let Ok(open_bytes) = encode_to_bytes(&OpenScreen {
+            window_id: VarInt(win_id),
+            window_type: VarInt(window_type),
+            title: rad_core::nbt::NbtTag::String(title.into()),
+        }) {
+            let _ = tx.try_send(open_bytes);
+        }
+    } else if !dead
+        && mode != 3
+        && clicked_within_reach
         && (state.registries.blocks.lever.min_state..=state.registries.blocks.lever.max_state)
             .contains(&clicked_state)
     {
