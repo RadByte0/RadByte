@@ -402,6 +402,19 @@ impl WorldState {
         self.get_or_load_mut(dim, cx, cz).get_block(lx, y, lz)
     }
 
+    /// Reads a cached block without loading or generating a chunk.
+    pub(crate) fn cached_block_in(
+        &self,
+        dim: worldgen::DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<u16> {
+        self.chunks
+            .get(&(dim, x.div_euclid(16), z.div_euclid(16)))
+            .map(|chunk| chunk.get_block(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize))
+    }
+
     /// Sets the block state ID at Overworld coordinates `(x, y, z)`.
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, state_id: u16) -> bool {
         self.set_block_in(worldgen::DimensionId::Overworld, x, y, z, state_id)

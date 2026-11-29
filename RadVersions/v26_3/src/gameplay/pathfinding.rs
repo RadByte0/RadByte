@@ -22,8 +22,11 @@ impl GridPos {
     }
 
     #[inline]
-    const fn manhattan(self, other: Self) -> i32 {
-        (self.x - other.x).abs() + (self.y - other.y).abs() + (self.z - other.z).abs()
+    fn manhattan(self, other: Self) -> i32 {
+        self.x
+            .abs_diff(other.x)
+            .saturating_add(self.z.abs_diff(other.z))
+            .min(i32::MAX as u32) as i32
     }
 }
 
@@ -125,7 +128,7 @@ where
             } else if !is_solid(nx, current.pos.y, nz) && !is_solid(nx, current.pos.y + 1, nz) {
                 for drop in 1..=3 {
                     let ty = current.pos.y - drop;
-                    if is_solid(nx, ty, nz) {
+                    if is_solid(nx, ty, nz) || is_solid(nx, ty + 1, nz) {
                         break;
                     }
                     if is_solid(nx, ty - 1, nz) {
@@ -182,5 +185,21 @@ mod tests {
         assert_eq!(*path.last().unwrap(), GridPos::new(5, 1, 0));
         // Must not step through the wall at x=2, z=0, y=0.
         assert!(!path.contains(&GridPos::new(2, 0, 0)));
+    }
+
+    #[test]
+    fn falling_path_requires_headroom_at_landing() {
+        // The only adjacent column has a two-block drop but a ceiling above
+        // its landing square. A two-block-tall mob cannot occupy that square.
+        let solid = |x: i32, y: i32, z: i32| {
+            if x == 0 && z == 0 {
+                return y < 0;
+            }
+            if x == 1 && z == 0 {
+                return y <= -3 || y == -1;
+            }
+            true
+        };
+        assert!(find_mob_path(GridPos::new(0, 0, 0), GridPos::new(1, -2, 0), 20, solid).is_none());
     }
 }

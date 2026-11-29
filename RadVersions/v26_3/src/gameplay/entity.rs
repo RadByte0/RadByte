@@ -6,11 +6,19 @@ use rad_core::packet::play::{ItemStack, MetadataEntry, MetadataValue, SetEntityD
 use rad_core::types::{LpVec3, VarInt};
 use uuid::Uuid;
 
+use crate::gameplay::pathfinding::{GridPos, find_mob_path};
 use crate::registries::EntityIds;
 use crate::world::WorldState;
 use crate::world::physics::{Aabb, WorldAabbExt};
 use crate::world::sim::SimulationArea;
 use crate::world::worldgen::DimensionId;
+
+#[derive(Debug)]
+struct MobPath {
+    goal: GridPos,
+    points: Vec<GridPos>,
+    refresh_in: u8,
+}
 
 /// Supported mob archetypes in `RadServer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +554,7 @@ impl DroppedItemEntity {
 #[derive(Debug, Default)]
 pub struct EntityManager {
     mobs: HashMap<i32, MobEntity>,
+    mob_paths: HashMap<i32, MobPath>,
     chunk_buckets: HashMap<(DimensionId, i32, i32), Vec<i32>>,
     projectiles: HashMap<i32, ProjectileEntity>,
     dropped_items: HashMap<i32, DroppedItemEntity>,
@@ -1018,6 +1027,8 @@ impl EntityManager {
         type ChunkMove = (i32, (DimensionId, i32, i32), (DimensionId, i32, i32));
         let mut events = Vec::new();
         let mut chunk_moves: Vec<ChunkMove> = Vec::new();
+        self.mob_paths.retain(|id, _| self.mobs.contains_key(id));
+        let mut path_budget = 4;
 
         for mob in self.mobs.values_mut() {
             if !area.contains_pos(mob.dimension, mob.x, mob.z) {
@@ -1064,14 +1075,74 @@ impl EntityManager {
             }
 
             let speed = mob.kind.speed_per_tick();
-            if let Some((pid, px, _py, pz, dist_sq)) = target_player {
+            if let Some((pid, px, py, pz, dist_sq)) = target_player {
                 let dx = px - mob.x;
                 let dz = pz - mob.z;
                 let dist = dist_sq.sqrt().max(0.001);
                 mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
                 if dist > 1.3 {
-                    mob.vx = mob.vx * 0.5 + (dx / dist) * speed * 0.5;
-                    mob.vz = mob.vz * 0.5 + (dz / dist) * speed * 0.5;
+                    let goal =
+                        GridPos::new(px.floor() as i32, py.floor() as i32, pz.floor() as i32);
+                    let start = GridPos::new(
+                        mob.x.floor() as i32,
+                        mob.y.floor() as i32,
+                        mob.z.floor() as i32,
+                    );
+                    let entry = self
+                        .mob_paths
+                        .entry(mob.entity_id)
+                        .or_insert_with(|| MobPath {
+                            goal,
+                            points: Vec::new(),
+                            refresh_in: 0,
+                        });
+                    entry.refresh_in = entry.refresh_in.saturating_sub(1);
+                    if (entry.goal != goal || entry.refresh_in == 0) && path_budget > 0 {
+                        path_budget -= 1;
+                        entry.goal = goal;
+                        entry.refresh_in = 20;
+                        let regs = std::sync::Arc::clone(world.registries());
+                        entry.points = find_mob_path(start, goal, 256, |x, y, z| {
+                            if !area.contains_block(mob.dimension, x, z) {
+                                return true;
+                            }
+                            world
+                                .cached_block_in(mob.dimension, x, y, z)
+                                .and_then(|state| {
+                                    crate::world::physics::is_solid_block_with(
+                                        state,
+                                        regs.provider().as_ref(),
+                                    )
+                                })
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or_default();
+                    }
+                    while entry.points.first().is_some_and(|point| {
+                        ((f64::from(point.x) + 0.5 - mob.x).powi(2)
+                            + (f64::from(point.z) + 0.5 - mob.z).powi(2))
+                            < 0.09
+                            && (f64::from(point.y) - mob.y).abs() < 0.6
+                    }) {
+                        entry.points.remove(0);
+                    }
+                    let (steer_x, steer_z) = entry.points.first().map_or((dx, dz), |point| {
+                        (
+                            f64::from(point.x) + 0.5 - mob.x,
+                            f64::from(point.z) + 0.5 - mob.z,
+                        )
+                    });
+                    let steer_len = (steer_x * steer_x + steer_z * steer_z).sqrt().max(0.001);
+                    mob.vx = mob.vx * 0.5 + (steer_x / steer_len) * speed * 0.5;
+                    mob.vz = mob.vz * 0.5 + (steer_z / steer_len) * speed * 0.5;
+                    if entry
+                        .points
+                        .first()
+                        .is_some_and(|point| f64::from(point.y) > mob.y + 0.5)
+                        && mob.vy.abs() < 0.001
+                    {
+                        mob.vy = 0.42;
+                    }
                 }
                 if dist <= 1.8 && mob.attack_cooldown == 0 {
                     mob.attack_cooldown = 20;
@@ -1968,6 +2039,33 @@ mod tests {
         assert!(hit2.killed);
         assert_eq!(mgr.len(), 0);
         assert!(mgr.mobs_in_chunk(0, 0).is_empty());
+    }
+
+    #[test]
+    fn hostile_mob_routes_around_wall_without_loading_extra_chunks() {
+        let mut world = test_world();
+        let stone = world.registries().blocks.bedrock.default_state;
+        for z in -1..=1 {
+            world.set_block(3, 64, z, stone);
+            world.set_block(3, 65, z, stone);
+        }
+        // Warm up the adjacent chunk so pathfinding can inspect it without I/O.
+        let _ = world.get_block(0, 64, -1);
+        let before = world.loaded_chunk_count();
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(100, MobKind::Zombie, 1.5, 64.0, 0.5);
+        let players = [(1, DimensionId::Overworld, 5.5, 64.0, 0.5, true)];
+        for _ in 0..150 {
+            mgr.tick(&mut world, &players);
+        }
+        let mob = mgr.get(100).unwrap();
+        assert!(
+            mob.x > 3.5,
+            "mob should navigate around the wall: ({}, {})",
+            mob.x,
+            mob.z
+        );
+        assert_eq!(world.loaded_chunk_count(), before);
     }
 
     #[test]
