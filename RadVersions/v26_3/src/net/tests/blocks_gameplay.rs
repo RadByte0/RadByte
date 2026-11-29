@@ -1341,3 +1341,58 @@ async fn hardcore_login_sets_flag_and_respawns_in_spectator() {
     drop(client);
     let _ = accept.await;
 }
+
+#[tokio::test]
+async fn e2e_bed_sets_respawn_point_on_death() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = test_server_config(ServerForwardingMode::Modern);
+    let state = Arc::new(ServerState::new(cfg));
+
+    let accept_state = Arc::clone(&state);
+    let accept = tokio::spawn(async move {
+        if let Ok((sock, peer)) = listener.accept().await {
+            handle_connection(sock, peer, accept_state).await;
+        }
+    });
+
+    let (mut client, mut buf) = connect_test_player(addr, "BedSleeper").await;
+    let (eid, uuid) = {
+        let players = state.players.read().await;
+        let p = players.values().next().unwrap();
+        (p.entity_id, p.uuid)
+    };
+    // Simulate setting bed spawn point and dying
+    state.bed_spawns.write().await.insert(uuid, (12.5, 64.5625, -4.5));
+    if let Some(p) = state.players.write().await.get_mut(&eid) {
+        p.dead = true;
+        p.hp = 0.0;
+    }
+    send_packet(
+        &mut client,
+        &ClientCommand {
+            action_id: VarInt(0),
+        },
+    )
+    .await
+    .unwrap();
+
+    let pos = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = read_raw_frame(&mut client, &mut buf, 1024 * 1024)
+                .await
+                .unwrap();
+            if frame.id == SynchronizePlayerPosition::ID {
+                return frame.decode_as::<SynchronizePlayerPosition>().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!((pos.x - 12.5).abs() < 1e-4);
+    assert!((pos.y - 64.5625).abs() < 1e-4);
+    assert!((pos.z - (-4.5)).abs() < 1e-4);
+
+    drop(client);
+    let _ = accept.await;
+}

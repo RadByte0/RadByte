@@ -962,6 +962,13 @@ pub(super) async fn run_play(
             if let Ok(cmd) = frame.decode_as::<ClientCommand>()
                 && cmd.action_id.0 == 0
             {
+                let (respawn_x, respawn_y, respawn_z) = state
+                    .bed_spawns
+                    .read()
+                    .await
+                    .get(&player_uuid)
+                    .copied()
+                    .unwrap_or((cfg.spawn_x, cfg.spawn_y, cfg.spawn_z));
                 let mut should_respawn = false;
                 if let Some(p) = state.players.write().await.get_mut(&entity_id)
                     && p.dead
@@ -972,9 +979,9 @@ pub(super) async fn run_play(
                     p.dead = false;
                     p.fall_start_y = None;
                     p.on_ground = true;
-                    p.x = cfg.spawn_x;
-                    p.y = cfg.spawn_y;
-                    p.z = cfg.spawn_z;
+                    p.x = respawn_x;
+                    p.y = respawn_y;
+                    p.z = respawn_z;
                     p.dimension = crate::world::worldgen::DimensionId::Overworld;
                     if cfg.hardcore {
                         p.game_mode = 3;
@@ -988,9 +995,9 @@ pub(super) async fn run_play(
                         .write()
                         .await
                         .insert(player_uuid, crate::world::worldgen::DimensionId::Overworld);
-                    cur_x = cfg.spawn_x;
-                    cur_y = cfg.spawn_y;
-                    cur_z = cfg.spawn_z;
+                    cur_x = respawn_x;
+                    cur_y = respawn_y;
+                    cur_z = respawn_z;
                     let mut batch = BytesMut::with_capacity(256);
                     let _ = encode_packet(
                         &Respawn {
@@ -1011,9 +1018,9 @@ pub(super) async fn run_play(
                     let _ = encode_packet(
                         &SynchronizePlayerPosition {
                             teleport_id: VarInt(2),
-                            x: cfg.spawn_x,
-                            y: cfg.spawn_y,
-                            z: cfg.spawn_z,
+                            x: respawn_x,
+                            y: respawn_y,
+                            z: respawn_z,
                             vx: 0.0,
                             vy: 0.0,
                             vz: 0.0,

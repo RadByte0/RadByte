@@ -323,6 +323,21 @@ pub(super) async fn handle_use_item_on(
     } else if !dead
         && mode != 3
         && clicked_within_reach
+        && clicked_name.ends_with("_bed")
+        && cur_dim == crate::world::worldgen::DimensionId::Overworld
+    {
+        let sx = f64::from(use_on.location.x) + 0.5;
+        let sy = f64::from(use_on.location.y) + 0.5625;
+        let sz = f64::from(use_on.location.z) + 0.5;
+        state
+            .bed_spawns
+            .write()
+            .await
+            .insert(player_uuid, (sx, sy, sz));
+        send_chat_to(tx, "Respawn point set".into());
+    } else if !dead
+        && mode != 3
+        && clicked_within_reach
         && let Some(clicked_kind) = crate::world::sim::FurnaceKind::from_block_name(&clicked_name)
     {
         *open_chest_pos = None;

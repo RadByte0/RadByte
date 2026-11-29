@@ -396,6 +396,8 @@ pub struct ServerState {
     pub entities: RwLock<EntityManager>,
     /// Active player dimension overrides keyed by player UUID.
     pub player_dimensions: RwLock<HashMap<Uuid, crate::world::worldgen::DimensionId>>,
+    /// Per-player bed respawn coordinates `(x, y, z)` in Overworld.
+    pub bed_spawns: RwLock<HashMap<Uuid, (f64, f64, f64)>>,
     /// Per-player gameplay statistics keyed by player UUID.
     pub player_stats: RwLock<HashMap<Uuid, PlayerStats>>,
     /// Registered native and WASM server radons (`RadAPI v3`).
@@ -581,6 +583,7 @@ impl ServerState {
             furnaces: RwLock::new(furnaces),
             entities: RwLock::new(entity_mgr),
             player_dimensions: RwLock::new(HashMap::new()),
+            bed_spawns: RwLock::new(HashMap::new()),
             player_stats: RwLock::new(HashMap::new()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),

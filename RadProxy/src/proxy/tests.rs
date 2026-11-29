@@ -1568,7 +1568,7 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
         let _ = dropped_tx.send(());
 
         // Simulate restart delay before binding the same backend_addr again.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let restarted = TcpListener::bind(backend_addr).await.unwrap();
         let (mut srv2, _) = restarted.accept().await.unwrap();
         let mut s2_buf = BytesMut::new();
@@ -1612,7 +1612,7 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
                 .unwrap()
                 .decode_as()
                 .unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     });
 
     let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);

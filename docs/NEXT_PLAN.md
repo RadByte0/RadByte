@@ -79,6 +79,6 @@ Question: *"The monitoring graph shows approximately 0.18% CPU. Which process an
 - [~] Expand recipes, item components and containers.
 - [~] Expand fluids, lighting, redstone and block behavior. *(Added fluids, redstone repeaters/pistons/lamps/doors/levers/buttons, block lighting, and `bone_meal` crop growth; broader redstone/fluid parity pending)*
 - [~] Expand mob AI, spawning, breeding and villager trading. *(Added passive mob breeding via `Interact`, `love_ticks`, `breed_cooldown`, baby growth, and `SpawnEntity` broadcast; villager trading pending)*
-- [~] Add advanced workstations and remaining survival systems. *(Added `BlastFurnace` & `Smoker` workstations with 2× cook/fuel rates, category filtering, crafting recipes, UI opening, and persistence; `Anvil`/`Enchanting`/`Brewing` pending)*
+- [~] Add advanced workstations and remaining survival systems. *(Added `BlastFurnace` & `Smoker` workstations with 2× cook/fuel rates, category filtering, crafting recipes, UI opening, persistence, plus Overworld `*_bed` respawn points; `Anvil`/`Enchanting`/`Brewing` pending)*
 - [~] Expand commands, datapacks, advancements and structures. *(Added `/seed`, `/say`, `/clear`, `/kill` with permission checks and `DeclareCommands` registration; advancements/structures pending)*
 - [ ] Test each feature against the matching Minecraft version.
