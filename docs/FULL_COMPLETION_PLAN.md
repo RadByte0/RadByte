@@ -117,7 +117,7 @@ Complete and verify the agreed scope of every RadByte project:
 - [~] Implement XP orbs, collection, levels, costs and persistence *(`SetExperience` packet, vanilla XP curve `xp_for_next_level`, `PlayerXpState`, `XpLevel`/`XpP`/`XpTotal` NBT persistence, mob-kill XP, respawn reset, and `/xp` command implemented & unit-tested; standalone world XP orb entities remain open)*.
 - [~] Verify multiplayer synchronization and death/restart behavior *(two-player headless E2E exists in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`, `NOT RUN` without staged `versions/26.3`; live client `[!]`)*.
 - [~] Complete anvil repair, renaming and associated XP costs *(core `anvil::compute_anvil_result` & `apply_anvil_craft` engine with 12% combine bonus, material repair, renaming, prior-work penalty, 39-level cap, and XP level consumption implemented & unit-tested; live `AnvilMenu` packet wiring remains open)*.
-- [ ] Complete enchanting, brewing and their item/component behavior *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [~] Complete enchanting, brewing and their item/component behavior *(core `brewing::BrewingStandState` 400-tick cycle/fuel/recipes & `enchanting::compute_enchant_offers` bookshelf scaling/lapis/XP cost engines implemented & unit-tested; live menu packet wiring remains open)*.
 - [ ] Complete other workstation menus and recipes in the feature inventory *(open full-26.3 parity gate)*.
 - [~] Complete block-state interactions, scheduled/random ticks and fluids *(core interactions/ticks/fluids implemented; full vanilla parity open)*.
 - [~] Complete redstone components, update order, timing and block entities *(wire, levers, lamps, repeaters, pistons verified in `redstone::tests::*`; comparator/observer/quasi-connectivity parity open)*.
@@ -129,7 +129,7 @@ Complete and verify the agreed scope of every RadByte project:
 - [~] Complete biomes, structures, dimensions and survival progression *(Overworld/Nether/End dimension isolation & portals verified in `portals::tests::*`; vanilla structure generation open)*.
 - [~] Complete commands, permissions, selectors and command execution *(`commands::tests::*` verified; full vanilla selector/command parity open)*.
 - [ ] Complete datapacks, recipes, loot, tags, functions and advancements *(custom JSON recipes supported; full vanilla datapack/advancement parity open)*.
-- [ ] Complete scoreboards, statistics and other scoped server features *(open full-26.3 parity gate)*.
+- [~] Complete scoreboards, statistics and other scoped server features *(`ScoreboardState` objectives/scores/display slots, `/scoreboard` command, and `PlayerStats` implemented & unit-tested; clientbound scoreboard display packets remain open)*.
 - [~] Compare every feature family against the 26.3 reference *(tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md` & `docs/GAMEPLAY_LIMITATIONS.md`)*.
 - [x] Preserve the documented custom deterministic worldgen option (`docs/STORAGE_FORMAT.md` §5, `worldgen::tests::*`).
 - [ ] Treat exact vanilla seed parity as its own explicit completion gate *(not implemented; `docs/STORAGE_FORMAT.md` §5)*.

@@ -402,6 +402,8 @@ pub struct ServerState {
     pub bed_spawns: RwLock<HashMap<Uuid, (f64, f64, f64)>>,
     /// Per-player gameplay statistics keyed by player UUID.
     pub player_stats: RwLock<HashMap<Uuid, PlayerStats>>,
+    /// Server-wide scoreboard objectives and scores.
+    pub scoreboard: RwLock<crate::gameplay::scoreboard::ScoreboardState>,
     /// Registered native and WASM server radons (`RadAPI v3`).
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
@@ -590,6 +592,7 @@ impl ServerState {
             player_dimensions: RwLock::new(HashMap::new()),
             bed_spawns: RwLock::new(HashMap::new()),
             player_stats: RwLock::new(HashMap::new()),
+            scoreboard: RwLock::new(crate::gameplay::scoreboard::ScoreboardState::default()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),
             total_connections: std::sync::atomic::AtomicU64::new(0),

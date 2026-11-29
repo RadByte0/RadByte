@@ -109,6 +109,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Add, set, or query player experience",
     },
     CommandSpec {
+        name: "scoreboard",
+        min_level: 2,
+        description: "Manage scoreboard objectives and player scores",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -1835,6 +1840,136 @@ async fn handle_server_command_inner(
             }
         }
         reply_cmd(tx, format!("Updated experience for {updated} player(s)."));
+    } else if cmd.eq_ignore_ascii_case("scoreboard")
+        || cmd.to_ascii_lowercase().starts_with("scoreboard ")
+    {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /scoreboard.".into());
+            return;
+        }
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        match parts.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("objectives") => match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("list") => {
+                    let sb = state.scoreboard.read().await;
+                    let objs = sb.list_objectives();
+                    if objs.is_empty() {
+                        reply_cmd(tx, "There are no scoreboard objectives.".into());
+                    } else {
+                        let names: Vec<String> = objs
+                            .into_iter()
+                            .map(|o| format!("{} ({})", o.name, o.criteria))
+                            .collect();
+                        reply_cmd(tx, format!("Objectives: {}", names.join(", ")));
+                    }
+                }
+                Some("add") if parts.len() >= 5 => {
+                    let name = parts[3];
+                    let criteria = parts[4];
+                    let display = if parts.len() > 5 {
+                        Some(parts[5..].join(" "))
+                    } else {
+                        None
+                    };
+                    let ok = state.scoreboard.write().await.add_objective(
+                        name,
+                        criteria,
+                        display.as_deref(),
+                    );
+                    if ok {
+                        reply_cmd(tx, format!("Created objective [{name}]."));
+                    } else {
+                        reply_cmd(tx, format!("Could not create objective [{name}]."));
+                    }
+                }
+                Some("remove") if parts.len() >= 4 => {
+                    let name = parts[3];
+                    if state.scoreboard.write().await.remove_objective(name) {
+                        reply_cmd(tx, format!("Removed objective [{name}]."));
+                    } else {
+                        reply_cmd(tx, format!("Objective [{name}] does not exist."));
+                    }
+                }
+                Some("setdisplay") if parts.len() >= 4 => {
+                    let Some(slot) = crate::gameplay::scoreboard::DisplaySlot::parse(parts[3])
+                    else {
+                        reply_cmd(tx, format!("Unknown display slot '{}'.", parts[3]));
+                        return;
+                    };
+                    let obj = parts.get(4).copied();
+                    if state.scoreboard.write().await.set_display(slot, obj) {
+                        reply_cmd(
+                            tx,
+                            format!("Updated display slot '{}'.", slot.as_str()),
+                        );
+                    } else {
+                        reply_cmd(tx, "Target objective does not exist.".into());
+                    }
+                }
+                _ => reply_cmd(
+                    tx,
+                    "Usage: /scoreboard objectives <list|add <name> <criteria> [display]|remove <name>|setdisplay <slot> [obj]>".into(),
+                ),
+            },
+            Some("players") => match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("get") if parts.len() >= 5 => {
+                    let score = state.scoreboard.read().await.get_score(parts[4], parts[3]);
+                    match score {
+                        Some(v) => reply_cmd(tx, format!("{} has {} in [{}].", parts[3], v, parts[4])),
+                        None => reply_cmd(tx, format!("No score for {} in [{}].", parts[3], parts[4])),
+                    }
+                }
+                Some("set") if parts.len() >= 6 => {
+                    let Ok(val) = parts[5].parse::<i32>() else {
+                        reply_cmd(tx, "Score must be an integer.".into());
+                        return;
+                    };
+                    if state.scoreboard.write().await.set_score(parts[4], parts[3], val) {
+                        reply_cmd(tx, format!("Set {}'s [{}] score to {val}.", parts[3], parts[4]));
+                    } else {
+                        reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
+                    }
+                }
+                Some("add") if parts.len() >= 6 => {
+                    let Ok(delta) = parts[5].parse::<i32>() else {
+                        reply_cmd(tx, "Delta must be an integer.".into());
+                        return;
+                    };
+                    if let Some(new_val) = state.scoreboard.write().await.add_score(parts[4], parts[3], delta) {
+                        reply_cmd(tx, format!("Set {}'s [{}] score to {new_val}.", parts[3], parts[4]));
+                    } else {
+                        reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
+                    }
+                }
+                Some("remove") if parts.len() >= 6 => {
+                    let Ok(delta) = parts[5].parse::<i32>() else {
+                        reply_cmd(tx, "Delta must be an integer.".into());
+                        return;
+                    };
+                    if let Some(new_val) = state.scoreboard.write().await.add_score(parts[4], parts[3], -delta) {
+                        reply_cmd(tx, format!("Set {}'s [{}] score to {new_val}.", parts[3], parts[4]));
+                    } else {
+                        reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
+                    }
+                }
+                Some("reset") if parts.len() >= 4 => {
+                    let count = state
+                        .scoreboard
+                        .write()
+                        .await
+                        .reset_score(parts.get(4).copied(), parts[3]);
+                    reply_cmd(tx, format!("Reset {count} score(s) for {}.", parts[3]));
+                }
+                _ => reply_cmd(
+                    tx,
+                    "Usage: /scoreboard players <get|set|add|remove|reset> <holder> <objective> [amount]".into(),
+                ),
+            },
+            _ => reply_cmd(
+                tx,
+                "Usage: /scoreboard <objectives|players> ...".into(),
+            ),
+        }
     } else if cmd.eq_ignore_ascii_case("difficulty")
         || cmd.to_ascii_lowercase().starts_with("difficulty ")
     {
@@ -2268,5 +2403,26 @@ mod tests {
             let p = state.players.read().await;
             assert_eq!(p.get(&10).unwrap().xp.level, 5);
         }
+
+        handle_server_command(
+            &state,
+            &tx,
+            "Tester",
+            "scoreboard objectives add points dummy Points",
+            Some(&inv),
+        )
+        .await;
+        handle_server_command(
+            &state,
+            &tx,
+            "Tester",
+            "scoreboard players add Tester points 12",
+            Some(&inv),
+        )
+        .await;
+        assert_eq!(
+            state.scoreboard.read().await.get_score("points", "Tester"),
+            Some(12)
+        );
     }
 }
