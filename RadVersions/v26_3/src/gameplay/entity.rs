@@ -698,6 +698,89 @@ impl EntityManager {
         spawned
     }
 
+    /// Attempts a single natural mob spawn `18..=28` blocks from `(px, pz)` in `dim`.
+    /// Spawns passive farm mobs during daytime (`is_night == false`) and hostile mobs at night
+    /// when `difficulty > 0`, respecting `max_mobs` and surface clearance.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn try_natural_spawn(
+        &mut self,
+        world: &mut WorldState,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+        dim: DimensionId,
+        px: f64,
+        pz: f64,
+        tick_num: u64,
+        is_night: bool,
+        difficulty: u8,
+        max_mobs: usize,
+        mut alloc_entity_id: impl FnMut() -> i32,
+    ) -> Option<(DimensionId, i32, Uuid, MobKind, f64, f64, f64)> {
+        if dim != DimensionId::Overworld || self.mobs.len() >= max_mobs {
+            return None;
+        }
+        if is_night && difficulty == 0 {
+            return None;
+        }
+        let local_count = self
+            .mobs
+            .values()
+            .filter(|m| {
+                m.dimension == dim && (m.x - px).powi(2) + (m.z - pz).powi(2) <= 48.0 * 48.0
+            })
+            .count();
+        if local_count >= 16 {
+            return None;
+        }
+
+        let hash = tick_num.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        let angle = ((hash & 0xFFFF) as f64 / 65535.0) * std::f64::consts::TAU;
+        let dist = 18.0 + (((hash >> 16) & 0xFF) as f64 / 255.0) * 10.0;
+        let sx = (px + angle.cos() * dist).floor() + 0.5;
+        let sz = (pz + angle.sin() * dist).floor() + 0.5;
+        let bx = sx.floor() as i32;
+        let bz = sz.floor() as i32;
+
+        // Find highest solid block with 2 air blocks above it in 0..=160
+        let mut spawn_y = None;
+        for y in (1..=160).rev() {
+            let ground = world.get_block_in(dim, bx, y, bz);
+            let above1 = world.get_block_in(dim, bx, y + 1, bz);
+            let above2 = world.get_block_in(dim, bx, y + 2, bz);
+            if ground != 0
+                && provider.block_by_state(ground).is_some_and(|b| {
+                    !matches!(
+                        b.name.as_str(),
+                        "minecraft:air" | "minecraft:water" | "minecraft:lava"
+                    )
+                })
+                && above1 == 0
+                && above2 == 0
+            {
+                spawn_y = Some(f64::from(y + 1));
+                break;
+            }
+        }
+        let sy = spawn_y?;
+        let kind = if is_night {
+            match (hash >> 24) % 4 {
+                0 => MobKind::Zombie,
+                1 => MobKind::Skeleton,
+                2 => MobKind::Spider,
+                _ => MobKind::Creeper,
+            }
+        } else {
+            match (hash >> 24) % 4 {
+                0 => MobKind::Pig,
+                1 => MobKind::Cow,
+                2 => MobKind::Sheep,
+                _ => MobKind::Chicken,
+            }
+        };
+        let eid = alloc_entity_id();
+        let mob = self.spawn_mob_in(dim, eid, kind, sx, sy, sz);
+        Some((dim, eid, mob.uuid, kind, sx, sy, sz))
+    }
+
     /// Spawns a projectile with `entity_id` in `dimension` at `pos` and velocity `vel`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn_projectile_in(
@@ -2174,5 +2257,93 @@ mod tests {
         assert_eq!(mgr.get(1).unwrap().love_ticks, 0);
         assert_eq!(mgr.get(1).unwrap().breed_cooldown, 6000);
         assert!(!mgr.try_feed_mob(1, "minecraft:wheat")); // on cooldown
+    }
+
+    #[test]
+    fn natural_spawning_respects_day_night_and_mob_cap() {
+        let mut world = test_world();
+        let regs = std::sync::Arc::clone(world.registries());
+        let mut mgr = EntityManager::default();
+        let mut next_id = 500;
+
+        // Daytime spawns passive mob
+        let day_mob = mgr
+            .try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                100,
+                false,
+                2,
+                10,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .expect("daytime should spawn passive mob");
+        assert!(!day_mob.3.is_hostile());
+
+        // Nighttime peaceful (difficulty 0) does not spawn hostile mob
+        assert!(
+            mgr.try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                200,
+                true,
+                0,
+                10,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .is_none()
+        );
+
+        // Nighttime normal (difficulty 2) spawns hostile mob
+        let night_mob = mgr
+            .try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                300,
+                true,
+                2,
+                10,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .expect("nighttime should spawn hostile mob");
+        assert!(night_mob.3.is_hostile());
+
+        // Cap respected
+        assert!(
+            mgr.try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                400,
+                false,
+                2,
+                2,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .is_none()
+        );
     }
 }

@@ -48,6 +48,57 @@ pub fn spawn_tick_loop_with_shutdown(
                         None,
                     )
                     .await;
+                if tick_num.is_multiple_of(tps * 5) && state.config.max_mobs > 0 {
+                    let first_overworld = {
+                        let players = state.players.read().await;
+                        players
+                            .values()
+                            .find(|p| p.dimension == crate::world::worldgen::DimensionId::Overworld)
+                            .map(|p| (p.dimension, p.x, p.z))
+                    };
+                    if let Some((dim, px, pz)) = first_overworld {
+                        let is_night = (day_time.rem_euclid(24_000)) >= 13_000;
+                        let spawned = {
+                            let mut world = state.world.write().await;
+                            let mut entities = state.entities.write().await;
+                            entities.try_natural_spawn(
+                                &mut world,
+                                state.registries.provider().as_ref(),
+                                dim,
+                                px,
+                                pz,
+                                tick_num,
+                                is_night,
+                                state.config.difficulty,
+                                state.config.max_mobs,
+                                || state.next_entity_id.fetch_add(1, Ordering::Relaxed),
+                            )
+                        };
+                        if let Some((sdim, eid, uuid, kind, x, y, z)) = spawned {
+                            state
+                                .broadcast_in_dimension_except(
+                                    sdim,
+                                    &rad_core::packet::play::SpawnEntity {
+                                        entity_id: VarInt(eid),
+                                        uuid,
+                                        entity_type: VarInt(
+                                            kind.entity_type_id_with(&state.registries.entities),
+                                        ),
+                                        x,
+                                        y,
+                                        z,
+                                        pitch: 0,
+                                        yaw: 0,
+                                        head_yaw: 0,
+                                        data: VarInt(0),
+                                        velocity: rad_core::types::LpVec3::ZERO,
+                                    },
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
             }
 
             let sim_area = state.simulation_area().await;
