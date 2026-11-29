@@ -167,6 +167,6 @@ Complete and verify the agreed scope of every RadByte project:
 - [!] Test representative client/backend versions in the published matrix. *(Headless E2E verified for `4–777`; live client tests `[!]`.)*
 - [~] Run Windows and Linux formatting, lint, build and test gates. *(Windows `x86_64` `fmt`, `clippy`, `test`, `doc` verified locally; native Linux `x86_64` run tracked via CI / `[!]`.)*
 - [!] Run data-dependent end-to-end tests with documented prerequisites. *(6 `headless_wire_e2e` tests require locally staged `versions/26.3` Mojang assets; `NOT RUN` here.)*
-- [!] Run release-artifact smoke tests on each supported platform. *(Pending tagged release artifacts on Windows/Linux.)*
+- [~] Run release-artifact smoke tests on each supported platform. *(Windows `x86_64` `cargo build --workspace --release --locked`, `rad-tools stage-release`, and `wasm32-unknown-unknown` guest builds verified; Linux `x86_64` release-artifact smoke test remains `[!]`.)*
 - [!] Complete the provenance inventory and obtain the necessary redistribution/legal review. *(`rad-tools audit-provenance` automated scan available; legal sign-off is an external `[!]` gate.)*
 - [!] Resolve release-blocking failures and document any external blockers. *(External blockers documented in `docs/AUDIT_MATRIX.md`, `docs/OPERATING_LIMITS.md`, and `docs/PROVENANCE_CLEAN_ROOM.md`.)*

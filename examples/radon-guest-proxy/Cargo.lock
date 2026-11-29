@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "rad-api"
-version = "0.1.2"
+version = "0.6.2"
 
 [[package]]
 name = "radon-guest-proxy"
