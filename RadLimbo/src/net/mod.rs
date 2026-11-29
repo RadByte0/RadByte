@@ -418,12 +418,24 @@ async fn run_configuration(
         tracing::warn!("missing configuration tag provider; refusing configuration handshake");
         return false;
     };
-    let Ok(tags) = rad_core::packet::configuration::ConfigUpdateTags::for_registries_with_provider(
+    let tags = match rad_core::packet::configuration::ConfigUpdateTags::for_registries_with_provider(
         &registries,
         provider,
-    ) else {
-        tracing::warn!("missing configuration tag tables; refusing configuration handshake");
-        return false;
+    ) {
+        Ok(tags) => tags,
+        Err(rad_core::registry_provider::RegistryProviderError::MissingData(reason)) => {
+            tracing::warn!(
+                reason = %reason,
+                "configuration tags not packaged in version data; sending minimal empty update_tags"
+            );
+            rad_core::packet::configuration::ConfigUpdateTags {
+                registries: Vec::new(),
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "configuration tag tables invalid; refusing configuration handshake");
+            return false;
+        }
     };
     if encode_packet(&tags, &mut batch).is_err() {
         return false;

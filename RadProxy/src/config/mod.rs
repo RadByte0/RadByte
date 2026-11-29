@@ -185,6 +185,9 @@ pub struct ProxyConfigFile {
     /// Freeze player movement in place while holding during a backend restart.
     #[serde(default = "default_true")]
     pub seamless_restart_freeze: bool,
+    /// Show a BossBar progress indicator while holding during a backend restart.
+    #[serde(default = "default_true")]
+    pub seamless_restart_bossbar: bool,
     /// ActionBar/chat message shown to players while waiting for a restarting backend.
     #[serde(default = "default_seamless_restart_message")]
     pub seamless_restart_message: String,
@@ -336,6 +339,7 @@ impl Default for ProxyConfigFile {
             seamless_restart_timeout_secs: default_seamless_restart_timeout_secs(),
             seamless_restart_poll_ms: default_seamless_restart_poll_ms(),
             seamless_restart_freeze: true,
+            seamless_restart_bossbar: true,
             seamless_restart_message: default_seamless_restart_message(),
             transfer_on_restart: true,
             transfer_host: None,
@@ -447,6 +451,8 @@ pub struct ProxyConfig {
     pub seamless_restart_poll_ms: u64,
     /// Freeze player movement in place while holding during a backend restart.
     pub seamless_restart_freeze: bool,
+    /// Show a BossBar progress indicator while holding during a backend restart.
+    pub seamless_restart_bossbar: bool,
     /// ActionBar/chat message shown to players while waiting for a restarting backend.
     pub seamless_restart_message: String,
     /// Send native `Transfer` packet to `1.20.5+` clients on proxy `update` restart instead of kicking.
@@ -516,9 +522,17 @@ impl ProxyConfig {
                 parsed
             }
         } else if is_toml {
-            let cfg_file = ProxyConfigFile::default();
+            let legacy = path.with_file_name("radproxy.toml");
+            let cfg_file = if legacy.exists() {
+                let content = fs::read_to_string(&legacy)?;
+                toml::from_str::<ProxyConfigFile>(&content).map_err(|e| {
+                    Error::InvalidString(format!("invalid {}: {e}", legacy.display()))
+                })?
+            } else {
+                ProxyConfigFile::default()
+            };
             fs::write(path, write_proxy_toml(&cfg_file))?;
-            info!(path = %path.display(), "created default proxy.toml");
+            info!(path = %path.display(), "created proxy.toml");
             cfg_file
         } else {
             let legacy = path.with_file_name("radproxy.toml");
@@ -700,6 +714,7 @@ impl ProxyConfig {
             seamless_restart_timeout_secs: raw.seamless_restart_timeout_secs.clamp(1, 300),
             seamless_restart_poll_ms: raw.seamless_restart_poll_ms.clamp(100, 5000),
             seamless_restart_freeze: raw.seamless_restart_freeze,
+            seamless_restart_bossbar: raw.seamless_restart_bossbar,
             seamless_restart_message: if raw.seamless_restart_message.trim().is_empty() {
                 default_seamless_restart_message()
             } else {
@@ -1042,6 +1057,7 @@ seamless_restart = {seamless_restart}
 seamless_restart_timeout_secs = {seamless_restart_timeout_secs}
 seamless_restart_poll_ms = {seamless_restart_poll_ms}
 seamless_restart_freeze = {seamless_restart_freeze}
+seamless_restart_bossbar = {seamless_restart_bossbar}
 seamless_restart_message = {seamless_restart_message:?}
 transfer_on_restart = {transfer_on_restart}
 auto_return_from_fallback = {auto_return_from_fallback}
@@ -1064,6 +1080,7 @@ max_packet_size = {max_packet_size}
         seamless_restart_timeout_secs = file.seamless_restart_timeout_secs,
         seamless_restart_poll_ms = file.seamless_restart_poll_ms,
         seamless_restart_freeze = file.seamless_restart_freeze,
+        seamless_restart_bossbar = file.seamless_restart_bossbar,
         seamless_restart_message = file.seamless_restart_message,
         transfer_on_restart = file.transfer_on_restart,
         auto_return_from_fallback = file.auto_return_from_fallback,
@@ -1417,6 +1434,10 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
         file.seamless_restart_freeze
     ));
     out.push_str(&format!(
+        "seamless-restart-bossbar={}\n",
+        file.seamless_restart_bossbar
+    ));
+    out.push_str(&format!(
         "seamless-restart-message={}\n",
         file.seamless_restart_message
     ));
@@ -1709,6 +1730,11 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
                 cfg.seamless_restart_freeze = val
                     .parse()
                     .map_err(|_| format!("line {}: invalid seamless-restart-freeze", idx + 1))?;
+            }
+            "seamless-restart-bossbar" => {
+                cfg.seamless_restart_bossbar = val
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid seamless-restart-bossbar", idx + 1))?;
             }
             "seamless-restart-message" => {
                 cfg.seamless_restart_message = val.to_owned();

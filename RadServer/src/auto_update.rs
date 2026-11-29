@@ -22,25 +22,6 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
     let repo = release_repo();
     if !is_auto_update_enabled(cfg_path) {
-        std::thread::spawn(move || {
-            let Ok(client) = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
-                .build()
-            else {
-                return;
-            };
-            if let Ok(latest_tag) = fetch_latest_release_tag(&client, repo)
-                && let Some(msg) = format_newer_version_notice(
-                    "RadServer",
-                    env!("CARGO_PKG_VERSION"),
-                    &latest_tag,
-                    repo,
-                )
-            {
-                tracing::warn!("{msg}");
-            }
-        });
         return;
     }
     let Ok((target, _, lib_ext)) = api_target_info() else {
@@ -180,6 +161,29 @@ pub fn check_and_stage_in_background() -> Result<Option<String>, String> {
 
 /// Spawns a background watcher that checks for updates at the configured interval while running.
 pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
+    if !is_auto_update_enabled(&cfg_path) {
+        let repo = release_repo();
+        std::thread::spawn(move || {
+            let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
+                .build()
+            else {
+                return;
+            };
+            if let Ok(latest_tag) = fetch_latest_release_tag(&client, repo)
+                && let Some(msg) = format_newer_version_notice(
+                    "RadServer",
+                    env!("CARGO_PKG_VERSION"),
+                    &latest_tag,
+                    repo,
+                )
+            {
+                tracing::warn!("{msg}");
+            }
+        });
+        return;
+    }
     spawn_launcher_update_watcher(
         cfg_path,
         env!("CARGO_PKG_VERSION"),

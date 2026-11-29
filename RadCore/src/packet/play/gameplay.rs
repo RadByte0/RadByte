@@ -899,6 +899,206 @@ impl Packet for Interact {
         Ok(())
     }
 }
+
+/// Boss bar color (`0..=6` in Play `BossBar` `0x0A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum BossBarColor {
+    /// Pink boss bar.
+    Pink = 0,
+    /// Blue boss bar.
+    Blue = 1,
+    /// Red boss bar.
+    Red = 2,
+    /// Green boss bar.
+    Green = 3,
+    /// Yellow boss bar.
+    Yellow = 4,
+    /// Purple boss bar.
+    Purple = 5,
+    /// White boss bar.
+    White = 6,
+}
+
+impl BossBarColor {
+    fn from_i32(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Pink),
+            1 => Ok(Self::Blue),
+            2 => Ok(Self::Red),
+            3 => Ok(Self::Green),
+            4 => Ok(Self::Yellow),
+            5 => Ok(Self::Purple),
+            6 => Ok(Self::White),
+            _ => Err(crate::error::Error::InvalidPacket(format!(
+                "invalid boss bar color {v}"
+            ))),
+        }
+    }
+}
+
+/// Boss bar notch division (`0..=4` in Play `BossBar` `0x0A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum BossBarDivision {
+    /// Solid bar with no notches.
+    None = 0,
+    /// 6 notches.
+    Notches6 = 1,
+    /// 10 notches.
+    Notches10 = 2,
+    /// 12 notches.
+    Notches12 = 3,
+    /// 20 notches.
+    Notches20 = 4,
+}
+
+impl BossBarDivision {
+    fn from_i32(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Notches6),
+            2 => Ok(Self::Notches10),
+            3 => Ok(Self::Notches12),
+            4 => Ok(Self::Notches20),
+            _ => Err(crate::error::Error::InvalidPacket(format!(
+                "invalid boss bar division {v}"
+            ))),
+        }
+    }
+}
+
+/// Action payload for clientbound [`BossBar`] (`0x0A`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BossBarAction {
+    /// Create or replace the boss bar (`action = 0`).
+    Add {
+        /// Bar title as Network NBT text component.
+        title: crate::nbt::NbtTag,
+        /// Progress in `0.0..=1.0`.
+        health: f32,
+        /// Bar color.
+        color: BossBarColor,
+        /// Bar notch division.
+        division: BossBarDivision,
+        /// Bitmask flags (`0x01` darken sky, `0x02` dragon bar, `0x04` create fog).
+        flags: u8,
+    },
+    /// Remove the boss bar (`action = 1`).
+    Remove,
+    /// Update progress (`action = 2`).
+    UpdateHealth {
+        /// Progress in `0.0..=1.0`.
+        health: f32,
+    },
+    /// Update title (`action = 3`).
+    UpdateTitle {
+        /// Bar title as Network NBT text component.
+        title: crate::nbt::NbtTag,
+    },
+    /// Update color and division (`action = 4`).
+    UpdateStyle {
+        /// Bar color.
+        color: BossBarColor,
+        /// Bar notch division.
+        division: BossBarDivision,
+    },
+    /// Update flags (`action = 5`).
+    UpdateFlags {
+        /// Bitmask flags.
+        flags: u8,
+    },
+}
+
+/// Clientbound `Boss Event` (`BossBar`) packet (`0x0A` in Play).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossBar {
+    /// Unique identifier for this boss bar.
+    pub uuid: uuid::Uuid,
+    /// Action to perform.
+    pub action: BossBarAction,
+}
+
+impl Packet for BossBar {
+    const ID: i32 = 0x0A;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        let uuid = uuid::Uuid::decode(buf)?;
+        let action_id = VarInt::decode(buf)?.0;
+        let action = match action_id {
+            0 => BossBarAction::Add {
+                title: crate::nbt::decode_network_nbt(buf)?,
+                health: f32::decode(buf)?,
+                color: BossBarColor::from_i32(VarInt::decode(buf)?.0)?,
+                division: BossBarDivision::from_i32(VarInt::decode(buf)?.0)?,
+                flags: u8::decode(buf)?,
+            },
+            1 => BossBarAction::Remove,
+            2 => BossBarAction::UpdateHealth {
+                health: f32::decode(buf)?,
+            },
+            3 => BossBarAction::UpdateTitle {
+                title: crate::nbt::decode_network_nbt(buf)?,
+            },
+            4 => BossBarAction::UpdateStyle {
+                color: BossBarColor::from_i32(VarInt::decode(buf)?.0)?,
+                division: BossBarDivision::from_i32(VarInt::decode(buf)?.0)?,
+            },
+            5 => BossBarAction::UpdateFlags {
+                flags: u8::decode(buf)?,
+            },
+            _ => {
+                return Err(crate::error::Error::InvalidPacket(format!(
+                    "unknown boss bar action {action_id}"
+                )));
+            }
+        };
+        Ok(Self { uuid, action })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.uuid.encode(buf)?;
+        match &self.action {
+            BossBarAction::Add {
+                title,
+                health,
+                color,
+                division,
+                flags,
+            } => {
+                VarInt(0).encode(buf)?;
+                crate::nbt::encode_network_nbt(title, buf)?;
+                health.encode(buf)?;
+                VarInt(*color as i32).encode(buf)?;
+                VarInt(*division as i32).encode(buf)?;
+                flags.encode(buf)?;
+            }
+            BossBarAction::Remove => {
+                VarInt(1).encode(buf)?;
+            }
+            BossBarAction::UpdateHealth { health } => {
+                VarInt(2).encode(buf)?;
+                health.encode(buf)?;
+            }
+            BossBarAction::UpdateTitle { title } => {
+                VarInt(3).encode(buf)?;
+                crate::nbt::encode_network_nbt(title, buf)?;
+            }
+            BossBarAction::UpdateStyle { color, division } => {
+                VarInt(4).encode(buf)?;
+                VarInt(*color as i32).encode(buf)?;
+                VarInt(*division as i32).encode(buf)?;
+            }
+            BossBarAction::UpdateFlags { flags } => {
+                VarInt(5).encode(buf)?;
+                flags.encode(buf)?;
+            }
+        }
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod phase4_tests {
     use super::*;
@@ -1099,5 +1299,37 @@ mod phase4_tests {
             .decode_as()
             .unwrap();
         assert_eq!(dec_slot, set_slot);
+
+        let bossbar_add = BossBar {
+            uuid: uuid::Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10),
+            action: BossBarAction::Add {
+                title: crate::nbt::NbtTag::String("Server restarting...".into()),
+                health: 0.75,
+                color: BossBarColor::Yellow,
+                division: BossBarDivision::Notches10,
+                flags: 0x01,
+            },
+        };
+        buf.clear();
+        encode_packet(&bossbar_add, &mut buf).unwrap();
+        let dec_add: BossBar = decode_frame(&mut buf, 512)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_add, bossbar_add);
+
+        let bossbar_rm = BossBar {
+            uuid: bossbar_add.uuid,
+            action: BossBarAction::Remove,
+        };
+        buf.clear();
+        encode_packet(&bossbar_rm, &mut buf).unwrap();
+        let dec_rm: BossBar = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_rm, bossbar_rm);
     }
 }

@@ -63,9 +63,6 @@ fn main() {
     }
 
     auto_update::run_startup_auto_update(&rad_cfg_path, work_dir, &versions_dir);
-    auto_update::spawn_background_watcher(rad_cfg_path.clone());
-
-    let _console_ui = ConsoleUi::start("RadServer", env!("CARGO_PKG_VERSION"), "help, op, stop");
 
     let selected_version = match version_selection::load(&rad_cfg_path, &versions_dir) {
         Ok(version) => version,
@@ -96,11 +93,6 @@ fn main() {
         error!(error = %e, "failed to install missing version library");
         exit_with_pause(1);
     }
-    let _ = version_selection::write_version_details(
-        &rad_cfg_path,
-        version_package.manifest(),
-        &versions_dir,
-    );
 
     let lib_path = match version_package.verify_and_resolve_library_path() {
         Ok(p) => p,
@@ -113,6 +105,13 @@ fn main() {
             exit_with_pause(1);
         }
     };
+    let _ = version_selection::write_version_details(
+        &rad_cfg_path,
+        version_package.manifest(),
+        &versions_dir,
+    );
+
+    let _console_ui = ConsoleUi::start("RadServer", env!("CARGO_PKG_VERSION"), "help, op, stop");
 
     let library = match unsafe { Library::new(&lib_path) } {
         Ok(lib) => lib,
@@ -137,6 +136,8 @@ fn main() {
             None
         }
     };
+
+    auto_update::spawn_background_watcher(rad_cfg_path.clone());
 
     let exit_code = match launch_version_library(
         &library,

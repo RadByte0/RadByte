@@ -217,6 +217,11 @@ pub fn build_proxy_declare_commands(is_admin: bool) -> DeclareCommands {
             ("find", "player"),
             ("alert", "message"),
             ("kick", "player"),
+            ("ban", "player"),
+            ("unban", "player"),
+            ("ban-ip", "ip"),
+            ("unban-ip", "ip"),
+            ("whitelist", "subcommand"),
             ("radproxy", "subcommand"),
         ] {
             let cmd_idx = nodes.len() as i32;
@@ -224,10 +229,10 @@ pub fn build_proxy_declare_commands(is_admin: bool) -> DeclareCommands {
             nodes[0].children.push(VarInt(cmd_idx));
             nodes.push(CommandNode::literal(
                 cmd,
-                cmd == "radproxy",
+                cmd == "radproxy" || cmd == "whitelist",
                 vec![VarInt(arg_idx)],
             ));
-            let node = if cmd == "alert" || cmd == "kick" {
+            let node = if cmd == "alert" || cmd == "kick" || cmd == "whitelist" {
                 CommandNode::greedy_arg(arg, true, vec![], None)
             } else {
                 CommandNode::word_arg(arg, true, vec![], None)
@@ -357,7 +362,7 @@ mod tests {
         assert_eq!(player_tree.nodes[0].children.len(), 3);
 
         let admin_tree = build_proxy_declare_commands(true);
-        assert_eq!(admin_tree.nodes[0].children.len(), 8);
+        assert_eq!(admin_tree.nodes[0].children.len(), 13);
     }
 
     #[test]

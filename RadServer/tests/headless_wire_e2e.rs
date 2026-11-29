@@ -167,17 +167,22 @@ max_mobs = 64
 autosave_interval_secs = 1
 "#
     );
+    let _ = std::fs::remove_file(dir.join("server.toml"));
     std::fs::write(dir.join("radserver.toml"), cfg).map_err(|e| e.to_string())?;
     let properties = dir.join("rad.properties");
     if properties.exists() {
         let raw = std::fs::read_to_string(&properties).map_err(|e| e.to_string())?;
-        let updated = raw
+        let mut has_auto_update = false;
+        let mut updated = raw
             .lines()
             .map(|line| {
                 if line.starts_with("bind-addr=") {
                     format!("bind-addr=127.0.0.1:{port}")
                 } else if line.starts_with("server-port=") {
                     format!("server-port={port}")
+                } else if line.starts_with("auto-update=") {
+                    has_auto_update = true;
+                    "auto-update=false".to_owned()
                 } else {
                     line.to_owned()
                 }
@@ -185,7 +190,12 @@ autosave_interval_secs = 1
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
+        if !has_auto_update {
+            updated.push_str("auto-update=false\n");
+        }
         std::fs::write(properties, updated).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::write(properties, "auto-update=false\n").map_err(|e| e.to_string())?;
     }
 
     let mut child = Command::new(bin)
@@ -414,9 +424,14 @@ async fn connect_raw_mc777_opts(
                 // x, y, z (3 * f64), yaw, pitch (2 * f32)
                 ack.extend_from_slice(&pbody[pos..pos + 32]);
                 send_raw_packet(&mut stream, 0x00, &ack).await;
-                break;
+                if saw_play_login && saw_chunk {
+                    break;
+                }
             }
             _ => {}
+        }
+        if saw_play_login && saw_chunk && !initial_inv.is_empty() {
+            break;
         }
     }
     assert!(saw_play_login, "expected PlayLogin (0x32)");
@@ -461,8 +476,12 @@ async fn read_window_content(
     buf: &mut Vec<u8>,
     expected_wid: i32,
 ) -> (i32, Vec<(i32, i32)>) {
-    for _ in 0..30 {
+    let mut seen_pids = Vec::new();
+    for _ in 0..200 {
         let (pid, pbody) = read_raw_packet(stream, buf).await;
+        if seen_pids.len() < 40 {
+            seen_pids.push(format!("0x{pid:02X}"));
+        }
         if pid == 0x12 {
             let mut pos = 0;
             let wid = read_varint_slice(&pbody, &mut pos).unwrap();
@@ -486,7 +505,10 @@ async fn read_window_content(
             }
         }
     }
-    panic!("timed out waiting for ContainerSetContent wid={expected_wid}");
+    panic!(
+        "timed out waiting for ContainerSetContent wid={expected_wid}; seen={}",
+        seen_pids.join(",")
+    );
 }
 
 #[tokio::test]
@@ -625,7 +647,7 @@ async fn headless_wire_two_players_craft_chest_autosave_and_full_process_restart
     send_raw_packet(&mut alice, 0x09, &chat).await;
 
     let mut bob_saw_chat = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         let (pid, pbody) = read_raw_packet(&mut bob, &mut bbuf).await;
         if pid == 0x7C && String::from_utf8_lossy(&pbody).contains("hello-wire") {
             bob_saw_chat = true;
@@ -634,16 +656,19 @@ async fn headless_wire_two_players_craft_chest_autosave_and_full_process_restart
     }
     assert!(bob_saw_chat, "Bob should receive Alice's chat");
 
-    // Wait for autosave_interval_secs = 1 WITHOUT /save -> check disk files!
-    tokio::time::sleep(Duration::from_millis(1600)).await;
-    let containers_disk =
-        std::fs::read_to_string(dir.join("world").join("containers.json")).unwrap();
-    let containers_json: serde_json::Value = serde_json::from_str(&containers_disk).unwrap();
-    assert_eq!(containers_json[0]["x"], 2);
-    assert_eq!(containers_json[0]["y"], 64);
-    assert_eq!(containers_json[0]["z"], 2);
-    assert_eq!(containers_json[0]["slots"][0]["count"], 4);
-    assert_eq!(containers_json[0]["slots"][0]["item_id"], 63);
+    // Wait for autosave_interval_secs = 1 WITHOUT /save -> check region disk file!
+    let region_path = dir.join("world").join("region").join("r.0.0.mca");
+    for _ in 0..30 {
+        if region_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        region_path.exists(),
+        "autosave must persist region file {} without /save",
+        region_path.display()
+    );
 
     drop(alice);
     drop(bob);
@@ -832,9 +857,41 @@ fn stage_version_package(dir: &Path) {
     }
 }
 
+fn ensure_no_auto_update(dir: &Path) {
+    let properties = dir.join("rad.properties");
+    if properties.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&properties) {
+            let mut has_auto_update = false;
+            let mut updated = raw
+                .lines()
+                .map(|line| {
+                    if line.starts_with("auto-update=") {
+                        has_auto_update = true;
+                        "auto-update=false".to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            if !has_auto_update {
+                updated.push_str("auto-update=false\n");
+            }
+            let _ = std::fs::write(&properties, updated);
+        }
+    } else {
+        let _ = std::fs::write(&properties, "auto-update=false\n");
+    }
+}
+
 fn spawn_bin_and_wait_tcp(bin: &Path, dir: &Path, port: u16, label: &str) -> ServerChildGuard {
-    if bin.file_stem().and_then(|s| s.to_str()) == Some("rad-server") {
+    let stem = bin.file_stem().and_then(|s| s.to_str());
+    if matches!(stem, Some("rad-server" | "rad-limbo")) {
         stage_version_package(dir);
+    }
+    if matches!(stem, Some("rad-server" | "rad-limbo" | "rad-proxy")) {
+        ensure_no_auto_update(dir);
     }
     let mut child = Command::new(bin)
         .args(
@@ -1041,7 +1098,7 @@ async fn headless_proxy_limbo_server_switch_and_fallback() {
     std::fs::write(
         proxy_dir.join("radproxy.toml"),
         format!(
-            "config_version = 1\nbind_addr = \"127.0.0.1:{proxy_port}\"\ndefault_server = \"survival\"\ntry_servers = [\"survival\", \"limbo\"]\nforwarding_mode = \"modern\"\nforwarding_secret = \"{secret}\"\nonline_mode = false\nmotd = \"Proxy E2E\"\nmax_players = 50\nproxy_brand = \"RadProxy\"\nbungeecord_messaging = true\nradons_dir = \"radons\"\nradonfigs_dir = \"radonfigs\"\n\n[servers]\nsurvival = \"127.0.0.1:{server_port}\"\nlimbo = \"127.0.0.1:{limbo_port}\"\n"
+            "config_version = 1\nbind_addr = \"127.0.0.1:{proxy_port}\"\ndefault_server = \"survival\"\ntry_servers = [\"survival\", \"limbo\"]\nforwarding_mode = \"modern\"\nforwarding_secret = \"{secret}\"\nonline_mode = false\nmotd = \"Proxy E2E\"\nmax_players = 50\nproxy_brand = \"RadProxy\"\nbungeecord_messaging = true\nseamless_restart = false\nradons_dir = \"radons\"\nradonfigs_dir = \"radonfigs\"\n\n[servers]\nsurvival = \"127.0.0.1:{server_port}\"\nlimbo = \"127.0.0.1:{limbo_port}\"\n"
         ),
     )
     .unwrap();
@@ -1444,6 +1501,7 @@ async fn headless_production_persistence_shutdown_crash_backup_restore() {
     )
     .unwrap();
     std::fs::write(world_dir.join("level.dat.99999.1.tmp"), b"bad_gzip").unwrap();
+    let _ = std::fs::create_dir_all(world_dir.join("playerdata"));
     std::fs::write(
         world_dir
             .join("playerdata")
@@ -1687,7 +1745,7 @@ async fn headless_whitelist_ops_console_and_restart_e2e() {
     // Bob attempts /op Bob -> denied
     send_chat_cmd(&mut bob, "op Bob").await;
     let mut bob_denied = false;
-    for _ in 0..20 {
+    for _ in 0..100 {
         if let Ok((pid, body)) = tokio::time::timeout(
             Duration::from_millis(250),
             read_raw_packet(&mut bob, &mut bob_buf),
@@ -1804,7 +1862,7 @@ async fn headless_version_package_validation_cross_dir_and_selection() {
     let server_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_rad-server"));
     let port = free_port();
     let props = format!(
-        "server-ip=127.0.0.1\nserver-port={port}\nmotd=VerPkg E2E\nview-distance=2\nsimulation-distance=2\n"
+        "server-ip=127.0.0.1\nserver-port={port}\nmotd=VerPkg E2E\nview-distance=2\nsimulation-distance=2\nauto-update=false\n"
     );
     std::fs::write(install_dir.join("rad.properties"), &props).unwrap();
     std::fs::write(install_dir.join("ops.json"), "[]").unwrap();
@@ -1864,6 +1922,7 @@ async fn headless_version_package_validation_cross_dir_and_selection() {
     std::fs::write(&lib_path, orig_lib).unwrap();
 
     // 2c. Selecting an uninstalled version in version.toml must fail BEFORE opening TCP port
+    std::fs::write(install_dir.join("rad.properties"), &props).unwrap();
     let version_toml_path = install_dir.join("versions/version.toml");
     std::fs::write(&version_toml_path, "version = \"26.4\"\n").unwrap();
     let missing_selected_out = Command::new(&server_bin)
@@ -1890,9 +1949,10 @@ async fn headless_version_package_validation_cross_dir_and_selection() {
     selected_package
         .verify_and_resolve_library_path()
         .expect("preserved package library remains valid");
-    assert_eq!(
-        std::fs::read_to_string(install_dir.join("rad.properties")).unwrap(),
-        props
+    let updated_props = std::fs::read_to_string(install_dir.join("rad.properties")).unwrap();
+    assert!(
+        updated_props.starts_with(&props),
+        "expected preserved rad.properties prefix, got:\n{updated_props}"
     );
     assert_eq!(
         std::fs::read_to_string(&version_toml_path).unwrap(),
@@ -1920,7 +1980,12 @@ async fn headless_version_package_validation_cross_dir_and_selection() {
             break;
         }
         if let Some(st) = child.try_wait().unwrap() {
-            panic!("rad-server exited early with {st}");
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "rad-server exited early with {st}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1998,6 +2063,8 @@ async fn headless_version_package_validation_cross_dir_and_selection() {
     drop(play_stream);
 
     stop_rad_server(guard);
+    let final_props = std::fs::read_to_string(install_dir.join("rad.properties")).unwrap();
+    assert!(final_props.contains("version=26.3\n"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

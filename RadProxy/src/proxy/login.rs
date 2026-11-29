@@ -509,6 +509,27 @@ async fn hold_player_during_restart(
         return HoldResult::ClientClosed;
     }
 
+    let bossbar_id = uuid::Uuid::from_u128(0x5241_4442_5954_455F_5245_5354_4152_5401);
+    if cfg.seamless_restart_bossbar {
+        let pkt = rad_core::packet::play::BossBar {
+            uuid: bossbar_id,
+            action: rad_core::packet::play::BossBarAction::Add {
+                title: rad_core::nbt::NbtTag::String(cfg.seamless_restart_message.clone()),
+                health: 1.0,
+                color: rad_core::packet::play::BossBarColor::Yellow,
+                division: rad_core::packet::play::BossBarDivision::None,
+                flags: 0,
+            },
+        };
+        let mut out = BytesMut::new();
+        if encode_packet_with_compression(&pkt, &mut out, client_compression.map(|c| c.threshold))
+            .is_err()
+            || client.write_all(&out).await.is_err()
+        {
+            return HoldResult::ClientClosed;
+        }
+    }
+
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(cfg.seamless_restart_timeout_secs);
     let mut poll_tick = tokio::time::interval(Duration::from_millis(cfg.seamless_restart_poll_ms));
@@ -518,7 +539,20 @@ async fn hold_player_during_restart(
     let mut ka_id = 1i64;
 
     loop {
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            if cfg.seamless_restart_bossbar {
+                let mut out = BytesMut::new();
+                let _ = encode_packet_with_compression(
+                    &rad_core::packet::play::BossBar {
+                        uuid: bossbar_id,
+                        action: rad_core::packet::play::BossBarAction::Remove,
+                    },
+                    &mut out,
+                    client_compression.map(|c| c.threshold),
+                );
+                let _ = client.write_all(&out).await;
+            }
             return HoldResult::Timeout;
         }
         tokio::select! {
@@ -527,6 +561,18 @@ async fn hold_player_during_restart(
                     Duration::from_millis(400),
                     TcpStream::connect(backend_addr),
                 ).await {
+                    if cfg.seamless_restart_bossbar {
+                        let mut out = BytesMut::new();
+                        let _ = encode_packet_with_compression(
+                            &rad_core::packet::play::BossBar {
+                                uuid: bossbar_id,
+                                action: rad_core::packet::play::BossBarAction::Remove,
+                            },
+                            &mut out,
+                            client_compression.map(|c| c.threshold),
+                        );
+                        let _ = client.write_all(&out).await;
+                    }
                     if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
                         return HoldResult::Reconnected(probe);
                     }
@@ -544,6 +590,24 @@ async fn hold_player_during_restart(
                     return HoldResult::ClientClosed;
                 }
                 let _ = send_hold_chat(client, client_compression, &cfg.seamless_restart_message, true).await;
+                if cfg.seamless_restart_bossbar {
+                    let total = cfg.seamless_restart_timeout_secs.max(1) as f32;
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f32();
+                    let health = (rem / total).clamp(0.0, 1.0);
+                    let mut bar_out = BytesMut::new();
+                    if encode_packet_with_compression(
+                        &rad_core::packet::play::BossBar {
+                            uuid: bossbar_id,
+                            action: rad_core::packet::play::BossBarAction::UpdateHealth { health },
+                        },
+                        &mut bar_out,
+                        client_compression.map(|c| c.threshold),
+                    )
+                    .is_ok()
+                    {
+                        let _ = client.write_all(&bar_out).await;
+                    }
+                }
             }
             res = client.read_buf(read_buf) => {
                 match res {
@@ -597,6 +661,11 @@ pub(super) enum ProxyCommand<'a> {
     Send { target: &'a str, server: &'a str },
     Alert(&'a str),
     Kick { target: &'a str, reason: &'a str },
+    Ban(&'a str),
+    Unban(&'a str),
+    BanIp(&'a str),
+    UnbanIp(&'a str),
+    Whitelist(&'a str),
     RadProxy(&'a str),
     Lang(&'a str),
 }

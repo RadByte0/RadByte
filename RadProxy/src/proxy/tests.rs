@@ -66,6 +66,7 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         query_port: 25577,
         query_map: "RadProxy".into(),
         query_show_plugins: false,
+        seamless_restart_bossbar: true,
     }
 }
 
@@ -2016,5 +2017,68 @@ fn transfer_or_kick_all_routes_by_protocol_version() {
     assert!(matches!(
         rx_legacy.try_recv().unwrap(),
         PlayerControl::Kick(reason) if reason == "Restarting"
+    ));
+}
+
+#[test]
+fn admin_ban_and_whitelist_commands_parse_and_declare() {
+    use rad_core::packet::play::CommandNodeKind;
+
+    let admin_cmds = super::plugin_msg::build_proxy_declare_commands(true);
+    let names: Vec<&str> = admin_cmds
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            CommandNodeKind::Literal { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in ["ban", "unban", "ban-ip", "unban-ip", "whitelist"] {
+        assert!(
+            names.contains(&expected),
+            "missing /{expected} in DeclareCommands"
+        );
+    }
+
+    let non_admin_cmds = super::plugin_msg::build_proxy_declare_commands(false);
+    let non_admin_names: Vec<&str> = non_admin_cmds
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            CommandNodeKind::Literal { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!non_admin_names.contains(&"ban"));
+    assert!(!non_admin_names.contains(&"whitelist"));
+
+    let encode_cmd = |s: &str| {
+        let mut buf = BytesMut::new();
+        rad_core::types::write_string(&mut buf, s, 256).unwrap();
+        buf.freeze()
+    };
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("ban Griefer")),
+        Some(super::login::ProxyCommand::Ban("Griefer"))
+    ));
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("unban Griefer")),
+        Some(super::login::ProxyCommand::Unban("Griefer"))
+    ));
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("ban-ip 1.2.3.4")),
+        Some(super::login::ProxyCommand::BanIp("1.2.3.4"))
+    ));
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("unban-ip 1.2.3.4")),
+        Some(super::login::ProxyCommand::UnbanIp("1.2.3.4"))
+    ));
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("whitelist add Alice")),
+        Some(super::login::ProxyCommand::Whitelist("add Alice"))
+    ));
+    assert!(matches!(
+        super::play::parse_proxy_command_payload(&encode_cmd("whitelist")),
+        Some(super::login::ProxyCommand::Whitelist("list"))
     ));
 }

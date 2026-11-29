@@ -1109,6 +1109,7 @@ fn read_properties(raw: &str) -> Result<ServerConfigFile, String> {
             || key.starts_with("auto-update")
             || key == "version"
             || key.starts_with("version-")
+            || key.starts_with("version_")
             || key == "minecraft-version"
         {
             continue;

@@ -585,6 +585,172 @@ async fn handle_proxy_command(
                 return Some(ProxyExit::Closed);
             }
         }
+        ProxyCommand::Ban(target) => {
+            let msg = if !is_admin {
+                translate(lang, ClientMsg::NoPermission("/ban"))
+            } else {
+                match crate::config::set_player_ban(state.config_path(), target, true) {
+                    Ok(changed) => {
+                        let _ = state.reload_current();
+                        state.kick_player(target, "You are banned from this proxy.");
+                        if changed {
+                            format!("Banned player {target}.")
+                        } else {
+                            format!("Player {target} is already banned.")
+                        }
+                    }
+                    Err(err) => format!("Failed to ban {target}: {err}"),
+                }
+            };
+            if send_system_chat(client, client_compression, msg)
+                .await
+                .is_err()
+            {
+                return Some(ProxyExit::Closed);
+            }
+        }
+        ProxyCommand::Unban(target) => {
+            let msg = if !is_admin {
+                translate(lang, ClientMsg::NoPermission("/unban"))
+            } else {
+                match crate::config::set_player_ban(state.config_path(), target, false) {
+                    Ok(changed) => {
+                        let _ = state.reload_current();
+                        if changed {
+                            format!("Unbanned player {target}.")
+                        } else {
+                            format!("Player {target} was not banned.")
+                        }
+                    }
+                    Err(err) => format!("Failed to unban {target}: {err}"),
+                }
+            };
+            if send_system_chat(client, client_compression, msg)
+                .await
+                .is_err()
+            {
+                return Some(ProxyExit::Closed);
+            }
+        }
+        ProxyCommand::BanIp(ip) => {
+            let msg = if !is_admin {
+                translate(lang, ClientMsg::NoPermission("/ban-ip"))
+            } else {
+                match crate::config::set_ip_ban(state.config_path(), ip, true) {
+                    Ok(changed) => {
+                        let _ = state.reload_current();
+                        if changed {
+                            format!("Banned IP {ip}.")
+                        } else {
+                            format!("IP {ip} is already banned.")
+                        }
+                    }
+                    Err(err) => format!("Failed to ban IP {ip}: {err}"),
+                }
+            };
+            if send_system_chat(client, client_compression, msg)
+                .await
+                .is_err()
+            {
+                return Some(ProxyExit::Closed);
+            }
+        }
+        ProxyCommand::UnbanIp(ip) => {
+            let msg = if !is_admin {
+                translate(lang, ClientMsg::NoPermission("/unban-ip"))
+            } else {
+                match crate::config::set_ip_ban(state.config_path(), ip, false) {
+                    Ok(changed) => {
+                        let _ = state.reload_current();
+                        if changed {
+                            format!("Unbanned IP {ip}.")
+                        } else {
+                            format!("IP {ip} was not banned.")
+                        }
+                    }
+                    Err(err) => format!("Failed to unban IP {ip}: {err}"),
+                }
+            };
+            if send_system_chat(client, client_compression, msg)
+                .await
+                .is_err()
+            {
+                return Some(ProxyExit::Closed);
+            }
+        }
+        ProxyCommand::Whitelist(subcmd) => {
+            let msg = if !is_admin {
+                translate(lang, ClientMsg::NoPermission("/whitelist"))
+            } else {
+                let mut parts = subcmd.split_whitespace();
+                match (parts.next(), parts.next()) {
+                    (Some("on"), None) => {
+                        match crate::config::set_whitelist_enabled(state.config_path(), true) {
+                            Ok(_) => {
+                                let _ = state.reload_current();
+                                "Whitelist enabled.".to_owned()
+                            }
+                            Err(err) => format!("Failed to enable whitelist: {err}"),
+                        }
+                    }
+                    (Some("off"), None) => {
+                        match crate::config::set_whitelist_enabled(state.config_path(), false) {
+                            Ok(_) => {
+                                let _ = state.reload_current();
+                                "Whitelist disabled.".to_owned()
+                            }
+                            Err(err) => format!("Failed to disable whitelist: {err}"),
+                        }
+                    }
+                    (Some("add"), Some(player)) => {
+                        match crate::config::set_whitelist_player(state.config_path(), player, true)
+                        {
+                            Ok(changed) => {
+                                let _ = state.reload_current();
+                                if changed {
+                                    format!("Added {player} to whitelist.")
+                                } else {
+                                    format!("{player} is already whitelisted.")
+                                }
+                            }
+                            Err(err) => format!("Failed to whitelist {player}: {err}"),
+                        }
+                    }
+                    (Some("remove"), Some(player)) => {
+                        match crate::config::set_whitelist_player(
+                            state.config_path(),
+                            player,
+                            false,
+                        ) {
+                            Ok(changed) => {
+                                let _ = state.reload_current();
+                                if changed {
+                                    format!("Removed {player} from whitelist.")
+                                } else {
+                                    format!("{player} was not whitelisted.")
+                                }
+                            }
+                            Err(err) => format!("Failed to unwhitelist {player}: {err}"),
+                        }
+                    }
+                    (None | Some("list"), None) => {
+                        let cur = state.config.load();
+                        format!(
+                            "Whitelist: {} ({} players)",
+                            if cur.whitelist_enabled { "on" } else { "off" },
+                            cur.whitelist.len()
+                        )
+                    }
+                    _ => "Usage: /whitelist <on|off|list|add <player>|remove <player>>".to_owned(),
+                }
+            };
+            if send_system_chat(client, client_compression, msg)
+                .await
+                .is_err()
+            {
+                return Some(ProxyExit::Closed);
+            }
+        }
         ProxyCommand::RadProxy(subcmd) => {
             let msg = if !is_admin {
                 translate(lang, ClientMsg::NoPermission("/radproxy"))
@@ -1235,6 +1401,36 @@ pub(super) fn parse_proxy_command_payload(mut slice: &[u8]) -> Option<ProxyComma
                 reason: "Kicked by an administrator.",
             });
         }
+    }
+    if let Some(target) = cmd.strip_prefix("ban ") {
+        let target = target.trim();
+        if !target.is_empty() {
+            return Some(ProxyCommand::Ban(target));
+        }
+    }
+    if let Some(target) = cmd.strip_prefix("unban ") {
+        let target = target.trim();
+        if !target.is_empty() {
+            return Some(ProxyCommand::Unban(target));
+        }
+    }
+    if let Some(ip) = cmd.strip_prefix("ban-ip ") {
+        let ip = ip.trim();
+        if !ip.is_empty() {
+            return Some(ProxyCommand::BanIp(ip));
+        }
+    }
+    if let Some(ip) = cmd.strip_prefix("unban-ip ") {
+        let ip = ip.trim();
+        if !ip.is_empty() {
+            return Some(ProxyCommand::UnbanIp(ip));
+        }
+    }
+    if cmd == "whitelist" {
+        return Some(ProxyCommand::Whitelist("list"));
+    }
+    if let Some(sub) = cmd.strip_prefix("whitelist ") {
+        return Some(ProxyCommand::Whitelist(sub.trim()));
     }
     if cmd == "lang" {
         return Some(ProxyCommand::Lang(""));
