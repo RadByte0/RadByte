@@ -289,7 +289,7 @@ fn default_config_version() -> u32 {
 impl Default for ProxyConfigFile {
     fn default() -> Self {
         let mut servers = HashMap::new();
-        servers.insert("limbo".into(), "127.0.0.1:25566".into());
+        servers.insert("server".into(), "0.0.0.0:25565".into());
 
         Self {
             config_version: CONFIG_VERSION,
@@ -297,9 +297,9 @@ impl Default for ProxyConfigFile {
             server_ip: None,
             server_port: None,
             backend_addr: None,
-            default_server: Some("limbo".into()),
+            default_server: Some("server".into()),
             servers,
-            try_servers: vec!["limbo".into()],
+            try_servers: vec!["server".into()],
             forced_hosts: HashMap::new(),
             haproxy_protocol: false,
             haproxy_trusted_proxies: Vec::new(),

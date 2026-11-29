@@ -1,9 +1,10 @@
 # RadProxy Configuration (Minecraft 26.3 / protocol 777)
 config_version = 1
 
-bind_addr = "0.0.0.0:25565"
-default_server = "limbo"
-try_servers = ["limbo"]
+server_ip = "0.0.0.0"
+server_port = 25565
+default_server = "server"
+try_servers = ["server"]
 
 forwarding_mode = "modern"
 forwarding_secret = "change-me-radbyte-secret"
@@ -17,5 +18,6 @@ bungeecord_messaging = true
 radons_dir = "radons"
 radonfigs_dir = "radonfigs"
 
-[servers]
-limbo = "127.0.0.1:25566"
+[servers.server]
+ip = "0.0.0.0"
+port = 25565
