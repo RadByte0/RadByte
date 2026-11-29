@@ -2094,3 +2094,66 @@ fn admin_ban_and_whitelist_commands_parse_and_declare() {
         Some(super::login::ProxyCommand::Whitelist("list"))
     ));
 }
+
+#[tokio::test]
+async fn e2e_access_control_rejects_banned_and_non_whitelisted_players() {
+    use rad_core::packet::login::LoginDisconnect;
+
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.whitelist_enabled = true;
+    cfg.whitelist.insert("alloweduser".into());
+    cfg.banned_players.insert("banneduser".into());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                handle_connection(stream, peer, st).await;
+            });
+        }
+    });
+
+    for (username, expected_substr) in [("BannedUser", "banned"), ("Stranger", "whitelisted")] {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &Handshake {
+                protocol_version: VarInt(PROTOCOL_VERSION),
+                server_address: "localhost".into(),
+                server_port: addr.port(),
+                next_state: ConnectionState::Login,
+            },
+            &mut out,
+        )
+        .unwrap();
+        encode_packet(
+            &LoginStart {
+                username: username.into(),
+                player_uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, username.as_bytes()),
+            },
+            &mut out,
+        )
+        .unwrap();
+        client.write_all(&out).await.unwrap();
+
+        let mut in_buf = BytesMut::new();
+        let frame = read_next_frame(&mut client, &mut in_buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.id, LoginDisconnect::ID);
+        let disc: LoginDisconnect = frame.decode_as().unwrap();
+        assert!(
+            disc.reason_json
+                .to_ascii_lowercase()
+                .contains(expected_substr),
+            "expected '{expected_substr}' in disconnect for {username}, got: {}",
+            disc.reason_json
+        );
+    }
+}

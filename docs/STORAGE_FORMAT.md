@@ -1,18 +1,22 @@
 # RadServer Storage Format Specification
 
-This document describes the on-disk world storage format used by `RadServer`.
+This document describes the on-disk world storage format used by `RadServer` (`RadVersions/v26_3`).
 
-> **Important:** `RadServer` stores chunks inside `.mca` region files using its own compact **`RAD1`** zlib-compressed payload, **not** Vanilla/Paper Anvil NBT chunk format. Foreign or corrupt `.mca` chunk entries are detected on read and protected from being overwritten by flat-world fallback data.
+> **Important:** `RadServer` uses Minecraft Java 26.3 (`DataVersion = 4790`) Anvil `.mca` region files, `level.dat`, and `playerdata/<uuid>.dat` NBT files. Foreign or corrupt `.mca` chunk entries are detected on read and protected from being overwritten.
 
 ## 1. World Directory Layout
 
 ```text
 world/
+  level.dat                  # Gzip-compressed vanilla-compatible Level NBT (seed, spawn, time, game_type)
   region/
-    r.<rx>.<rz>.mca      # Region files (32x32 chunks each, 8 KiB Anvil sector header + 4 KiB sectors)
+    r.<rx>.<rz>.mca          # Overworld Anvil regions (chunk sections, heightmaps, block_entities, block_ticks)
+  entities/
+    r.<rx>.<rz>.mca          # Overworld entity storage (mobs, dropped items)
+  DIM-1/                     # Nether region/ & entities/
+  DIM1/                      # End region/ & entities/
   playerdata/
-    <uuid>.json          # Per-player serialized state (atomic write via .tmp + rename)
-  containers.json        # Persisted 27-slot Chest block entities (atomic write via .tmp + rename)
+    <uuid>.dat               # Per-player gzip-compressed NBT (position, health, food, inventory, dimension, stats)
 ```
 
 ## 2. Region Files (`region/r.<rx>.<rz>.mca`)
@@ -22,30 +26,21 @@ world/
   - Bytes `4096..8192`: 1024 timestamp entries (4 bytes each).
 - **Chunk Sector Payload:**
   - `length: u32` (big-endian, includes compression byte)
-  - `compression: u8` (`2` = zlib)
-  - `zlib_data`: bounded decompression (`<= 1 MiB` uncompressed).
-- **Uncompressed `RAD1` Chunk Payload:**
-  - Magic header: `b"RAD1"` (`4` bytes)
-  - `24` Overworld sections (`Y = -64..320`), each containing `4096` block state IDs (`u16` little-endian, indexed `y * 256 + z * 16 + x`).
+  - `compression: u8` (`2` = zlib, `1` = gzip, `3` = uncompressed on read; zlib on write)
+  - Bounded decompression (`<= 16 MiB` uncompressed).
+- **Anvil Chunk NBT:**
+  - Block states (`sections[].block_states`), biomes (`sections[].biomes`), heightmaps, `block_entities` (chests, furnaces, and item component patches), and `block_ticks` (scheduled redstone/fluid/gravity ticks).
 - **Safety Guarantees:**
-  - Payloads exceeding `255` sectors (`1020 KiB`) are rejected.
-  - Existing in-place sectors are reused when large enough.
-  - If a chunk fails header/sector bounds, decompression limit, or `RAD1` magic/length validation, it is marked **protected** in `WorldState` and never overwritten on `set_block` or `save_all`.
+  - Atomic/append-safe writes never overwrite existing valid sector data in place if the new payload grows.
+  - Truncated headers or corrupt/foreign chunks are marked **protected** and refused overwrite on `save_all`.
 
-## 3. Player Data (`world/playerdata/<uuid>.json`)
+## 3. Vanilla World Round-Trip Coverage
 
-JSON object (`SavedPlayerData`) written atomically via `<uuid>.json.tmp` + `sync_all()` + `rename`:
+When loading and saving a copy of a vanilla 26.3 world:
+- **Preserved / round-tripped:** `level.dat` metadata (seed, spawn, time, world border/game mode), chunk block states, biomes, heightmaps, chest & furnace `block_entities` (including item components), scheduled `block_ticks`, entity `.mca` entries for supported mobs/dropped items, and `playerdata/<uuid>.dat`.
+- **Not yet covered (partial/not modeled):** Vanilla chunk generation for ungenerated chunks (uses `RadServer`'s seeded/flat generator), villagers/advancements/scoreboards/raids/custom boss events, and unsupported entity/block-entity types.
 
-- `x`, `y`, `z` (`f64`): world coordinates
-- `yaw`, `pitch` (`f32`): head rotation
-- `hp` (`f32`), `food` (`i32`), `saturation` (`f32`): survival vitals
-- `game_mode` (`u8`): `0` = Survival, `1` = Creative, `2` = Adventure, `3` = Spectator
-- `selected_hotbar` (`u8`): `0..=8`
-- `inventory` (`Vec<SavedSlot>`): all `46` slots (`{ count: i32, item_id: i32 }`)
+## 4. Player Data (`world/playerdata/<uuid>.dat`)
 
-## 4. Containers (`world/containers.json`)
-
-JSON array of Chest block entities written atomically via `containers.json.tmp` + `sync_all()` + `rename`:
-
-- `x`, `y`, `z` (`i32`): block coordinates of the Chest (`block_state = 190`)
-- `slots` (`Vec<{ count, item_id }>`): `27` chest slots
+Gzip-compressed NBT written atomically via `.tmp` + `sync_all()` + `rename`:
+- `Pos`, `Rotation`, `Dimension`, `Health`, `foodLevel`, `foodSaturationLevel`, `playerGameType`, `SelectedItemSlot`, `Inventory` (46 slots with item IDs and component patches), and `radbyte_stats`.

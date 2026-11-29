@@ -992,4 +992,58 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn interrupted_and_oversized_downloads_preserve_existing_file_and_clean_temp() {
+        struct FailingReader {
+            first_chunk_sent: bool,
+        }
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.first_chunk_sent {
+                    self.first_chunk_sent = true;
+                    let data = b"partial-";
+                    buf[..data.len()].copy_from_slice(data);
+                    Ok(data.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "simulated connection drop",
+                    ))
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rad-update-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("rad_version.dll");
+        std::fs::write(&dest, b"known-good-binary").unwrap();
+
+        let err = stream_reader_to_file(
+            FailingReader {
+                first_chunk_sent: false,
+            },
+            &dest,
+            1024,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated connection drop"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"known-good-binary");
+
+        let oversized = vec![0xABu8; 256];
+        let err_big =
+            stream_reader_to_file(std::io::Cursor::new(oversized), &dest, 64, false).unwrap_err();
+        assert_eq!(err_big, "Invalid update payload size");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"known-good-binary");
+
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover, vec!["rad_version.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
