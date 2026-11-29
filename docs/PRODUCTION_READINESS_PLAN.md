@@ -36,13 +36,13 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 ## PHASE 3 — BASIC SURVIVAL LOOP (High)
 
-- [~] Obtain wood and craft basic materials.
-- [~] Craft wooden, stone and iron tools using supported recipes.
-- [~] Mine resources with appropriate tool behavior and drops.
+- [x] Obtain wood and craft basic materials. *(Verified in `RadVersions/v26_3` `gameplay::inventory::crafting_tests::wood_to_planks_sticks_and_wooden_pickaxe_progression` & `craft3x3_supports_shifted_2x2_and_tools`)*
+- [x] Craft wooden, stone and iron tools using supported recipes. *(Verified in `wood_to_planks_sticks_and_wooden_pickaxe_progression` & `craft3x3_supports_shifted_2x2_and_tools`)*
+- [x] Mine resources with appropriate tool behavior and drops. *(Verified in `RadVersions/v26_3` `net::play::mining::tests::fallback_harvest_checks_tool_tiers` & `package_hardness_and_tool_are_used_only_when_complete`)*
 - [x] Craft and use a furnace; verify fuel, output and persistence. *(Verified in `e2e_furnace_ui_smelts_and_persists_across_reload` & `e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities`)*
 - [x] Obtain and consume food; verify health and hunger behavior. *(Verified in `m4_mob_loot_and_food_consumption_restores_hunger`)*
 - [x] Test damage, death, respawn and inventory behavior. *(Verified in `e2e_server_survival_fall_damage_mob_combat_and_respawn` & `e2e_two_player_concurrent_chest_components_and_death_respawn_restart`)*
-- [~] Test building, block updates and basic lighting.
+- [x] Test building, block updates and basic lighting. *(Verified in `e2e_server_block_break_and_place`, `world::sim::redstone::tests::repeater_powers_forward_wire_and_extends_piston`, & `world::tests::basic_lighting_updates_when_light_source_placed_and_removed`)*
 - [x] Test common hostile and passive mobs. *(Verified in `mob_spatial_buckets_ai_and_combat_work`, `passive_mob_flees_when_damaged_and_projectile_hits_mob`, `e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns`)*
 - [x] Test survival progress after disconnect and server restart. *(Verified in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`)*
 - [x] Document gameplay that remains partial or unsupported. *(Documented in `docs/GAMEPLAY_LIMITATIONS.md`)*

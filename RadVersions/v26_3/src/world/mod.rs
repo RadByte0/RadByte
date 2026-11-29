@@ -910,4 +910,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn basic_lighting_updates_when_light_source_placed_and_removed() {
+        let regs = Arc::new(
+            crate::registries::Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut world = WorldState::new_with_registries(None, Arc::clone(&regs));
+        let light_state = (1..=512u16)
+            .find(|&s| world.light_tables.emission(s) > 0)
+            .expect("synthetic provider should have at least one light-emitting block");
+
+        let pkt_before = world.chunk_packet(0, 0);
+        assert!(
+            pkt_before.block_lights.is_empty(),
+            "flat unlit chunk should have no non-zero block light arrays"
+        );
+
+        assert!(world.set_block(4, 65, 4, light_state));
+        let pkt_lit = world.chunk_packet(0, 0);
+        assert!(
+            !pkt_lit.block_lights.is_empty(),
+            "placing glowstone should populate non-zero block_lights in chunk packet"
+        );
+
+        assert!(world.set_block(4, 65, 4, 0));
+        let pkt_after = world.chunk_packet(0, 0);
+        assert!(
+            pkt_after.block_lights.is_empty(),
+            "removing glowstone should clear emitted block light"
+        );
+    }
 }

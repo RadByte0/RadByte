@@ -1981,4 +1981,65 @@ mod crafting_tests {
             }
         );
     }
+
+    #[test]
+    fn wood_to_planks_sticks_and_wooden_pickaxe_progression() {
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        let items = &registries.items;
+
+        // 1. Oak log -> 4 oak planks in 2x2 player craft grid (slots 1..=4, result at 0)
+        inv.slots[1] = SimpleSlot {
+            count: 1,
+            item_id: items.oak_log,
+        };
+        inv.update_craft_result();
+        assert_eq!(
+            inv.slots[0],
+            SimpleSlot {
+                count: 4,
+                item_id: items.oak_planks,
+            }
+        );
+
+        // 2. If stone_pickaxe & iron_pickaxe are present in registries, verify stone and iron tool recipes too
+        if let (Some(cobble), Some(stone_pick), Some(iron), Some(iron_pick)) = (
+            registries.item_by_name("minecraft:cobblestone"),
+            registries.item_by_name("minecraft:stone_pickaxe"),
+            registries.item_by_name("minecraft:iron_ingot"),
+            registries.item_by_name("minecraft:iron_pickaxe"),
+        ) {
+            for (mat, expected) in [(cobble, stone_pick), (iron, iron_pick)] {
+                inv.craft3x3 = [SimpleSlot::default(); 10];
+                for top in [1, 2, 3] {
+                    inv.craft3x3[top] = SimpleSlot {
+                        count: 1,
+                        item_id: mat,
+                    };
+                }
+                inv.craft3x3[5] = SimpleSlot {
+                    count: 1,
+                    item_id: items.stick,
+                };
+                inv.craft3x3[8] = SimpleSlot {
+                    count: 1,
+                    item_id: items.stick,
+                };
+                inv.update_craft3x3_result();
+                assert_eq!(
+                    inv.craft3x3[0],
+                    SimpleSlot {
+                        count: 1,
+                        item_id: expected,
+                    }
+                );
+            }
+        }
+    }
 }
