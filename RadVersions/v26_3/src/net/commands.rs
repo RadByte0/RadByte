@@ -104,6 +104,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Query or set world difficulty",
     },
     CommandSpec {
+        name: "xp",
+        min_level: 2,
+        description: "Add, set, or query player experience",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -1747,6 +1752,89 @@ async fn handle_server_command_inner(
             }
         }
         reply_cmd(tx, format!("Killed {killed} player(s)."));
+    } else if cmd.eq_ignore_ascii_case("xp")
+        || cmd.to_ascii_lowercase().starts_with("xp ")
+        || cmd.eq_ignore_ascii_case("experience")
+        || cmd.to_ascii_lowercase().starts_with("experience ")
+    {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /xp.".into());
+            return;
+        }
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if parts.len() < 3 {
+            reply_cmd(
+                tx,
+                "Usage: /xp <add|set|query> <player> [amount] [points|levels]".into(),
+            );
+            return;
+        }
+        let action = parts[1].to_ascii_lowercase();
+        let targets = resolve_target_entity_ids(state, tx, parts[2]).await;
+        if targets.is_empty() {
+            reply_cmd(tx, "No matching player found for /xp.".into());
+            return;
+        }
+        if action == "query" {
+            let unit = parts.get(3).map_or("points", |u| *u).to_ascii_lowercase();
+            let players = state.players.read().await;
+            for eid in targets {
+                if let Some(p) = players.get(&eid) {
+                    let msg = if unit == "levels" {
+                        format!("{} has {} experience level(s).", p.username, p.xp.level)
+                    } else {
+                        format!("{} has {} experience point(s).", p.username, p.xp.total_xp)
+                    };
+                    reply_cmd(tx, msg);
+                }
+            }
+            return;
+        }
+        let Some(amount) = parts.get(3).and_then(|s| s.parse::<i32>().ok()) else {
+            reply_cmd(
+                tx,
+                "Usage: /xp <add|set|query> <player> [amount] [points|levels]".into(),
+            );
+            return;
+        };
+        let unit = parts.get(4).map_or("points", |u| *u).to_ascii_lowercase();
+        let is_levels = unit == "levels" || unit == "level" || unit == "l";
+        let mut updated = 0usize;
+        for eid in targets {
+            let pkt_and_tx = {
+                let mut players = state.players.write().await;
+                if let Some(p) = players.get_mut(&eid) {
+                    match (action.as_str(), is_levels) {
+                        ("add", true) => p.xp.add_levels(amount),
+                        ("add", false) => p.xp.add_points(amount),
+                        ("set", true) => {
+                            p.xp.level = amount.max(0);
+                            p.xp.progress = 0.0;
+                            p.xp.total_xp = crate::gameplay::xp::total_xp_for_level(p.xp.level);
+                        }
+                        ("set", false) => p.xp.set_total_xp(amount),
+                        _ => {
+                            reply_cmd(
+                                tx,
+                                "Usage: /xp <add|set|query> <player> [amount] [points|levels]"
+                                    .into(),
+                            );
+                            return;
+                        }
+                    }
+                    Some((p.xp.as_packet(), p.tx.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((pkt, ptx)) = pkt_and_tx {
+                if let Ok(bytes) = encode_to_bytes(&pkt) {
+                    let _ = ptx.try_send(bytes);
+                }
+                updated += 1;
+            }
+        }
+        reply_cmd(tx, format!("Updated experience for {updated} player(s)."));
     } else if cmd.eq_ignore_ascii_case("difficulty")
         || cmd.to_ascii_lowercase().starts_with("difficulty ")
     {
@@ -2114,6 +2202,7 @@ mod tests {
                     hp: 20.0,
                     food: 20,
                     saturation: 5.0,
+                    xp: crate::gameplay::xp::PlayerXpState::default(),
                     on_ground: true,
                     game_mode: 0,
                     dimension: crate::world::worldgen::DimensionId::Overworld,
@@ -2160,5 +2249,24 @@ mod tests {
         assert_eq!(state.difficulty.load(Ordering::Relaxed), 3);
         handle_server_command(&state, &tx, "Tester", "difficulty peaceful", Some(&inv)).await;
         assert_eq!(state.difficulty.load(Ordering::Relaxed), 0);
+
+        handle_server_command(
+            &state,
+            &tx,
+            "Tester",
+            "xp add Tester 352 points",
+            Some(&inv),
+        )
+        .await;
+        {
+            let p = state.players.read().await;
+            assert_eq!(p.get(&10).unwrap().xp.level, 16);
+            assert_eq!(p.get(&10).unwrap().xp.total_xp, 352);
+        }
+        handle_server_command(&state, &tx, "Tester", "xp set Tester 5 levels", Some(&inv)).await;
+        {
+            let p = state.players.read().await;
+            assert_eq!(p.get(&10).unwrap().xp.level, 5);
+        }
     }
 }

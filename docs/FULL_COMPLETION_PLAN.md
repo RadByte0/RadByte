@@ -114,9 +114,9 @@ Complete and verify the agreed scope of every RadByte project:
 - [~] Complete crafting, smelting, food, hunger, health, damage and death *(core survival recipes, blast furnace/smoker, vitals, and combat verified in `crafting_tests::*`, `furnace::tests::*`; full vanilla recipe book remains open per `docs/GAMEPLAY_LIMITATIONS.md`)*.
 - [x] Complete movement, collision, fluids, lighting and block updates *(verified in `rad_version::shapes`, `basic_lighting_updates_when_light_source_placed_and_removed`, `world::sim`)*.
 - [x] Complete container interaction and item conservation (`containers::tests::*`).
-- [ ] Implement XP orbs, collection, levels, costs and persistence *(open full-26.3 parity gate)*.
+- [~] Implement XP orbs, collection, levels, costs and persistence *(`SetExperience` packet, vanilla XP curve `xp_for_next_level`, `PlayerXpState`, `XpLevel`/`XpP`/`XpTotal` NBT persistence, mob-kill XP, respawn reset, and `/xp` command implemented & unit-tested; standalone world XP orb entities remain open)*.
 - [~] Verify multiplayer synchronization and death/restart behavior *(two-player headless E2E exists in `headless_wire_two_players_craft_chest_autosave_and_full_process_restart`, `NOT RUN` without staged `versions/26.3`; live client `[!]`)*.
-- [ ] Complete anvil repair, renaming and associated XP costs *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
+- [~] Complete anvil repair, renaming and associated XP costs *(core `anvil::compute_anvil_result` & `apply_anvil_craft` engine with 12% combine bonus, material repair, renaming, prior-work penalty, 39-level cap, and XP level consumption implemented & unit-tested; live `AnvilMenu` packet wiring remains open)*.
 - [ ] Complete enchanting, brewing and their item/component behavior *(open full-26.3 parity gate; `docs/GAMEPLAY_LIMITATIONS.md`)*.
 - [ ] Complete other workstation menus and recipes in the feature inventory *(open full-26.3 parity gate)*.
 - [~] Complete block-state interactions, scheduled/random ticks and fluids *(core interactions/ticks/fluids implemented; full vanilla parity open)*.

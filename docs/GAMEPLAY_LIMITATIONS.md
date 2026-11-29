@@ -16,7 +16,7 @@ This document states which gameplay systems are verified for the basic survival 
 - **Redstone & physics:** Core redstone wire, levers, lamps, repeaters, pistons, TNT, and scheduled fluid/gravity ticks exist; full vanilla redstone comparator/observer/quasi-connectivity parity is not implemented.
 
 ## 3. Unsupported Systems
-- Enchanting tables, anvils, brewing stands, smithing tables, and villager trading.
+- Enchanting tables, brewing stands, smithing tables, and villager trading (Anvil repair/renaming core logic and vanilla XP levels/`/xp` persistence are implemented; live `AnvilMenu` screen wiring and world XP orb entities remain partial).
 - Vanilla structure generation (villages, strongholds, monuments, trial chambers).
 - Vanilla advancements, recipe book unlocks, scoreboards, and full vanilla command/selector syntax.
 - Vanilla datapack loot tables, predicates, and worldgen JSON packs.

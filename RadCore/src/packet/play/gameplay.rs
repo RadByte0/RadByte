@@ -674,6 +674,38 @@ impl Packet for SetHealth {
     }
 }
 
+/// Clientbound `Set Experience` packet (`0x69` in Play, protocol `777`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetExperience {
+    /// Progress bar fill (`0.0..=1.0`).
+    pub experience_bar: f32,
+    /// Current experience level (`>= 0`).
+    pub level: VarInt,
+    /// Total accumulated experience points (`>= 0`).
+    pub total_experience: VarInt,
+}
+
+impl Packet for SetExperience {
+    const ID: i32 = 0x69;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            experience_bar: f32::decode(buf)?,
+            level: VarInt::decode(buf)?,
+            total_experience: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.experience_bar.encode(buf)?;
+        self.level.encode(buf)?;
+        self.total_experience.encode(buf)?;
+        Ok(())
+    }
+}
+
 /// Serverbound `Client Command` packet (`0x0A` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCommand {
@@ -1331,5 +1363,19 @@ mod phase4_tests {
             .decode_as()
             .unwrap();
         assert_eq!(dec_rm, bossbar_rm);
+
+        let set_xp = SetExperience {
+            experience_bar: 0.5,
+            level: VarInt(17),
+            total_experience: VarInt(412),
+        };
+        buf.clear();
+        encode_packet(&set_xp, &mut buf).unwrap();
+        let dec_xp: SetExperience = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_xp, set_xp);
     }
 }

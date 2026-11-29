@@ -206,6 +206,11 @@ pub(super) async fn run_play(
             &mut init_batch,
         );
     }
+    let init_xp = saved
+        .as_ref()
+        .map_or_else(crate::gameplay::xp::PlayerXpState::default, |s| {
+            crate::gameplay::xp::PlayerXpState::from_parts(s.xp_level, s.xp_progress, s.total_xp)
+        });
     let _ = encode_packet(
         &SetHealth {
             health: init_hp,
@@ -214,6 +219,7 @@ pub(super) async fn run_play(
         },
         &mut init_batch,
     );
+    let _ = encode_packet(&init_xp.as_packet(), &mut init_batch);
     let _ = encode_packet(
         &SynchronizePlayerPosition {
             teleport_id: VarInt(1),
@@ -322,6 +328,7 @@ pub(super) async fn run_play(
         hp: init_hp,
         food: init_food,
         saturation: init_sat,
+        xp: init_xp,
         on_ground: true,
         fall_start_y: None,
         dead: init_hp <= 0.0,
@@ -918,6 +925,12 @@ pub(super) async fn run_play(
                         {
                             sync_player_inventory(&state, entity_id, &inventory, &tx).await;
                         }
+                        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+                            p.xp.add_points(5);
+                            if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {
+                                let _ = tx.try_send(bytes);
+                            }
+                        }
                         state
                             .broadcast_in_dimension_except(
                                 cur_dim,
@@ -995,6 +1008,7 @@ pub(super) async fn run_play(
                     p.hp = 20.0;
                     p.food = 20;
                     p.saturation = 5.0;
+                    p.xp = crate::gameplay::xp::PlayerXpState::default();
                     p.dead = false;
                     p.fall_start_y = None;
                     p.on_ground = true;
@@ -1984,6 +1998,9 @@ pub(super) async fn run_play(
                     hp: p.hp,
                     food: p.food,
                     saturation: p.saturation,
+                    xp_level: p.xp.level,
+                    xp_progress: p.xp.progress,
+                    total_xp: p.xp.total_xp,
                     game_mode: p.game_mode,
                     inventory: p.inventory,
                     selected_hotbar: p.selected_hotbar,

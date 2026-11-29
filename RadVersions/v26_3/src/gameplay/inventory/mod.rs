@@ -1,5 +1,6 @@
 //! Player inventory, hotbar, crafting grid, container sync, and item-block mappings.
 
+pub mod anvil;
 mod recipes;
 
 pub use recipes::{DataPackRecipe, load_custom_recipes_from_dir, match_custom_recipe};

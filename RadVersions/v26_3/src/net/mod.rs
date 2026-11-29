@@ -152,6 +152,8 @@ pub struct PlayerSession {
     pub food: i32,
     /// Food saturation (`0.0..=5.0`).
     pub saturation: f32,
+    /// Player experience level, progress, and total points.
+    pub xp: crate::gameplay::xp::PlayerXpState,
     /// Whether the player is currently on ground.
     pub on_ground: bool,
     /// Highest Y reached during the current airborne fall.
@@ -1183,6 +1185,9 @@ impl ServerState {
                             hp: p.hp,
                             food: p.food,
                             saturation: p.saturation,
+                            xp_level: p.xp.level,
+                            xp_progress: p.xp.progress,
+                            total_xp: p.xp.total_xp,
                             game_mode: p.game_mode,
                             inventory: p.inventory.clone(),
                             selected_hotbar: p.selected_hotbar,
@@ -1452,6 +1457,15 @@ pub struct SavedPlayerData {
     pub food: i32,
     /// Current food saturation.
     pub saturation: f32,
+    /// Persisted XP level (`>= 0`).
+    #[serde(default)]
+    pub xp_level: i32,
+    /// Persisted XP bar progress (`0.0..1.0`).
+    #[serde(default)]
+    pub xp_progress: f32,
+    /// Persisted total XP points (`>= 0`).
+    #[serde(default)]
+    pub total_xp: i32,
     /// Active game mode.
     pub game_mode: u8,
     /// Persisted inventory slots (`46` entries).
@@ -1492,6 +1506,12 @@ impl SavedPlayerData {
             "foodSaturationLevel".to_owned(),
             NbtTag::Float(self.saturation),
         );
+        root.insert("XpLevel".to_owned(), NbtTag::Int(self.xp_level.max(0)));
+        root.insert(
+            "XpP".to_owned(),
+            NbtTag::Float(self.xp_progress.clamp(0.0, 0.999_999)),
+        );
+        root.insert("XpTotal".to_owned(), NbtTag::Int(self.total_xp.max(0)));
         root.insert(
             "playerGameType".to_owned(),
             NbtTag::Int(i32::from(self.game_mode)),
@@ -1587,6 +1607,18 @@ impl SavedPlayerData {
             Some(NbtTag::Float(v)) => *v,
             _ => 5.0,
         };
+        let xp_level = match root.get("XpLevel") {
+            Some(NbtTag::Int(v)) => (*v).max(0),
+            _ => 0,
+        };
+        let xp_progress = match root.get("XpP") {
+            Some(NbtTag::Float(v)) if v.is_finite() => v.clamp(0.0, 0.999_999),
+            _ => 0.0,
+        };
+        let total_xp = match root.get("XpTotal") {
+            Some(NbtTag::Int(v)) => (*v).max(0),
+            _ => 0,
+        };
         let game_mode = match root.get("playerGameType") {
             Some(NbtTag::Int(v)) => (*v).clamp(0, 3) as u8,
             _ => 0,
@@ -1675,6 +1707,9 @@ impl SavedPlayerData {
             hp,
             food,
             saturation,
+            xp_level,
+            xp_progress,
+            total_xp,
             game_mode,
             inventory,
             selected_hotbar,
@@ -2412,6 +2447,9 @@ mod playerdata_nbt_tests {
             hp: 18.5,
             food: 17,
             saturation: 4.5,
+            xp_level: 7,
+            xp_progress: 0.25,
+            total_xp: 98,
             game_mode: 1,
             inventory: inv,
             selected_hotbar: 2,
@@ -2437,6 +2475,9 @@ mod playerdata_nbt_tests {
         assert_eq!(decoded.inventory[36].count, 16);
         assert_eq!(decoded.inventory[36].item_id, item_id);
         assert_eq!(decoded.stats.blocks_broken, 42);
+        assert_eq!(decoded.xp_level, 7);
+        assert!((decoded.xp_progress - 0.25).abs() < 1e-6);
+        assert_eq!(decoded.total_xp, 98);
     }
 
     #[test]
