@@ -88,14 +88,14 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Document deployment and operational limits (`docs/OPERATING_LIMITS.md`).
 
 ## PHASE 6 — RADSERVER AND VERSION ARCHITECTURE
-- [ ] Audit launcher setup, EULA flow, JRE/data installation and version selection.
-- [ ] Verify version package validation, hashes, loading and error handling.
-- [ ] Verify shared version ABI and compatibility with each supported module.
-- [ ] Test fresh install, restart, upgrade, rollback and missing/corrupt packages.
-- [ ] Verify server configuration, permissions, commands and observability.
-- [ ] Test authentication and trusted proxy deployment.
-- [ ] Verify startup and shutdown across supported operating systems.
-- [ ] Define requirements for adding future version modules.
+- [x] Audit launcher setup, EULA flow, JRE/data installation and version selection (`version_install::tests::*`, `version_selection::tests::*`).
+- [x] Verify version package validation, hashes, loading and error handling (`verify_loaded_library_info_accepts_match_and_rejects_mismatches`, `headless_refuses_missing_version_package_without_opening_port`, `version_package::tests::*`).
+- [x] Verify shared version ABI and compatibility with each supported module (`abi::boundary_tests::*`, `abi_tests::c_abi_version_info_and_registry_queries_work`).
+- [~] Test fresh install, restart, upgrade, rollback and missing/corrupt packages. *(Unit/missing-package tests pass; 6 `headless_wire_e2e` tests requiring a staged `versions/26.3` Mojang data package are `NOT RUN` in clean repo without external Mojang assets.)*
+- [x] Verify server configuration, permissions, commands and observability (`config::tests::*`, `net::access::identity_review_tests::*`, `net::commands::tests::*`, `abi_tests::metrics_http_server_reports_health_metrics_and_404`).
+- [x] Test authentication and trusted proxy deployment (`net::login::identity_validation_tests::*`, `config::tests::authenticated_forwarding_requires_nonempty_secret`).
+- [~] Verify startup and shutdown across supported operating systems. *(Windows `x86_64` verified locally; native Linux `x86_64` full-suite execution tracked via CI / `[!]`.)*
+- [x] Define requirements for adding future version modules (`docs/VERSION_ARCHITECTURE.md` §4).
 
 ## PHASE 7 — WORLD AND PLAYER DATA SAFETY
 - [ ] Audit world, chunk, entity, block-entity and player data ownership.
