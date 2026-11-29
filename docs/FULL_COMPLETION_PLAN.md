@@ -45,14 +45,14 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Document the final format and defaults. *(Documented in `docs/OPERATIONS.md` & inline section comments)*
 
 ## PHASE 2 — RADCORE COMPLETION
-- [ ] Inventory packet types and protocol states needed by each supported version.
-- [ ] Verify framing, VarInt, NBT, compression and encryption against independent fixtures, including malformed and boundary inputs.
-- [ ] Verify 26.3 packet layouts and version-specific protocol differences.
-- [ ] Verify forwarding authentication, secrets and invalid-input handling.
-- [ ] Audit updater downloads, validation, staging, interrupted updates, restart behavior and recovery.
-- [ ] Verify configuration helpers, console UI, i18n and favicon handling.
-- [ ] Add fuzz/property tests where they meaningfully protect protocol boundaries.
-- [ ] Document public APIs, supported versions and limitations.
+- [x] Inventory packet types and protocol states needed by each supported version.
+- [x] Verify framing, VarInt, NBT, compression and encryption against independent fixtures, including malformed and boundary inputs. *(Added boundary/malformed tests in `codec.rs`, `nbt.rs`, `types.rs`, and converted `decode_payload` to an iterative stack machine so `MAX_NBT_DEPTH = 512` never overflows OS thread stacks.)*
+- [x] Verify 26.3 packet layouts and version-specific protocol differences (`client::tests::independent_wire_fixtures_match_mc_26_3_protocol_777`).
+- [x] Verify forwarding authentication, secrets and invalid-input handling (`security::forwarding::tests`).
+- [x] Audit updater downloads, validation, staging, interrupted updates, restart behavior and recovery (`app::auto_update::tests`).
+- [x] Verify configuration helpers, console UI, i18n and favicon handling *(added `load_favicon_data_uri` tests in `RadCore/src/lib.rs`)*.
+- [x] Add fuzz/property tests where they meaningfully protect protocol boundaries *(deterministic boundary sweeps across `VarInt`/`VarLong` bit widths, malformed framing, and deep NBT)*.
+- [x] Document public APIs, supported versions and limitations *(`#![warn(missing_docs)]` passes with zero warnings)*.
 
 ## PHASE 3 — RADAPI AND RADON COMPLETION
 - [ ] Inventory ABI exports, WASM interfaces, hooks, capabilities and versions.

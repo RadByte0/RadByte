@@ -111,3 +111,29 @@ pub fn enable_tcp_fastopen(fd: std::os::fd::BorrowedFd<'_>) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_favicon_data_uri_handles_missing_empty_and_valid_file() {
+        assert_eq!(load_favicon_data_uri(""), None);
+        assert_eq!(load_favicon_data_uri("   "), None);
+        assert_eq!(
+            load_favicon_data_uri("nonexistent_radbyte_favicon_12345.png"),
+            None
+        );
+
+        let dir = std::env::temp_dir().join("radbyte_favicon_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("icon.png");
+        let bytes = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        std::fs::write(&file_path, bytes).unwrap();
+
+        let uri = load_favicon_data_uri(file_path.to_str().unwrap()).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

@@ -810,4 +810,57 @@ mod tests {
         assert!((dec.y + 2.5).abs() < 1e-3);
         assert!(dec.z.abs() < 1e-3);
     }
+
+    #[test]
+    fn varint_varlong_and_string_boundary_and_malformed_inputs() {
+        // Deterministic boundary sweep across all bit widths.
+        let mut buf = BytesMut::new();
+        for shift in 0..31 {
+            for delta in [-1_i32, 0, 1] {
+                let val = (1_i32 << shift).wrapping_add(delta);
+                for v in [val, val.wrapping_neg()] {
+                    buf.clear();
+                    VarInt(v).encode(&mut buf).unwrap();
+                    assert_eq!(buf.len(), VarInt(v).encoded_size());
+                    assert_eq!(VarInt::decode(&mut buf).unwrap(), VarInt(v));
+                    assert!(buf.is_empty());
+                }
+            }
+        }
+        for shift in 0..63 {
+            for delta in [-1_i64, 0, 1] {
+                let val = (1_i64 << shift).wrapping_add(delta);
+                for v in [val, val.wrapping_neg()] {
+                    buf.clear();
+                    VarLong(v).encode(&mut buf).unwrap();
+                    assert_eq!(buf.len(), VarLong(v).encoded_size());
+                    assert_eq!(VarLong::decode(&mut buf).unwrap(), VarLong(v));
+                    assert!(buf.is_empty());
+                }
+            }
+        }
+
+        // VarLong > 10 bytes must error.
+        let mut long_buf = BytesMut::from(&[0x80u8; 11][..]);
+        assert!(matches!(
+            VarLong::decode(&mut long_buf),
+            Err(Error::VarLongTooLong)
+        ));
+
+        // Oversized string length and invalid UTF-8 must error.
+        buf.clear();
+        VarInt(49).encode(&mut buf).unwrap();
+        assert!(matches!(
+            read_string(&mut buf, 16),
+            Err(Error::InvalidString(_))
+        ));
+
+        buf.clear();
+        VarInt(2).encode(&mut buf).unwrap();
+        buf.extend_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(
+            read_string(&mut buf, 16),
+            Err(Error::InvalidString(_))
+        ));
+    }
 }

@@ -425,4 +425,84 @@ mod tests {
         };
         assert!(raw_trailing.decode_as::<PingRequest>().is_err());
     }
+
+    #[test]
+    fn rejects_invalid_and_malformed_compressed_frames() {
+        let comp = CompressionConfig {
+            threshold: 16,
+            max_uncompressed_size: 64,
+        };
+
+        // Zero and negative frame lengths must be rejected.
+        let mut zero_len = BytesMut::new();
+        VarInt(0).encode(&mut zero_len).unwrap();
+        assert!(matches!(
+            decode_frame(&mut zero_len, DEFAULT_MAX_PACKET_SIZE),
+            Err(Error::InvalidPacketLength { length: 0, .. })
+        ));
+
+        let mut neg_len = BytesMut::new();
+        VarInt(-1).encode(&mut neg_len).unwrap();
+        assert!(matches!(
+            decode_frame(&mut neg_len, DEFAULT_MAX_PACKET_SIZE),
+            Err(Error::InvalidPacketLength { length: -1, .. })
+        ));
+
+        // Oversized frame length must be rejected.
+        let mut oversized = BytesMut::new();
+        VarInt(1024).encode(&mut oversized).unwrap();
+        assert!(matches!(
+            decode_frame(&mut oversized, 128),
+            Err(Error::InvalidPacketLength {
+                length: 1024,
+                max: 128
+            })
+        ));
+
+        // Negative uncompressed Data Length in compressed mode.
+        let mut bad_body = BytesMut::new();
+        VarInt(-5).encode(&mut bad_body).unwrap();
+        let mut frame = BytesMut::new();
+        VarInt(bad_body.len() as i32).encode(&mut frame).unwrap();
+        frame.extend_from_slice(&bad_body);
+        assert!(matches!(
+            decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+
+        // Declared Data Length below threshold (non-zero) must be rejected.
+        bad_body.clear();
+        VarInt(8).encode(&mut bad_body).unwrap();
+        bad_body.extend_from_slice(&[0x78, 0x9c]);
+        frame.clear();
+        VarInt(bad_body.len() as i32).encode(&mut frame).unwrap();
+        frame.extend_from_slice(&bad_body);
+        assert!(matches!(
+            decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+
+        // Declared Data Length exceeding max_uncompressed_size must be rejected.
+        bad_body.clear();
+        VarInt(128).encode(&mut bad_body).unwrap();
+        frame.clear();
+        VarInt(bad_body.len() as i32).encode(&mut frame).unwrap();
+        frame.extend_from_slice(&bad_body);
+        assert!(matches!(
+            decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+
+        // Corrupt zlib stream with valid declared length must be rejected.
+        bad_body.clear();
+        VarInt(32).encode(&mut bad_body).unwrap();
+        bad_body.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        frame.clear();
+        VarInt(bad_body.len() as i32).encode(&mut frame).unwrap();
+        frame.extend_from_slice(&bad_body);
+        assert!(matches!(
+            decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+    }
 }

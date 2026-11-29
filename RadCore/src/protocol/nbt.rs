@@ -137,115 +137,185 @@ fn ensure_remaining(buf: &impl Buf, needed: usize) -> Result<()> {
     }
 }
 
-fn decode_payload(buf: &mut impl Buf, tag_id: u8, depth: usize) -> Result<NbtTag> {
-    if depth > MAX_NBT_DEPTH {
-        return Err(Error::Nbt(format!(
-            "exceeded max NBT depth {MAX_NBT_DEPTH}"
-        )));
+fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> Result<NbtTag> {
+    enum Frame {
+        List {
+            elem_id: u8,
+            remaining: usize,
+            list: Vec<NbtTag>,
+        },
+        Compound {
+            map: BTreeMap<String, NbtTag>,
+            pending_key: String,
+        },
     }
 
-    match tag_id {
-        1 => {
-            ensure_remaining(buf, 1)?;
-            Ok(NbtTag::Byte(buf.get_i8()))
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut current_tag_id = root_tag_id;
+
+    loop {
+        let depth = initial_depth + stack.len();
+        if depth > MAX_NBT_DEPTH {
+            return Err(Error::Nbt(format!(
+                "exceeded max NBT depth {MAX_NBT_DEPTH}"
+            )));
         }
-        2 => {
-            ensure_remaining(buf, 2)?;
-            Ok(NbtTag::Short(buf.get_i16()))
-        }
-        3 => {
-            ensure_remaining(buf, 4)?;
-            Ok(NbtTag::Int(buf.get_i32()))
-        }
-        4 => {
-            ensure_remaining(buf, 8)?;
-            Ok(NbtTag::Long(buf.get_i64()))
-        }
-        5 => {
-            ensure_remaining(buf, 4)?;
-            Ok(NbtTag::Float(buf.get_f32()))
-        }
-        6 => {
-            ensure_remaining(buf, 8)?;
-            Ok(NbtTag::Double(buf.get_f64()))
-        }
-        7 => {
-            ensure_remaining(buf, 4)?;
-            let len = buf.get_i32();
-            if len < 0 {
-                return Err(Error::Nbt(format!("negative byte array len: {len}")));
+
+        let completed_tag: NbtTag = match current_tag_id {
+            1 => {
+                ensure_remaining(buf, 1)?;
+                NbtTag::Byte(buf.get_i8())
             }
-            let len = len as usize;
-            ensure_remaining(buf, len)?;
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                out.push(buf.get_i8());
+            2 => {
+                ensure_remaining(buf, 2)?;
+                NbtTag::Short(buf.get_i16())
             }
-            Ok(NbtTag::ByteArray(out))
-        }
-        8 => Ok(NbtTag::String(read_nbt_string(buf)?)),
-        9 => {
-            ensure_remaining(buf, 5)?;
-            let elem_id = buf.get_u8();
-            let len = buf.get_i32();
-            if len < 0 {
-                return Err(Error::Nbt(format!("negative list len: {len}")));
+            3 => {
+                ensure_remaining(buf, 4)?;
+                NbtTag::Int(buf.get_i32())
             }
-            let len = len as usize;
-            let mut list = Vec::with_capacity(len.min(1024));
-            if elem_id == 0 && len > 0 {
-                return Err(Error::Nbt(
-                    "non-empty TAG_List with TAG_End elements".into(),
-                ));
+            4 => {
+                ensure_remaining(buf, 8)?;
+                NbtTag::Long(buf.get_i64())
             }
-            for _ in 0..len {
-                list.push(decode_payload(buf, elem_id, depth + 1)?);
+            5 => {
+                ensure_remaining(buf, 4)?;
+                NbtTag::Float(buf.get_f32())
             }
-            Ok(NbtTag::List(list))
-        }
-        10 => {
-            let mut map = BTreeMap::new();
-            loop {
+            6 => {
+                ensure_remaining(buf, 8)?;
+                NbtTag::Double(buf.get_f64())
+            }
+            7 => {
+                ensure_remaining(buf, 4)?;
+                let len = buf.get_i32();
+                if len < 0 {
+                    return Err(Error::Nbt(format!("negative byte array len: {len}")));
+                }
+                let len = len as usize;
+                ensure_remaining(buf, len)?;
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    out.push(buf.get_i8());
+                }
+                NbtTag::ByteArray(out)
+            }
+            8 => NbtTag::String(read_nbt_string(buf)?),
+            9 => {
+                ensure_remaining(buf, 5)?;
+                let elem_id = buf.get_u8();
+                let len = buf.get_i32();
+                if len < 0 {
+                    return Err(Error::Nbt(format!("negative list len: {len}")));
+                }
+                let len = len as usize;
+                if elem_id == 0 && len > 0 {
+                    return Err(Error::Nbt(
+                        "non-empty TAG_List with TAG_End elements".into(),
+                    ));
+                }
+                if len == 0 {
+                    NbtTag::List(Vec::new())
+                } else {
+                    stack.push(Frame::List {
+                        elem_id,
+                        remaining: len,
+                        list: Vec::with_capacity(len.min(1024)),
+                    });
+                    current_tag_id = elem_id;
+                    continue;
+                }
+            }
+            10 => {
                 ensure_remaining(buf, 1)?;
                 let child_id = buf.get_u8();
                 if child_id == 0 {
-                    break;
+                    NbtTag::Compound(BTreeMap::new())
+                } else {
+                    let pending_key = read_nbt_string(buf)?;
+                    stack.push(Frame::Compound {
+                        map: BTreeMap::new(),
+                        pending_key,
+                    });
+                    current_tag_id = child_id;
+                    continue;
                 }
-                let name = read_nbt_string(buf)?;
-                let value = decode_payload(buf, child_id, depth + 1)?;
-                map.insert(name, value);
             }
-            Ok(NbtTag::Compound(map))
+            11 => {
+                ensure_remaining(buf, 4)?;
+                let len = buf.get_i32();
+                if len < 0 {
+                    return Err(Error::Nbt(format!("negative int array len: {len}")));
+                }
+                let len = len as usize;
+                ensure_remaining(buf, len.saturating_mul(4))?;
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    out.push(buf.get_i32());
+                }
+                NbtTag::IntArray(out)
+            }
+            12 => {
+                ensure_remaining(buf, 4)?;
+                let len = buf.get_i32();
+                if len < 0 {
+                    return Err(Error::Nbt(format!("negative long array len: {len}")));
+                }
+                let len = len as usize;
+                ensure_remaining(buf, len.saturating_mul(8))?;
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    out.push(buf.get_i64());
+                }
+                NbtTag::LongArray(out)
+            }
+            other => return Err(Error::Nbt(format!("unknown NBT tag id: {other}"))),
+        };
+
+        let mut value = completed_tag;
+        loop {
+            match stack.pop() {
+                None => return Ok(value),
+                Some(Frame::List {
+                    elem_id,
+                    mut remaining,
+                    mut list,
+                }) => {
+                    list.push(value);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        value = NbtTag::List(list);
+                    } else {
+                        stack.push(Frame::List {
+                            elem_id,
+                            remaining,
+                            list,
+                        });
+                        current_tag_id = elem_id;
+                        break;
+                    }
+                }
+                Some(Frame::Compound {
+                    mut map,
+                    pending_key,
+                }) => {
+                    map.insert(pending_key, value);
+                    ensure_remaining(buf, 1)?;
+                    let child_id = buf.get_u8();
+                    if child_id == 0 {
+                        value = NbtTag::Compound(map);
+                    } else {
+                        let next_key = read_nbt_string(buf)?;
+                        stack.push(Frame::Compound {
+                            map,
+                            pending_key: next_key,
+                        });
+                        current_tag_id = child_id;
+                        break;
+                    }
+                }
+            }
         }
-        11 => {
-            ensure_remaining(buf, 4)?;
-            let len = buf.get_i32();
-            if len < 0 {
-                return Err(Error::Nbt(format!("negative int array len: {len}")));
-            }
-            let len = len as usize;
-            ensure_remaining(buf, len.saturating_mul(4))?;
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                out.push(buf.get_i32());
-            }
-            Ok(NbtTag::IntArray(out))
-        }
-        12 => {
-            ensure_remaining(buf, 4)?;
-            let len = buf.get_i32();
-            if len < 0 {
-                return Err(Error::Nbt(format!("negative long array len: {len}")));
-            }
-            let len = len as usize;
-            ensure_remaining(buf, len.saturating_mul(8))?;
-            let mut out = Vec::with_capacity(len);
-            for _ in 0..len {
-                out.push(buf.get_i64());
-            }
-            Ok(NbtTag::LongArray(out))
-        }
-        other => Err(Error::Nbt(format!("unknown NBT tag id: {other}"))),
     }
 }
 
@@ -398,5 +468,36 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    #[test]
+    fn rejects_malformed_and_overly_deep_nbt() {
+        let mut end_root = BytesMut::from(&[0u8][..]);
+        assert!(matches!(
+            decode_network_nbt(&mut end_root),
+            Err(Error::Nbt(_))
+        ));
+
+        let mut unknown_tag = BytesMut::from(&[99u8][..]);
+        assert!(matches!(
+            decode_network_nbt(&mut unknown_tag),
+            Err(Error::Nbt(_))
+        ));
+
+        let mut empty = BytesMut::new();
+        assert!(matches!(
+            decode_network_nbt(&mut empty),
+            Err(Error::UnexpectedEof { needed: 1 })
+        ));
+
+        // Build nesting deeper than MAX_NBT_DEPTH (512).
+        let mut deep = BytesMut::new();
+        deep.put_u8(10); // Root TAG_Compound (no name in Network NBT)
+        for _ in 0..=MAX_NBT_DEPTH + 1 {
+            deep.put_u8(10); // child TAG_Compound
+            deep.put_u16(1);
+            deep.put_slice(b"a");
+        }
+        assert!(matches!(decode_network_nbt(&mut deep), Err(Error::Nbt(_))));
     }
 }
