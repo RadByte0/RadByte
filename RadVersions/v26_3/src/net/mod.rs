@@ -408,6 +408,12 @@ pub struct ServerState {
     pub advancements: RwLock<HashMap<Uuid, crate::gameplay::advancements::AdvancementTracker>>,
     /// Dimension-keyed Brewing Stand states.
     pub brewing_stands: RwLock<crate::gameplay::inventory::brewing::BrewingStandStore>,
+    /// Live villager merchant states keyed by entity ID.
+    pub villagers: RwLock<HashMap<i32, crate::gameplay::villager::VillagerMerchant>>,
+    /// Live vehicle states keyed by entity ID.
+    pub vehicles: RwLock<HashMap<i32, crate::gameplay::vehicles_bosses::VehicleState>>,
+    /// Live boss states keyed by entity ID.
+    pub bosses: RwLock<HashMap<i32, crate::gameplay::vehicles_bosses::BossState>>,
     /// Registered native and WASM server radons (`RadAPI v3`).
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
@@ -601,6 +607,9 @@ impl ServerState {
             brewing_stands: RwLock::new(
                 crate::gameplay::inventory::brewing::BrewingStandStore::default(),
             ),
+            villagers: RwLock::new(HashMap::new()),
+            vehicles: RwLock::new(HashMap::new()),
+            bosses: RwLock::new(HashMap::new()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),
             total_connections: std::sync::atomic::AtomicU64::new(0),
