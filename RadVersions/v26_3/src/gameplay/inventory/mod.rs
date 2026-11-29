@@ -2531,5 +2531,31 @@ mod crafting_tests {
                 assert_eq!(inv.slots[39].count, 1);
             }
         }
+
+        // Smithing Table upgrade on PlayerInventory slots (when Netherite items exist in registry)
+        if let (Some(tmpl), Some(base), Some(add), Some(expected)) = (
+            registries.item_by_name("minecraft:netherite_upgrade_smithing_template"),
+            registries.item_by_name("minecraft:diamond_pickaxe"),
+            registries.item_by_name("minecraft:netherite_ingot"),
+            registries.item_by_name("minecraft:netherite_pickaxe"),
+        ) {
+            inv.slots[41] = SimpleSlot {
+                count: 1,
+                item_id: tmpl,
+            };
+            inv.slots[42] = SimpleSlot {
+                count: 1,
+                item_id: base,
+            };
+            inv.slots[43] = SimpleSlot {
+                count: 1,
+                item_id: add,
+            };
+            let upgraded = inv.smithing_upgrade_slots(41, 42, 43, 44).unwrap();
+            assert_eq!(upgraded.item_id, expected);
+            assert_eq!(inv.slots[41].count, 0);
+            assert_eq!(inv.slots[42].count, 0);
+            assert_eq!(inv.slots[43].count, 0);
+        }
     }
 }

@@ -230,6 +230,7 @@ pub fn spawn_tick_loop_with_shutdown(
                     .write()
                     .await
                     .tick_in_area_with(&sim_area, state.registries.provider().as_ref());
+                state.brewing_stands.write().await.tick_all();
             }
             let regen_interval = tps.saturating_mul(4).max(1);
             if tick_num.is_multiple_of(regen_interval) {
