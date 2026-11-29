@@ -516,6 +516,42 @@ pub(super) async fn handle_use_item_on(
         && mode != 3
         && within_reach
         && held.count > 0
+        && state.registries.item_name_by_id(held.item_id) == Some("minecraft:bone_meal")
+        && matches!(
+            clicked_name.as_str(),
+            "minecraft:wheat" | "minecraft:carrots" | "minecraft:potatoes" | "minecraft:beetroots"
+        )
+        && let Some(block_entry) = state.registries.block_by_state(clicked_state)
+        && let Some(next_state) =
+            bonemeal_crop_next_state(clicked_state, block_entry.min_state, block_entry.max_state)
+    {
+        let set_ok = state.world.write().await.set_block_in(
+            cur_dim,
+            use_on.location.x,
+            use_on.location.y,
+            use_on.location.z,
+            next_state,
+        );
+        if set_ok {
+            if mode != 1 && inventory.lock().unwrap().consume_held_item() {
+                sync_player_inventory(state, entity_id, inventory, tx).await;
+            }
+            state
+                .broadcast_in_dimension_except(
+                    cur_dim,
+                    &BlockUpdate {
+                        pos: use_on.location,
+                        block_state: VarInt(i32::from(next_state)),
+                    },
+                    None,
+                )
+                .await;
+        }
+    } else if !dead
+        && mode != 2
+        && mode != 3
+        && within_reach
+        && held.count > 0
         && matches!(
             state.registries.item_name_by_id(held.item_id),
             Some("minecraft:flint_and_steel" | "minecraft:fire_charge")
@@ -890,5 +926,30 @@ pub(super) async fn handle_use_item_on(
         sequence: use_on.sequence,
     }) {
         let _ = tx.try_send(ack_bytes);
+    }
+}
+
+/// Advances a crop block state by 2 growth stages on bonemeal, clamping at `max_state`.
+const fn bonemeal_crop_next_state(
+    current_state: u16,
+    min_state: u16,
+    max_state: u16,
+) -> Option<u16> {
+    if current_state < min_state || current_state >= max_state {
+        return None;
+    }
+    let next = current_state.saturating_add(2);
+    Some(if next > max_state { max_state } else { next })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bonemeal_crop_next_state;
+
+    #[test]
+    fn bonemeal_advances_crop_growth_and_clamps_at_max_stage() {
+        assert_eq!(bonemeal_crop_next_state(100, 100, 107), Some(102));
+        assert_eq!(bonemeal_crop_next_state(106, 100, 107), Some(107));
+        assert_eq!(bonemeal_crop_next_state(107, 100, 107), None);
     }
 }

@@ -415,6 +415,15 @@ impl PlayerInventory {
                 count: 4,
                 item_id: items.oak_planks,
             }
+        } else if non_empty_count == 1
+            && item_id("minecraft:bone") > 0
+            && item_id("minecraft:bone_meal") > 0
+            && (0..9).any(|i| has(i, item_id("minecraft:bone")))
+        {
+            SimpleSlot {
+                count: 3,
+                item_id: item_id("minecraft:bone_meal"),
+            }
         } else if match_2x2(items.oak_planks) {
             SimpleSlot {
                 count: 1,
@@ -745,6 +754,17 @@ impl PlayerInventory {
             SimpleSlot {
                 count: 4,
                 item_id: items.oak_planks,
+            }
+        } else if non_empty.len() == 1
+            && self
+                .registries
+                .item_by_name("minecraft:bone")
+                .is_some_and(|b| b == non_empty[0].1.item_id)
+            && let Some(bone_meal) = self.registries.item_by_name("minecraft:bone_meal")
+        {
+            SimpleSlot {
+                count: 3,
+                item_id: bone_meal,
             }
         } else if (g[0].item_id == items.oak_planks
             && g[0].count > 0
