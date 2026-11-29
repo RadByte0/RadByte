@@ -183,7 +183,8 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
         let rad_cfg_path = rad_core::auto_update::rad_properties_path_for(cfg_path);
         let stop_file = PathBuf::from(".radserver.stop");
         let _ = std::fs::remove_file(&stop_file);
-        let mut signal_poll = tokio::time::interval(std::time::Duration::from_millis(200));
+        let mut signal_poll = tokio::time::interval(std::time::Duration::from_millis(500));
+        signal_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut poll_ticks: u64 = 0;
         let mut session_tasks = tokio::task::JoinSet::new();
         let console_shutdown = shutdown_signal();
@@ -203,7 +204,7 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
                         info!("shutting down RadServer (stop signal), disconnecting players and saving world/playerdata");
                         break;
                     }
-                    if poll_ticks.is_multiple_of(5)
+                    if poll_ticks.is_multiple_of(2)
                         && rad_core::auto_update::has_staged_binary_update()
                     {
                         let online = state.players.read().await.len();

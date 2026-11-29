@@ -705,7 +705,7 @@ impl ConsoleUi {
                         accept_clients.lock().unwrap().push(stream);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(250));
                     }
                     Err(_) => break,
                 }
@@ -715,7 +715,7 @@ impl ConsoleUi {
         // Thread 2: receive log lines from any in-process or cdylib writer + refresh metrics/resize.
         let log_stop = Arc::clone(&stop_flag);
         let log_state = Arc::clone(&state);
-        let _ = log_sock.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = log_sock.set_read_timeout(Some(Duration::from_millis(500)));
         let log_handle = std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut ticks = 0u32;
@@ -738,11 +738,13 @@ impl ConsoleUi {
                     changed = true;
                     resized = true;
                 }
-                if ticks.is_multiple_of(5) {
+                if ticks.is_multiple_of(2) {
                     let (cpu_pct, ram_mb) = sampler.sample();
-                    st.cpu_pct = cpu_pct;
-                    st.ram_mb = ram_mb;
-                    changed = true;
+                    if (st.cpu_pct - cpu_pct).abs() >= 0.05 || (st.ram_mb - ram_mb).abs() >= 0.5 {
+                        st.cpu_pct = cpu_pct;
+                        st.ram_mb = ram_mb;
+                        changed = true;
+                    }
                 }
                 if changed {
                     st.render(resized);

@@ -52,7 +52,9 @@ pub fn spawn_tick_loop_with_shutdown(
 
             let sim_area = state.simulation_area().await;
             step_world_tick_in_area(&state, &sim_area).await;
-            step_player_portals(&state).await;
+            if !sim_area.is_empty() {
+                step_player_portals(&state).await;
+            }
             let (sim_updates, fb_spawns, fb_moves, fb_removed, support_drops) = {
                 let mut world = state.world.write().await;
                 let mut sim = state.world_sim.write().await;
@@ -171,11 +173,13 @@ pub fn spawn_tick_loop_with_shutdown(
                 )
                 .await;
             }
-            state
-                .furnaces
-                .write()
-                .await
-                .tick_in_area_with(&sim_area, state.registries.provider().as_ref());
+            if !sim_area.is_empty() {
+                state
+                    .furnaces
+                    .write()
+                    .await
+                    .tick_in_area_with(&sim_area, state.registries.provider().as_ref());
+            }
             let regen_interval = tps.saturating_mul(4).max(1);
             if tick_num.is_multiple_of(regen_interval) {
                 step_player_survival_tick(&state, tick_num).await;
