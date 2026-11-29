@@ -873,6 +873,25 @@ impl ServerState {
             .write()
             .await
             .insert(uuid, target_dim);
+        match target_dim {
+            crate::world::worldgen::DimensionId::Nether => {
+                self.advancements
+                    .write()
+                    .await
+                    .entry(uuid)
+                    .or_default()
+                    .grant("minecraft:story/enter_the_nether");
+            }
+            crate::world::worldgen::DimensionId::End => {
+                self.advancements
+                    .write()
+                    .await
+                    .entry(uuid)
+                    .or_default()
+                    .grant("minecraft:story/enter_the_end");
+            }
+            crate::world::worldgen::DimensionId::Overworld => {}
+        }
 
         let mut batch = BytesMut::with_capacity(4096);
         let _ = encode_packet(
