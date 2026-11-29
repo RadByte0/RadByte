@@ -1,0 +1,172 @@
+# RadByte Full Completion Plan
+Starting point: `v0.6.2`, commit `de17561`.
+
+## Main Objective
+Complete and verify the agreed scope of every RadByte project:
+- `RadCore`
+- `RadAPI`
+- `RadProxy`
+- `RadLimbo`
+- `RadServer`
+- `RadVersions/common`
+- `RadVersions/v26_3`
+- `RadTools`
+- Configuration, deployment, documentation, and release tooling
+
+## Status Legend
+- `[ ]` NOT STARTED
+- `[~]` PARTIAL / IMPLEMENTED (needs verification)
+- `[x]` VERIFIED
+- `[!]` BLOCKED (external / manual / legal)
+
+---
+
+## PHASE 0 — COMPLETE REPOSITORY AUDIT AND SCOPE
+- [x] Inventory every workspace crate, binary, module, configuration file, test suite, script, CI workflow, deployment file and public document. *(Documented in `docs/AUDIT_MATRIX.md`)*
+- [~] Review all source files in manageable groups and record findings.
+- [~] Trace public features from configuration and entry point through runtime, persistence, networking, error handling and tests.
+- [x] Reconcile the existing readiness matrix and old plans with current code. *(Reconciled in `docs/AUDIT_MATRIX.md` & `docs/PRODUCTION_READINESS_PLAN.md`)*
+- [~] Identify dead paths, duplicate implementations, stale documentation, hardcoded data, unsupported cases and incomplete migrations. *(Removed duplicate `upsert_rad_properties` in `RadServer/src/version_selection.rs`; ongoing per-crate review in Phases 2–9)*
+- [x] Inventory known behavior by Minecraft version (`RadVersions/common`, `RadVersions/v26_3`, `RadProxy`, `RadLimbo`, version packages).
+- [x] Define exact supported operating systems, architectures and deployment modes. *(Documented in `docs/AUDIT_MATRIX.md` §1)*
+- [x] Create a per-project completion matrix with evidence and remaining tasks. *(Documented in `docs/AUDIT_MATRIX.md` §2)*
+- [x] Record real-client, legal and other externally blocked tasks separately. *(Documented in `docs/AUDIT_MATRIX.md` §3)*
+
+## PHASE 1 — RAD.PROPERTIES CONFIGURATION REDESIGN
+- [x] Review all readers and writers before changing the file format. *(Audited `RadCore/src/app/auto_update.rs` & `RadServer/src/version_selection.rs`)*
+- [x] Keep the existing properties format and existing key compatibility.
+- [x] Group settings into clearly commented sections (General auto-update, Components, Automatic restart policy, Minecraft version selection, Generated version metadata).
+- [x] Add short, accurate comments explaining each option and its units.
+- [x] Clearly distinguish user-editable settings from generated metadata.
+- [x] Preserve existing values, unknown keys and user comments.
+- [x] Avoid duplicate keys and destructive rewriting.
+- [x] Ensure future backfills and metadata updates keep the file readable.
+- [x] Test new installs, existing installs, missing keys, legacy migration, setup UI changes and version switching across all three services. *(Verified in `rad_properties_redesign_groups_sections_preserves_comments_and_deduplicates` & `ensure_rad_backfills_auto_restart_keys`)*
+- [x] Document the final format and defaults. *(Documented in `docs/OPERATIONS.md` & inline section comments)*
+
+## PHASE 2 — RADCORE COMPLETION
+- [ ] Inventory packet types and protocol states needed by each supported version.
+- [ ] Verify framing, VarInt, NBT, compression and encryption against independent fixtures, including malformed and boundary inputs.
+- [ ] Verify 26.3 packet layouts and version-specific protocol differences.
+- [ ] Verify forwarding authentication, secrets and invalid-input handling.
+- [ ] Audit updater downloads, validation, staging, interrupted updates, restart behavior and recovery.
+- [ ] Verify configuration helpers, console UI, i18n and favicon handling.
+- [ ] Add fuzz/property tests where they meaningfully protect protocol boundaries.
+- [ ] Document public APIs, supported versions and limitations.
+
+## PHASE 3 — RADAPI AND RADON COMPLETION
+- [ ] Inventory ABI exports, WASM interfaces, hooks, capabilities and versions.
+- [ ] Define the complete stable API surface for Proxy and Server.
+- [ ] Implement missing lifecycle, player, server and gameplay events/actions required by the agreed scope.
+- [ ] Verify ABI compatibility, version negotiation and error handling.
+- [ ] Verify permissions, host-action validation, memory/fuel limits and traps.
+- [ ] Test loading, unloading, reload, failure isolation and shutdown.
+- [ ] Test real compiled guest plugins against both supported hosts.
+- [ ] Document which services execute Radons and which only track manifests.
+- [ ] Publish examples and compatibility documentation.
+
+## PHASE 4 — RADPROXY COMPLETION
+- [ ] Define the exact supported client/backend version and forwarding matrix.
+- [ ] Test routing, authentication, encryption, compression and reconnects.
+- [ ] Test modern, legacy and BungeeGuard forwarding where supported.
+- [ ] Verify trusted peers, HAProxy, anti-bot filtering and backend exposure.
+- [ ] Verify server switching, fallback, auto-return and restart behavior.
+- [ ] Verify Transfer and seamless restart behavior per supported protocol.
+- [ ] Complete and test admin commands, permissions and persistent access lists.
+- [ ] Verify Radon hooks, hot reload and fault isolation.
+- [ ] Verify metrics, health checks, configuration reload and update recovery.
+- [ ] Decide explicitly whether resource-pack enforcement belongs in scope.
+- [ ] Load-test concurrent connections, slow clients and backend failures.
+
+## PHASE 5 — RADLIMBO COMPLETION
+- [ ] Test real-client login, spawn, chat, lobby/hub and reconnect behavior.
+- [ ] Verify supported versions and forwarding modes.
+- [ ] Verify reload behavior and document which settings require restart.
+- [ ] Verify metrics, health checks, updates and clean shutdown.
+- [ ] Clearly explain that the radons command lists update manifests and does not execute Radon plugins unless plugin execution is added to scope.
+- [ ] Test fallback, connection limits, malformed input and slow clients.
+- [ ] Document deployment and operational limits.
+
+## PHASE 6 — RADSERVER AND VERSION ARCHITECTURE
+- [ ] Audit launcher setup, EULA flow, JRE/data installation and version selection.
+- [ ] Verify version package validation, hashes, loading and error handling.
+- [ ] Verify shared version ABI and compatibility with each supported module.
+- [ ] Test fresh install, restart, upgrade, rollback and missing/corrupt packages.
+- [ ] Verify server configuration, permissions, commands and observability.
+- [ ] Test authentication and trusted proxy deployment.
+- [ ] Verify startup and shutdown across supported operating systems.
+- [ ] Define requirements for adding future version modules.
+
+## PHASE 7 — WORLD AND PLAYER DATA SAFETY
+- [ ] Audit world, chunk, entity, block-entity and player data ownership.
+- [ ] Verify dimension isolation for blocks, entities, containers and simulation.
+- [ ] Verify concurrent container access and item conservation.
+- [ ] Test autosave, manual save, disconnect and graceful shutdown.
+- [ ] Inject interrupted writes and crashes in disposable test environments.
+- [ ] Test backup and restoration into a separate directory.
+- [ ] Test vanilla 26.3 import/export on copies with a field-by-field comparison.
+- [ ] Preserve unsupported data where possible; otherwise reject or document it.
+- [ ] Verify migration, rollback, unknown data and corrupt-file handling.
+- [ ] Document exactly which vanilla world data is supported.
+
+## PHASE 8 — MINECRAFT 26.3 GAMEPLAY COMPLETION
+- [ ] Complete mining, drops, tool tiers, durability and item components.
+- [ ] Complete crafting, smelting, food, hunger, health, damage and death.
+- [ ] Complete movement, collision, fluids, lighting and block updates.
+- [ ] Complete container interaction and item conservation.
+- [ ] Implement XP orbs, collection, levels, costs and persistence.
+- [ ] Verify multiplayer synchronization and death/restart behavior.
+- [ ] Complete anvil repair, renaming and associated XP costs.
+- [ ] Complete enchanting, brewing and their item/component behavior.
+- [ ] Complete other workstation menus and recipes in the feature inventory.
+- [ ] Complete block-state interactions, scheduled/random ticks and fluids.
+- [ ] Complete redstone components, update order, timing and block entities.
+- [ ] Verify explosions, fire, gravity and other world interactions.
+- [ ] Complete mob spawning, AI, pathfinding, combat, drops and persistence.
+- [ ] Complete breeding, growth, taming and other species-specific behavior.
+- [ ] Implement villager professions, trades, restocking and related behavior.
+- [ ] Complete vehicles, bosses and dimension-specific entities.
+- [ ] Complete biomes, structures, dimensions and survival progression.
+- [ ] Complete commands, permissions, selectors and command execution.
+- [ ] Complete datapacks, recipes, loot, tags, functions and advancements.
+- [ ] Complete scoreboards, statistics and other scoped server features.
+- [ ] Compare every feature family against the 26.3 reference.
+- [ ] Preserve the documented custom deterministic worldgen option.
+- [ ] Treat exact vanilla seed parity as its own explicit completion gate.
+- [ ] Do not claim exact seed parity unless independently verified.
+- [ ] Verify imported vanilla worlds separately from newly generated terrain.
+
+## PHASE 9 — RADTOOLS, PACKAGING AND DEPLOYMENT
+- [ ] Audit every RadTools command and its failure behavior.
+- [ ] Verify version package creation, validation and integrity checks.
+- [ ] Verify release packaging for each supported OS and architecture.
+- [ ] Check deployment files, examples and environment variables.
+- [ ] Verify archive contents, hashes, notices and documentation.
+- [ ] Test installation from actual generated release artifacts.
+- [ ] Document backup, upgrade, rollback and recovery.
+
+## PHASE 10 — CPU, PERFORMANCE AND RELIABILITY
+- [ ] Reproduce the approximately 0.18% CPU reading in the same panel.
+- [ ] Identify which process or container the panel measures and how it calculates CPU percentage.
+- [ ] Compare headless, interactive TUI and external-panel measurements.
+- [ ] Record hardware, OS, build, configuration, sampling interval and duration.
+- [ ] Profile idle wakeups and CPU time before making further changes.
+- [ ] Reduce measured unnecessary work without changing required tick behavior.
+- [ ] Measure actual tick latency, memory, chunk work and save latency.
+- [ ] Run proxy connection/slow-client tests and a multi-hour server soak.
+- [ ] Profile bottlenecks and compare repeatable before/after results.
+- [ ] Verify gameplay, update, shutdown and persistence after optimization.
+- [ ] Document tested player counts and workloads.
+
+## PHASE 11 — REAL-CLIENT AND RELEASE GATES
+- [ ] Test Minecraft Java 26.3 directly against RadServer.
+- [ ] Test Proxy -> Server and Proxy -> Limbo -> Server.
+- [ ] Test fallback, backend restart, reconnect and player state.
+- [ ] Test survival, containers, commands and admin permissions.
+- [ ] Test online authentication with a legitimate account.
+- [ ] Test representative client/backend versions in the published matrix.
+- [ ] Run Windows and Linux formatting, lint, build and test gates.
+- [ ] Run data-dependent end-to-end tests with documented prerequisites.
+- [ ] Run release-artifact smoke tests on each supported platform.
+- [ ] Complete the provenance inventory and obtain the necessary redistribution/legal review.
+- [ ] Resolve release-blocking failures and document any external blockers.

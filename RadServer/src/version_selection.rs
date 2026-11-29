@@ -109,39 +109,7 @@ pub fn write_version_details(
 }
 
 fn upsert_rad_properties(rad_cfg_path: &Path, pairs: &[(&str, String)]) -> Result<(), String> {
-    let existing = std::fs::read_to_string(rad_cfg_path).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
-    let mut seen = vec![false; pairs.len()];
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('#')
-            && let Some((k, _)) = trimmed.split_once('=')
-        {
-            let key = k.trim();
-            if let Some(idx) = pairs.iter().position(|(pk, _)| {
-                key.eq_ignore_ascii_case(pk)
-                    || (*pk == "version" && key.eq_ignore_ascii_case("minecraft-version"))
-            }) {
-                lines.push(format!("{}={}", pairs[idx].0, pairs[idx].1));
-                seen[idx] = true;
-                continue;
-            }
-        }
-        lines.push(line.to_owned());
-    }
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if !seen[idx] {
-            lines.push(format!("{k}={v}"));
-        }
-    }
-    if let Some(parent) = rad_cfg_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create dir: {e}"))?;
-    }
-    let mut content = lines.join("\n");
-    content.push('\n');
-    std::fs::write(rad_cfg_path, content)
+    rad_core::auto_update::upsert_rad_properties(rad_cfg_path, pairs)
         .map_err(|e| format!("cannot write {}: {e}", rad_cfg_path.display()))
 }
 

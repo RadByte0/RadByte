@@ -252,32 +252,152 @@ fn read_bool_property(cfg_path: &Path, key: &str, default: bool) -> bool {
     }
 }
 
-fn write_properties(cfg_path: &Path, pairs: &[(&str, String)]) -> std::io::Result<()> {
+const SECTION_GENERAL: &str = "# === General Auto-Update Settings (User-Editable) ===";
+const SECTION_COMPONENTS: &str = "# === Components to Update (User-Editable) ===";
+const SECTION_RESTART: &str = "# === Automatic Restart Policy (User-Editable) ===";
+const SECTION_VERSION: &str = "# === Minecraft Version Selection (User-Editable) ===";
+const SECTION_METADATA: &str = "# === Generated Version Metadata (Managed Automatically) ===";
+
+fn section_for_rad_key(key: &str) -> Option<(&'static str, &'static str)> {
+    match key.to_ascii_lowercase().as_str() {
+        "auto-update" => Some((
+            SECTION_GENERAL,
+            "# Master toggle for background update checks (true | false)",
+        )),
+        "auto-update-interval-minutes" => Some((
+            SECTION_GENERAL,
+            "# Interval between background update checks in minutes (1..=10080)",
+        )),
+        "auto-update-launcher" => Some((
+            SECTION_COMPONENTS,
+            "# Self-update launcher executable (true | false)",
+        )),
+        "auto-update-radapi" => Some((
+            SECTION_COMPONENTS,
+            "# Update RadAPI shared runtime (true | false)",
+        )),
+        "auto-update-versions" => Some((
+            SECTION_COMPONENTS,
+            "# Update Minecraft version packages (true | false)",
+        )),
+        "auto-update-radons" => Some((
+            SECTION_COMPONENTS,
+            "# Update Radons declaring a GitHub repo (true | false)",
+        )),
+        "auto-update-auto-restart" => Some((
+            SECTION_RESTART,
+            "# Automatically stop, apply staged update, and restart (true | false)",
+        )),
+        "auto-update-max-players" => Some((
+            SECTION_RESTART,
+            "# Maximum online players allowed for automatic restart (0 = empty only)",
+        )),
+        "auto-update-delay-secs" => Some((
+            SECTION_RESTART,
+            "# Delay in seconds after staging an update before restart (0..=86400)",
+        )),
+        "version" | "minecraft-version" => {
+            Some((SECTION_VERSION, "# Target Minecraft version (e.g. 26.3)"))
+        }
+        "version-protocol" | "version-data-version" | "version-source" | "version-tag" => Some((
+            SECTION_METADATA,
+            "# Populated automatically when a version package is loaded",
+        )),
+        _ => None,
+    }
+}
+
+fn find_pair_index(pairs: &[(&str, String)], raw_key: &str) -> Option<usize> {
+    pairs.iter().position(|(pk, _)| {
+        raw_key.eq_ignore_ascii_case(pk)
+            || (*pk == "version" && raw_key.eq_ignore_ascii_case("minecraft-version"))
+    })
+}
+
+fn insert_under_section(lines: &mut Vec<String>, section: &str, comment: &str, entry: String) {
+    if let Some(sec_pos) = lines.iter().position(|l| l.trim() == section) {
+        let mut insert_at = sec_pos + 1;
+        while insert_at < lines.len() {
+            let t = lines[insert_at].trim();
+            if t.starts_with("# ===") {
+                break;
+            }
+            if t.is_empty()
+                && insert_at + 1 < lines.len()
+                && lines[insert_at + 1].trim().starts_with("# ===")
+            {
+                break;
+            }
+            insert_at += 1;
+        }
+        lines.insert(insert_at, entry);
+        lines.insert(insert_at, comment.to_owned());
+        return;
+    }
+
+    // Section does not exist yet: insert user-editable sections before Generated Metadata if present.
+    let insert_at = if section != SECTION_METADATA {
+        lines
+            .iter()
+            .position(|l| l.trim() == SECTION_METADATA)
+            .unwrap_or(lines.len())
+    } else {
+        lines.len()
+    };
+    let mut block = Vec::new();
+    if insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+        block.push(String::new());
+    }
+    block.push(section.to_owned());
+    block.push(comment.to_owned());
+    block.push(entry);
+    if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
+        block.push(String::new());
+    }
+    lines.splice(insert_at..insert_at, block);
+}
+
+/// Upserts `pairs` into `cfg_path` (`rad.properties`), grouping new keys into commented
+/// sections, normalizing `minecraft-version` to `version`, deduplicating updated keys,
+/// and preserving existing user comments and unknown keys.
+pub fn upsert_rad_properties(cfg_path: &Path, pairs: &[(&str, String)]) -> std::io::Result<()> {
     let existing = std::fs::read_to_string(cfg_path).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     let mut seen = vec![false; pairs.len()];
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('#')
-            && let Some((k, _)) = trimmed.split_once('=')
-        {
-            let key_trimmed = k.trim();
-            if let Some(idx) = pairs
-                .iter()
-                .position(|(pk, _)| key_trimmed.eq_ignore_ascii_case(pk))
+
+    if existing.trim().is_empty() {
+        lines.push("# RadByte shared launcher and version configuration.".to_owned());
+    } else {
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('#')
+                && let Some((k, _)) = trimmed.split_once('=')
             {
-                lines.push(format!("{}={}", pairs[idx].0, pairs[idx].1));
-                seen[idx] = true;
-                continue;
+                let key_trimmed = k.trim();
+                if let Some(idx) = find_pair_index(pairs, key_trimmed) {
+                    if !seen[idx] {
+                        lines.push(format!("{}={}", pairs[idx].0, pairs[idx].1));
+                        seen[idx] = true;
+                    }
+                    continue;
+                }
             }
+            lines.push(line.to_owned());
         }
-        lines.push(line.to_owned());
     }
+
     for (idx, (k, v)) in pairs.iter().enumerate() {
-        if !seen[idx] {
-            lines.push(format!("{k}={v}"));
+        if seen[idx] {
+            continue;
+        }
+        let entry = format!("{k}={v}");
+        if let Some((section, comment)) = section_for_rad_key(k) {
+            insert_under_section(&mut lines, section, comment, entry);
+        } else {
+            lines.push(entry);
         }
     }
+
     if let Some(parent) = cfg_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -286,6 +406,10 @@ fn write_properties(cfg_path: &Path, pairs: &[(&str, String)]) -> std::io::Resul
     let mut content = lines.join("\n");
     content.push('\n');
     std::fs::write(cfg_path, content)
+}
+
+fn write_properties(cfg_path: &Path, pairs: &[(&str, String)]) -> std::io::Result<()> {
+    upsert_rad_properties(cfg_path, pairs)
 }
 
 /// Returns `true` when auto-updating launcher, versions, and `RadAPI` is enabled.
@@ -1232,6 +1356,53 @@ mod tests {
             let err = apply_staged_binary_and_restart().unwrap_err();
             assert_eq!(err, "No staged update binary found");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rad_properties_redesign_groups_sections_preserves_comments_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("rad-props-redesign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rad_cfg = dir.join("rad.properties");
+
+        // 1. Fresh install writes grouped sections and comments
+        save_auto_update_settings(&rad_cfg, &AutoUpdateSettings::default()).unwrap();
+        upsert_rad_properties(&rad_cfg, &[("version", "26.3".to_owned())]).unwrap();
+        upsert_rad_properties(
+            &rad_cfg,
+            &[
+                ("version-protocol", "777".to_owned()),
+                ("version-tag", "v0.6.2".to_owned()),
+            ],
+        )
+        .unwrap();
+        let fresh = std::fs::read_to_string(&rad_cfg).unwrap();
+        assert!(fresh.contains(SECTION_GENERAL));
+        assert!(fresh.contains(SECTION_COMPONENTS));
+        assert!(fresh.contains(SECTION_RESTART));
+        assert!(fresh.contains(SECTION_VERSION));
+        assert!(fresh.contains(SECTION_METADATA));
+
+        // 2. Existing file with user comments, unknown keys, duplicate key, and legacy minecraft-version
+        std::fs::write(
+            &rad_cfg,
+            "# My custom header\ncustom-flag=keep-me\nminecraft-version=26.3\nauto-update=false\nauto-update=true\n",
+        )
+        .unwrap();
+        save_auto_update_settings(&rad_cfg, &AutoUpdateSettings::default()).unwrap();
+        upsert_rad_properties(&rad_cfg, &[("version", "26.3".to_owned())]).unwrap();
+        // Repeat save to confirm idempotency (no duplicate keys or sections)
+        save_auto_update_settings(&rad_cfg, &AutoUpdateSettings::default()).unwrap();
+
+        let migrated = std::fs::read_to_string(&rad_cfg).unwrap();
+        assert!(migrated.contains("# My custom header"));
+        assert!(migrated.contains("custom-flag=keep-me"));
+        assert!(!migrated.contains("minecraft-version="));
+        assert_eq!(migrated.matches("version=26.3").count(), 1);
+        assert_eq!(migrated.matches("auto-update=true").count(), 1);
+        assert_eq!(migrated.matches(SECTION_RESTART).count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
