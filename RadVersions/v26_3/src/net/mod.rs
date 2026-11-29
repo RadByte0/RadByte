@@ -406,6 +406,8 @@ pub struct ServerState {
     pub recipes: RwLock<Vec<crate::gameplay::inventory::DataPackRecipe>>,
     /// Total TCP connections accepted since boot.
     pub total_connections: std::sync::atomic::AtomicU64,
+    /// Active runtime difficulty (`0` = peaceful, `1` = easy, `2` = normal, `3` = hard).
+    pub difficulty: std::sync::atomic::AtomicU8,
     /// Validated runtime Minecraft version package (`versions/26.3/`).
     pub version_package: Arc<rad_core::version_package::LoadedVersionPackage>,
     /// Pre-resolved 26.3 registries backed by `version_package`.
@@ -555,6 +557,7 @@ impl ServerState {
         } else {
             crate::world::worldgen::WorldGenerator::Flat
         };
+        let initial_difficulty = config.difficulty;
         Self {
             config,
             server_session_id: Uuid::new_v3(&Uuid::NAMESPACE_OID, boot_seed.as_bytes()),
@@ -588,6 +591,7 @@ impl ServerState {
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),
             total_connections: std::sync::atomic::AtomicU64::new(0),
+            difficulty: std::sync::atomic::AtomicU8::new(initial_difficulty),
             version_package,
             registries,
         }

@@ -69,7 +69,7 @@ pub fn spawn_tick_loop_with_shutdown(
                                 pz,
                                 tick_num,
                                 is_night,
-                                state.config.difficulty,
+                                state.difficulty.load(Ordering::Relaxed),
                                 state.config.max_mobs,
                                 || state.next_entity_id.fetch_add(1, Ordering::Relaxed),
                             )
@@ -272,7 +272,7 @@ pub fn spawn_tick_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
 
 /// Periodically updates survival natural regeneration, saturation drain, and starvation.
 pub async fn step_player_survival_tick(state: &ServerState, tick_num: u64) {
-    let difficulty = state.config.difficulty;
+    let difficulty = state.difficulty.load(Ordering::Relaxed);
     let mut updates: Vec<(OutboundSender, f32, i32, f32)> = Vec::new();
     {
         let mut players = state.players.write().await;
@@ -460,7 +460,7 @@ pub async fn step_world_tick_in_area(
                 knockback_z,
                 yaw,
             } => {
-                let scaled_damage = match state.config.difficulty {
+                let scaled_damage = match state.difficulty.load(Ordering::Relaxed) {
                     0 => 0.0,
                     1 => (damage * 0.5 + 1.0).max(1.0),
                     2 => damage,

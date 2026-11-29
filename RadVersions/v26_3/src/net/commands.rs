@@ -99,6 +99,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Kill a player",
     },
     CommandSpec {
+        name: "difficulty",
+        min_level: 2,
+        description: "Query or set world difficulty",
+    },
+    CommandSpec {
         name: "ops",
         min_level: 3,
         description: "List server operators",
@@ -741,6 +746,7 @@ async fn handle_server_command_inner(
                 "/say",
                 "/clear",
                 "/kill",
+                "/difficulty",
             ]);
         }
         if perm_level >= 3 {
@@ -1741,6 +1747,38 @@ async fn handle_server_command_inner(
             }
         }
         reply_cmd(tx, format!("Killed {killed} player(s)."));
+    } else if cmd.eq_ignore_ascii_case("difficulty")
+        || cmd.to_ascii_lowercase().starts_with("difficulty ")
+    {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /difficulty.".into());
+            return;
+        }
+        let arg = cmd.split_once(' ').map_or("", |(_, rest)| rest).trim();
+        let label = |d: u8| match d {
+            0 => "peaceful",
+            1 => "easy",
+            2 => "normal",
+            _ => "hard",
+        };
+        if arg.is_empty() {
+            let cur = state.difficulty.load(Ordering::Relaxed);
+            reply_cmd(tx, format!("The difficulty is {}", label(cur)));
+            return;
+        }
+        let parsed = match arg.to_ascii_lowercase().as_str() {
+            "peaceful" | "0" => Some(0u8),
+            "easy" | "1" => Some(1u8),
+            "normal" | "2" => Some(2u8),
+            "hard" | "3" => Some(3u8),
+            _ => None,
+        };
+        let Some(new_diff) = parsed else {
+            reply_cmd(tx, "Usage: /difficulty <peaceful|easy|normal|hard>".into());
+            return;
+        };
+        state.difficulty.store(new_diff, Ordering::Relaxed);
+        reply_cmd(tx, format!("Set the difficulty to {}", label(new_diff)));
     } else if cmd.eq_ignore_ascii_case("stop") {
         if perm_level < 4 {
             reply_cmd(tx, "You do not have permission to use /stop.".into());
@@ -2117,5 +2155,10 @@ mod tests {
             assert!(p.get(&10).unwrap().dead);
             assert_eq!(p.get(&10).unwrap().hp, 0.0);
         }
+
+        handle_server_command(&state, &tx, "Tester", "difficulty hard", Some(&inv)).await;
+        assert_eq!(state.difficulty.load(Ordering::Relaxed), 3);
+        handle_server_command(&state, &tx, "Tester", "difficulty peaceful", Some(&inv)).await;
+        assert_eq!(state.difficulty.load(Ordering::Relaxed), 0);
     }
 }
