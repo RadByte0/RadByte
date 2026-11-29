@@ -32,10 +32,30 @@ impl FurnaceEntity {
     ) -> Option<i32> {
         let out_name = match provider.item_name_by_id(input_item)? {
             "minecraft:cobblestone" => "minecraft:stone",
-            "minecraft:sand" => "minecraft:glass",
-            "minecraft:oak_log" => "minecraft:charcoal",
-            "minecraft:iron_ore" => "minecraft:iron_ingot",
+            "minecraft:cobbled_deepslate" => "minecraft:deepslate",
+            "minecraft:sand" | "minecraft:red_sand" => "minecraft:glass",
+            "minecraft:oak_log"
+            | "minecraft:spruce_log"
+            | "minecraft:birch_log"
+            | "minecraft:jungle_log"
+            | "minecraft:acacia_log"
+            | "minecraft:dark_oak_log" => "minecraft:charcoal",
+            "minecraft:raw_iron" | "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" => {
+                "minecraft:iron_ingot"
+            }
+            "minecraft:raw_copper" | "minecraft:copper_ore" | "minecraft:deepslate_copper_ore" => {
+                "minecraft:copper_ingot"
+            }
+            "minecraft:raw_gold" | "minecraft:gold_ore" | "minecraft:deepslate_gold_ore" => {
+                "minecraft:gold_ingot"
+            }
             "minecraft:porkchop" => "minecraft:cooked_porkchop",
+            "minecraft:beef" => "minecraft:cooked_beef",
+            "minecraft:chicken" => "minecraft:cooked_chicken",
+            "minecraft:mutton" => "minecraft:cooked_mutton",
+            "minecraft:potato" => "minecraft:baked_potato",
+            "minecraft:clay_ball" => "minecraft:brick",
+            "minecraft:netherrack" => "minecraft:nether_brick",
             _ => return None,
         };
         provider.item_by_name(out_name)

@@ -1035,4 +1035,89 @@ mod tests {
         let overworld = generate_seeded_chunk_with(42, DimensionId::Overworld, 0, 0, &palette);
         assert_eq!(overworld.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
     }
+
+    #[test]
+    #[ignore = "performance baseline benchmark"]
+    fn performance_baseline_chunkgen() {
+        let provider = std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let registries = std::sync::Arc::new(
+            crate::registries::Version26_3Registries::from_provider(provider, true).unwrap(),
+        );
+        let palette = WorldgenPalette {
+            air: 0,
+            bedrock: 1,
+            stone: 2,
+            deepslate: 3,
+            dirt: 4,
+            grass_block: 5,
+            sand: 6,
+            sandstone: 7,
+            water: 8,
+            lava: 8,
+            coal_ore: 9,
+            iron_ore: 9,
+            copper_ore: 9,
+            gold_ore: 9,
+            redstone_ore: 9,
+            lapis_ore: 9,
+            diamond_ore: 9,
+            deepslate_diamond_ore: 9,
+            oak_log: 10,
+            oak_leaves: 11,
+            birch_log: 10,
+            birch_leaves: 11,
+            spruce_log: 10,
+            spruce_leaves: 11,
+            oak_planks: 10,
+            cobblestone: 2,
+            mossy_cobblestone: 2,
+            obsidian: 2,
+            crying_obsidian: 2,
+            gold_block: 2,
+            chest: 10,
+            spawner: 2,
+            short_grass: 0,
+            dandelion: 0,
+            poppy: 0,
+            cactus: 0,
+            tnt: 2,
+            orange_terracotta: 2,
+            blue_terracotta: 2,
+            crafting_table: 10,
+            furnace: 2,
+            glass: 0,
+            nether_bricks: 12,
+            nether_quartz_ore: 12,
+            nether_gold_ore: 12,
+            glowstone: 12,
+            netherrack: 12,
+            end_stone: 13,
+        };
+        let t0 = std::time::Instant::now();
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let _ = generate_seeded_chunk_with(42, DimensionId::Overworld, cx, cz, &palette);
+            }
+        }
+        let gen_elapsed = t0.elapsed();
+
+        let mut world = crate::world::WorldState::new_with_registries(None, registries);
+        let t1 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let pkt = world.chunk_packet(cx, cz);
+                let mut out = bytes::BytesMut::new();
+                rad_core::codec::encode_packet(&pkt, &mut out).unwrap();
+                total_bytes += out.len();
+            }
+        }
+        let enc_elapsed = t1.elapsed();
+        println!(
+            "PERF_BASELINE: seeded_25_chunks={:.2}ms ({:.3}ms/chunk), flat_plus_encode_25_chunks={:.2}ms ({total_bytes} bytes)",
+            gen_elapsed.as_secs_f64() * 1000.0,
+            gen_elapsed.as_secs_f64() * 1000.0 / 25.0,
+            enc_elapsed.as_secs_f64() * 1000.0,
+        );
+    }
 }
