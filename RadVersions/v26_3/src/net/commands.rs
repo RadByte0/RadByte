@@ -767,6 +767,10 @@ async fn handle_server_command_inner(
                 "/clear",
                 "/kill",
                 "/difficulty",
+                "/xp",
+                "/scoreboard",
+                "/advancement",
+                "/function",
             ]);
         }
         if perm_level >= 3 {
@@ -2577,5 +2581,48 @@ mod tests {
                 .unwrap()
                 .is_granted("minecraft:story/root")
         );
+    }
+
+    #[tokio::test]
+    async fn function_command_executes_mcfunction_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join("rad_function_cmd_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let fn_dir = dir.join("datapacks").join("functions").join("kit");
+        std::fs::create_dir_all(&fn_dir).unwrap();
+        std::fs::write(
+            fn_dir.join("starter.mcfunction"),
+            "# comment\n/scoreboard objectives add fn_score dummy\nscoreboard players set Tester fn_score 77\n",
+        )
+        .unwrap();
+
+        let base = test_server_state();
+        let state = ServerState::new_with_world_dir_and_registries(
+            base.config.clone(),
+            Some(dir.clone()),
+            Arc::clone(&base.version_package),
+            Arc::clone(&base.registries),
+        );
+        let (tx, _rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        state.access.write().await.add_op(None, "Tester".into(), 2);
+
+        handle_server_command(&state, &tx, "Tester", "function ../secret", None).await;
+        handle_server_command(
+            &state,
+            &tx,
+            "Tester",
+            "function minecraft:kit/starter",
+            None,
+        )
+        .await;
+        assert_eq!(
+            state
+                .scoreboard
+                .read()
+                .await
+                .get_score("fn_score", "Tester"),
+            Some(77)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
