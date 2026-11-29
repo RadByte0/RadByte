@@ -2157,3 +2157,63 @@ async fn e2e_access_control_rejects_banned_and_non_whitelisted_players() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "performance baseline benchmark"]
+async fn performance_baseline_proxy_concurrent_status() {
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.max_connections_per_ip = 200;
+    cfg.rate_limit_per_sec = 500;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                handle_connection(stream, peer, st).await;
+            });
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    let mut tasks = Vec::with_capacity(50);
+    for _ in 0..50 {
+        tasks.push(tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut out = BytesMut::new();
+            encode_packet(
+                &Handshake {
+                    protocol_version: VarInt(PROTOCOL_VERSION),
+                    server_address: "localhost".into(),
+                    server_port: addr.port(),
+                    next_state: ConnectionState::Status,
+                },
+                &mut out,
+            )
+            .unwrap();
+            encode_packet(&StatusRequest, &mut out).unwrap();
+            client.write_all(&out).await.unwrap();
+            let mut in_buf = BytesMut::new();
+            let frame = read_next_frame(&mut client, &mut in_buf, 65536)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.id, StatusResponse::ID);
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+    println!(
+        "PERF_BASELINE_PROXY: 50_concurrent_status={:.2}ms ({:.3}ms/conn)",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / 50.0
+    );
+}

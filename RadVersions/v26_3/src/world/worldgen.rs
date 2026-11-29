@@ -1101,7 +1101,7 @@ mod tests {
         }
         let gen_elapsed = t0.elapsed();
 
-        let mut world = crate::world::WorldState::new_with_registries(None, registries);
+        let mut world = crate::world::WorldState::new_with_registries(None, registries.clone());
         let t1 = std::time::Instant::now();
         let mut total_bytes = 0usize;
         for cx in -2..=2 {
@@ -1113,11 +1113,39 @@ mod tests {
             }
         }
         let enc_elapsed = t1.elapsed();
+
+        let sim_dir = std::env::temp_dir().join(format!("rad_perf_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sim_dir);
+        let mut save_world = crate::world::WorldState::new_with_registries(
+            Some(sim_dir.clone()),
+            registries.clone(),
+        );
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let _ = save_world.set_block(cx * 16, 64, cz * 16, 1);
+            }
+        }
+        let t_save = std::time::Instant::now();
+        let saved_count = save_world.save_dirty_chunks().unwrap();
+        let save_elapsed = t_save.elapsed();
+        let _ = std::fs::remove_dir_all(&sim_dir);
+
+        let mut sim = crate::world::sim::WorldSim::default();
+        let area = crate::world::sim::SimulationArea::new(2, [(DimensionId::Overworld, 0.0, 0.0)]);
+        let t_sim = std::time::Instant::now();
+        for tick in 1..=100u64 {
+            let _ = sim.step_in_area(&mut world, tick, &area);
+        }
+        let sim_elapsed = t_sim.elapsed();
+
         println!(
-            "PERF_BASELINE: seeded_25_chunks={:.2}ms ({:.3}ms/chunk), flat_plus_encode_25_chunks={:.2}ms ({total_bytes} bytes)",
+            "PERF_BASELINE: seeded_25_chunks={:.2}ms ({:.3}ms/chunk), flat_plus_encode_25_chunks={:.2}ms ({total_bytes} bytes), sim_100_ticks={:.2}ms ({:.3}ms/tick), save_{saved_count}_chunks={:.2}ms",
             gen_elapsed.as_secs_f64() * 1000.0,
             gen_elapsed.as_secs_f64() * 1000.0 / 25.0,
             enc_elapsed.as_secs_f64() * 1000.0,
+            sim_elapsed.as_secs_f64() * 1000.0,
+            sim_elapsed.as_secs_f64() * 1000.0 / 100.0,
+            save_elapsed.as_secs_f64() * 1000.0,
         );
     }
 }

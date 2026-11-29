@@ -401,4 +401,82 @@ mod abi_tests {
         assert!(status_str.contains("\"protocol\":777"));
         assert!(status_str.contains("RadByte DLL"));
     }
+
+    #[tokio::test]
+    async fn metrics_http_server_reports_health_metrics_and_404() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("rad_metrics_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::ServerConfig::load_or_create(&dir.join("server.toml")).unwrap();
+        let provider = Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let registries = Arc::new(
+            crate::registries::Version26_3Registries::from_provider(provider.clone(), true)
+                .unwrap(),
+        );
+        let pkg = Arc::new(
+            rad_core::version_package::LoadedVersionPackage::minimal_synthetic_for_tests(&[]),
+        );
+        let state = Arc::new(crate::net::ServerState::new_with_world_dir_and_registries(
+            cfg,
+            Some(dir.clone()),
+            pkg,
+            registries,
+        ));
+        state.tick_count.store(20, Ordering::Relaxed);
+        state.last_tick_us.store(450, Ordering::Relaxed);
+        state.max_tick_us.store(900, Ordering::Relaxed);
+        state.saves_total.store(2, Ordering::Relaxed);
+        state.save_errors_total.store(1, Ordering::Relaxed);
+        state.last_save_ms.store(7, Ordering::Relaxed);
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        super::spawn_server_metrics_server(addr, Arc::clone(&state));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let get = |path: &str| {
+            let path = path.to_owned();
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8(resp).unwrap()
+            }
+        };
+
+        let health = get("/health").await;
+        assert!(health.starts_with("HTTP/1.1 200 OK"));
+        assert!(health.ends_with("ok\n"));
+
+        let metrics = get("/metrics").await;
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"));
+        for expected in [
+            "radserver_tps_target 20",
+            "radserver_tps_actual ",
+            "radserver_ticks_total 20",
+            "radserver_tick_duration_ms 0.450",
+            "radserver_tick_duration_max_ms 0.900",
+            "radserver_loaded_chunks ",
+            "radserver_saves_total 2",
+            "radserver_save_errors_total 1",
+            "radserver_last_save_duration_ms 7",
+        ] {
+            assert!(
+                metrics.contains(expected),
+                "missing '{expected}' in /metrics:\n{metrics}"
+            );
+        }
+
+        let not_found = get("/nope").await;
+        assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

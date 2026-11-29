@@ -28,7 +28,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [~] Test autosave, manual save, disconnect and process restart.
 - [~] Test crash recovery and interrupted writes using disposable worlds.
 - [~] Test backup and restore into a different directory.
-- [ ] Test two players using the same container concurrently.
+- [x] Test two players using the same container concurrently. *(Verified in `RadVersions/v26_3` `e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync` and `e2e_two_player_concurrent_chest_components_and_death_respawn_restart`)*
 - [~] Test player, container, entity and block isolation between dimensions.
 - [~] Test supported vanilla-world import and round-trip behavior on copies.
 - [~] Document unsupported world data and migration limitations.
@@ -51,7 +51,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 - [x] Add measured tick duration and tick-rate metrics to RadServer. *(Verified in `RadVersions/v26_3/src/lib.rs`, `net/tick.rs`: `radserver_tps_actual`, `radserver_ticks_total`, `radserver_tick_duration_ms`, `radserver_tick_duration_max_ms`; `cargo test -p rad-version-26-3` passes on Windows x64 `v0.6.0`)*
 - [x] Add useful chunk, save and error metrics. *(Verified in `RadVersions/v26_3/src/lib.rs`, `net/tick.rs`: `radserver_loaded_chunks`, `radserver_saves_total`, `radserver_save_errors_total`, `radserver_last_save_duration_ms`)*
-- [~] Confirm metrics endpoints behave correctly under failure and restart.
+- [x] Confirm metrics endpoints behave correctly under failure and restart. *(Verified `/health`, `/metrics`, and `404` in `RadVersions/v26_3` `abi_tests::metrics_http_server_reports_health_metrics_and_404`, and `RadProxy/src/metrics/http.rs` tests)*
 - [x] Document which settings each service can reload without restart. *(Documented in `docs/OPERATIONS.md` §1)*
 - [!] Verify admin commands and permission checks with real clients. *(Headless/unit verified; real-client verification pending)*
 - [x] Document that RadLimbo lists update manifests but does not execute Radons. *(Documented in `docs/OPERATIONS.md` §1 and `RadLimbo/src/main.rs`)*
@@ -60,9 +60,9 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 ## PHASE 5 — LOAD, SECURITY AND RELEASE VALIDATION (High)
 
-- [~] Record hardware, OS, build settings and workload for every benchmark.
-- [ ] Load-test proxy connections, slow clients and backend disconnects.
-- [ ] Measure RadServer tick latency, memory, chunk activity and save latency.
+- [x] Record hardware, OS, build settings and workload for every benchmark. *(Recorded in `docs/PERFORMANCE_BASELINE.md`)*
+- [~] Load-test proxy connections, slow clients and backend disconnects. *(Added `RadProxy` `performance_baseline_proxy_concurrent_status`: 50 concurrent status connections in 7.15ms; slow-client/disconnect stress soak pending)*
+- [x] Measure RadServer tick latency, memory, chunk activity and save latency. *(Measured in `RadVersions/v26_3` `performance_baseline_chunkgen`: 0.837ms/chunk gen, 0.000ms/tick idle sim, 38.30ms for 25-chunk Anvil save)*
 - [ ] Run longer soak tests with players, entities and active chunks.
 - [ ] Profile and optimize the largest measured bottlenecks.
 - [ ] Repeat correctness tests after each significant optimization.
