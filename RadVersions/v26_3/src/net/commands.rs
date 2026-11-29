@@ -494,6 +494,34 @@ pub(super) async fn build_command_suggestions(
                         ("zombie", Some("Hostile undead mob")),
                         ("skeleton", Some("Hostile ranged mob")),
                         ("pig", Some("Passive farm mob")),
+                        ("villager", Some("Villager merchant")),
+                        ("wither", Some("Wither boss")),
+                        ("ender_dragon", Some("Ender Dragon boss")),
+                        ("boat", Some("Oak boat vehicle")),
+                        ("minecart", Some("Minecart vehicle")),
+                    ],
+                    current_token,
+                ),
+                "xp" | "experience" if arg_index == 0 => collect_matching_literals(
+                    [
+                        ("add", Some("Add XP points or levels")),
+                        ("set", Some("Set XP points or levels")),
+                        ("query", Some("Query player XP")),
+                    ],
+                    current_token,
+                ),
+                "scoreboard" if arg_index == 0 => collect_matching_literals(
+                    [
+                        ("objectives", Some("Manage objectives")),
+                        ("players", Some("Manage player scores")),
+                    ],
+                    current_token,
+                ),
+                "advancement" if arg_index == 0 => collect_matching_literals(
+                    [
+                        ("grant", Some("Grant advancements")),
+                        ("revoke", Some("Revoke advancements")),
+                        ("test", Some("Check advancement status")),
                     ],
                     current_token,
                 ),
