@@ -74,8 +74,8 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 ## PHASE 6 — VANILLA PARITY ROADMAP (After production foundation)
 
-- [ ] Maintain a feature checklist for each version module.
-- [ ] Expand recipes, items, components and container behavior.
+- [x] Maintain a feature checklist for each version module. *(Tracked in `docs/RADBYTE_FEATURE_CHECKLIST_26_3.md` and `docs/GAMEPLAY_LIMITATIONS.md`)*
+- [~] Expand recipes, items, components and container behavior. *(Added 3×3 tools, armor tiers, bucket/shears/bow/arrow/ladder/shield crafting + expanded furnace smelting; full vanilla recipe book pending)*
 - [ ] Expand fluids, lighting, block updates and redstone.
 - [ ] Expand mob spawning, AI, combat, breeding and trading.
 - [ ] Implement remaining survival systems and advanced workstations.

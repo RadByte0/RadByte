@@ -517,6 +517,157 @@ impl PlayerInventory {
             }
         }
 
+        if is_empty(result) {
+            let armor_tiers = [
+                (
+                    item_id("minecraft:leather"),
+                    item_id("minecraft:leather_helmet"),
+                    item_id("minecraft:leather_chestplate"),
+                    item_id("minecraft:leather_leggings"),
+                    item_id("minecraft:leather_boots"),
+                ),
+                (
+                    iron,
+                    item_id("minecraft:iron_helmet"),
+                    item_id("minecraft:iron_chestplate"),
+                    item_id("minecraft:iron_leggings"),
+                    item_id("minecraft:iron_boots"),
+                ),
+                (
+                    item_id("minecraft:gold_ingot"),
+                    item_id("minecraft:golden_helmet"),
+                    item_id("minecraft:golden_chestplate"),
+                    item_id("minecraft:golden_leggings"),
+                    item_id("minecraft:golden_boots"),
+                ),
+                (
+                    diamond,
+                    item_id("minecraft:diamond_helmet"),
+                    item_id("minecraft:diamond_chestplate"),
+                    item_id("minecraft:diamond_leggings"),
+                    item_id("minecraft:diamond_boots"),
+                ),
+            ];
+            for (mat, helm, chest, legs, boots) in armor_tiers {
+                if mat <= 0 {
+                    continue;
+                }
+                if helm > 0
+                    && (match_3x3([mat, mat, mat, mat, 0, mat, 0, 0, 0])
+                        || match_3x3([0, 0, 0, mat, mat, mat, mat, 0, mat]))
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: helm,
+                    };
+                    break;
+                }
+                if chest > 0 && match_3x3([mat, 0, mat, mat, mat, mat, mat, mat, mat]) {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: chest,
+                    };
+                    break;
+                }
+                if legs > 0 && match_3x3([mat, mat, mat, mat, 0, mat, mat, 0, mat]) {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: legs,
+                    };
+                    break;
+                }
+                if boots > 0
+                    && (match_3x3([mat, 0, mat, mat, 0, mat, 0, 0, 0])
+                        || match_3x3([0, 0, 0, mat, 0, mat, mat, 0, mat]))
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: boots,
+                    };
+                    break;
+                }
+            }
+        }
+
+        if is_empty(result) {
+            let string_id = item_id("minecraft:string");
+            let flint = item_id("minecraft:flint");
+            let feather = item_id("minecraft:feather");
+            let bucket = item_id("minecraft:bucket");
+            let ladder = item_id("minecraft:ladder");
+            let shield = item_id("minecraft:shield");
+            let shears = item_id("minecraft:shears");
+            if iron > 0
+                && bucket > 0
+                && (match_3x3([0, 0, 0, iron, 0, iron, 0, iron, 0])
+                    || match_3x3([iron, 0, iron, 0, iron, 0, 0, 0, 0]))
+            {
+                result = SimpleSlot {
+                    count: 1,
+                    item_id: bucket,
+                };
+            } else if iron > 0
+                && shears > 0
+                && (match_3x3([0, iron, 0, iron, 0, 0, 0, 0, 0])
+                    || match_3x3([0, 0, 0, 0, iron, 0, iron, 0, 0]))
+            {
+                result = SimpleSlot {
+                    count: 1,
+                    item_id: shears,
+                };
+            } else if string_id > 0
+                && stick > 0
+                && items.bow > 0
+                && (match_3x3([
+                    0, stick, string_id, stick, 0, string_id, 0, stick, string_id,
+                ]) || match_3x3([
+                    string_id, stick, 0, string_id, 0, stick, string_id, stick, 0,
+                ]))
+            {
+                result = SimpleSlot {
+                    count: 1,
+                    item_id: items.bow,
+                };
+            } else if flint > 0
+                && stick > 0
+                && feather > 0
+                && items.arrow > 0
+                && match_col(flint, stick, feather)
+            {
+                result = SimpleSlot {
+                    count: 4,
+                    item_id: items.arrow,
+                };
+            } else if stick > 0
+                && ladder > 0
+                && match_3x3([stick, 0, stick, stick, stick, stick, stick, 0, stick])
+            {
+                result = SimpleSlot {
+                    count: 3,
+                    item_id: ladder,
+                };
+            } else if iron > 0
+                && items.oak_planks > 0
+                && shield > 0
+                && match_3x3([
+                    items.oak_planks,
+                    iron,
+                    items.oak_planks,
+                    items.oak_planks,
+                    items.oak_planks,
+                    items.oak_planks,
+                    0,
+                    items.oak_planks,
+                    0,
+                ])
+            {
+                result = SimpleSlot {
+                    count: 1,
+                    item_id: shield,
+                };
+            }
+        }
+
         if is_empty(result) && !self.custom_recipes.is_empty() {
             let grid: [SimpleSlot; 9] = g.try_into().unwrap_or([SimpleSlot::default(); 9]);
             result = match_custom_recipe(&grid, &self.custom_recipes);
