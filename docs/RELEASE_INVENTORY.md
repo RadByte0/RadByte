@@ -1,4 +1,4 @@
-# RadByte Release Inventory (`v0.6.1`, Windows x86_64)
+# RadByte Release Inventory (`v0.6.2`, Windows x86_64)
 
 Build profile: `cargo build --workspace --release` (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).
 
@@ -6,10 +6,10 @@ Build profile: `cargo build --workspace --release` (`opt-level = "s"`, `lto = "f
 
 | Artifact | Size (bytes) | SHA-256 | Role |
 |---|---:|---|---|
-| `dist/rad-limbo.exe` | 3,711,488 | `867A43C2FA3774A1E16AAC1F256CE0F3A25B4A01BD6DC27D8380E3C58AA1CEE8` | Lightweight waiting-room / fallback server (`RadLimbo`) |
-| `dist/rad-proxy.exe` | 5,027,840 | `25419D7634C2C6092A302333B5FFD8BE83AE88254A94D8FFACAD315B894AA925` | Edge proxy & forwarding router (`RadProxy`) |
-| `dist/rad-server.exe` | 3,490,816 | `D379FE35685CE2CFD00304A8418F389D579EEEED33161066266B074B3ABF471D` | Server launcher (`RadServer`) |
-| `dist/rad_version_26_3.dll` | 9,014,784 | `0FBDE283962FB4A429532BAB316E1731869378EE4D407B0947199C22453C91FA` | Minecraft Java `26.3` (protocol `777`) game module |
+| `dist/rad-limbo.exe` | 3,711,488 | `354ACD2CD5256B3D73BE2E7D5A9DB6360D939241286703FC24C60438F9C61F59` | Lightweight waiting-room / fallback server (`RadLimbo`) |
+| `dist/rad-proxy.exe` | 5,027,840 | `A2995C31D645CB3717445253780B93F007F64F4A463E13BA7D2FC652908FCEED` | Edge proxy & forwarding router (`RadProxy`) |
+| `dist/rad-server.exe` | 3,491,328 | `9497EA19F1A574E5EF6C6F486BD95C4BB5DAEAB5865568FCD793F1C007CFAAD2` | Server launcher (`RadServer`) |
+| `dist/rad_version_26_3.dll` | 9,048,064 | `BB541F048DFDCBC3E4E737DB4788B3558DD3D46E425A3D5CB5FE15C5AEE600FF` | Minecraft Java `26.3` (protocol `777`) game module |
 
 ## 2. Operations Scripts (`dist/scripts/`)
 
