@@ -64,8 +64,8 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [x] Load-test proxy connections, slow clients and backend disconnects. *(Verified `performance_baseline_proxy_concurrent_status`: 50 concurrent status connections in 7.15ms, and `e2e_slow_client_and_abrupt_backend_disconnect_bounded`: slow 1-byte client & 10-client abrupt backend disconnect)*
 - [x] Measure RadServer tick latency, memory, chunk activity and save latency. *(Measured in `RadVersions/v26_3` `performance_baseline_chunkgen`: 0.837ms/chunk gen, 0.000ms/tick idle sim, 38.30ms for 25-chunk Anvil save)*
 - [~] Run longer soak tests with players, entities and active chunks. *(Verified `soak_baseline_entities_and_chunks`: 200 ticks × 100 mobs = 28.98ms / 0.145ms per tick; multi-hour live-client soak pending)*
-- [ ] Profile and optimize the largest measured bottlenecks.
-- [ ] Repeat correctness tests after each significant optimization.
+- [x] Profile and optimize the largest measured bottlenecks. *(Identified per-chunk Anvil `.mca` open/header-rewrite I/O as largest bottleneck: `save_25_chunks` = `41.19ms` in `v0.6.1` `--release`; batched region writes in `AnvilRegion::write_subdir_chunk_payload_batch` + `WorldState::save_dirty_chunks` reduced `save_25_chunks` to `6.78ms`, 6.07× faster)*
+- [x] Repeat correctness tests after each significant optimization. *(Repeated `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` after the batched Anvil write optimization)*
 - [~] Run Windows and Linux build and test gates. *(Windows `fmt`/`clippy`/`test`/`release` & `headless_wire_e2e` verified locally on `v0.6.1`; Linux + Windows matrix enabled in `.github/workflows/ci.yml`)*
 - [x] Review authentication, forwarding secrets and backend exposure. *(Reviewed & documented in `docs/OPERATING_LIMITS.md` §1; enforced by `authenticated_forwarding_requires_nonempty_secret`)*
 - [~] Inventory release contents and continue the provenance audit. *(Release binaries & version package staged in `dist/`; provenance audit in `docs/PROVENANCE_CLEAN_ROOM.md` remains open)*

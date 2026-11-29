@@ -392,86 +392,123 @@ impl AnvilRegion {
         chunk_z: i32,
         zlib_payload: &[u8],
     ) -> std::io::Result<()> {
-        let total_chunk_bytes = 5 + zlib_payload.len();
-        let needed_sectors_usize = total_chunk_bytes.div_ceil(SECTOR_BYTES).max(1);
-        let needed_sectors = u8::try_from(needed_sectors_usize).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "chunk payload exceeds 255 Anvil sectors",
-            )
-        })?;
+        Self::write_subdir_chunk_payload_batch(
+            world_dir,
+            subdir,
+            &[(chunk_x, chunk_z, zlib_payload)],
+        )
+    }
 
-        let path = Self::region_path_in(world_dir, subdir, chunk_x, chunk_z);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// Writes a batch of zlib-compressed chunk payloads into `<world_dir>/<subdir>/r.<rx>.<rz>.mca`,
+    /// grouping by region file so each `.mca` file and its 8 KiB header are opened and flushed once.
+    pub fn write_subdir_chunk_payload_batch(
+        world_dir: &Path,
+        subdir: &str,
+        chunks: &[(i32, i32, &[u8])],
+    ) -> std::io::Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        type RegionChunkBatch<'a> = Vec<(i32, i32, &'a [u8])>;
+        let mut by_region: std::collections::BTreeMap<(i32, i32), RegionChunkBatch<'_>> =
+            std::collections::BTreeMap::new();
+        for &(cx, cz, payload) in chunks {
+            by_region
+                .entry((cx.div_euclid(32), cz.div_euclid(32)))
+                .or_default()
+                .push((cx, cz, payload));
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let zero_pad = [0u8; SECTOR_BYTES];
+        for ((rx, rz), region_chunks) in by_region {
+            let path = world_dir.join(subdir).join(format!("r.{rx}.{rz}.mca"));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
 
-        let file_len = file.metadata()?.len() as usize;
-        if file_len != 0 && file_len < HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "truncated Anvil region header",
-            ));
-        }
-        let mut header = [0u8; HEADER_BYTES];
-        if file_len >= HEADER_BYTES {
-            file.seek(SeekFrom::Start(0))?;
-            file.read_exact(&mut header)?;
-        } else {
-            file.set_len(HEADER_BYTES as u64)?;
-        }
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
 
-        let idx = Self::header_index(chunk_x, chunk_z);
-        let existing_offset = (u32::from(header[idx]) << 16)
-            | (u32::from(header[idx + 1]) << 8)
-            | u32::from(header[idx + 2]);
-        let existing_sectors = header[idx + 3];
-
-        let sector_offset = if existing_offset >= 2 && existing_sectors >= needed_sectors {
-            existing_offset
-        } else {
-            u32::try_from(file_len.max(HEADER_BYTES).div_ceil(SECTOR_BYTES)).map_err(|_| {
-                std::io::Error::new(
+            let file_len = file.metadata()?.len() as usize;
+            if file_len != 0 && file_len < HEADER_BYTES {
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "Anvil region offset too large",
-                )
-            })?
-        };
-        if sector_offset > 0x00FF_FFFF {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Anvil region offset exceeds 24 bits",
-            ));
+                    "truncated Anvil region header",
+                ));
+            }
+            let mut header = [0u8; HEADER_BYTES];
+            if file_len >= HEADER_BYTES {
+                file.seek(SeekFrom::Start(0))?;
+                file.read_exact(&mut header)?;
+            } else {
+                file.set_len(HEADER_BYTES as u64)?;
+            }
+
+            let mut next_append_sector =
+                u32::try_from(file_len.max(HEADER_BYTES).div_ceil(SECTOR_BYTES)).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Anvil region offset too large",
+                    )
+                })?;
+
+            for (chunk_x, chunk_z, zlib_payload) in region_chunks {
+                let total_chunk_bytes = 5 + zlib_payload.len();
+                let needed_sectors_usize = total_chunk_bytes.div_ceil(SECTOR_BYTES).max(1);
+                let needed_sectors = u8::try_from(needed_sectors_usize).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "chunk payload exceeds 255 Anvil sectors",
+                    )
+                })?;
+
+                let idx = Self::header_index(chunk_x, chunk_z);
+                let existing_offset = (u32::from(header[idx]) << 16)
+                    | (u32::from(header[idx + 1]) << 8)
+                    | u32::from(header[idx + 2]);
+                let existing_sectors = header[idx + 3];
+
+                let sector_offset = if existing_offset >= 2 && existing_sectors >= needed_sectors {
+                    existing_offset
+                } else {
+                    let off = next_append_sector;
+                    next_append_sector =
+                        next_append_sector.saturating_add(u32::from(needed_sectors));
+                    off
+                };
+                if sector_offset > 0x00FF_FFFF {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Anvil region offset exceeds 24 bits",
+                    ));
+                }
+
+                file.seek(SeekFrom::Start(
+                    u64::from(sector_offset) * SECTOR_BYTES as u64,
+                ))?;
+                let declared_len = (1 + zlib_payload.len()) as u32;
+                file.write_all(&declared_len.to_be_bytes())?;
+                file.write_all(&[2u8])?; // zlib
+                file.write_all(zlib_payload)?;
+                let rem = total_chunk_bytes % SECTOR_BYTES;
+                if rem != 0 {
+                    file.write_all(&zero_pad[..SECTOR_BYTES - rem])?;
+                }
+
+                header[idx] = ((sector_offset >> 16) & 0xFF) as u8;
+                header[idx + 1] = ((sector_offset >> 8) & 0xFF) as u8;
+                header[idx + 2] = (sector_offset & 0xFF) as u8;
+                header[idx + 3] = needed_sectors;
+            }
+
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header)?;
+            file.flush()?;
         }
-
-        file.seek(SeekFrom::Start(
-            u64::from(sector_offset) * SECTOR_BYTES as u64,
-        ))?;
-        let declared_len = (1 + zlib_payload.len()) as u32;
-        file.write_all(&declared_len.to_be_bytes())?;
-        file.write_all(&[2u8])?; // zlib
-        file.write_all(zlib_payload)?;
-        let rem = total_chunk_bytes % SECTOR_BYTES;
-        if rem != 0 {
-            let pad = vec![0u8; SECTOR_BYTES - rem];
-            file.write_all(&pad)?;
-        }
-
-        header[idx] = ((sector_offset >> 16) & 0xFF) as u8;
-        header[idx + 1] = ((sector_offset >> 8) & 0xFF) as u8;
-        header[idx + 2] = (sector_offset & 0xFF) as u8;
-        header[idx + 3] = needed_sectors;
-
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header)?;
-        file.flush()?;
         Ok(())
     }
 }

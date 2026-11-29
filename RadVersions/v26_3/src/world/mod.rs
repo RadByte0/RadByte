@@ -643,18 +643,34 @@ impl WorldState {
             .filter(|(coord, col)| col.dirty && !self.protected_chunks.contains(*coord))
             .map(|(coord, _)| *coord)
             .collect();
-        let mut saved = 0usize;
+        if dirty_coords.is_empty() {
+            return Ok(0);
+        }
+
+        let mut encoded_by_dim: HashMap<worldgen::DimensionId, Vec<(i32, i32, Vec<u8>)>> =
+            HashMap::new();
         for &(dim, cx, cz) in &dirty_coords {
             let Some(col) = self.chunks.get(&(dim, cx, cz)) else {
                 continue;
             };
             let bytes = self.encode_chunk_for_storage(col, cx, cz)?;
-            let dim_dir = dimension_dir_for(dir, dim);
-            AnvilRegion::write_chunk_payload(&dim_dir, cx, cz, &bytes)?;
-            if let Some(col_mut) = self.chunks.get_mut(&(dim, cx, cz)) {
-                col_mut.dirty = false;
+            encoded_by_dim.entry(dim).or_default().push((cx, cz, bytes));
+        }
+
+        let mut saved = 0usize;
+        for (dim, entries) in &encoded_by_dim {
+            let dim_dir = dimension_dir_for(dir, *dim);
+            let batch: Vec<(i32, i32, &[u8])> = entries
+                .iter()
+                .map(|(cx, cz, bytes)| (*cx, *cz, bytes.as_slice()))
+                .collect();
+            AnvilRegion::write_subdir_chunk_payload_batch(&dim_dir, "region", &batch)?;
+            for (cx, cz, _) in entries {
+                if let Some(col_mut) = self.chunks.get_mut(&(*dim, *cx, *cz)) {
+                    col_mut.dirty = false;
+                }
+                saved += 1;
             }
-            saved += 1;
         }
         Ok(saved)
     }
