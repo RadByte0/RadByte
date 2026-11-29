@@ -30,6 +30,15 @@ When starting, `rad-proxy` automatically generates a commented `rad.toml`. Hot r
 - **Restart & Transfer (`[restart]`):** `seamless_restart`, `seamless_restart_timeout_secs`, `seamless_restart_poll_ms`, `seamless_restart_freeze`, `seamless_restart_bossbar`, `seamless_restart_message`, `transfer_on_restart`, `transfer_host`, `transfer_port`, `auto_return_from_fallback`.
   - **Version compatibility:** `seamless_restart` (in-world hold + `StartConfiguration` reconnect) requires **Minecraft 1.20.2+** (protocol `>= 764`); older clients (`< 1.20.2`) fall back to the fallback server or disconnect. Native `Transfer` on proxy `update` restart requires **Minecraft 1.20.5+** (protocol `>= 766`); older clients are disconnected with the restart message.
   - **Resource packs:** `RadProxy` forwards backend resource-pack packets transparently; proxy-level forced resource-pack enforcement is not part of `RadProxy`'s current scope.
+
+### Client & Backend Compatibility Matrix (Verified via Automated E2E)
+
+| Client Version (Protocol) | Backend Target | Forwarding Modes | `seamless_restart` | `transfer_on_restart` | Verification |
+|---|---|---|---|---|---|
+| `26.3` (`777`) | `RadServer` `26.3` / `RadLimbo` | `none`, `legacy`, `bungeeguard`, `modern` | Supported (`>= 764`) | Supported (`>= 766`) | `RadProxy` E2E + `headless_wire_e2e` (headless; live client `[!]`) |
+| `1.20.5–1.20.6` (`766`) | Passthrough backend | `none`, `legacy`, `bungeeguard`, `modern` | Supported (`>= 764`) | Supported (`>= 766`) | `transfer_or_kick_all_routes_by_protocol_version` |
+| `1.20.2–1.20.4` (`764–765`) | Passthrough backend | `none`, `legacy`, `bungeeguard`, `modern` | Supported (`>= 764`) | Falls back to kick | `e2e_velocity_protocol_version_passthrough` |
+| `1.7.2–1.20.1` (`4–763`) | Passthrough backend | `none`, `legacy`, `bungeeguard` | Falls back to kick/fallback | Falls back to kick | `e2e_legacy_1_7_2_login_and_play_passthrough` |
 - **Permissions and Logging:** `admins`, `log_player_connections`, `log_command_executions`.
 - **Metrics:** `metrics_bind_addr = "127.0.0.1:9100"` (optional HTTP `/metrics` for Prometheus and `/health`).
 - **Routing:** `backend_addr`, `default_server`, `try_servers`, `load_balance_strategy` (`"least_players" | "round_robin"`), `[servers]`, `[server_groups]`, `[forced_hosts]`, `[restricted_servers]`.

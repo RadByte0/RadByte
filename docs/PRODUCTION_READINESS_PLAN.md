@@ -11,7 +11,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 
 ## PHASE 1 — REAL-CLIENT COMPATIBILITY (Critical)
 
-- [ ] Start fresh RadServer, RadProxy and RadLimbo instances from a release package.
+- [x] Start fresh RadServer, RadProxy and RadLimbo instances from a release package. *(Verified on Windows x64 `v0.6.0` from `dist/`: `rad-limbo.exe`, `rad-server.exe --nogui`, and `rad-proxy.exe` all started and bound TCP ports `46101`, `46102`, `46103` cleanly)*
 - [!] Connect a real Minecraft Java 26.3 client directly to RadServer. *(Requires external Minecraft Java 26.3 client)*
 - [!] Connect the same client through RadProxy. *(Requires external Minecraft Java 26.3 client)*
 - [!] Test connection to RadLimbo and switching back to RadServer. *(Requires external Minecraft Java 26.3 client)*
@@ -19,7 +19,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [!] Test movement, chat, commands, inventory, containers and disconnects. *(Requires external Minecraft Java 26.3 client)*
 - [!] Test online authentication with a legitimate account. *(Requires external Mojang account + client)*
 - [~] Test supported forwarding modes and document their required configuration. *(Headless/E2E verified in `RadProxy` & `RadVersions/v26_3`; real-client verification pending)*
-- [ ] Create a client/backend compatibility matrix.
+- [x] Create a client/backend compatibility matrix. *(Documented in `docs/RADPROXY.md` based on `RadProxy` E2E & `headless_wire_e2e`)*
 - [ ] Fix discovered bugs and add regression tests where practical.
 
 ## PHASE 2 — WORLD AND PLAYER DATA SAFETY (Critical)
@@ -45,7 +45,7 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [~] Test building, block updates and basic lighting.
 - [~] Test common hostile and passive mobs.
 - [~] Test survival progress after disconnect and server restart.
-- [ ] Document gameplay that remains partial or unsupported.
+- [x] Document gameplay that remains partial or unsupported. *(Documented in `docs/GAMEPLAY_LIMITATIONS.md`)*
 
 ## PHASE 4 — OPERATIONS AND OBSERVABILITY (High)
 
@@ -68,8 +68,8 @@ Starting point: `v0.6.0`, commit `2478470`.
 - [ ] Repeat correctness tests after each significant optimization.
 - [~] Run Windows and Linux build and test gates.
 - [ ] Review authentication, forwarding secrets and backend exposure.
-- [ ] Inventory release contents and continue the provenance audit.
-- [ ] Test installation and startup from the actual release artifacts.
+- [~] Inventory release contents and continue the provenance audit. *(Release binaries & version package staged in `dist/`; provenance audit in `docs/PROVENANCE_CLEAN_ROOM.md` remains open)*
+- [x] Test installation and startup from the actual release artifacts. *(Verified `dist/` fresh-dir startup for `rad-limbo.exe`, `rad-server.exe`, and `rad-proxy.exe`)*
 - [ ] Publish documented operating limits and unresolved issues.
 
 ## PHASE 6 — VANILLA PARITY ROADMAP (After production foundation)
