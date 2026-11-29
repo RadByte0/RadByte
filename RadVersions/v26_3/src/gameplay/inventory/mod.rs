@@ -93,6 +93,38 @@ impl PlayerInventory {
         }
     }
 
+    /// Applies `amount` durability damage to the currently held tool (if damageable and not `unbreakable`).
+    /// Breaks the tool when `damage >= max_damage`, returning `(state_id, slot_idx, updated_slot)`.
+    pub fn damage_held_tool(&mut self, amount: i32) -> Option<(i32, usize, SimpleSlot)> {
+        if amount <= 0 {
+            return None;
+        }
+        let idx = HOTBAR_START_SLOT + usize::from(self.selected_hotbar.min(8));
+        let slot = self.slots.get(idx).copied()?;
+        if slot.count <= 0 || slot.item_id <= 0 {
+            return None;
+        }
+        let item_name = self.registries.item_name_by_id(slot.item_id)?;
+        let default_max = tool_max_durability(item_name)?;
+        let comp = self.slot_components.get_mut(idx)?;
+        if comp.unbreakable {
+            return None;
+        }
+        let max_dmg = comp.max_damage.unwrap_or(default_max).max(1);
+        let new_dmg = comp.damage.unwrap_or(0).saturating_add(amount);
+        if new_dmg >= max_dmg {
+            self.slots[idx] = SimpleSlot::default();
+            *comp = ItemComponentPatch::default();
+        } else {
+            comp.damage = Some(new_dmg);
+            if comp.max_damage.is_none() {
+                comp.max_damage = Some(max_dmg);
+            }
+        }
+        self.state_id = self.state_id.wrapping_add(1);
+        Some((self.state_id, idx, self.slots[idx]))
+    }
+
     /// Returns the currently held main-hand item slot.
     #[must_use]
     pub fn held_item(&self) -> SimpleSlot {
@@ -1743,6 +1775,36 @@ pub const fn food_nutrition_with(item_id: i32, items: &ItemIds) -> Option<(i32, 
     }
 }
 
+/// Returns vanilla max durability for damageable tools/weapons, or `None` for non-tools.
+#[must_use]
+pub fn tool_max_durability(item_name: &str) -> Option<i32> {
+    if item_name.starts_with("minecraft:wooden_") {
+        return Some(59);
+    }
+    if item_name.starts_with("minecraft:stone_") {
+        return Some(131);
+    }
+    if item_name.starts_with("minecraft:iron_") {
+        return Some(250);
+    }
+    if item_name.starts_with("minecraft:golden_") {
+        return Some(32);
+    }
+    if item_name.starts_with("minecraft:diamond_") {
+        return Some(1561);
+    }
+    if item_name.starts_with("minecraft:netherite_") {
+        return Some(2031);
+    }
+    match item_name {
+        "minecraft:shears" => Some(238),
+        "minecraft:bow" => Some(384),
+        "minecraft:flint_and_steel" => Some(64),
+        "minecraft:shield" => Some(336),
+        _ => None,
+    }
+}
+
 /// Returns melee attack damage for the held `item_id` using `items`.
 #[must_use]
 pub const fn tool_attack_damage_with(item_id: i32, items: &ItemIds) -> f32 {
@@ -2266,5 +2328,49 @@ mod crafting_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn held_tool_durability_damages_respects_unbreakable_and_breaks() {
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        inv.set_selected_hotbar(0);
+        inv.slots[36] = SimpleSlot {
+            count: 1,
+            item_id: registries.items.wooden_pickaxe,
+        };
+        inv.slot_components[36] = ItemComponentPatch::default();
+
+        // 58 hits leave tool alive with damage=58
+        for _ in 0..58 {
+            let res = inv
+                .damage_held_tool(1)
+                .expect("wooden_pickaxe should take damage");
+            assert_eq!(res.2.count, 1);
+        }
+        assert_eq!(inv.slot_components[36].damage, Some(58));
+
+        // 59th hit breaks wooden_pickaxe (59 max durability)
+        let broken = inv.damage_held_tool(1).expect("59th hit breaks tool");
+        assert_eq!(broken.2.count, 0);
+        assert_eq!(inv.slots[36].count, 0);
+
+        // Unbreakable tool never takes damage
+        inv.slots[36] = SimpleSlot {
+            count: 1,
+            item_id: registries.items.wooden_pickaxe,
+        };
+        inv.slot_components[36] = ItemComponentPatch {
+            unbreakable: true,
+            ..Default::default()
+        };
+        assert!(inv.damage_held_tool(1).is_none());
+        assert_eq!(inv.slots[36].count, 1);
     }
 }

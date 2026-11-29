@@ -883,6 +883,25 @@ pub(super) async fn run_play(
                     }
                 };
                 if let Some(outcome) = mob_hit {
+                    let attacker_gm = state
+                        .players
+                        .read()
+                        .await
+                        .get(&entity_id)
+                        .map_or(0, |p| p.game_mode);
+                    if attacker_gm != 1
+                        && let Some((sid, sidx, uslot)) =
+                            inventory.lock().unwrap().damage_held_tool(1)
+                        && let Ok(bytes) =
+                            encode_to_bytes(&rad_core::packet::play::ContainerSetSlot {
+                                window_id: VarInt(0),
+                                state_id: VarInt(sid),
+                                slot: sidx as i16,
+                                item: uslot,
+                            })
+                    {
+                        let _ = tx.try_send(bytes);
+                    }
                     if outcome.killed {
                         state
                             .player_stats
@@ -1328,6 +1347,26 @@ pub(super) async fn run_play(
                                             .entry(player_uuid)
                                             .or_default()
                                             .blocks_broken += 1;
+                                        let miner_gm = state
+                                            .players
+                                            .read()
+                                            .await
+                                            .get(&entity_id)
+                                            .map_or(0, |p| p.game_mode);
+                                        if miner_gm != 1
+                                            && let Some((sid, sidx, uslot)) =
+                                                inventory.lock().unwrap().damage_held_tool(1)
+                                            && let Ok(bytes) = encode_to_bytes(
+                                                &rad_core::packet::play::ContainerSetSlot {
+                                                    window_id: VarInt(0),
+                                                    state_id: VarInt(sid),
+                                                    slot: sidx as i16,
+                                                    item: uslot,
+                                                },
+                                            )
+                                        {
+                                            let _ = tx.try_send(bytes);
+                                        }
                                         let broken_name = state
                                             .registries
                                             .block_by_state(prev_state)
