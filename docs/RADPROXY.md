@@ -27,6 +27,9 @@ When starting, `rad-proxy` automatically generates a commented `rad.toml`. Hot r
   - `"modern"` — Velocity Modern Forwarding (`HMAC-SHA256`).
 - **Server List and MOTD:** `motd`, `motds` (rotation), `favicon_path`, `max_players`, `enforce_max_players`, `ping_passthrough` (`"none" | "players" | "description" | "all"`), `sample_players_in_ping`.
 - **Security:** `handshake_timeout_ms`, `max_packet_size`, `max_connections_per_ip`, `rate_limit_per_sec`, `kick_existing_players`, `whitelist_enabled`, `whitelist`, `banned_players`, `banned_ips`.
+- **Restart & Transfer (`[restart]`):** `seamless_restart`, `seamless_restart_timeout_secs`, `seamless_restart_poll_ms`, `seamless_restart_freeze`, `seamless_restart_bossbar`, `seamless_restart_message`, `transfer_on_restart`, `transfer_host`, `transfer_port`, `auto_return_from_fallback`.
+  - **Version compatibility:** `seamless_restart` (in-world hold + `StartConfiguration` reconnect) requires **Minecraft 1.20.2+** (protocol `>= 764`); older clients (`< 1.20.2`) fall back to the fallback server or disconnect. Native `Transfer` on proxy `update` restart requires **Minecraft 1.20.5+** (protocol `>= 766`); older clients are disconnected with the restart message.
+  - **Resource packs:** `RadProxy` forwards backend resource-pack packets transparently; proxy-level forced resource-pack enforcement is not part of `RadProxy`'s current scope.
 - **Permissions and Logging:** `admins`, `log_player_connections`, `log_command_executions`.
 - **Metrics:** `metrics_bind_addr = "127.0.0.1:9100"` (optional HTTP `/metrics` for Prometheus and `/health`).
 - **Routing:** `backend_addr`, `default_server`, `try_servers`, `load_balance_strategy` (`"least_players" | "round_robin"`), `[servers]`, `[server_groups]`, `[forced_hosts]`, `[restricted_servers]`.
@@ -43,7 +46,12 @@ When starting, `rad-proxy` automatically generates a commented `rad.toml`. Hot r
 - `/send <player|all> <server>` *(admin)* — transfer a player or all online players.
 - `/alert <text>` *(admin)* — global broadcast announcement to all players.
 - `/kick <player> [reason]` *(admin)* — kick a player from the proxy.
-- `/radproxy info|reload` *(admin)* — view statistics or reload `rad.toml`, `radons/`, and `radonfigs/`.
+- `/ban <player>` *(admin)* — add a player to `banned_players`, reload config, and disconnect if online.
+- `/unban <player>` *(admin)* — remove a player from `banned_players` and reload config.
+- `/ban-ip <ip>` *(admin)* — add an IP address to `banned_ips` and reload config.
+- `/unban-ip <ip>` *(admin)* — remove an IP address from `banned_ips` and reload config.
+- `/whitelist <on|off|list|add <player>|remove <player>>` *(admin)* — manage proxy whitelist and reload config.
+- `/radproxy info|reload` *(admin)* — view statistics or reload `rad.properties`, `radons/`, and `radonfigs/`.
 
 ### In Proxy Console
 `help`, `status` (`glist`), `servers`, `radons`, `alert <msg>`, `send <player|all> <server>`, `kick <player> [reason]`, `reload`, `stop`.

@@ -1707,6 +1707,18 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
     assert_eq!(freeze_pos1.x, 10.5);
     assert_eq!(freeze_pos1.z, -3.5);
 
+    let bossbar_add: rad_core::packet::play::BossBar =
+        read_next_frame(&mut client, &mut in_buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+    assert!(matches!(
+        bossbar_add.action,
+        rad_core::packet::play::BossBarAction::Add { .. }
+    ));
+
     out.clear();
     encode_packet(
         &MovePlayerPos {

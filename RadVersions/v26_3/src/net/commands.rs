@@ -724,7 +724,7 @@ async fn handle_server_command_inner(
             ]);
         }
         if perm_level >= 4 {
-            cmds.extend(["/save", "/reload", "/stop"]);
+            cmds.extend(["/save", "/reload", "/radons", "/stop"]);
         }
         reply_cmd(tx, format!("RadServer commands: {}", cmds.join(", ")));
     } else if let Some(mob_name) = cmd.strip_prefix("summon ").map(str::trim) {
