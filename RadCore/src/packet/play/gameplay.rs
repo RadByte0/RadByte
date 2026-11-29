@@ -463,6 +463,61 @@ impl Packet for ContainerClose {
     }
 }
 
+/// Serverbound `Container Button Click` packet (`0x11` in Play, protocol `777`).
+///
+/// Sent when a player clicks a button in an Enchanting Table (`0..=2`), Stonecutter, or Loom screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerButtonClick {
+    /// Window ID of the open container.
+    pub window_id: VarInt,
+    /// Clicked button index.
+    pub button_id: VarInt,
+}
+
+impl Packet for ContainerButtonClick {
+    const ID: i32 = 0x11;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Serverbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            window_id: VarInt::decode(buf)?,
+            button_id: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.window_id.encode(buf)?;
+        self.button_id.encode(buf)?;
+        Ok(())
+    }
+}
+
+/// Serverbound `Rename Item` packet (`0x2D` in Play, protocol `777`).
+///
+/// Sent when a player types a new name in an Anvil screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameItem {
+    /// New item name text (up to `50` characters in vanilla).
+    pub name: String,
+}
+
+impl Packet for RenameItem {
+    const ID: i32 = 0x2D;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Serverbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            name: read_string(buf, 50)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        write_string(buf, &self.name, 50)
+    }
+}
+
 /// Clientbound `Open Screen` packet (`0x39` in Play, protocol `777`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenScreen {
@@ -1377,5 +1432,30 @@ mod phase4_tests {
             .decode_as()
             .unwrap();
         assert_eq!(dec_xp, set_xp);
+
+        let btn = ContainerButtonClick {
+            window_id: VarInt(5),
+            button_id: VarInt(2),
+        };
+        buf.clear();
+        encode_packet(&btn, &mut buf).unwrap();
+        let dec_btn: ContainerButtonClick = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_btn, btn);
+
+        let rename = RenameItem {
+            name: "Excalibur".into(),
+        };
+        buf.clear();
+        encode_packet(&rename, &mut buf).unwrap();
+        let dec_rename: RenameItem = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_rename, rename);
     }
 }
