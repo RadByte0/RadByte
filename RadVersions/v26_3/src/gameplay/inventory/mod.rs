@@ -368,58 +368,159 @@ impl PlayerInventory {
     pub fn update_craft3x3_result(&mut self) {
         let items = &self.registries.items;
         let g = &self.craft3x3[1..=9];
-        let has = |i: usize, id: i32| g[i].item_id == id && g[i].count > 0;
+        let has = |i: usize, id: i32| id > 0 && g[i].item_id == id && g[i].count > 0;
         let emp = |i: usize| g[i].count <= 0 || g[i].item_id <= 0;
-        let ring = |id: i32| [0, 1, 2, 3, 5, 6, 7, 8].iter().all(|&i| has(i, id)) && emp(4);
+        let ring =
+            |id: i32| id > 0 && [0, 1, 2, 3, 5, 6, 7, 8].iter().all(|&i| has(i, id)) && emp(4);
+        let non_empty_count = (0..9).filter(|&i| !emp(i)).count();
 
-        let result = if ring(items.oak_planks) {
+        let match_3x3 = |pat: [i32; 9]| -> bool {
+            (0..9).all(|i| if pat[i] == 0 { emp(i) } else { has(i, pat[i]) })
+        };
+        let match_col = |a: i32, b: i32, c: i32| -> bool {
+            non_empty_count == 3
+                && (0..3).any(|col| has(col, a) && has(3 + col, b) && has(6 + col, c))
+        };
+        let match_vert2 = |top: i32, bot: i32| -> bool {
+            non_empty_count == 2 && (0..6).any(|i| has(i, top) && has(i + 3, bot))
+        };
+        let match_2x2 = |id: i32| -> bool {
+            non_empty_count == 4
+                && [0, 1, 3, 4]
+                    .iter()
+                    .any(|&tl| has(tl, id) && has(tl + 1, id) && has(tl + 3, id) && has(tl + 4, id))
+        };
+
+        let item_id = |name: &str| self.registries.item_by_name(name).unwrap_or(0);
+        let cobble = self
+            .registries
+            .item_by_name("minecraft:cobblestone")
+            .unwrap_or(62);
+        let iron = item_id("minecraft:iron_ingot");
+        let diamond = item_id("minecraft:diamond");
+        let stick = items.stick;
+
+        let mut result = if ring(items.oak_planks) {
             SimpleSlot {
                 count: 1,
                 item_id: items.chest,
             }
-        } else if ring(62) {
+        } else if ring(cobble) {
             SimpleSlot {
                 count: 1,
                 item_id: items.furnace,
             }
-        } else if has(0, items.oak_planks)
-            && has(1, items.oak_planks)
-            && has(2, items.oak_planks)
-            && emp(3)
-            && has(4, items.stick)
-            && emp(5)
-            && emp(6)
-            && has(7, items.stick)
-            && emp(8)
-        {
+        } else if non_empty_count == 1 && (0..9).any(|i| has(i, items.oak_log)) {
             SimpleSlot {
-                count: 1,
-                item_id: items.wooden_pickaxe,
+                count: 4,
+                item_id: items.oak_planks,
             }
-        } else if has(0, items.oak_planks)
-            && has(1, items.oak_planks)
-            && has(3, items.oak_planks)
-            && has(4, items.oak_planks)
-            && [2, 5, 6, 7, 8].iter().all(|&i| emp(i))
-        {
+        } else if match_2x2(items.oak_planks) {
             SimpleSlot {
                 count: 1,
                 item_id: items.crafting_table,
             }
-        } else if has(0, items.oak_planks)
-            && has(3, items.oak_planks)
-            && [1, 2, 4, 5, 6, 7, 8].iter().all(|&i| emp(i))
-        {
+        } else if match_vert2(items.oak_planks, items.oak_planks) {
             SimpleSlot {
                 count: 4,
-                item_id: items.stick,
+                item_id: stick,
             }
-        } else if !self.custom_recipes.is_empty() {
-            let grid: [SimpleSlot; 9] = g.try_into().unwrap_or([SimpleSlot::default(); 9]);
-            match_custom_recipe(&grid, &self.custom_recipes)
+        } else if match_vert2(items.coal, stick) {
+            SimpleSlot {
+                count: 4,
+                item_id: items.torch,
+            }
         } else {
             SimpleSlot::default()
         };
+
+        if is_empty(result) {
+            let tiers = [
+                (
+                    items.oak_planks,
+                    items.wooden_pickaxe,
+                    item_id("minecraft:wooden_sword"),
+                    item_id("minecraft:wooden_shovel"),
+                    item_id("minecraft:wooden_axe"),
+                    item_id("minecraft:wooden_hoe"),
+                ),
+                (
+                    cobble,
+                    item_id("minecraft:stone_pickaxe"),
+                    item_id("minecraft:stone_sword"),
+                    item_id("minecraft:stone_shovel"),
+                    item_id("minecraft:stone_axe"),
+                    item_id("minecraft:stone_hoe"),
+                ),
+                (
+                    iron,
+                    item_id("minecraft:iron_pickaxe"),
+                    item_id("minecraft:iron_sword"),
+                    item_id("minecraft:iron_shovel"),
+                    item_id("minecraft:iron_axe"),
+                    item_id("minecraft:iron_hoe"),
+                ),
+                (
+                    diamond,
+                    item_id("minecraft:diamond_pickaxe"),
+                    item_id("minecraft:diamond_sword"),
+                    item_id("minecraft:diamond_shovel"),
+                    item_id("minecraft:diamond_axe"),
+                    item_id("minecraft:diamond_hoe"),
+                ),
+            ];
+            for (mat, pick, sword, shovel, axe, hoe) in tiers {
+                if mat <= 0 || stick <= 0 {
+                    continue;
+                }
+                if pick > 0 && match_3x3([mat, mat, mat, 0, stick, 0, 0, stick, 0]) {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: pick,
+                    };
+                    break;
+                }
+                if sword > 0 && match_col(mat, mat, stick) {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: sword,
+                    };
+                    break;
+                }
+                if shovel > 0 && match_col(mat, stick, stick) {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: shovel,
+                    };
+                    break;
+                }
+                if axe > 0
+                    && (match_3x3([mat, mat, 0, mat, stick, 0, 0, stick, 0])
+                        || match_3x3([0, mat, mat, 0, stick, mat, 0, stick, 0]))
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: axe,
+                    };
+                    break;
+                }
+                if hoe > 0
+                    && (match_3x3([mat, mat, 0, 0, stick, 0, 0, stick, 0])
+                        || match_3x3([0, mat, mat, 0, stick, 0, 0, stick, 0]))
+                {
+                    result = SimpleSlot {
+                        count: 1,
+                        item_id: hoe,
+                    };
+                    break;
+                }
+            }
+        }
+
+        if is_empty(result) && !self.custom_recipes.is_empty() {
+            let grid: [SimpleSlot; 9] = g.try_into().unwrap_or([SimpleSlot::default(); 9]);
+            result = match_custom_recipe(&grid, &self.custom_recipes);
+        }
         self.craft3x3[0] = result;
     }
 
@@ -1631,4 +1732,102 @@ fn insert_into_range(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod crafting_tests {
+    use super::*;
+
+    #[test]
+    fn craft3x3_supports_shifted_2x2_and_tools() {
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        let items = &registries.items;
+
+        // Shifted 2x2 crafting_table in bottom-right of 3x3 grid (indices 5,6,8,9)
+        inv.craft3x3 = [SimpleSlot::default(); 10];
+        for idx in [5, 6, 8, 9] {
+            inv.craft3x3[idx] = SimpleSlot {
+                count: 1,
+                item_id: items.oak_planks,
+            };
+        }
+        inv.update_craft3x3_result();
+        assert_eq!(
+            inv.craft3x3[0],
+            SimpleSlot {
+                count: 1,
+                item_id: items.crafting_table,
+            }
+        );
+
+        // Shifted stick in center-bottom (indices 5, 8)
+        inv.craft3x3 = [SimpleSlot::default(); 10];
+        inv.craft3x3[5] = SimpleSlot {
+            count: 1,
+            item_id: items.oak_planks,
+        };
+        inv.craft3x3[8] = SimpleSlot {
+            count: 1,
+            item_id: items.oak_planks,
+        };
+        inv.update_craft3x3_result();
+        assert_eq!(
+            inv.craft3x3[0],
+            SimpleSlot {
+                count: 4,
+                item_id: items.stick,
+            }
+        );
+
+        // Shifted torch in right column (indices 3, 6)
+        inv.craft3x3 = [SimpleSlot::default(); 10];
+        inv.craft3x3[3] = SimpleSlot {
+            count: 1,
+            item_id: items.coal,
+        };
+        inv.craft3x3[6] = SimpleSlot {
+            count: 1,
+            item_id: items.stick,
+        };
+        inv.update_craft3x3_result();
+        assert_eq!(
+            inv.craft3x3[0],
+            SimpleSlot {
+                count: 4,
+                item_id: items.torch,
+            }
+        );
+
+        // Wooden pickaxe
+        inv.craft3x3 = [SimpleSlot::default(); 10];
+        for idx in [1, 2, 3] {
+            inv.craft3x3[idx] = SimpleSlot {
+                count: 1,
+                item_id: items.oak_planks,
+            };
+        }
+        inv.craft3x3[5] = SimpleSlot {
+            count: 1,
+            item_id: items.stick,
+        };
+        inv.craft3x3[8] = SimpleSlot {
+            count: 1,
+            item_id: items.stick,
+        };
+        inv.update_craft3x3_result();
+        assert_eq!(
+            inv.craft3x3[0],
+            SimpleSlot {
+                count: 1,
+                item_id: items.wooden_pickaxe,
+            }
+        );
+    }
 }
