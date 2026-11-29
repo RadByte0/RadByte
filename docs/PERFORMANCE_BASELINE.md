@@ -12,6 +12,7 @@ Measured results (`v0.6.0`):
 - **Flat chunk generation + `LevelChunkWithLight` serialization (25 chunks):** `5.65 ms` total (`935,700` encoded bytes).
 - **World simulation (`WorldSim::step_in_area`, 100 ticks over 5×5 area):** `0.01 ms` total (`0.000 ms/tick` idle baseline).
 - **Anvil `.mca` save (`save_dirty_chunks`, 25 dirty chunks):** `38.30 ms` total (`1.532 ms/chunk`).
+- **Entity + world soak (`soak_baseline_entities_and_chunks`, 200 ticks × 100 Zombie mobs over 5×5 active area):** `28.98 ms` total (`0.145 ms/tick`).
 
 ## 2. RadProxy Concurrent Status/Ping Throughput (`rad-proxy`)
 Command:

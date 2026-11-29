@@ -1148,4 +1148,39 @@ mod tests {
             save_elapsed.as_secs_f64() * 1000.0,
         );
     }
+
+    #[test]
+    #[ignore = "soak benchmark"]
+    fn soak_baseline_entities_and_chunks() {
+        let provider = std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let registries = std::sync::Arc::new(
+            crate::registries::Version26_3Registries::from_provider(provider, true).unwrap(),
+        );
+        let mut world = crate::world::WorldState::new_with_registries(None, registries.clone());
+        let mut sim = crate::world::sim::WorldSim::default();
+        let mut entities = crate::gameplay::entity::EntityManager::new();
+        for i in 0..100i32 {
+            let x = f64::from(i % 10) * 2.0 - 10.0;
+            let z = f64::from(i / 10) * 2.0 - 10.0;
+            let _ = entities.spawn_mob(
+                1000 + i,
+                crate::gameplay::entity::MobKind::Zombie,
+                x,
+                64.0,
+                z,
+            );
+        }
+        let area = crate::world::sim::SimulationArea::new(2, [(DimensionId::Overworld, 0.0, 0.0)]);
+        let t0 = std::time::Instant::now();
+        for tick in 1..=200u64 {
+            let _ = sim.step_in_area(&mut world, tick, &area);
+            let _ = entities.tick_in_area(&mut world, &[], &area);
+        }
+        let elapsed = t0.elapsed();
+        println!(
+            "SOAK_BASELINE: 200_ticks_100_mobs={:.2}ms ({:.3}ms/tick)",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / 200.0
+        );
+    }
 }

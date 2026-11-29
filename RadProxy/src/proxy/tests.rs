@@ -2217,3 +2217,86 @@ async fn performance_baseline_proxy_concurrent_status() {
         elapsed.as_secs_f64() * 1000.0 / 50.0
     );
 }
+
+#[tokio::test]
+async fn e2e_slow_client_and_abrupt_backend_disconnect_bounded() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = backend_listener.accept().await {
+            drop(sock);
+        }
+    });
+
+    let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    cfg.handshake_timeout = Duration::from_millis(120);
+    cfg.max_connections_per_ip = 50;
+    cfg.rate_limit_per_sec = 200;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                handle_connection(stream, peer, st).await;
+            });
+        }
+    });
+
+    // 1. Slow/stalled client sends 1 byte and stalls -> proxy closes it after handshake_timeout.
+    let mut slow = TcpStream::connect(proxy_addr).await.unwrap();
+    slow.write_all(&[0x10]).await.unwrap();
+    let mut tmp = [0u8; 16];
+    let n = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut slow, &mut tmp),
+    )
+    .await
+    .expect("slow client must be closed within timeout")
+    .unwrap();
+    assert_eq!(n, 0, "slow client must receive EOF");
+
+    // 2. Burst of 10 clients hitting an abruptly closing backend -> proxy stays responsive.
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        tasks.push(tokio::spawn(async move {
+            let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+            let mut out = BytesMut::new();
+            encode_packet(
+                &Handshake {
+                    protocol_version: VarInt(PROTOCOL_VERSION),
+                    server_address: "localhost".into(),
+                    server_port: proxy_addr.port(),
+                    next_state: ConnectionState::Login,
+                },
+                &mut out,
+            )
+            .unwrap();
+            encode_packet(
+                &LoginStart {
+                    username: format!("Burst{i}"),
+                    player_uuid: Uuid::from_u128(100 + i),
+                },
+                &mut out,
+            )
+            .unwrap();
+            c.write_all(&out).await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut c, &mut buf),
+            )
+            .await
+            .expect("burst client must not hang");
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+}

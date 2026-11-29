@@ -61,16 +61,16 @@ Starting point: `v0.6.0`, commit `2478470`.
 ## PHASE 5 — LOAD, SECURITY AND RELEASE VALIDATION (High)
 
 - [x] Record hardware, OS, build settings and workload for every benchmark. *(Recorded in `docs/PERFORMANCE_BASELINE.md`)*
-- [~] Load-test proxy connections, slow clients and backend disconnects. *(Added `RadProxy` `performance_baseline_proxy_concurrent_status`: 50 concurrent status connections in 7.15ms; slow-client/disconnect stress soak pending)*
+- [x] Load-test proxy connections, slow clients and backend disconnects. *(Verified `performance_baseline_proxy_concurrent_status`: 50 concurrent status connections in 7.15ms, and `e2e_slow_client_and_abrupt_backend_disconnect_bounded`: slow 1-byte client & 10-client abrupt backend disconnect)*
 - [x] Measure RadServer tick latency, memory, chunk activity and save latency. *(Measured in `RadVersions/v26_3` `performance_baseline_chunkgen`: 0.837ms/chunk gen, 0.000ms/tick idle sim, 38.30ms for 25-chunk Anvil save)*
-- [ ] Run longer soak tests with players, entities and active chunks.
+- [~] Run longer soak tests with players, entities and active chunks. *(Verified `soak_baseline_entities_and_chunks`: 200 ticks × 100 mobs = 28.98ms / 0.145ms per tick; multi-hour live-client soak pending)*
 - [ ] Profile and optimize the largest measured bottlenecks.
 - [ ] Repeat correctness tests after each significant optimization.
 - [~] Run Windows and Linux build and test gates.
-- [ ] Review authentication, forwarding secrets and backend exposure.
+- [x] Review authentication, forwarding secrets and backend exposure. *(Reviewed & documented in `docs/OPERATING_LIMITS.md` §1; enforced by `authenticated_forwarding_requires_nonempty_secret`)*
 - [~] Inventory release contents and continue the provenance audit. *(Release binaries & version package staged in `dist/`; provenance audit in `docs/PROVENANCE_CLEAN_ROOM.md` remains open)*
 - [x] Test installation and startup from the actual release artifacts. *(Verified `dist/` fresh-dir startup for `rad-limbo.exe`, `rad-server.exe`, and `rad-proxy.exe`)*
-- [ ] Publish documented operating limits and unresolved issues.
+- [x] Publish documented operating limits and unresolved issues. *(Published in `docs/OPERATING_LIMITS.md` §§2–3 and `docs/GAMEPLAY_LIMITATIONS.md`)*
 
 ## PHASE 6 — VANILLA PARITY ROADMAP (After production foundation)
 
