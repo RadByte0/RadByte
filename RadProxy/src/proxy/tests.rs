@@ -5,6 +5,31 @@ use tokio::net::TcpListener;
 
 use super::*;
 
+fn test_play_login() -> rad_core::packet::play::PlayLogin {
+    rad_core::packet::play::PlayLogin {
+        entity_id: 1,
+        is_hardcore: false,
+        dimension_names: vec!["minecraft:overworld".into()],
+        max_players: VarInt(20),
+        view_distance: VarInt(2),
+        simulation_distance: VarInt(2),
+        reduced_debug_info: false,
+        enable_respawn_screen: true,
+        do_limited_crafting: false,
+        dimension_type: VarInt(0),
+        dimension_name: "minecraft:overworld".into(),
+        hashed_seed: 0,
+        game_mode: 0,
+        previous_game_mode: -1,
+        is_debug: false,
+        is_flat: true,
+        portal_cooldown: VarInt(0),
+        sea_level: VarInt(64),
+        online_mode: false,
+        enforces_secure_chat: false,
+    }
+}
+
 fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode) -> ProxyConfig {
     ProxyConfig {
         config_version: 1,
@@ -412,6 +437,9 @@ async fn e2e_play_brand_commands_and_bungeecord_switch() {
             .unwrap()
             .decode_as::<AcknowledgeFinishConfiguration>()
             .unwrap();
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, None).unwrap();
+        sock.write_all(&out).await.unwrap();
         let _ = ack;
 
         let mut bungee_data = BytesMut::new();
@@ -537,6 +565,13 @@ async fn e2e_play_brand_commands_and_bungeecord_switch() {
     encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
     client.write_all(&out).await.unwrap();
 
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
+
     let cmds = read_next_frame(&mut client, &mut in_buf, 65536)
         .await
         .unwrap()
@@ -625,6 +660,9 @@ async fn e2e_play_disconnect_moves_to_fallback() {
             .unwrap()
             .decode_as::<AcknowledgeFinishConfiguration>()
             .unwrap();
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, None).unwrap();
+        sock.write_all(&out).await.unwrap();
 
         out.clear();
         encode_packet(
@@ -687,6 +725,9 @@ async fn e2e_play_disconnect_moves_to_fallback() {
             .unwrap()
             .decode_as::<AcknowledgeFinishConfiguration>()
             .unwrap();
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, None).unwrap();
+        sock.write_all(&out).await.unwrap();
     });
 
     let mut cfg = test_config(Some(lobby_addr), ForwardingMode::None);
@@ -752,6 +793,13 @@ async fn e2e_play_disconnect_moves_to_fallback() {
         .await
         .unwrap()
         .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
+
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
         .decode_as::<DeclareCommands>()
         .unwrap();
 
@@ -776,6 +824,13 @@ async fn e2e_play_disconnect_moves_to_fallback() {
     out.clear();
     encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
     client.write_all(&out).await.unwrap();
+
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
 
     let _ = read_next_frame(&mut client, &mut in_buf, 65536)
         .await
@@ -862,6 +917,8 @@ async fn e2e_initial_login_acknowledged_stays_in_configuration_and_merges_comman
             .unwrap();
 
         out.clear();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        encode_packet(&test_play_login(), &mut out).unwrap();
         let backend_cmds = DeclareCommands {
             nodes: vec![
                 rad_core::packet::play::CommandNode::root(vec![VarInt(1)]),
@@ -939,7 +996,22 @@ async fn e2e_initial_login_acknowledged_stays_in_configuration_and_merges_comman
     encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
     client.write_all(&out).await.unwrap();
 
-    // Read DeclareCommands (first proxy-only on AckFinishConfig, then merged when backend sends it).
+    // The proxy must not send any Play packet until the backend sends Play Login.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            read_next_frame(&mut client, &mut in_buf, 65536)
+        )
+        .await
+        .is_err()
+    );
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
+    // The proxy command tree follows Play Login, then merges the backend tree.
     let mut saw_merged = false;
     for _ in 0..2 {
         let cmds = read_next_frame(&mut client, &mut in_buf, 65536)
@@ -1039,6 +1111,9 @@ async fn e2e_server_switch_compression_transcoding_and_fragmented_frames() {
             .unwrap()
             .decode_as::<AcknowledgeFinishConfiguration>()
             .unwrap();
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, Some(8)).unwrap();
+        sock.write_all(&out).await.unwrap();
 
         // Keep socket open briefly while client sends compressed `/server srv2`.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1093,6 +1168,9 @@ async fn e2e_server_switch_compression_transcoding_and_fragmented_frames() {
             .unwrap()
             .decode_as::<AcknowledgeFinishConfiguration>()
             .unwrap();
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, None).unwrap();
+        sock.write_all(&out).await.unwrap();
 
         // Send a fragmented SystemChatMessage across two TCP writes.
         out.clear();
@@ -1183,6 +1261,13 @@ async fn e2e_server_switch_compression_transcoding_and_fragmented_frames() {
         .await
         .unwrap()
         .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
+
+    let _ = read_next_frame_with_compression(&mut client, &mut in_buf, 65536, client_comp)
+        .await
+        .unwrap()
+        .unwrap()
         .decode_as::<DeclareCommands>()
         .unwrap();
 
@@ -1220,6 +1305,13 @@ async fn e2e_server_switch_compression_transcoding_and_fragmented_frames() {
     out.clear();
     encode_packet_with_compression(&AcknowledgeFinishConfiguration, &mut out, Some(8)).unwrap();
     client.write_all(&out).await.unwrap();
+
+    let _ = read_next_frame_with_compression(&mut client, &mut in_buf, 65536, client_comp)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
 
     let _ = read_next_frame_with_compression(&mut client, &mut in_buf, 65536, client_comp)
         .await
@@ -1612,6 +1704,9 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
                 .unwrap()
                 .decode_as()
                 .unwrap();
+        out.clear();
+        encode_packet(&test_play_login(), &mut out).unwrap();
+        srv2.write_all(&out).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
 

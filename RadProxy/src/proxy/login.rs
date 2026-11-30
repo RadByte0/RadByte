@@ -266,6 +266,7 @@ pub(super) async fn handle_login(
             &mut last_pos,
             &mut player_lang,
             legacy_protocol,
+            handshake.protocol_version.0,
             return_target.as_ref(),
             cfg,
         )

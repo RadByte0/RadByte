@@ -24,6 +24,7 @@ pub(super) async fn proxy_with_server_switch(
     last_pos: &mut PlayerHoldPos,
     player_lang: &mut PlayerLocaleState,
     legacy_protocol: bool,
+    protocol_version: i32,
     return_target: Option<&(String, SocketAddr)>,
     cfg: &ProxyConfig,
 ) -> ProxyExit {
@@ -71,6 +72,7 @@ pub(super) async fn proxy_with_server_switch(
             client_compression,
             backend_compression,
             &mut commands_sent,
+            &mut pending_chat,
             is_admin,
             state,
             peer_addr,
@@ -78,6 +80,7 @@ pub(super) async fn proxy_with_server_switch(
             current_server,
             last_pos,
             legacy_protocol,
+            protocol_version,
             cfg,
         )
         .await
@@ -217,6 +220,7 @@ pub(super) async fn proxy_with_server_switch(
                     client_compression,
                     backend_compression,
                     &mut commands_sent,
+                    &mut pending_chat,
                     is_admin,
                     state,
                     peer_addr,
@@ -224,6 +228,7 @@ pub(super) async fn proxy_with_server_switch(
                     current_server,
                     last_pos,
                     legacy_protocol,
+                    protocol_version,
                     cfg,
                 )
                 .await
@@ -245,8 +250,8 @@ async fn process_client_buf(
     backend_state: &mut WireState,
     client_compression: Option<CompressionConfig>,
     backend_compression: Option<CompressionConfig>,
-    commands_sent: &mut bool,
-    pending_chat: &mut Option<String>,
+    _commands_sent: &mut bool,
+    _pending_chat: &mut Option<String>,
     is_admin: bool,
     state: &ProxyState,
     username: &str,
@@ -258,7 +263,6 @@ async fn process_client_buf(
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     out.clear();
-    let mut just_entered_play = false;
     let same_compression = client_compression == backend_compression;
 
     if legacy_protocol && same_compression {
@@ -328,7 +332,6 @@ async fn process_client_buf(
                 && pkt.id == AcknowledgeFinishConfiguration::ID
             {
                 *client_state = WireState::Play;
-                just_entered_play = true;
             } else if *client_state == WireState::Play
                 && pkt.id == ChatCommand::ID
                 && let Some(cmd) = parse_proxy_command_payload(&pkt.payload)
@@ -394,31 +397,6 @@ async fn process_client_buf(
 
     if !out.is_empty() && backend.write_all(out).await.is_err() {
         return Err(ProxyExit::BackendClosed { kick_reason: None });
-    }
-
-    if just_entered_play {
-        if !*commands_sent {
-            *commands_sent = true;
-            let cmds = build_proxy_declare_commands(is_admin);
-            let mut cmd_out = BytesMut::new();
-            if encode_packet_with_compression(
-                &cmds,
-                &mut cmd_out,
-                client_compression.map(|c| c.threshold),
-            )
-            .is_ok()
-                && client.write_all(&cmd_out).await.is_err()
-            {
-                return Err(ProxyExit::Closed);
-            }
-        }
-        if let Some(msg) = pending_chat.take()
-            && send_system_chat(client, client_compression, msg)
-                .await
-                .is_err()
-        {
-            return Err(ProxyExit::Closed);
-        }
     }
 
     Ok(())
@@ -810,6 +788,7 @@ async fn process_backend_buf(
     client_compression: Option<CompressionConfig>,
     backend_compression: Option<CompressionConfig>,
     commands_sent: &mut bool,
+    pending_chat: &mut Option<String>,
     is_admin: bool,
     state: &ProxyState,
     peer_addr: SocketAddr,
@@ -817,11 +796,13 @@ async fn process_backend_buf(
     current_server: Option<&str>,
     last_pos: &mut PlayerHoldPos,
     legacy_protocol: bool,
+    protocol_version: i32,
     cfg: &ProxyConfig,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     out.clear();
     let same_compression = client_compression == backend_compression;
+    let mut saw_play_login = false;
 
     if legacy_protocol && same_compression {
         while let FramePeek::Ready(rel_end) =
@@ -985,6 +966,21 @@ async fn process_backend_buf(
         {
             return Err(ProxyExit::Closed);
         }
+        if protocol_version == rad_core::PROTOCOL_VERSION
+            && *backend_state == WireState::Play
+            && pkt.id == rad_core::packet::play::PlayLogin::ID
+        {
+            saw_play_login = true;
+            if !*commands_sent {
+                encode_packet_with_compression(
+                    &build_proxy_declare_commands(is_admin),
+                    out,
+                    client_compression.map(|c| c.threshold),
+                )
+                .map_err(|_| ProxyExit::Closed)?;
+                *commands_sent = true;
+            }
+        }
         consumed = frame_end;
     }
 
@@ -999,6 +995,15 @@ async fn process_backend_buf(
     backend_buf.advance(consumed);
 
     if !out.is_empty() && client.write_all(out).await.is_err() {
+        return Err(ProxyExit::Closed);
+    }
+
+    if saw_play_login
+        && let Some(msg) = pending_chat.take()
+        && send_system_chat(client, client_compression, msg)
+            .await
+            .is_err()
+    {
         return Err(ProxyExit::Closed);
     }
 
