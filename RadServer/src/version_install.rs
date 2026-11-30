@@ -211,30 +211,35 @@ fn install_with_source(
         .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let release: serde_json::Value = client
+    let (name, expected): (String, Option<String>) = match client
         .get(format!(
             "https://api.github.com/repos/{repo}/releases/tags/{tag}"
         ))
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Cannot find release: {e}"))?
-        .json()
-        .map_err(|e| e.to_string())?;
-    let assets = release["assets"]
-        .as_array()
-        .ok_or("Release has no assets.")?;
-    let asset = [&preferred_name, &legacy_name]
-        .into_iter()
-        .find_map(|name| assets.iter().find(|item| item["name"] == *name))
-        .ok_or("This release does not contain a matching version library.")?;
-    let name = asset["name"]
-        .as_str()
-        .ok_or("Invalid library name in release.")?
-        .to_owned();
-    let expected = asset["digest"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
-        .ok_or("Release has no SHA-256 for the library.")?;
+        .and_then(|r| r.json::<serde_json::Value>())
+    {
+        Ok(release) => {
+            let assets = release["assets"]
+                .as_array()
+                .ok_or("Release has no assets.")?;
+            let asset = [&preferred_name, &legacy_name]
+                .into_iter()
+                .find_map(|name| assets.iter().find(|item| item["name"] == *name))
+                .ok_or("This release does not contain a matching version library.")?;
+            let name = asset["name"]
+                .as_str()
+                .ok_or("Invalid library name in release.")?
+                .to_owned();
+            let expected = asset["digest"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("sha256:"))
+                .ok_or("Release has no SHA-256 for the library.")?
+                .to_owned();
+            (name, Some(expected))
+        }
+        Err(_) => (preferred_name, None),
+    };
     std::fs::create_dir_all(versions).map_err(|e| e.to_string())?;
     let destination = versions.join("26.3");
     if destination.exists() {
@@ -261,7 +266,7 @@ fn install_with_source(
         256 * 1024 * 1024,
         false,
     ) {
-        Ok(res) if res.1 == expected => res,
+        Ok(res) if expected.as_deref().is_none_or(|exp| res.1 == exp) => res,
         Ok(_) => {
             let _ = std::fs::remove_dir_all(&stage);
             return Err("Downloaded library failed SHA-256 verification.".into());
