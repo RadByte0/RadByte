@@ -4,6 +4,7 @@ config_version = 1
 bind_addr = "127.0.0.1:25567"
 forwarding_mode = "none" # Set to "modern" when running behind RadProxy
 forwarding_secret = "change-me-radbyte-secret"
+allow_direct_lan = true
 
 motd = "RadServer 26.3 - Hub"
 max_players = 200

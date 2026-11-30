@@ -2313,6 +2313,7 @@ mod tests {
             tcp_fast_open: false,
             forwarding_mode: ServerForwardingMode::None,
             forwarding_secret: b"server-test-secret".to_vec(),
+            allow_direct_lan: true,
             motd: "RadServer Test".into(),
             favicon: None,
             max_players: 50,

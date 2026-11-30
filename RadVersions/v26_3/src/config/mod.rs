@@ -79,6 +79,8 @@ pub struct ServerConfigFile {
     pub login_timeout_secs: u64,
     /// Timeout for the proxy forwarding response, in seconds.
     pub forwarding_timeout_secs: u64,
+    /// Allow direct LAN/loopback clients when Velocity modern forwarding is declined.
+    pub allow_direct_lan: bool,
     /// Deadline for client configuration, in seconds.
     pub configuration_timeout_secs: u64,
     /// Timeout while waiting for a play packet, in seconds.
@@ -256,6 +258,7 @@ impl Default for ServerConfigFile {
             max_packet_size: 2 * 1024 * 1024,
             login_timeout_secs: 10,
             forwarding_timeout_secs: 5,
+            allow_direct_lan: true,
             configuration_timeout_secs: 10,
             play_read_timeout_secs: 35,
             admins: Vec::new(),
@@ -324,6 +327,8 @@ pub struct ServerConfig {
     pub login_timeout_secs: u64,
     /// Proxy forwarding timeout in seconds.
     pub forwarding_timeout_secs: u64,
+    /// Allow direct LAN/loopback clients when Velocity modern forwarding is declined.
+    pub allow_direct_lan: bool,
     /// Configuration deadline in seconds.
     pub configuration_timeout_secs: u64,
     /// Play packet read timeout in seconds.
@@ -496,6 +501,7 @@ impl ServerConfig {
             max_packet_size: file.max_packet_size.max(4096),
             login_timeout_secs: file.login_timeout_secs,
             forwarding_timeout_secs: file.forwarding_timeout_secs,
+            allow_direct_lan: file.allow_direct_lan,
             configuration_timeout_secs: file.configuration_timeout_secs,
             play_read_timeout_secs: file.play_read_timeout_secs,
             admins: file
@@ -917,6 +923,7 @@ fn is_extra_property(key: &str) -> bool {
             | "metrics_bind_addr"
             | "login_timeout_secs"
             | "forwarding_timeout_secs"
+            | "allow_direct_lan"
             | "configuration_timeout_secs"
             | "play_read_timeout_secs"
             | "admins"
@@ -934,7 +941,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
             ("Version", &["config_version"]),
             (
                 "Proxy forwarding",
-                &["forwarding_mode", "forwarding_secret"],
+                &["forwarding_mode", "forwarding_secret", "allow_direct_lan"],
             ),
             (
                 "Network limits and timeouts",

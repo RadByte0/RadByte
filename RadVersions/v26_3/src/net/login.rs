@@ -200,7 +200,7 @@ pub(super) async fn verify_forwarding(
             .flatten()
             .ok_or("Timed out waiting for Velocity forwarding response")?;
             if !resp.successful || resp.message_id.0 != 1 {
-                if is_lan_or_loopback(peer_addr.ip()) {
+                if cfg.allow_direct_lan && is_lan_or_loopback(peer_addr.ip()) {
                     return Ok((
                         login_start.player_uuid,
                         login_start.username.clone(),
