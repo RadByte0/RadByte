@@ -36,7 +36,8 @@ pub(super) async fn handle_login_and_play(
     }
 
     let (player_uuid, username, properties) =
-        match verify_forwarding(&mut stream, &mut read_buf, hs, &login_start, cfg).await {
+        match verify_forwarding(&mut stream, &mut read_buf, peer_addr, hs, &login_start, cfg).await
+        {
             Ok(identity) => identity,
             Err(reason) => {
                 warn!(%peer_addr, player = %login_start.username, %reason, "rejected server login");
@@ -150,9 +151,19 @@ pub(super) async fn handle_login_and_play(
     .await;
 }
 
+/// Returns `true` for loopback (`127.0.0.1`, `::1`) and RFC-1918 private LAN addresses.
+#[must_use]
+pub(super) fn is_lan_or_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
 pub(super) async fn verify_forwarding(
     stream: &mut TcpStream,
     read_buf: &mut BytesMut,
+    peer_addr: std::net::SocketAddr,
     hs: &Handshake,
     login_start: &LoginStart,
     cfg: &ServerConfig,
@@ -189,6 +200,13 @@ pub(super) async fn verify_forwarding(
             .flatten()
             .ok_or("Timed out waiting for Velocity forwarding response")?;
             if !resp.successful || resp.message_id.0 != 1 {
+                if is_lan_or_loopback(peer_addr.ip()) {
+                    return Ok((
+                        login_start.player_uuid,
+                        login_start.username.clone(),
+                        Vec::new(),
+                    ));
+                }
                 return Err("Proxy did not provide Velocity forwarding data");
             }
             let fwd = decode_velocity_forwarding(&resp.data, &cfg.forwarding_secret)
