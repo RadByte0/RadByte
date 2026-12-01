@@ -1018,6 +1018,42 @@ pub fn check_and_stage_launcher_update(
 
 /// Checks GitHub Releases using pre-built clients and streams a newer launcher binary to `<current_exe>.new`.
 #[cfg(feature = "updater")]
+fn fetch_latest_release_tag_with_asset(
+    client: &reqwest::blocking::Client,
+    repo: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let releases: Vec<serde_json::Value> = client
+        .get(&api_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .ok()?
+        .json()
+        .ok()?;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let has_asset = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .is_some_and(|assets| {
+                assets
+                    .iter()
+                    .any(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name))
+            });
+        if has_asset {
+            return Some(tag.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_with_clients(
     api_client: &reqwest::blocking::Client,
     dl_client: &reqwest::blocking::Client,
@@ -1027,21 +1063,46 @@ pub fn check_and_stage_launcher_with_clients(
 ) -> Result<Option<String>, String> {
     let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
-    let latest_tag = fetch_latest_release_tag(api_client, repo)?;
+    let mut latest_tag = fetch_latest_release_tag(api_client, repo)?;
     if !is_newer_version(&latest_tag, current_version) {
         cleanup_stale_staged_update(current_version);
         return Ok(None);
     }
+    let asset = format!("{asset_prefix}-{target}{exe_ext}");
+    let mut url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
+    let resp = match dl_client
+        .get(&url)
+        .send()
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(r) => Some(r),
+        Err(primary_err) => {
+            if let Some(fallback_tag) =
+                fetch_latest_release_tag_with_asset(api_client, repo, &asset)
+            {
+                if !is_newer_version(&fallback_tag, current_version) {
+                    cleanup_stale_staged_update(current_version);
+                    return Ok(None);
+                }
+                latest_tag = fallback_tag;
+                url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
+                None
+            } else {
+                return Err(format!("failed to download {url}: {primary_err}"));
+            }
+        }
+    };
     let need_download = !has_staged_binary_update()
         || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
     if need_download {
-        let asset = format!("{asset_prefix}-{target}{exe_ext}");
-        let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        let resp = dl_client
-            .get(&url)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| format!("failed to download {url}: {e}"))?;
+        let resp = match resp {
+            Some(r) => r,
+            None => dl_client
+                .get(&url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| format!("failed to download {url}: {e}"))?,
+        };
         stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
     }
     Ok(Some(latest_tag))
