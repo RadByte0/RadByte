@@ -292,18 +292,18 @@ pub(super) async fn handle_login(
                 let should_check_backend = client_state == WireState::Play
                     && handshake.protocol_version.0 == rad_core::PROTOCOL_VERSION
                     && cfg.seamless_restart;
-                let restart_kick = kick_reason.as_ref().is_some_and(|r| {
-                    let s = format!("{r:?}").to_lowercase();
-                    s.contains("restart")
-                        || s.contains("рестарт")
-                        || s.contains("server closed")
-                        || s.contains("shutting down")
-                        || s.contains("stopping")
-                });
-                let backend_down = if should_check_backend && restart_kick {
-                    Some(true)
-                } else if should_check_backend {
-                    let check = state.backend_probes.stopped_accepting(backend_addr);
+                let backend_down = if should_check_backend {
+                    let check = async {
+                        for attempt in 0..10 {
+                            if state.backend_probes.stopped_accepting(backend_addr).await {
+                                return true;
+                            }
+                            if attempt < 9 {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                        }
+                        false
+                    };
                     tokio::pin!(check);
                     loop {
                         tokio::select! {
