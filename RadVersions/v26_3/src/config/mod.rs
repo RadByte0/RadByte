@@ -152,7 +152,7 @@ fn default_config_version() -> u32 {
 }
 
 fn default_max_mobs() -> usize {
-    256
+    70
 }
 
 fn default_autosave_interval_secs() -> u64 {
@@ -244,7 +244,7 @@ impl Default for ServerConfigFile {
             forwarding_secret: "change-me-radbyte-secret".into(),
             motd: "RadServer".into(),
             favicon_path: default_favicon_path(),
-            max_players: 200,
+            max_players: 20,
             view_distance: 12,
             simulation_distance: Some(8),
             tps: 20,
