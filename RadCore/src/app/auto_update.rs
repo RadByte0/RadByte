@@ -891,13 +891,54 @@ pub fn replace_current_binary_and_restart(new_bytes: &[u8]) -> Result<(), String
 
 /// Fetches the latest GitHub release tag, falling back to the web redirect URL if `api.github.com` fails.
 #[cfg(feature = "updater")]
+/// Selects the highest SemVer tag from an iterator of release tag strings.
+#[must_use]
+pub fn select_highest_semver_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut best: Option<(String, (u64, u64, u64))> = None;
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(ver) = parse_semver(trimmed) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(_, best_ver)| ver > *best_ver) {
+            best = Some((trimmed.to_owned(), ver));
+        }
+    }
+    best.map(|(tag, _)| tag)
+}
+
+/// Fetches the latest non-draft release tag from GitHub (checking `/releases?per_page=5` first, then `/releases/latest`).
+#[cfg(feature = "updater")]
 pub fn fetch_latest_release_tag(
     client: &reqwest::blocking::Client,
     repo: &str,
 ) -> Result<String, String> {
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    if let Ok(releases) = client
+        .get(&list_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json::<Vec<serde_json::Value>>())
+    {
+        let tags = releases.iter().filter_map(|rel| {
+            if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            rel.get("tag_name").and_then(|v| v.as_str())
+        });
+        if let Some(best) = select_highest_semver_tag(tags) {
+            return Ok(best);
+        }
+    }
+
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let api_err = match client
         .get(&api_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json::<serde_json::Value>())
@@ -918,6 +959,7 @@ pub fn fetch_latest_release_tag(
     let web_url = format!("https://github.com/{repo}/releases/latest");
     match client
         .get(&web_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
         .and_then(|r| r.error_for_status())
     {
@@ -1054,6 +1096,91 @@ fn fetch_latest_release_tag_with_asset(
     None
 }
 
+/// Detailed result of checking GitHub Releases for a launcher update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// Running version is already `>=` the highest published GitHub release.
+    UpToDate,
+    /// A newer release tag exists on GitHub, but the platform binary asset is not uploaded yet.
+    Building {
+        /// The newer release tag discovered on GitHub.
+        tag: String,
+    },
+    /// A newer release binary was downloaded/staged and is ready to apply.
+    Staged {
+        /// The release tag that was staged.
+        tag: String,
+    },
+}
+
+/// Checks for a newer launcher release and stages it, returning detailed status.
+#[cfg(feature = "updater")]
+pub fn check_and_stage_launcher_update_detailed(
+    current_version: &str,
+    user_agent: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let api_client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| format!("failed to create HTTP client: {e}"))?;
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent(user_agent)
+        .build()
+        .unwrap_or_else(|_| api_client.clone());
+    check_and_stage_launcher_detailed_with_clients(
+        &api_client,
+        &dl_client,
+        current_version,
+        asset_prefix,
+        repo,
+    )
+}
+
+/// Checks for a newer launcher release and stages it, distinguishing missing/building assets from up-to-date.
+#[cfg(feature = "updater")]
+pub fn check_and_stage_launcher_detailed_with_clients(
+    api_client: &reqwest::blocking::Client,
+    dl_client: &reqwest::blocking::Client,
+    current_version: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let latest_tag = fetch_latest_release_tag(api_client, repo)?;
+    if !is_newer_version(&latest_tag, current_version) {
+        cleanup_stale_staged_update(current_version);
+        return Ok(UpdateCheckOutcome::UpToDate);
+    }
+    let asset = format!("{asset_prefix}-{target}{exe_ext}");
+    let Some(ready_tag) = fetch_latest_release_tag_with_asset(api_client, repo, &asset) else {
+        tracing::debug!(tag = %latest_tag, %asset, "release asset not uploaded yet");
+        return Ok(UpdateCheckOutcome::Building { tag: latest_tag });
+    };
+    if !is_newer_version(&ready_tag, current_version) {
+        tracing::debug!(latest = %latest_tag, fallback = %ready_tag, %asset, "latest release asset not uploaded yet");
+        return Ok(UpdateCheckOutcome::Building { tag: latest_tag });
+    }
+    let url = format!("https://github.com/{repo}/releases/download/{ready_tag}/{asset}");
+    let need_download = !has_staged_binary_update()
+        || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&ready_tag, &staged));
+    if need_download {
+        let resp = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
+        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&ready_tag))?;
+    }
+    Ok(UpdateCheckOutcome::Staged { tag: ready_tag })
+}
+
 /// Checks for a newer launcher release and stages it, falling back to earlier releases if the latest asset is unavailable.
 #[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_with_clients(
@@ -1063,43 +1190,16 @@ pub fn check_and_stage_launcher_with_clients(
     asset_prefix: &str,
     repo: &str,
 ) -> Result<Option<String>, String> {
-    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
-    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
-    let mut latest_tag = fetch_latest_release_tag(api_client, repo)?;
-    if !is_newer_version(&latest_tag, current_version) {
-        cleanup_stale_staged_update(current_version);
-        return Ok(None);
+    match check_and_stage_launcher_detailed_with_clients(
+        api_client,
+        dl_client,
+        current_version,
+        asset_prefix,
+        repo,
+    )? {
+        UpdateCheckOutcome::Staged { tag } => Ok(Some(tag)),
+        UpdateCheckOutcome::Building { .. } | UpdateCheckOutcome::UpToDate => Ok(None),
     }
-    let asset = format!("{asset_prefix}-{target}{exe_ext}");
-    let Some(ready_tag) = fetch_latest_release_tag_with_asset(api_client, repo, &asset) else {
-        tracing::debug!(tag = %latest_tag, %asset, "release asset not uploaded yet; skipping update check");
-        return Ok(None);
-    };
-    if ready_tag != latest_tag {
-        tracing::debug!(
-            latest = %latest_tag,
-            fallback = %ready_tag,
-            %asset,
-            "latest release asset not uploaded yet; using earlier release"
-        );
-        latest_tag = ready_tag;
-    }
-    if !is_newer_version(&latest_tag, current_version) {
-        cleanup_stale_staged_update(current_version);
-        return Ok(None);
-    }
-    let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-    let need_download = !has_staged_binary_update()
-        || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
-    if need_download {
-        let resp = dl_client
-            .get(&url)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| format!("failed to download {url}: {e}"))?;
-        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
-    }
-    Ok(Some(latest_tag))
 }
 
 /// Spawns a background watcher thread that periodically checks for Radon and launcher updates.
@@ -1460,5 +1560,13 @@ mod tests {
         assert_eq!(migrated.matches(SECTION_RESTART).count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_highest_semver_tag_prefers_v0_7_20_over_v0_7_18() {
+        let selected = select_highest_semver_tag(["v0.7.18", "v0.7.20", "v0.7.19", "nightly"]);
+        assert_eq!(selected.as_deref(), Some("v0.7.20"));
+        assert!(is_newer_version("v0.7.20", "0.7.18"));
+        assert!(!is_newer_version("v0.7.18", "0.7.20"));
     }
 }

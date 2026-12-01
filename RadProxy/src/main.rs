@@ -531,26 +531,44 @@ async fn run_control_loop(
                 let cmd = line.trim();
                 ConsoleUi::echo_command(cmd);
                 if cmd.eq_ignore_ascii_case("rp update") || cmd.eq_ignore_ascii_case("update") {
-                    let ready = if rad_core::auto_update::has_staged_binary_update() {
-                        Ok(true)
+                    info!(
+                        current = env!("CARGO_PKG_VERSION"),
+                        "Checking for RadProxy updates (current: v{})...",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    let outcome = if rad_core::auto_update::has_staged_binary_update() {
+                        let tag = rad_core::auto_update::staged_binary_update_tag()
+                            .unwrap_or_else(|| "staged".to_owned());
+                        Ok(rad_core::auto_update::UpdateCheckOutcome::Staged { tag })
                     } else {
-                        match tokio::task::spawn_blocking(auto_update::check_and_stage_in_background)
+                        tokio::task::spawn_blocking(auto_update::check_and_stage_detailed)
                             .await
-                        {
-                            Ok(Ok(Some(_))) => Ok(true),
-                            Ok(Ok(None)) => Ok(false),
-                            Ok(Err(e)) => Err(e),
-                            Err(e) => Err(e.to_string()),
-                        }
+                            .unwrap_or_else(|e| Err(e.to_string()))
                     };
-                    match ready {
-                        Ok(true) => {
-                            info!("applying update and restarting RadProxy...");
+                    match outcome {
+                        Ok(rad_core::auto_update::UpdateCheckOutcome::Staged { tag }) => {
+                            info!(%tag, "Found RadProxy {tag} — applying zero-disconnect hot upgrade...");
+                            state.notify_admins(&format!(
+                                "§a[RadProxy] Updating to {tag} seamlessly..."
+                            ));
                             apply_proxy_update_and_restart(&state, &shutdown_tx, accept_handle.take()).await;
                             break;
                         }
-                        Ok(false) => {
-                            info!("RadProxy is already up to date");
+                        Ok(rad_core::auto_update::UpdateCheckOutcome::Building { tag }) => {
+                            info!(
+                                %tag,
+                                "New version {tag} is available, but release assets are still building in CI — retry shortly."
+                            );
+                            state.notify_admins(&format!(
+                                "§e[RadProxy] New version {tag} is available, but release assets are still building in CI."
+                            ));
+                        }
+                        Ok(rad_core::auto_update::UpdateCheckOutcome::UpToDate) => {
+                            info!(
+                                current = env!("CARGO_PKG_VERSION"),
+                                "RadProxy is already up to date (v{})",
+                                env!("CARGO_PKG_VERSION")
+                            );
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "failed to check or download RadProxy update");

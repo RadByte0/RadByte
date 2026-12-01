@@ -131,8 +131,19 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
 }
 
 /// Downloads and stages a newer `RadProxy` binary in the background while running.
+#[allow(dead_code)]
 pub fn check_and_stage_in_background() -> Result<Option<String>, String> {
     check_and_stage_launcher_update(
+        env!("CARGO_PKG_VERSION"),
+        concat!("RadProxy/", env!("CARGO_PKG_VERSION")),
+        "rad-proxy",
+        release_repo(),
+    )
+}
+
+/// Checks for a newer `RadProxy` release and returns detailed status (`UpToDate`, `Building`, or `Staged`).
+pub fn check_and_stage_detailed() -> Result<rad_core::auto_update::UpdateCheckOutcome, String> {
+    rad_core::auto_update::check_and_stage_launcher_update_detailed(
         env!("CARGO_PKG_VERSION"),
         concat!("RadProxy/", env!("CARGO_PKG_VERSION")),
         "rad-proxy",

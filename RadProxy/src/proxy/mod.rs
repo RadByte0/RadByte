@@ -528,6 +528,26 @@ impl ProxyState {
         }
     }
 
+    /// Sends a system chat notification to all online proxy admins (`[security].admins`).
+    pub fn notify_admins(&self, message: &str) {
+        let cfg = self.config.load();
+        if cfg.admins.is_empty() {
+            return;
+        }
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        for (lower_name, player) in guard.iter() {
+            if cfg
+                .admins
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(lower_name))
+            {
+                let _ = player
+                    .tx
+                    .send(PlayerControl::SystemChat(message.to_owned()));
+            }
+        }
+    }
+
     fn player_uuid(&self, username: &str) -> Option<Uuid> {
         let guard = self.active_players.lock().expect("active_players poisoned");
         guard.get(&username.to_ascii_lowercase()).map(|p| p.uuid)
