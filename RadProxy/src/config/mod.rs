@@ -52,7 +52,7 @@ pub enum LoadBalanceStrategy {
 }
 
 /// Current `rad.toml` schema version.
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 /// Serializable `rad.toml` configuration.
 /// `[hold]` configuration section for up to 10-minute session holding.
@@ -292,23 +292,35 @@ pub struct ProxyConfigFile {
     #[serde(default = "default_true")]
     pub hold_on_unexpected_eof: bool,
     /// Hold players in-world and reconnect automatically when the backend restarts.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "enabled")]
     pub seamless_restart: bool,
+    /// Hold newly joining players if the target backend is offline/restarting.
+    #[serde(default = "default_true")]
+    pub hold_on_join: bool,
     /// Maximum seconds to hold a player waiting for a restarting backend.
-    #[serde(default = "default_seamless_restart_timeout_secs")]
+    #[serde(
+        default = "default_seamless_restart_timeout_secs",
+        alias = "timeout_secs"
+    )]
     pub seamless_restart_timeout_secs: u64,
     /// Polling interval in milliseconds when checking if a restarting backend is back online.
-    #[serde(default = "default_seamless_restart_poll_ms")]
+    #[serde(
+        default = "default_seamless_restart_poll_ms",
+        alias = "poll_interval_ms"
+    )]
     pub seamless_restart_poll_ms: u64,
     /// Freeze player movement in place while holding during a backend restart.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "freeze_player")]
     pub seamless_restart_freeze: bool,
     /// Show a BossBar progress indicator while holding during a backend restart.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "show_bossbar")]
     pub seamless_restart_bossbar: bool,
-    /// ActionBar/chat message shown to players while waiting for a restarting backend.
-    #[serde(default = "default_seamless_restart_message")]
+    /// Chat/BossBar message shown to players while waiting for a restarting backend.
+    #[serde(default = "default_seamless_restart_message", alias = "message")]
     pub seamless_restart_message: String,
+    /// ActionBar message shown to players while holding during a backend restart.
+    #[serde(default = "default_restart_actionbar")]
+    pub actionbar: String,
     /// Send native `Transfer` packet to `1.20.5+` clients on proxy `update` restart instead of kicking.
     #[serde(default = "default_true")]
     pub transfer_on_restart: bool,
@@ -391,6 +403,10 @@ fn default_restart_disconnect_reasons() -> Vec<String> {
 
 fn default_query_port() -> u16 {
     25577
+}
+
+fn default_restart_actionbar() -> String {
+    "Server is restarting, holding your session...".into()
 }
 
 fn default_query_map() -> String {
@@ -499,6 +515,8 @@ impl Default for ProxyConfigFile {
             ping: PingConfig::default(),
             restart_disconnect_reasons: default_restart_disconnect_reasons(),
             hold_on_unexpected_eof: true,
+            hold_on_join: true,
+            actionbar: default_restart_actionbar(),
         }
     }
 }
@@ -709,6 +727,25 @@ impl ProxyConfig {
                 supported = CONFIG_VERSION,
                 "rad.toml uses a newer config_version than this build of RadProxy"
             );
+        }
+
+        let mut raw = raw;
+        raw.hold.hold_on_join = raw.hold_on_join;
+        if !raw.actionbar.is_empty() {
+            raw.hold.status_actionbar = raw.actionbar.clone();
+        }
+        if path.exists()
+            && raw.config_version < CONFIG_VERSION
+            && path.extension().and_then(|e| e.to_str()) == Some("toml")
+        {
+            let bak_path = path.with_extension("toml.bak");
+            if let Ok(existing) = fs::read_to_string(path) {
+                let _ = fs::write(&bak_path, existing);
+            }
+            raw.config_version = CONFIG_VERSION;
+            let migrated = write_proxy_toml(&raw);
+            let _ = fs::write(path, migrated);
+            info!(path = %path.display(), backup = %bak_path.display(), "migrated proxy config to v{}", CONFIG_VERSION);
         }
 
         let base_addr: SocketAddr = raw
@@ -1209,12 +1246,14 @@ log_command_executions = {log_command_executions}
     out.push_str(&format!(
         r#"[restart]
 # Hold players in-world and reconnect automatically when a backend restarts (1.20.2+).
-seamless_restart = {seamless_restart}
-seamless_restart_timeout_secs = {seamless_restart_timeout_secs}
-seamless_restart_poll_ms = {seamless_restart_poll_ms}
-seamless_restart_freeze = {seamless_restart_freeze}
-seamless_restart_bossbar = {seamless_restart_bossbar}
-seamless_restart_message = {seamless_restart_message:?}
+enabled = {seamless_restart}
+hold_on_join = {hold_on_join}
+timeout_secs = {seamless_restart_timeout_secs}
+poll_interval_ms = {seamless_restart_poll_ms}
+freeze_player = {seamless_restart_freeze}
+show_bossbar = {seamless_restart_bossbar}
+message = {seamless_restart_message:?}
+actionbar = {actionbar:?}
 transfer_on_restart = {transfer_on_restart}
 auto_return_from_fallback = {auto_return_from_fallback}
 {transfer_host_line}{transfer_port_line}
@@ -1233,11 +1272,13 @@ compression_level = {compression_level}          # -1 = default, 0..=9
 max_packet_size = {max_packet_size}
 "#,
         seamless_restart = file.seamless_restart,
+        hold_on_join = file.hold_on_join,
         seamless_restart_timeout_secs = file.seamless_restart_timeout_secs,
         seamless_restart_poll_ms = file.seamless_restart_poll_ms,
         seamless_restart_freeze = file.seamless_restart_freeze,
         seamless_restart_bossbar = file.seamless_restart_bossbar,
         seamless_restart_message = file.seamless_restart_message,
+        actionbar = file.actionbar,
         transfer_on_restart = file.transfer_on_restart,
         auto_return_from_fallback = file.auto_return_from_fallback,
         transfer_host_line = file
@@ -2186,5 +2227,43 @@ max_packet_size = 2097152
             translate_motd_colors("&b&lRadByte &#FF5500Network"),
             "§b§lRadByte §x§f§f§5§5§0§0Network"
         );
+    }
+
+    #[test]
+    fn v1_proxy_toml_migrates_to_v2_unified_restart_with_backup() {
+        let dir = std::env::temp_dir().join(format!("radproxy-v1-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("proxy.toml");
+        let v1_toml = r#"config_version = 1
+[network]
+bind_addr = "0.0.0.0:30000"
+[servers]
+server = "127.0.0.1:25566"
+[restart]
+seamless_restart = true
+seamless_restart_timeout_secs = 120
+seamless_restart_poll_ms = 250
+seamless_restart_message = "Custom v1 restart"
+"#;
+        fs::write(&toml_path, v1_toml).unwrap();
+
+        let cfg = ProxyConfig::load_or_create(&toml_path).unwrap();
+        assert_eq!(cfg.config_version, 2);
+        assert!(cfg.seamless_restart);
+        assert_eq!(cfg.seamless_restart_timeout_secs, 120);
+        assert_eq!(cfg.seamless_restart_poll_ms, 250);
+        assert_eq!(cfg.seamless_restart_message, "Custom v1 restart");
+        assert!(cfg.hold.hold_on_join);
+
+        let bak = fs::read_to_string(dir.join("proxy.toml.bak")).unwrap();
+        assert!(bak.contains("config_version = 1"));
+        let migrated = fs::read_to_string(&toml_path).unwrap();
+        assert!(migrated.contains("config_version = 2"));
+        assert!(migrated.contains("enabled = true"));
+        assert!(migrated.contains("hold_on_join = true"));
+        assert!(!migrated.contains("[hold]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
