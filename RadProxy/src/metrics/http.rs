@@ -103,6 +103,7 @@ async fn read_request_path(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<
 pub fn format_prometheus(state: &ProxyState) -> String {
     let snap = state.metrics.snapshot();
     let online = state.online_players.load(Ordering::Relaxed);
+    let avg_rtt = state.metrics.average_rtt_ms();
     format!(
         "# HELP radproxy_online_players Current online players.\n\
          # TYPE radproxy_online_players gauge\n\
@@ -121,12 +122,35 @@ pub fn format_prometheus(state: &ProxyState) -> String {
          radproxy_status_pings_total {}\n\
          # HELP radproxy_server_switches_total Total backend server switches.\n\
          # TYPE radproxy_server_switches_total counter\n\
-         radproxy_server_switches_total {}\n",
+         radproxy_server_switches_total {}\n\
+         # HELP radproxy_bytes_in_total Total inbound bytes forwarded.\n\
+         # TYPE radproxy_bytes_in_total counter\n\
+         radproxy_bytes_in_total {}\n\
+         # HELP radproxy_bytes_out_total Total outbound bytes forwarded.\n\
+         # TYPE radproxy_bytes_out_total counter\n\
+         radproxy_bytes_out_total {}\n\
+         # HELP radproxy_packets_in_total Total inbound packets forwarded.\n\
+         # TYPE radproxy_packets_in_total counter\n\
+         radproxy_packets_in_total {}\n\
+         # HELP radproxy_packets_out_total Total outbound packets forwarded.\n\
+         # TYPE radproxy_packets_out_total counter\n\
+         radproxy_packets_out_total {}\n\
+         # HELP radproxy_held_sessions Currently held sessions awaiting backend recovery.\n\
+         # TYPE radproxy_held_sessions gauge\n\
+         radproxy_held_sessions {}\n\
+         # HELP radproxy_average_rtt_ms Average KeepAlive RTT in milliseconds.\n\
+         # TYPE radproxy_average_rtt_ms gauge\n\
+         radproxy_average_rtt_ms {avg_rtt}\n",
         snap.total_connections,
         snap.blocked_by_filter,
         snap.blocked_by_radon,
         snap.status_pings,
-        snap.server_switches
+        snap.server_switches,
+        snap.bytes_in,
+        snap.bytes_out,
+        snap.packets_in,
+        snap.packets_out,
+        snap.held_sessions,
     )
 }
 

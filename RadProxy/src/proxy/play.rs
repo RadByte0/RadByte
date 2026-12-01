@@ -746,6 +746,24 @@ async fn handle_proxy_command(
                     Ok(radons) => translate(lang, ClientMsg::Reloaded(radons)),
                     Err(err) => format!("Failed to reload proxy config: {err}"),
                 }
+            } else if subcmd.eq_ignore_ascii_case("stats") {
+                let snap = state.metrics.snapshot();
+                let avg_rtt = state.metrics.average_rtt_ms();
+                format!(
+                    "RadProxy Stats | Online: {} | Held: {} | In: {} B ({} pkts) | Out: {} B ({} pkts) | Avg Ping: {} ms",
+                    state.online_players.load(Ordering::Relaxed),
+                    snap.held_sessions,
+                    snap.bytes_in,
+                    snap.packets_in,
+                    snap.bytes_out,
+                    snap.packets_out,
+                    avg_rtt
+                )
+            } else if subcmd.eq_ignore_ascii_case("ping")
+                || subcmd.to_ascii_lowercase().starts_with("ping ")
+            {
+                let avg_rtt = state.metrics.average_rtt_ms();
+                format!("Proxy Average RTT: {avg_rtt} ms")
             } else if let Some(arg) = subcmd.strip_prefix("maintenance").map(str::trim) {
                 match arg.to_ascii_lowercase().as_str() {
                     "on" => match crate::config::set_maintenance_mode(state.config_path(), true) {

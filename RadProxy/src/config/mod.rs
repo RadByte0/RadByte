@@ -247,6 +247,18 @@ pub struct ProxyConfigFile {
     /// Disconnect message shown to non-admin players when `maintenance_mode` is enabled.
     #[serde(default = "default_maintenance_kick_message")]
     pub maintenance_kick_message: String,
+    /// Optional Discord webhook URL for proxy alerts.
+    #[serde(default)]
+    pub discord_webhook_url: String,
+    /// Send Discord alert when a backend goes down or recovers.
+    #[serde(default = "default_true")]
+    pub notify_backend_down: bool,
+    /// Send Discord alert on auto-update / hot-upgrade events.
+    #[serde(default = "default_true")]
+    pub notify_updates: bool,
+    /// Send Discord alert when rate limiting triggers repeatedly.
+    #[serde(default = "default_true")]
+    pub notify_rate_limit: bool,
     /// Whitelisted player usernames (case-insensitive).
     #[serde(default)]
     pub whitelist: Vec<String>,
@@ -488,6 +500,10 @@ impl Default for ProxyConfigFile {
             maintenance_mode: false,
             maintenance_motd: default_maintenance_motd(),
             maintenance_kick_message: default_maintenance_kick_message(),
+            discord_webhook_url: String::new(),
+            notify_backend_down: true,
+            notify_updates: true,
+            notify_rate_limit: true,
             whitelist: Vec::new(),
             banned_players: Vec::new(),
             banned_ips: Vec::new(),
@@ -594,6 +610,18 @@ pub struct ProxyConfig {
     pub maintenance_motd: String,
     /// Disconnect message shown to non-admins when maintenance mode is enabled.
     pub maintenance_kick_message: String,
+    /// Optional Discord webhook URL for proxy alerts.
+    #[allow(dead_code)]
+    pub discord_webhook_url: String,
+    /// Send Discord alert when a backend goes down or recovers.
+    #[allow(dead_code)]
+    pub notify_backend_down: bool,
+    /// Send Discord alert on auto-update / hot-upgrade events.
+    #[allow(dead_code)]
+    pub notify_updates: bool,
+    /// Send Discord alert when rate limiting triggers repeatedly.
+    #[allow(dead_code)]
+    pub notify_rate_limit: bool,
     /// Lowercased whitelisted usernames.
     pub whitelist: HashSet<String>,
     /// Lowercased banned usernames.
@@ -894,6 +922,10 @@ impl ProxyConfig {
             maintenance_mode: raw.maintenance_mode,
             maintenance_motd: raw.maintenance_motd,
             maintenance_kick_message: raw.maintenance_kick_message,
+            discord_webhook_url: raw.discord_webhook_url,
+            notify_backend_down: raw.notify_backend_down,
+            notify_updates: raw.notify_updates,
+            notify_rate_limit: raw.notify_rate_limit,
             whitelist: raw
                 .whitelist
                 .into_iter()

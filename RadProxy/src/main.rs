@@ -930,7 +930,25 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
                     return false;
                 }
             }
-            if let Some(rest) = other.strip_prefix("maintenance ") {
+            if other.eq_ignore_ascii_case("stats") {
+                let snap = state.metrics.snapshot();
+                let avg_rtt = state.metrics.average_rtt_ms();
+                info!(
+                    online = state.online_players.load(Ordering::Relaxed),
+                    held = snap.held_sessions,
+                    bytes_in = snap.bytes_in,
+                    bytes_out = snap.bytes_out,
+                    packets_in = snap.packets_in,
+                    packets_out = snap.packets_out,
+                    avg_rtt_ms = avg_rtt,
+                    "proxy stats"
+                );
+            } else if other.eq_ignore_ascii_case("ping") {
+                info!(
+                    avg_rtt_ms = state.metrics.average_rtt_ms(),
+                    "proxy average RTT"
+                );
+            } else if let Some(rest) = other.strip_prefix("maintenance ") {
                 let mut parts = rest.split_whitespace();
                 match parts.next() {
                     Some("on") => match config::set_maintenance_mode(state.config_path(), true) {

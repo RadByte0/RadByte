@@ -10,3 +10,4 @@ pub mod i18n;
 pub mod radon;
 pub mod setup_ui;
 pub mod text;
+pub mod webhook;
