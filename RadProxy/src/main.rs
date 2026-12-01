@@ -5,7 +5,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod auto_update;
 mod config;
-mod logic_host;
 mod metrics;
 mod net;
 mod proxy;
@@ -451,8 +450,6 @@ fn run_multi_thread(
         );
         println!("Done ({elapsed:.2}s)! For help, type \"help\"");
 
-        let (_proxy_tx, proxy_rx) = tokio::sync::mpsc::channel(1024);
-        let _proxy_tick = logic_host::spawn_proxy_tick_loop(proxy_rx);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let accept_state = Arc::clone(&state);
         let accept_handle = tokio::spawn(async move {

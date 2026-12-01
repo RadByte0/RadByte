@@ -4,7 +4,6 @@
 
 mod auto_update;
 mod config;
-mod logic_host;
 mod net;
 
 use std::path::Path;
@@ -337,8 +336,6 @@ fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboS
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     tokio::spawn(async move {
-        let (_limbo_tx, limbo_rx) = tokio::sync::mpsc::channel(1024);
-        let _limbo_tick = logic_host::spawn_limbo_tick_loop(limbo_rx);
         let listener = match TcpListener::bind(bind_addr).await {
             Ok(l) => l,
             Err(err) => {
