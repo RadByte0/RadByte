@@ -76,6 +76,9 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         notify_backend_down: true,
         notify_updates: true,
         notify_rate_limit: true,
+        restart_motd: String::new(),
+        limbo_server: String::new(),
+        limbo_after_secs: 20,
         whitelist: std::collections::HashSet::new(),
         banned_players: std::collections::HashSet::new(),
         banned_ips: std::collections::HashSet::new(),
@@ -2856,4 +2859,48 @@ fn maintenance_mode_overrides_status_motd() {
         state.pick_motd(&cfg),
         TextComponent::text("Maintenance MOTD")
     );
+}
+
+#[test]
+fn restart_motd_overrides_normal_motd_when_backend_restarting() {
+    let mut cfg = test_config(None, ForwardingMode::Modern);
+    cfg.motd = TextComponent::text("Normal MOTD");
+    cfg.restart_motd = "Restarting MOTD".to_owned();
+
+    let state = ProxyState::new(cfg.clone(), RadonManager::new(), None);
+    assert_eq!(state.pick_motd(&cfg), TextComponent::text("Normal MOTD"));
+
+    state.set_backend_restarting(true);
+    assert_eq!(
+        state.pick_motd(&cfg),
+        TextComponent::text("Restarting MOTD")
+    );
+}
+
+#[test]
+fn limbo_escalation_triggers_after_configured_delay() {
+    let mut cfg = test_config(None, ForwardingMode::Modern);
+    cfg.limbo_server = "limbo".to_owned();
+    cfg.limbo_after_secs = 20;
+
+    assert_eq!(
+        super::should_escalate_to_limbo(Duration::from_secs(19), &cfg),
+        None
+    );
+    assert_eq!(
+        super::should_escalate_to_limbo(Duration::from_secs(20), &cfg),
+        Some("limbo")
+    );
+}
+
+#[test]
+fn resource_pack_cache_deduplicates_matching_uuid_and_hash() {
+    let cache = super::ResourcePackCache::default();
+    let id = Uuid::from_u128(42);
+    assert!(!cache.is_already_loaded(id, "abc123"));
+    cache.record_loaded(id, "abc123".to_owned());
+    assert!(cache.is_already_loaded(id, "abc123"));
+    assert!(!cache.is_already_loaded(id, "different"));
+    cache.remove(id);
+    assert!(!cache.is_already_loaded(id, "abc123"));
 }

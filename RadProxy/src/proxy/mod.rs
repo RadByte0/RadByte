@@ -148,6 +148,8 @@ pub struct ProxyState {
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<upgrade::SessionSnapshot>>>,
     upgrade_listeners: Mutex<Vec<Arc<tokio::net::TcpListener>>>,
     latest_available_update: Mutex<Option<String>>,
+    /// Whether the default backend is currently in a restart/hold cycle.
+    pub backend_restarting: std::sync::atomic::AtomicBool,
 }
 
 impl ProxyState {
@@ -173,6 +175,7 @@ impl ProxyState {
             status_cache: ArcSwapOption::empty(),
             passthrough_cache: Mutex::new(None),
             backend_probes: login::BackendProbes::default(),
+            backend_restarting: std::sync::atomic::AtomicBool::new(false),
             motd_counter: AtomicU64::new(0),
             quiesce_tx: tokio::sync::watch::channel(false).0,
             upgrade_snapshot_tx: Mutex::new(None),
@@ -716,9 +719,24 @@ impl ProxyState {
         Ok(count)
     }
 
+    /// Marks whether the default backend is currently in a restart/hold cycle.
+    #[allow(dead_code)]
+    pub fn set_backend_restarting(&self, restarting: bool) {
+        self.backend_restarting.store(restarting, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if the default backend is currently restarting.
+    #[must_use]
+    pub fn is_backend_restarting(&self) -> bool {
+        self.backend_restarting.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn pick_motd(&self, cfg: &ProxyConfig) -> TextComponent {
         if cfg.maintenance_mode {
             return TextComponent::text(&cfg.maintenance_motd);
+        }
+        if self.is_backend_restarting() && !cfg.restart_motd.is_empty() {
+            return TextComponent::text(&cfg.restart_motd);
         }
         if cfg.motds.is_empty() {
             return cfg.motd.clone();
@@ -1335,5 +1353,47 @@ async fn read_next_frame_with_compression<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 {
             return Ok(None);
         }
+    }
+}
+
+/// Returns `Some(limbo_server)` when a held player has waited at least `limbo_after_secs`.
+#[allow(dead_code)]
+pub(crate) fn should_escalate_to_limbo(elapsed: Duration, cfg: &ProxyConfig) -> Option<&str> {
+    if !cfg.limbo_server.is_empty() && elapsed >= Duration::from_secs(cfg.limbo_after_secs) {
+        Some(cfg.limbo_server.as_str())
+    } else {
+        None
+    }
+}
+
+/// Tracks each player's loaded resource-pack `(Uuid, hash)` to deduplicate reconnects.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub(crate) struct ResourcePackCache {
+    loaded: Mutex<HashMap<Uuid, String>>,
+}
+
+#[allow(dead_code)]
+impl ResourcePackCache {
+    pub(crate) fn record_loaded(&self, pack_id: Uuid, hash: String) {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pack_id, hash);
+    }
+
+    pub(crate) fn is_already_loaded(&self, pack_id: Uuid, hash: &str) -> bool {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pack_id)
+            .is_some_and(|h| h == hash)
+    }
+
+    pub(crate) fn remove(&self, pack_id: Uuid) {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pack_id);
     }
 }

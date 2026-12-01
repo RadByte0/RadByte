@@ -259,6 +259,15 @@ pub struct ProxyConfigFile {
     /// Send Discord alert when rate limiting triggers repeatedly.
     #[serde(default = "default_true")]
     pub notify_rate_limit: bool,
+    /// Status MOTD shown while the default backend is in a restart/hold cycle.
+    #[serde(default = "default_restart_motd")]
+    pub restart_motd: String,
+    /// Optional fallback limbo server name for long backend restarts.
+    #[serde(default)]
+    pub limbo_server: String,
+    /// Seconds to hold players before escalating to `limbo_server`.
+    #[serde(default = "default_limbo_after_secs")]
+    pub limbo_after_secs: u64,
     /// Whitelisted player usernames (case-insensitive).
     #[serde(default)]
     pub whitelist: Vec<String>,
@@ -504,6 +513,9 @@ impl Default for ProxyConfigFile {
             notify_backend_down: true,
             notify_updates: true,
             notify_rate_limit: true,
+            restart_motd: default_restart_motd(),
+            limbo_server: String::new(),
+            limbo_after_secs: default_limbo_after_secs(),
             whitelist: Vec::new(),
             banned_players: Vec::new(),
             banned_ips: Vec::new(),
@@ -622,6 +634,12 @@ pub struct ProxyConfig {
     /// Send Discord alert when rate limiting triggers repeatedly.
     #[allow(dead_code)]
     pub notify_rate_limit: bool,
+    /// Status MOTD shown while the default backend is in a restart/hold cycle.
+    pub restart_motd: String,
+    /// Optional fallback limbo server name for long backend restarts.
+    pub limbo_server: String,
+    /// Seconds to hold players before escalating to `limbo_server`.
+    pub limbo_after_secs: u64,
     /// Lowercased whitelisted usernames.
     pub whitelist: HashSet<String>,
     /// Lowercased banned usernames.
@@ -926,6 +944,9 @@ impl ProxyConfig {
             notify_backend_down: raw.notify_backend_down,
             notify_updates: raw.notify_updates,
             notify_rate_limit: raw.notify_rate_limit,
+            restart_motd: raw.restart_motd,
+            limbo_server: raw.limbo_server,
+            limbo_after_secs: raw.limbo_after_secs,
             whitelist: raw
                 .whitelist
                 .into_iter()
@@ -1446,6 +1467,14 @@ pub fn set_ip_ban(config_path: &str, ip: &str, ban: bool) -> Result<bool> {
     modify_proxy_config(config_path, |file| {
         mutate_ci_list(&mut file.banned_ips, ip, ban)
     })
+}
+
+fn default_restart_motd() -> String {
+    "§e⟳ Сервер перезавантажується... Заходьте, ми збережемо вашу чергу!".to_owned()
+}
+
+const fn default_limbo_after_secs() -> u64 {
+    20
 }
 
 fn default_maintenance_motd() -> String {
