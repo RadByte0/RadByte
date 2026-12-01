@@ -1078,7 +1078,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 threshold,
                 max_uncompressed_size: cfg.max_packet_size,
             });
-        let backend_compression = sess
+        let mut backend_compression = sess
             .backend_compression_threshold
             .and_then(|t| usize::try_from(t).ok())
             .map(|threshold| CompressionConfig {
@@ -1170,8 +1170,10 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             info!(
                                 peer_addr = %sess.peer_addr,
                                 username = %sess.username,
+                                server = sess.target_server.as_deref().unwrap_or("direct"),
                                 backend_addr = %b_addr,
-                                "adopted session backend closed during play; holding player for seamless restart"
+                                timeout_secs = live_cfg.seamless_restart_timeout_secs,
+                                "Backend closed during play; holding player for seamless restart"
                             );
                             match hold_player_during_restart(
                                 &mut client,
@@ -1183,12 +1185,110 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             )
                             .await
                             {
-                                HoldResult::Reconnected(new_stream) => {
+                                HoldResult::Reconnected(mut new_stream) => {
+                                    let _ = new_stream.set_nodelay(true);
+                                    let hs = Handshake {
+                                        protocol_version: VarInt(sess.protocol_version),
+                                        server_address: b_addr.ip().to_string(),
+                                        server_port: b_addr.port(),
+                                        next_state: ConnectionState::Login,
+                                    };
+                                    let ls = LoginStart {
+                                        username: sess.username.clone(),
+                                        player_uuid: uuid,
+                                    };
+                                    let mut init_out = BytesMut::new();
+                                    if encode_packet(&hs, &mut init_out).is_err()
+                                        || encode_packet(&ls, &mut init_out).is_err()
+                                        || new_stream.write_all(&init_out).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    let mut b_buf = BytesMut::new();
+                                    let mut b_comp: Option<CompressionConfig> = None;
+                                    let mut login_ok = false;
+                                    loop {
+                                        let Ok(Some(pkt)) = read_next_frame_with_compression(
+                                            &mut new_stream,
+                                            &mut b_buf,
+                                            live_cfg.max_packet_size,
+                                            b_comp,
+                                        )
+                                        .await
+                                        else {
+                                            break;
+                                        };
+                                        if pkt.id == SetCompression::ID
+                                            && let Ok(sc) =
+                                                SetCompression::decode_body(&mut &pkt.payload[..])
+                                        {
+                                            b_comp = (sc.threshold.0 >= 0).then_some(
+                                                CompressionConfig {
+                                                    threshold: sc.threshold.0 as usize,
+                                                    max_uncompressed_size: live_cfg.max_packet_size,
+                                                },
+                                            );
+                                        } else if pkt.id == LoginPluginRequest::ID
+                                            && let Ok(req) = LoginPluginRequest::decode_body(
+                                                &mut &pkt.payload[..],
+                                            )
+                                        {
+                                            let data = if req.channel == "velocity:player_info"
+                                                && live_cfg.forwarding_mode
+                                                    == ForwardingMode::Modern
+                                            {
+                                                rad_core::security::forwarding::encode_velocity_forwarding(
+                                                    &rad_core::security::forwarding::ForwardingData {
+                                                        address: sess.peer_addr.ip().to_string(),
+                                                        uuid,
+                                                        username: sess.username.clone(),
+                                                        properties: Vec::new(),
+                                                    },
+                                                    &live_cfg.forwarding_secret,
+                                                )
+                                                .ok()
+                                            } else {
+                                                None
+                                            };
+                                            let resp = LoginPluginResponse {
+                                                message_id: req.message_id,
+                                                successful: data.is_some(),
+                                                data: data.unwrap_or_default(),
+                                            };
+                                            let mut r_out = BytesMut::new();
+                                            if encode_packet_with_compression(
+                                                &resp,
+                                                &mut r_out,
+                                                b_comp.map(|c| c.threshold),
+                                            )
+                                            .is_err()
+                                                || new_stream.write_all(&r_out).await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        } else if pkt.id == LoginSuccess::ID {
+                                            let mut ack_out = BytesMut::new();
+                                            if encode_packet_with_compression(
+                                                &LoginAcknowledged,
+                                                &mut ack_out,
+                                                b_comp.map(|c| c.threshold),
+                                            )
+                                            .is_ok()
+                                                && new_stream.write_all(&ack_out).await.is_ok()
+                                            {
+                                                login_ok = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    if !login_ok {
+                                        break;
+                                    }
                                     backend = new_stream;
-                                    let _ = backend.set_nodelay(true);
+                                    backend_compression = b_comp;
                                     client_state = WireState::Configuration;
-                                    backend_state = WireState::Login;
-                                    backend_buf_cur = BytesMut::new();
+                                    backend_state = WireState::Configuration;
+                                    backend_buf_cur = b_buf;
                                     pending_chat = Some(rad_core::i18n::translate(
                                         player_lang.effective(),
                                         rad_core::i18n::ClientMsg::Reconnected,
