@@ -26,6 +26,7 @@ use crate::radon::RadonManager;
 
 fn main() {
     #[cfg(unix)]
+    #[allow(unused_variables)]
     let adopted_upgrade = {
         let mut args = std::env::args().skip(1);
         let mut fd_opt = None;

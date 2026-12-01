@@ -426,6 +426,7 @@ impl ProxyState {
     }
 
     /// Registers a bound [`tokio::net::TcpListener`] for zero-disconnect hot-upgrade handoff.
+    #[allow(dead_code)]
     pub fn register_upgrade_listener(&self, listener: Arc<tokio::net::TcpListener>) {
         self.upgrade_listeners
             .lock()
