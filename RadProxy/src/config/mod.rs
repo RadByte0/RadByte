@@ -73,7 +73,7 @@ impl Default for HoldConfig {
             max_hold_seconds: 600,
             keepalive_interval_seconds: 10,
             freeze_in_place: true,
-            status_actionbar: "Server is reloading, holding your session...".into(),
+            status_actionbar: "Server is restarting, holding your session...".into(),
         }
     }
 }
