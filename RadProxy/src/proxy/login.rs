@@ -177,6 +177,35 @@ pub(super) async fn handle_login(
                 .await
             })
         else {
+            if cfg.seamless_restart && cfg.hold.enabled && cfg.hold.hold_on_join {
+                info!(
+                    %peer_addr,
+                    username = %identity.username,
+                    %backend_addr,
+                    "backend offline on join; holding player until backend is ready"
+                );
+                match hold_joining_player_until_backend_ready(
+                    &mut client,
+                    &mut read_buf,
+                    client_state,
+                    client_compression,
+                    &identity.username,
+                    current_server.as_deref(),
+                    backend_addr,
+                    cfg,
+                )
+                .await
+                {
+                    JoinHoldResult::Connected(name, addr, stream) => {
+                        current_server = name;
+                        backend_addr = addr;
+                        preconnected_backend = Some(stream);
+                        continue;
+                    }
+                    JoinHoldResult::ClientClosed => break,
+                    JoinHoldResult::Timeout => {}
+                }
+            }
             warn!(%peer_addr, %backend_addr, "failed to connect to backend and all fallback servers");
             send_disconnect_for_state(
                 &mut client,
@@ -688,6 +717,88 @@ async fn send_freeze_position(
     encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
     client.write_all(&out).await?;
     Ok(())
+}
+
+enum JoinHoldResult {
+    Connected(Option<String>, SocketAddr, TcpStream),
+    ClientClosed,
+    Timeout,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hold_joining_player_until_backend_ready(
+    client: &mut EncryptedStream,
+    read_buf: &mut BytesMut,
+    client_state: WireState,
+    client_compression: Option<CompressionConfig>,
+    username: &str,
+    current_server: Option<&str>,
+    backend_addr: SocketAddr,
+    cfg: &ProxyConfig,
+) -> JoinHoldResult {
+    let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
+        cfg.hold.max_hold_seconds
+    } else {
+        cfg.seamless_restart_timeout_secs
+    };
+    let poll_ms = cfg
+        .hold
+        .poll_interval_ms
+        .max(50)
+        .min(cfg.seamless_restart_poll_ms.max(50));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(hold_timeout_secs);
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(poll_ms));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(5));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ka_id = 1i64;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return JoinHoldResult::Timeout;
+        }
+        tokio::select! {
+            _ = poll_tick.tick() => {
+                if let Some((name, addr, stream)) = connect_with_fallback(
+                    username,
+                    current_server,
+                    backend_addr,
+                    cfg,
+                )
+                .await
+                {
+                    return JoinHoldResult::Connected(name, addr, stream);
+                }
+            }
+            _ = keepalive_tick.tick() => {
+                if client_state == WireState::Configuration {
+                    let payload = ka_id.to_be_bytes();
+                    ka_id = ka_id.wrapping_add(1);
+                    let mut out = BytesMut::new();
+                    if encode_frame_with_compression(
+                        0x04,
+                        &payload,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                    )
+                    .is_err()
+                        || client.write_all(&out).await.is_err()
+                    {
+                        return JoinHoldResult::ClientClosed;
+                    }
+                }
+            }
+            read_res = client.read_buf(read_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => return JoinHoldResult::ClientClosed,
+                    Ok(_) if read_buf.len() > cfg.max_packet_size.saturating_add(5) => {
+                        return JoinHoldResult::ClientClosed;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
 }
 
 async fn hold_player_during_restart(

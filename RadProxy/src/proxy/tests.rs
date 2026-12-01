@@ -2580,3 +2580,96 @@ async fn e2e_hot_upgrade_cipher_continuity_zero_disconnects() {
     client_raw = client_enc.into_inner();
     drop(client_raw);
 }
+
+#[tokio::test]
+async fn e2e_hold_on_join_waits_for_offline_backend_and_connects() {
+    // Pick an ephemeral port and drop it immediately so backend starts offline.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    cfg.seamless_restart = true;
+    cfg.seamless_restart_poll_ms = 50;
+    cfg.hold.enabled = true;
+    cfg.hold.hold_on_join = true;
+    cfg.hold.poll_interval_ms = 50;
+    cfg.hold.max_hold_seconds = 5;
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    // Bring backend online 150ms AFTER the player joins.
+    let backend_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let backend_listener = TcpListener::bind(backend_addr).await.unwrap();
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<Handshake>()
+            .unwrap();
+        let login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<LoginStart>()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: login.player_uuid,
+                username: login.username,
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: proxy_addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "HoldJoiner".into(),
+            player_uuid: Uuid::from_u128(0xABCD),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let success = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await
+    .expect("joining player should be held until backend comes online")
+    .unwrap()
+    .unwrap()
+    .decode_as::<LoginSuccess>()
+    .unwrap();
+    assert_eq!(success.username, "HoldJoiner");
+    backend_task.await.unwrap();
+}

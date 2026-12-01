@@ -60,7 +60,9 @@ pub const CONFIG_VERSION: u32 = 1;
 #[serde(default)]
 pub struct HoldConfig {
     pub enabled: bool,
+    pub hold_on_join: bool,
     pub max_hold_seconds: u64,
+    pub poll_interval_ms: u64,
     pub keepalive_interval_seconds: u64,
     pub freeze_in_place: bool,
     pub status_actionbar: String,
@@ -70,7 +72,9 @@ impl Default for HoldConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            hold_on_join: true,
             max_hold_seconds: 600,
+            poll_interval_ms: 500,
             keepalive_interval_seconds: 10,
             freeze_in_place: true,
             status_actionbar: "Server is restarting, holding your session...".into(),
