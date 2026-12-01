@@ -216,3 +216,165 @@ async fn e2e_world_time_sync_on_join_and_persists_across_rejoin_and_restart() {
     let _ = accept2.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn release_hot_swap_continuity_under_2ms() {
+    use rad_core::logic_abi::{ByteView, HostContext, LOGIC_ABI_VERSION, LOGIC_OK, LogicVTable};
+    use rad_core::packet::play::{MovePlayerPos, SetCarriedItem};
+    use rad_core::types::VarInt;
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    struct TestHost {
+        blobs: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        emitted: Mutex<Vec<(u64, Vec<u8>)>>,
+        disconnected: Mutex<Vec<u64>>,
+    }
+
+    unsafe extern "C" fn test_emit(
+        ctx: *mut c_void,
+        session_id: u64,
+        ptr: *const u8,
+        len: usize,
+    ) -> bool {
+        let host = unsafe { &*(ctx as *const TestHost) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        host.emitted.lock().unwrap().push((session_id, bytes.to_vec()));
+        true
+    }
+
+    unsafe extern "C" fn test_disconnect(ctx: *mut c_void, session_id: u64) -> bool {
+        let host = unsafe { &*(ctx as *const TestHost) };
+        host.disconnected.lock().unwrap().push(session_id);
+        true
+    }
+
+    unsafe extern "C" fn test_get_blob(
+        ctx: *mut c_void,
+        key: ByteView,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize {
+        let host = unsafe { &*(ctx as *const TestHost) };
+        let k = unsafe { std::slice::from_raw_parts(key.ptr, key.len) };
+        let blobs = host.blobs.lock().unwrap();
+        let Some(val) = blobs.get(k) else {
+            return usize::MAX;
+        };
+        if !out.is_null() && cap >= val.len() {
+            unsafe { std::ptr::copy_nonoverlapping(val.as_ptr(), out, val.len()) };
+        }
+        val.len()
+    }
+
+    unsafe extern "C" fn test_set_blob(ctx: *mut c_void, key: ByteView, val: ByteView) -> bool {
+        let host = unsafe { &*(ctx as *const TestHost) };
+        let k = unsafe { std::slice::from_raw_parts(key.ptr, key.len) }.to_vec();
+        let v = unsafe { std::slice::from_raw_parts(val.ptr, val.len) }.to_vec();
+        host.blobs.lock().unwrap().insert(k, v);
+        true
+    }
+
+    let mut vtable = LogicVTable {
+        abi_version: 0,
+        struct_size: 0,
+        on_load: None,
+        tick: None,
+        handle_play_packet: None,
+        on_unload: None,
+        on_session_joined: None,
+        on_play_frame: None,
+        on_session_left: None,
+        save_state: None,
+        restore_state: None,
+    };
+    assert_eq!(
+        unsafe { crate::abi::rad_logic_get_vtable(&mut vtable, std::mem::size_of::<LogicVTable>()) },
+        LOGIC_OK
+    );
+    assert_eq!(vtable.abi_version, LOGIC_ABI_VERSION);
+
+    let host_state = TestHost {
+        blobs: Mutex::new(HashMap::new()),
+        emitted: Mutex::new(Vec::new()),
+        disconnected: Mutex::new(Vec::new()),
+    };
+    let host = HostContext {
+        ctx: (&host_state as *const TestHost) as *mut c_void,
+        emit_packet: test_emit,
+        disconnect_session: test_disconnect,
+        get_state_blob: test_get_blob,
+        set_state_blob: test_set_blob,
+    };
+
+    // Initialize DllGameplayState via v26_3's WorldState/ContainerStore.
+    let reg = Arc::new(crate::registries::Version26_3Registries::from_provider(
+        Arc::new(crate::registries::SyntheticRegistryProvider),
+        true,
+    ).unwrap());
+    let mut dll1 = crate::dll_gameplay::DllGameplayState::new(
+        crate::world::WorldState::new_with_registries(None, Arc::clone(&reg)),
+        crate::world::containers::ContainerStore::default(),
+    );
+    let cfg = ServerConfig::default_for_tests();
+    let player = crate::net::DllPlayerState::new_for_join(
+        1,
+        Uuid::new_v4(),
+        "BenchPlayer".into(),
+        (0.0, 64.0, 0.0, 0.0, 0.0),
+        crate::world::worldgen::DimensionId::Overworld,
+        0,
+    );
+    assert!(unsafe { dll1.handle_session_joined(&host, 1, player, &cfg) }.unwrap());
+
+    // Stream 20Hz numbered packets before swap.
+    for seq in 1..=20u64 {
+        let mut buf = bytes::BytesMut::new();
+        rad_core::codec::encode_packet(
+            &MovePlayerPos {
+                x: seq as f64,
+                y: 64.0,
+                z: 0.0,
+                flags: 1,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        let mut slice = &buf[..];
+        let _len = VarInt::decode(&mut slice).unwrap();
+        let id = VarInt::decode(&mut slice).unwrap();
+        let pkt = rad_core::codec::RawPacket {
+            id: id.0,
+            payload: bytes::Bytes::copy_from_slice(slice),
+        };
+        assert!(unsafe { dll1.handle_play_frame(&host, 1, seq, &pkt, &cfg) }.unwrap());
+    }
+
+    // Measure tick-boundary swap pause: save_state -> restore_state into dll2.
+    let mut dll2 = crate::dll_gameplay::DllGameplayState::new(
+        crate::world::WorldState::new_with_registries(None, reg),
+        crate::world::containers::ContainerStore::default(),
+    );
+    let t0 = std::time::Instant::now();
+    unsafe { dll1.save_state(&host) }.unwrap();
+    unsafe { dll2.restore_state(&host) }.unwrap();
+    let swap_elapsed = t0.elapsed();
+    println!("HOT_SWAP_PAUSE_US={}", swap_elapsed.as_micros());
+
+    // Continue streaming after swap on dll2.
+    for seq in 21..=40u64 {
+        let mut buf = bytes::BytesMut::new();
+        rad_core::codec::encode_packet(&SetCarriedItem { slot: (seq % 9) as i16 }, &mut buf).unwrap();
+        let mut slice = &buf[..];
+        let _len = VarInt::decode(&mut slice).unwrap();
+        let id = VarInt::decode(&mut slice).unwrap();
+        let pkt = rad_core::codec::RawPacket {
+            id: id.0,
+            payload: bytes::Bytes::copy_from_slice(slice),
+        };
+        assert!(unsafe { dll2.handle_play_frame(&host, 1, seq, &pkt, &cfg) }.unwrap());
+    }
+
+    assert!(host_state.disconnected.lock().unwrap().is_empty());
+    assert!(swap_elapsed < std::time::Duration::from_millis(2), "swap took {:?}", swap_elapsed);
+}

@@ -4,6 +4,7 @@
 
 mod api_install;
 mod auto_update;
+mod logic_watch;
 mod version_download;
 mod version_install;
 mod version_selection;
@@ -89,21 +90,26 @@ fn main() {
         "loaded Minecraft version package"
     );
 
-    if let Err(e) = version_download::install_missing(&version_package) {
-        error!(error = %e, "failed to install missing version library");
-        exit_with_pause(1);
-    }
-
-    let lib_path = match version_package.verify_and_resolve_library_path() {
-        Ok(p) => p,
-        Err(e) => {
-            error!(
-                error = %e,
-                versions_dir = %versions_dir.display(),
-                "failed to verify native Minecraft version library before opening port"
-            );
+    let lib_path = if version_package.manifest().game_version == rad_core::MINECRAFT_VERSION {
+        None
+    } else {
+        if let Err(e) = version_download::install_missing(&version_package) {
+            error!(error = %e, "failed to install missing version library");
             exit_with_pause(1);
         }
+
+        let lib_path = match version_package.verify_and_resolve_library_path() {
+            Ok(p) => p,
+            Err(e) => {
+                error!(
+                    error = %e,
+                    versions_dir = %versions_dir.display(),
+                    "failed to verify native Minecraft version library before opening port"
+                );
+                exit_with_pause(1);
+            }
+        };
+        Some(lib_path)
     };
     let _ = version_selection::write_version_details(
         &rad_cfg_path,
@@ -113,17 +119,19 @@ fn main() {
 
     let _console_ui = ConsoleUi::start("RadServer", env!("CARGO_PKG_VERSION"), "help, op, stop");
 
-    let library = match unsafe { Library::new(&lib_path) } {
-        Ok(lib) => lib,
-        Err(e) => {
-            error!(
-                error = %e,
-                library = %lib_path.display(),
-                "failed to load native Minecraft version library"
-            );
-            exit_with_pause(1);
-        }
-    };
+    let library = lib_path
+        .as_ref()
+        .map(|lib_path| match unsafe { Library::new(lib_path) } {
+            Ok(lib) => lib,
+            Err(e) => {
+                error!(
+                    error = %e,
+                    library = %lib_path.display(),
+                    "failed to load native Minecraft version library"
+                );
+                exit_with_pause(1);
+            }
+        });
 
     let _api_library = match api_install::ensure_api_installed_if_needed(work_dir, 1) {
         Ok(Some(lib)) => {
@@ -139,20 +147,33 @@ fn main() {
 
     auto_update::spawn_background_watcher(rad_cfg_path.clone());
 
-    let exit_code = match launch_version_library(
-        &library,
-        &lib_path,
-        &server_cfg_path,
-        &versions_dir,
-        version_package.manifest(),
-    ) {
-        Ok(code) => code,
-        Err(msg) => {
-            error!(library = %lib_path.display(), "{msg}");
+    let exit_code = match (library.as_ref(), lib_path.as_ref()) {
+        (Some(library), Some(path)) => match launch_version_library(
+            library,
+            path,
+            &server_cfg_path,
+            &versions_dir,
+            version_package.manifest(),
+        ) {
+            Ok(code) => code,
+            Err(msg) => {
+                error!(library = %path.display(), "{msg}");
+                1
+            }
+        },
+        _ => {
+            if let Some(path) = std::env::var_os("RADSERVER_LOGIC_DLL")
+                && let Err(error) = logic_watch::watch(path.into())
+            {
+                error!(%error, "failed to start game logic watcher");
+            }
+            error!(
+                versions_dir = %versions_dir.display(),
+                "no version library found for selected Minecraft version"
+            );
             1
         }
     };
-
     let update_marker = Path::new(".radserver.update");
     if exit_code == 0 && update_marker.is_file() {
         let _ = std::fs::remove_file(update_marker);

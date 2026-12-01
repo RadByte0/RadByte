@@ -316,7 +316,7 @@ impl Default for ProxyConfigFile {
             sample_players_in_ping: false,
             handshake_timeout_ms: 3000,
             connect_timeout_ms: default_connect_timeout_ms(),
-            max_packet_size: 64 * 1024,
+            max_packet_size: 2 * 1024 * 1024,
             max_connections_per_ip: 16,
             rate_limit_per_sec: 25,
             kick_existing_players: true,

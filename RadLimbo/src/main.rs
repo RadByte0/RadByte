@@ -4,6 +4,7 @@
 
 mod auto_update;
 mod config;
+mod logic_host;
 mod net;
 
 use std::path::Path;
@@ -217,7 +218,7 @@ async fn async_main() {
                             "RadLimbo online"
                         );
                     }
-                    "reload" => {
+                    "reload" | "rl reload" | "radlimbo reload" => {
                         match state.reload_from_disk(&cfg_path) {
                             Ok(()) => info!(config = %cfg_path.display(), "reloaded RadLimbo configuration"),
                             Err(e) => error!(error = %e, "failed to reload RadLimbo configuration"),
@@ -273,7 +274,7 @@ async fn async_main() {
                         }
                     }
                     "help" | "?" => {
-                        info!("commands: status, reload, radons, update, stop, help");
+                        info!("commands: status, reload (aliases: rl reload, radlimbo reload), radons, update, stop, help");
                     }
                     "" => {}
                     other => {
@@ -331,6 +332,8 @@ fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboS
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     tokio::spawn(async move {
+        let (_limbo_tx, limbo_rx) = tokio::sync::mpsc::channel(1024);
+        let _limbo_tick = logic_host::spawn_limbo_tick_loop(limbo_rx);
         let listener = match TcpListener::bind(bind_addr).await {
             Ok(l) => l,
             Err(err) => {

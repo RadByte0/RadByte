@@ -238,6 +238,8 @@ pub(super) fn build_declare_commands_for_level(perm_level: u8) -> DeclareCommand
     }
     if perm_level >= 4 {
         no_arg.extend(["save", "save-all", "reload", "radons", "stop"]);
+        push_literal_subcommands(&mut nodes, "rs", false, &["reload"]);
+        push_literal_subcommands(&mut nodes, "radserver", false, &["reload"]);
     }
     for name in no_arg {
         let idx = push_node(&mut nodes, CommandNode::literal(name, true, Vec::new()));
@@ -1637,7 +1639,10 @@ async fn handle_server_command_inner(
         } else {
             reply_cmd(tx, "Usage: /time <set|add|query> ...".into());
         }
-    } else if cmd.eq_ignore_ascii_case("reload") {
+    } else if cmd.eq_ignore_ascii_case("reload")
+        || cmd.eq_ignore_ascii_case("rs reload")
+        || cmd.eq_ignore_ascii_case("radserver reload")
+    {
         if perm_level < 4 {
             reply_cmd(tx, "Permission denied.".into());
             return;
@@ -2423,12 +2428,16 @@ mod tests {
         assert!(cmds3.contains(&"whitelist".to_owned()));
         assert!(cmds3.contains(&"op".to_owned()));
         assert!(!cmds3.contains(&"stop".to_owned()));
+        assert!(!cmds3.contains(&"rs".to_owned()));
+        assert!(!cmds3.contains(&"radserver".to_owned()));
 
         let lvl4 = build_declare_commands_for_level(4);
         let cmds4 = root_literal_names(&lvl4);
         assert!(cmds4.contains(&"stop".to_owned()));
         assert!(cmds4.contains(&"save-all".to_owned()));
         assert!(cmds4.contains(&"reload".to_owned()));
+        assert!(child_names_of(&lvl4, "rs").contains(&"reload".to_owned()));
+        assert!(child_names_of(&lvl4, "radserver").contains(&"reload".to_owned()));
 
         let gm_children = child_names_of(&lvl4, "gamemode");
         assert!(gm_children.contains(&"survival".to_owned()));

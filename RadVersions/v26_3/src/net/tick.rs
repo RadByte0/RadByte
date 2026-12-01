@@ -1,21 +1,156 @@
 //! Fixed-rate 20 TPS server tick loop, player survival tick, and world simulation step.
 
 use super::*;
+use rad_core::logic_abi::{ByteView, HostContext};
+use std::ffi::c_void;
+
+/// Synchronous Play-state input events produced by pure byte-stream I/O tasks.
+#[allow(dead_code)]
+pub enum PlayTickInput {
+    /// A session finished Configuration and entered Play.
+    SessionJoined {
+        session_id: u64,
+        uuid: [u8; 16],
+        username: String,
+    },
+    /// A decrypted, decompressed Play frame from a client.
+    InboundFrame {
+        session_id: u64,
+        seq: u64,
+        payload: bytes::Bytes,
+    },
+    /// A client session disconnected.
+    SessionLeft { session_id: u64 },
+}
+
+/// Synchronous callback phases in the host tick loop.
+pub enum TickPhase {
+    /// Run the active module's tick callback.
+    Step,
+    /// Activate a staged module after the built-in tick has finished.
+    Boundary,
+}
+
+/// Synchronous callback for the active tick and its trailing boundary.
+pub type TickHook = Box<dyn FnMut(TickPhase, u64, Option<&HostContext>) + Send>;
+
+struct HostServices<'a> {
+    players: &'a HashMap<i32, PlayerSession>,
+    blobs: &'a mut HashMap<Vec<u8>, Vec<u8>>,
+}
+
+unsafe extern "C" fn get_state_blob(
+    context: *mut c_void,
+    key: ByteView,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if context.is_null() || key.ptr.is_null() || !(1..=128).contains(&key.len) {
+        return usize::MAX;
+    }
+    // SAFETY: The tick lends the service context, and the DLL lends readable key bytes.
+    let services = unsafe { &*context.cast::<HostServices<'_>>() };
+    let key = unsafe { std::slice::from_raw_parts(key.ptr, key.len) };
+    let Some(value) = services.blobs.get(key) else {
+        return usize::MAX;
+    };
+    if !output.is_null() && capacity >= value.len() && !value.is_empty() {
+        // SAFETY: The DLL supplies writable output disjoint from host storage.
+        unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), output, value.len()) };
+    }
+    value.len()
+}
+
+unsafe extern "C" fn set_state_blob(context: *mut c_void, key: ByteView, value: ByteView) -> bool {
+    if context.is_null()
+        || key.ptr.is_null()
+        || !(1..=128).contains(&key.len)
+        || value.len > 256 * 1024 * 1024
+        || (value.ptr.is_null() && value.len != 0)
+    {
+        return false;
+    }
+    // SAFETY: The context is exclusive during this synchronous call. The
+    // trusted DLL lends readable, non-retained key and value slices.
+    let services = unsafe { &mut *context.cast::<HostServices<'_>>() };
+    let key = unsafe { std::slice::from_raw_parts(key.ptr, key.len) };
+    let value = if value.len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(value.ptr, value.len) }
+    };
+    services.blobs.insert(key.to_vec(), value.to_vec());
+    true
+}
+
+unsafe extern "C" fn emit_play_packet(
+    context: *mut c_void,
+    session_id: u64,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    let Ok(entity_id) = i32::try_from(session_id) else {
+        return false;
+    };
+    if context.is_null() || data.is_null() || len == 0 || len > MAX_PLAYER_OUTBOUND_BYTES {
+        return false;
+    }
+    // SAFETY: The tick keeps its read guard alive during the callback.
+    let players = unsafe { &*context.cast::<HostServices<'_>>() }.players;
+    let Some(player) = players.get(&entity_id) else {
+        return false;
+    };
+    // SAFETY: The trusted DLL supplies a readable buffer for this call.
+    player.tx.try_send(Bytes::copy_from_slice(unsafe {
+        std::slice::from_raw_parts(data, len)
+    }))
+}
+
+unsafe extern "C" fn disconnect_play_session(context: *mut c_void, session_id: u64) -> bool {
+    let Ok(entity_id) = i32::try_from(session_id) else {
+        return false;
+    };
+    if context.is_null() {
+        return false;
+    }
+    // SAFETY: The tick keeps its registry guard alive during the callback.
+    let players = unsafe { &*context.cast::<HostServices<'_>>() }.players;
+    let Some(player) = players.get(&entity_id) else {
+        return false;
+    };
+    player.tx.disconnect();
+    true
+}
 
 /// Spawns the fixed-rate server tick loop (default `20 TPS` = `50 ms` per tick) with shutdown cancellation.
 pub fn spawn_tick_loop_with_shutdown(
     state: Arc<ServerState>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_tick_loop_with_hook(state, shutdown_rx, None)
+}
+
+pub(crate) fn spawn_tick_loop_with_hook(
+    state: Arc<ServerState>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut hook: Option<TickHook>,
 ) -> tokio::task::JoinHandle<()> {
     let tps = u64::from(state.config.tps.max(1));
     let tick_ns = 1_000_000_000 / tps;
     let keepalive_every_ticks = tps * 15;
     let autosave_every_ticks = tps.saturating_mul(state.config.autosave_interval_secs);
+    let mut play_inputs = state
+        .play_inputs
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one tick loop per server");
 
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_nanos(tick_ns));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ka_seq: i64 = 1;
+        let mut blobs = HashMap::new();
 
         loop {
             tokio::select! {
@@ -29,7 +164,42 @@ pub fn spawn_tick_loop_with_shutdown(
                 break;
             }
             let start = Instant::now();
+            // Snapshot the batch size so work arriving during dispatch waits for
+            // the next tick. Each reader submits one input at a time in wire order.
+            let batch_size = play_inputs.len();
+            for _ in 0..batch_size {
+                if let Ok(input) = play_inputs.try_recv() {
+                    match input {
+                        PlayTickInput::SessionJoined {
+                            session_id: _,
+                            uuid: _,
+                            username: _,
+                        } => {}
+                        PlayTickInput::InboundFrame {
+                            session_id: _,
+                            seq: _,
+                            payload: _,
+                        } => {}
+                        PlayTickInput::SessionLeft { session_id: _ } => {}
+                    }
+                }
+            }
             let tick_num = state.tick_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(hook) = hook.as_mut() {
+                let players = state.players.read().await;
+                let mut services = HostServices {
+                    players: &players,
+                    blobs: &mut blobs,
+                };
+                let context = HostContext {
+                    ctx: std::ptr::from_mut(&mut services).cast(),
+                    emit_packet: emit_play_packet,
+                    disconnect_session: disconnect_play_session,
+                    get_state_blob,
+                    set_state_blob,
+                };
+                hook(TickPhase::Step, tick_num, Some(&context));
+            }
 
             if tick_num.is_multiple_of(keepalive_every_ticks) {
                 ka_seq = ka_seq.wrapping_add(1);
@@ -263,6 +433,22 @@ pub fn spawn_tick_loop_with_shutdown(
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             state.last_tick_us.store(elapsed_us, Ordering::Relaxed);
             state.max_tick_us.fetch_max(elapsed_us, Ordering::Relaxed);
+            if let Some(hook) = hook.as_mut() {
+                // Isolate checkpoint writes and prevent failed candidates
+                // from emitting packets or disconnecting live sessions.
+                let mut services = HostServices {
+                    players: &HashMap::new(),
+                    blobs: &mut HashMap::new(),
+                };
+                let context = HostContext {
+                    ctx: std::ptr::from_mut(&mut services).cast(),
+                    emit_packet: emit_play_packet,
+                    disconnect_session: disconnect_play_session,
+                    get_state_blob,
+                    set_state_blob,
+                };
+                hook(TickPhase::Boundary, tick_num, Some(&context));
+            }
         }
     })
 }

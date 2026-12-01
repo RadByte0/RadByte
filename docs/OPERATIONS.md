@@ -10,6 +10,10 @@
 
 > **Note on RadLimbo & Radons:** `RadLimbo` includes a `radons` console command that scans `radons/` for update manifests (`radon.toml`) so `auto-update-radons` can keep them up to date, but **`RadLimbo` does not execute WASM Radons**.
 
+Proxy reload prepares a replacement Radon manager, swaps it into use, and invokes disable hooks on the previous manager. Concurrent reloads are serialized. Existing connections remain open, but some settings are captured per connection and take effect for new connections. Reload does not replace the running proxy executable, and is not a seamless process restart. The API runtime may be verified or installed when loading Radons; reload does not guarantee that a native API binary has been updated or safely replaced while in use.
+
+Reload aliases: RadProxy accepts `reload`, `rp reload`, and `radproxy reload` in its console, and `/rp reload` or `/radproxy reload` for proxy administrators. RadServer accepts `reload`, `rs reload`, and `radserver reload` in its console, and `/rs reload` or `/radserver reload` for level-4 operators. RadLimbo accepts `reload`, `rl reload`, and `radlimbo reload` in its console; it has no in-game administrator reload command.
+
 ---
 
 ## 2. Metrics & Health Endpoints

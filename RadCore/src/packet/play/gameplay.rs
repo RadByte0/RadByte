@@ -987,7 +987,7 @@ impl Packet for Interact {
     }
 }
 
-/// Boss bar color (`0..=6` in Play `BossBar` `0x0A`).
+/// Boss bar color (`0..=6` in Play `BossBar` `0x09`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BossBarColor {
@@ -1024,7 +1024,7 @@ impl BossBarColor {
     }
 }
 
-/// Boss bar notch division (`0..=4` in Play `BossBar` `0x0A`).
+/// Boss bar notch division (`0..=4` in Play `BossBar` `0x09`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum BossBarDivision {
@@ -1055,7 +1055,7 @@ impl BossBarDivision {
     }
 }
 
-/// Action payload for clientbound [`BossBar`] (`0x0A`).
+/// Action payload for clientbound [`BossBar`] (`0x09`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BossBarAction {
     /// Create or replace the boss bar (`action = 0`).
@@ -1097,7 +1097,7 @@ pub enum BossBarAction {
     },
 }
 
-/// Clientbound `Boss Event` (`BossBar`) packet (`0x0A` in Play).
+/// Clientbound `Boss Event` (`BossBar`) packet (`0x09` in Play).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BossBar {
     /// Unique identifier for this boss bar.
@@ -1107,7 +1107,7 @@ pub struct BossBar {
 }
 
 impl Packet for BossBar {
-    const ID: i32 = 0x0A;
+    const ID: i32 = 0x09;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
@@ -1399,6 +1399,7 @@ mod phase4_tests {
         };
         buf.clear();
         encode_packet(&bossbar_add, &mut buf).unwrap();
+        assert_eq!(buf[1], 0x09, "26.3 boss event wire ID");
         let dec_add: BossBar = decode_frame(&mut buf, 512)
             .unwrap()
             .unwrap()

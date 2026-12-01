@@ -1169,14 +1169,14 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rad-api"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "rad-core",
 ]
 
 [[package]]
 name = "rad-core"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1187,6 +1187,7 @@ dependencies = [
  "flate2",
  "hmac",
  "libc",
+ "libloading",
  "reqwest",
  "serde",
  "serde_json",
@@ -1199,12 +1200,13 @@ dependencies = [
 
 [[package]]
 name = "rad-limbo"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "bytes",
  "mimalloc",
  "rad-core",
+ "rad-limbo-logic",
  "reqwest",
  "serde",
  "serde_json",
@@ -1217,8 +1219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rad-limbo-logic"
+version = "0.7.0"
+dependencies = [
+ "bytes",
+ "rad-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rad-proxy"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1227,6 +1239,7 @@ dependencies = [
  "mimalloc",
  "rad-api",
  "rad-core",
+ "rad-proxy-logic",
  "rand 0.8.8",
  "reqwest",
  "rsa",
@@ -1242,8 +1255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rad-proxy-logic"
+version = "0.7.0"
+dependencies = [
+ "bytes",
+ "rad-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rad-server"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "libloading",
@@ -1262,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "rad-tools"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "rad-core",
  "regex",
@@ -1273,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "rad-version"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "rad-core",
@@ -1284,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "rad-version-26-3"
-version = "0.6.7"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -1300,6 +1323,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmi",
+]
+
+[[package]]
+name = "rad_logic"
+version = "0.7.0"
+dependencies = [
+ "rad-core",
 ]
 
 [[package]]

@@ -289,10 +289,29 @@ pub(super) async fn handle_login(
                 client_state = WireState::Configuration;
             }
             ProxyExit::BackendClosed { kick_reason } => {
-                if client_state == WireState::Play
-                    && cfg.seamless_restart
-                    && is_restart_kick_reason(kick_reason.as_deref())
-                {
+                let should_check_backend = client_state == WireState::Play
+                    && handshake.protocol_version.0 == rad_core::PROTOCOL_VERSION
+                    && cfg.seamless_restart;
+                let backend_down = if should_check_backend {
+                    let check = state.backend_probes.stopped_accepting(backend_addr);
+                    tokio::pin!(check);
+                    loop {
+                        tokio::select! {
+                            result = client.read_buf(&mut read_buf) => match result {
+                                Ok(0) | Err(_) => break None,
+                                Ok(_) if read_buf.len() > cfg.max_packet_size.saturating_add(5) => break None,
+                                Ok(_) => {}
+                            },
+                            unavailable = &mut check => break Some(unavailable),
+                        }
+                    }
+                } else {
+                    Some(false)
+                };
+                let Some(backend_down) = backend_down else {
+                    break;
+                };
+                if backend_down {
                     info!(
                         %peer_addr,
                         username = %identity.username,
@@ -356,7 +375,8 @@ pub(super) async fn handle_login(
                             .server_switches
                             .fetch_add(1, Ordering::Relaxed);
                         warn!(%peer_addr, username = %identity.username, fallback = %fb_name, %fb_addr, ?kick_reason, "backend disconnected, moving player to fallback server");
-                        if let Some(reason_text) = kick_reason {
+                        if let Some(reason) = kick_reason {
+                            let reason_text = super::play::format_nbt_reason(&reason);
                             pending_chat = Some(format!(
                                 "Disconnected from previous server ({reason_text}); moved to {fb_name}."
                             ));
@@ -372,12 +392,12 @@ pub(super) async fn handle_login(
                         continue;
                     }
                 }
-                if let Some(reason_text) = kick_reason {
-                    send_disconnect_for_state(
+                if let Some(reason) = kick_reason {
+                    send_component_disconnect_for_state(
                         &mut client,
                         client_state,
                         client_compression,
-                        &reason_text,
+                        reason,
                     )
                     .await;
                 }
@@ -423,20 +443,58 @@ enum HoldResult {
     ClientClosed,
 }
 
-fn is_restart_kick_reason(reason: Option<&str>) -> bool {
-    let Some(r) = reason else {
-        return true;
-    };
-    let lower = r.to_ascii_lowercase();
-    if lower.contains("ban") || lower.contains("whitelist") || lower.contains("full") {
-        return false;
+/// Share only in-flight checks, so a mass disconnect doesn't open one probe per player.
+/// Completed results are not cached: the backend can stop or return at any time.
+#[derive(Default)]
+pub(super) struct BackendProbes {
+    pending: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<SocketAddr, tokio::sync::watch::Receiver<Option<bool>>>,
+        >,
+    >,
+}
+
+impl BackendProbes {
+    async fn stopped_accepting(&self, addr: SocketAddr) -> bool {
+        self.check_with(addr, async move {
+            !matches!(
+                tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            )
+        })
+        .await
     }
-    lower.contains("restart")
-        || lower.contains("shutting down")
-        || lower.contains("server closed")
-        || lower.contains("closed")
-        || lower.contains("updating")
-        || lower.contains("maintenance")
+
+    async fn check_with<F>(&self, addr: SocketAddr, probe: F) -> bool
+    where
+        F: std::future::Future<Output = bool> + Send + 'static,
+    {
+        let mut rx = {
+            let mut pending = self.pending.lock().expect("backend probes poisoned");
+            if let Some(rx) = pending.get(&addr) {
+                rx.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                pending.insert(addr, rx.clone());
+                let pending = std::sync::Arc::clone(&self.pending);
+                tokio::spawn(async move {
+                    let result = probe.await;
+                    let mut pending = pending.lock().expect("backend probes poisoned");
+                    pending.remove(&addr);
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(result) = *rx.borrow_and_update() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return true;
+            }
+        }
+    }
 }
 
 async fn send_hold_chat(
@@ -650,7 +708,7 @@ pub(super) enum WireState {
 
 pub(super) enum ProxyExit {
     Closed,
-    BackendClosed { kick_reason: Option<String> },
+    BackendClosed { kick_reason: Option<NbtTag> },
     Switch { name: String, addr: SocketAddr },
 }
 
@@ -1112,6 +1170,36 @@ pub(super) async fn send_disconnect_for_state(
     }
 }
 
+async fn send_component_disconnect_for_state(
+    client: &mut EncryptedStream,
+    state: WireState,
+    compression: Option<CompressionConfig>,
+    reason: NbtTag,
+) {
+    let mut out = BytesMut::new();
+    let encoded = match state {
+        WireState::Login => LoginDisconnect::from_text(&TextComponent::text(
+            super::play::format_nbt_reason(&reason),
+        ))
+        .and_then(|pkt| {
+            encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
+        }),
+        WireState::Configuration => encode_packet_with_compression(
+            &ConfigurationDisconnect { reason },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+        WireState::Play => encode_packet_with_compression(
+            &PlayDisconnect { reason },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+    };
+    if encoded.is_ok() {
+        let _ = client.write_all(&out).await;
+    }
+}
+
 pub(super) enum StackFrame {
     Ready {
         id: i32,
@@ -1120,4 +1208,81 @@ pub(super) enum StackFrame {
     },
     TooLarge,
     Eof,
+}
+
+#[cfg(test)]
+mod disconnect_component_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn only_holds_when_backend_stops_accepting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let probes = BackendProbes::default();
+        assert!(!probes.stopped_accepting(addr).await);
+        drop(listener);
+        assert!(probes.stopped_accepting(addr).await);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_checks_share_a_probe_and_do_not_cache_results() {
+        let probes = std::sync::Arc::new(BackendProbes::default());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let probes = probes.clone();
+            let count = count.clone();
+            let release = release.clone();
+            tasks.spawn(async move {
+                probes
+                    .check_with(addr, async move {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        release.notified().await;
+                        true
+                    })
+                    .await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.notify_one();
+        while let Some(result) = tasks.join_next().await {
+            assert!(result.unwrap());
+        }
+        assert!(!probes.check_with(addr, async { false }).await);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_original_coloured_component() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut stream = EncryptedStream::new(server);
+        let reason = NbtTag::Compound(std::collections::BTreeMap::from([
+            ("text".into(), NbtTag::String("Вас забанено".into())),
+            ("color".into(), NbtTag::String("#FF2A85".into())),
+            (
+                "extra".into(),
+                NbtTag::List(vec![NbtTag::String("!".into())]),
+            ),
+        ]));
+        send_component_disconnect_for_state(&mut stream, WireState::Play, None, reason.clone())
+            .await;
+        let packet = read_next_frame(&mut client, &mut BytesMut::new(), 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<PlayDisconnect>()
+            .unwrap();
+        assert_eq!(packet.reason, reason);
+        assert_eq!(
+            super::super::play::format_nbt_reason(&reason),
+            "Вас забанено!"
+        );
+    }
 }

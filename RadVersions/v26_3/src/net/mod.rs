@@ -6,7 +6,7 @@ mod fallback_tags;
 mod login;
 mod play;
 mod play_helpers;
-mod tick;
+pub(crate) mod tick;
 
 pub use access::AccessControl;
 pub(crate) use commands::handle_console_command;
@@ -183,6 +183,145 @@ pub struct PlayerSession {
     pub tx: OutboundSender,
 }
 
+/// Serializable Play state, independent of the host's transport and channels.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DllPlayerState {
+    entity_id: i32,
+    uuid: Uuid,
+    pub(crate) username: String,
+    pub(crate) transform: (f64, f64, f64, f32, f32),
+    pub(crate) dimension: crate::world::worldgen::DimensionId,
+    pub(crate) game_mode: u8,
+    pub(crate) inventory: Vec<SavedSlot>,
+    pub(crate) selected_hotbar: u8,
+    pub(crate) open_chest: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)>,
+    #[serde(default)]
+    pub(crate) pending_keep_alive: Option<(i64, u64)>,
+    #[serde(default)]
+    pub(crate) loaded_chunks: HashSet<(i32, i32)>,
+}
+
+impl PlayerSession {
+    /// Saves the session metadata and its current inventory snapshot.
+    pub fn save_checkpoint(&self) -> std::io::Result<Vec<u8>> {
+        let snapshot = DllPlayerState {
+            entity_id: self.entity_id,
+            uuid: self.uuid,
+            username: self.username.clone(),
+            transform: (self.x, self.y, self.z, self.yaw, self.pitch),
+            dimension: self.dimension,
+            game_mode: self.game_mode,
+            inventory: self.inventory.clone(),
+            selected_hotbar: self.selected_hotbar,
+            open_chest: self.open_chest,
+            pending_keep_alive: self.pending_keep_alive.map(|(id, sent)| {
+                (
+                    id,
+                    u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            }),
+            // The legacy reader owns chunk tracking locally.
+            loaded_chunks: HashSet::new(),
+        };
+        let mut output = b"RB26PS01".to_vec();
+        serde_json::to_writer(&mut output, &snapshot).map_err(std::io::Error::other)?;
+        Ok(output)
+    }
+
+    /// Restores checkpointed fields onto the matching connected session.
+    /// A malformed or mismatched checkpoint leaves the session untouched.
+    pub fn restore_checkpoint(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let snapshot = DllPlayerState::decode_checkpoint(bytes)?;
+        if snapshot.entity_id != self.entity_id
+            || snapshot.uuid != self.uuid
+            || snapshot.username != self.username
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "26.3 Play checkpoint belongs to a different session",
+            ));
+        }
+        (self.x, self.y, self.z, self.yaw, self.pitch) = snapshot.transform;
+        self.dimension = snapshot.dimension;
+        self.game_mode = snapshot.game_mode;
+        self.inventory = snapshot.inventory;
+        self.selected_hotbar = snapshot.selected_hotbar;
+        self.open_chest = snapshot.open_chest;
+        Ok(())
+    }
+}
+
+impl DllPlayerState {
+    /// Creates a fresh player state for a session entering Play via ABI v6.
+    pub(crate) fn new_for_join(
+        entity_id: i32,
+        uuid: Uuid,
+        username: String,
+        transform: (f64, f64, f64, f32, f32),
+        dimension: crate::world::worldgen::DimensionId,
+        game_mode: u8,
+    ) -> Self {
+        Self {
+            entity_id,
+            uuid,
+            username,
+            transform,
+            dimension,
+            game_mode,
+            inventory: Vec::new(),
+            selected_hotbar: 0,
+            open_chest: None,
+            pending_keep_alive: None,
+            loaded_chunks: HashSet::new(),
+        }
+    }
+
+    /// Reconstructs validated gameplay data without an existing session or socket.
+    pub fn decode_checkpoint(bytes: &[u8]) -> std::io::Result<Self> {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid 26.3 Play checkpoint",
+            )
+        };
+        let payload = bytes.strip_prefix(b"RB26PS01").ok_or_else(invalid)?;
+        let snapshot: Self = serde_json::from_slice(payload).map_err(|_| invalid())?;
+        snapshot.validate_checkpoint()?;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn checkpoint_entity_id(&self) -> i32 {
+        self.entity_id
+    }
+
+    pub(crate) fn checkpoint_uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    pub(crate) fn validate_checkpoint(&self) -> std::io::Result<()> {
+        let (x, y, z, yaw, pitch) = self.transform;
+        if ![x, y, z, f64::from(yaw), f64::from(pitch)]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.game_mode > 3
+            || self.selected_hotbar > 8
+            || self.inventory.len() > 46
+            || self.inventory.iter().any(|slot| {
+                slot.count < 0 || slot.item_id < 0 || (slot.count > 0 && slot.item_id == 0)
+            })
+            || self
+                .open_chest
+                .is_some_and(|chest| chest.0 != self.dimension)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid 26.3 Play checkpoint",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Default per-player outbound byte budget (64 MiB, accommodates high view-distance chunk bursts).
 pub const MAX_PLAYER_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
 
@@ -349,6 +488,8 @@ impl Drop for OutboundReceiver {
 
 /// Shared multiplayer state for `RadServer`.
 pub struct ServerState {
+    play_dispatch: tokio::sync::mpsc::Sender<tick::PlayTickInput>,
+    play_inputs: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<tick::PlayTickInput>>>,
     /// Active configuration.
     pub config: ServerConfig,
     /// Per-boot server session UUID sent in `login_finished`.
@@ -572,7 +713,10 @@ impl ServerState {
             crate::world::worldgen::WorldGenerator::Flat
         };
         let initial_difficulty = config.difficulty;
+        let (play_dispatch, play_inputs) = tokio::sync::mpsc::channel(1024);
         Self {
+            play_dispatch,
+            play_inputs: std::sync::Mutex::new(Some(play_inputs)),
             config,
             server_session_id: Uuid::new_v3(&Uuid::NAMESPACE_OID, boot_seed.as_bytes()),
             next_entity_id: AtomicI32::new(next_eid.max(1)),

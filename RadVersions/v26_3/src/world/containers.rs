@@ -30,6 +30,13 @@ struct SavedContainerRecord {
     slots: Vec<SavedSlotEntry>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ContainerCheckpoint {
+    dirty: bool,
+    revision: u64,
+    records: Vec<SavedContainerRecord>,
+}
+
 /// Authoritative in-memory store of Chest containers keyed by `(dimension, x, y, z)`.
 #[derive(Debug, Default)]
 pub struct ContainerStore {
@@ -84,13 +91,18 @@ impl ContainerStore {
             |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
         let records = serde_json::from_str::<Vec<SavedContainerRecord>>(&raw)
             .map_err(|error| invalid(format!("invalid containers.json: {error}")))?;
+        Self::from_records(records)
+    }
+
+    fn from_records(records: Vec<SavedContainerRecord>) -> std::io::Result<Self> {
+        let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
         let mut chests = HashMap::with_capacity(records.len());
         let mut chest_components = HashMap::with_capacity(records.len());
         for rec in records {
             if rec.slots.len() > CHEST_SLOTS
                 || chests.contains_key(&(rec.dimension, rec.x, rec.y, rec.z))
             {
-                return Err(invalid("duplicate container or too many slots".into()));
+                return Err(invalid("duplicate container or too many slots"));
             }
             let mut slots = vec![SimpleSlot::default(); CHEST_SLOTS];
             let mut comps = vec![ItemComponentPatch::default(); CHEST_SLOTS];
@@ -99,7 +111,7 @@ impl ContainerStore {
                     || entry.item_id < 0
                     || (entry.count > 0 && entry.item_id == 0)
                 {
-                    return Err(invalid("invalid saved container slot".into()));
+                    return Err(invalid("invalid saved container slot"));
                 }
                 if entry.count > 0 && entry.item_id > 0 {
                     slots[i] = SimpleSlot {
@@ -119,6 +131,40 @@ impl ContainerStore {
             revision: 0,
             load_error: None,
         })
+    }
+
+    /// Encodes all in-memory chests and their pending persistence state.
+    pub fn save_checkpoint(&self) -> std::io::Result<Vec<u8>> {
+        if let Some(error) = &self.load_error {
+            return Err(std::io::Error::other(error.clone()));
+        }
+        let mut output = b"RB26CT01".to_vec();
+        serde_json::to_writer(
+            &mut output,
+            &ContainerCheckpoint {
+                dirty: self.dirty,
+                revision: self.revision,
+                records: self.saved_records(),
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(output)
+    }
+
+    /// Restores a validated chest checkpoint without touching the filesystem.
+    pub fn restore_checkpoint(input: &[u8]) -> std::io::Result<Self> {
+        let input = input.strip_prefix(b"RB26CT01").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid 26.3 chest checkpoint header",
+            )
+        })?;
+        let checkpoint: ContainerCheckpoint = serde_json::from_slice(input)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let mut store = Self::from_records(checkpoint.records)?;
+        store.dirty = checkpoint.dirty;
+        store.revision = checkpoint.revision;
+        Ok(store)
     }
 
     /// Ensures a 27-slot chest entry exists at `(dim, x, y, z)`.
@@ -231,6 +277,12 @@ impl ContainerStore {
         if !self.dirty {
             return Ok(None);
         }
+        let bytes =
+            serde_json::to_vec_pretty(&self.saved_records()).map_err(std::io::Error::other)?;
+        Ok(Some((self.revision, bytes)))
+    }
+
+    fn saved_records(&self) -> Vec<SavedContainerRecord> {
         let mut records: Vec<SavedContainerRecord> = self
             .chests
             .iter()
@@ -261,8 +313,7 @@ impl ContainerStore {
                 b.z,
             ))
         });
-        let bytes = serde_json::to_vec_pretty(&records).map_err(std::io::Error::other)?;
-        Ok(Some((self.revision, bytes)))
+        records
     }
 
     /// Returns a snapshot of all chest containers `(dim, x, y, z, slots, components)`.

@@ -931,13 +931,13 @@ async fn process_backend_buf(
                     if *backend_state == WireState::Play && pkt.id == PlayDisconnect::ID {
                         PlayDisconnect::decode_body(&mut &pkt.payload[..])
                             .ok()
-                            .map(|p| format_nbt_reason(p.reason))
+                            .map(|p| p.reason)
                     } else if *backend_state == WireState::Configuration
                         && pkt.id == ConfigurationDisconnect::ID
                     {
                         ConfigurationDisconnect::decode_body(&mut &pkt.payload[..])
                             .ok()
-                            .map(|p| format_nbt_reason(p.reason))
+                            .map(|p| p.reason)
                     } else {
                         None
                     };
@@ -1010,11 +1010,28 @@ async fn process_backend_buf(
     Ok(())
 }
 
-fn format_nbt_reason(reason: NbtTag) -> String {
-    match reason {
-        NbtTag::String(s) => s,
-        other => format!("{other:?}"),
+pub(super) fn format_nbt_reason(reason: &NbtTag) -> String {
+    fn append(tag: &NbtTag, out: &mut String) {
+        match tag {
+            NbtTag::String(s) => out.push_str(s),
+            NbtTag::List(items) => {
+                for item in items {
+                    append(item, out);
+                }
+            }
+            NbtTag::Compound(fields) => {
+                for key in ["text", "translate", "with", "extra"] {
+                    if let Some(value) = fields.get(key) {
+                        append(value, out);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    let mut text = String::new();
+    append(reason, &mut text);
+    text
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,7 +1221,7 @@ pub(super) fn inspect_play_disconnect(
         return None;
     }
     let body = PlayDisconnect::decode_body(&mut &pkt.payload[..]).ok()?;
-    Some(format_nbt_reason(body.reason))
+    Some(format_nbt_reason(&body.reason))
 }
 
 pub(super) async fn send_bungee_reply(
@@ -1443,10 +1460,13 @@ pub(super) fn parse_proxy_command_payload(mut slice: &[u8]) -> Option<ProxyComma
     if let Some(arg) = cmd.strip_prefix("lang ") {
         return Some(ProxyCommand::Lang(arg.trim()));
     }
-    if cmd == "radproxy" {
+    if cmd == "radproxy" || cmd == "rp" {
         return Some(ProxyCommand::RadProxy("info"));
     }
-    if let Some(sub) = cmd.strip_prefix("radproxy ") {
+    if let Some(sub) = cmd
+        .strip_prefix("radproxy ")
+        .or_else(|| cmd.strip_prefix("rp "))
+    {
         let sub = sub.trim();
         return Some(ProxyCommand::RadProxy(if sub.is_empty() {
             "info"

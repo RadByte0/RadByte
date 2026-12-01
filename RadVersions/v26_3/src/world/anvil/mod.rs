@@ -176,6 +176,72 @@ pub struct ChunkColumn {
 }
 
 impl ChunkColumn {
+    /// Encodes this column's sections as raw uncompressed arrays for in-memory hot-reload checkpoints.
+    pub fn encode_raw_checkpoint(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.sections.len() as u16).to_le_bytes());
+        for section in &self.sections {
+            match section {
+                ChunkSection::Uniform(id) => {
+                    out.push(0);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                ChunkSection::Blocks(arr) => {
+                    out.push(1);
+                    for &id in arr.iter() {
+                        out.extend_from_slice(&id.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes a column from raw uncompressed section arrays.
+    pub fn decode_raw_checkpoint(bytes: &[u8]) -> std::io::Result<Self> {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid raw chunk checkpoint",
+            )
+        };
+        let (count_bytes, mut rest) = bytes.split_at_checked(2).ok_or_else(invalid)?;
+        let count = u16::from_le_bytes(count_bytes.try_into().map_err(|_| invalid())?) as usize;
+        let mut sections = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (tag, tail) = rest.split_at_checked(1).ok_or_else(invalid)?;
+            rest = tail;
+            match tag[0] {
+                0 => {
+                    let (id_bytes, tail) = rest.split_at_checked(2).ok_or_else(invalid)?;
+                    rest = tail;
+                    let id = u16::from_le_bytes(id_bytes.try_into().map_err(|_| invalid())?);
+                    sections.push(ChunkSection::Uniform(id));
+                }
+                1 => {
+                    let (raw, tail) = rest.split_at_checked(4096 * 2).ok_or_else(invalid)?;
+                    rest = tail;
+                    let mut arr = Box::new([0u16; 4096]);
+                    let (pairs, _) = raw.as_chunks::<2>();
+                    for (dst, pair) in arr.iter_mut().zip(pairs) {
+                        *dst = u16::from_le_bytes(*pair);
+                    }
+                    sections.push(ChunkSection::Blocks(arr));
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        if !rest.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            sections,
+            block_entities: Vec::new(),
+            block_ticks: Vec::new(),
+            vanilla_light: None,
+            dirty: false,
+            revision: 0,
+        })
+    }
+
     /// Creates a standard flat chunk (`Y = -64..48` stone, `Y = 48..64` grass/surface, `64..` air).
     #[must_use]
     pub fn flat() -> Self {

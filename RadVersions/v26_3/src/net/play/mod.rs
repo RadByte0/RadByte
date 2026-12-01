@@ -498,7 +498,7 @@ pub(super) async fn run_play(
     let mut cur_cz = spawn_cz;
     let mut last_move_at = Instant::now();
     let mut mining_target = mining::MiningAttempt::default();
-    let mut disconnect_reason = "unknown";
+    let disconnect_reason;
 
     loop {
         if !pending_outer_chunks.is_empty() {
@@ -569,26 +569,41 @@ pub(super) async fn run_play(
                 continue;
             }
         };
-        if let Some(sync_pos) = sync_pos_opt {
-            if open_chest_pos == Some(sync_pos) {
-                let mut containers = state.containers.write().await;
-                if let Some((cslots, ccomps)) = containers
-                    .get_chest_and_components_mut_in(sync_pos.0, sync_pos.1, sync_pos.2, sync_pos.3)
-                    && let Ok(bytes) = {
-                        let inv_guard = inventory.lock().unwrap();
-                        encode_to_bytes(
-                            &inv_guard.to_chest_container_set_content_stacks(1, cslots, ccomps),
-                        )
-                    }
-                {
-                    let _ = tx.try_send(bytes);
-                }
-            }
-            continue;
-        }
-        let Some(frame) = frame_opt else {
+        if state
+            .play_dispatch
+            .send(super::tick::PlayTickInput::InboundFrame {
+                session_id: entity_id as u64,
+                seq: 0,
+                payload: bytes::Bytes::new(),
+            })
+            .await
+            .is_err()
+        {
+            disconnect_reason = "tick_dispatch_closed";
             break;
-        };
+        }
+        let outcome: Option<_> = {
+            let cfg = &state.config;
+            let outcome = async {
+                if let Some(sync_pos) = sync_pos_opt {
+                    if open_chest_pos == Some(sync_pos) {
+                        let mut containers = state.containers.write().await;
+                        if let Some((cslots, ccomps)) = containers
+                            .get_chest_and_components_mut_in(sync_pos.0, sync_pos.1, sync_pos.2, sync_pos.3)
+                            && let Ok(bytes) = {
+                                let inv_guard = inventory.lock().unwrap();
+                                encode_to_bytes(
+                                    &inv_guard.to_chest_container_set_content_stacks(1, cslots, ccomps),
+                                )
+                            }
+                        {
+                            let _ = tx.try_send(bytes);
+                        }
+                    }
+                    return Some(());
+                }
+                let frame = frame_opt?;
+
         if frame.id != KeepAliveServerbound::ID
             && frame.id != ConfirmTeleportation::ID
             && frame.id != MovePlayerStatusOnly::ID
@@ -604,8 +619,7 @@ pub(super) async fn run_play(
                         && ka.id != expected
                     {
                         debug!(%username, expected, got = ka.id, "mismatched keep-alive id");
-                        disconnect_reason = "keep_alive_mismatch";
-                        break;
+                        return None;
                     }
                     p.pending_keep_alive = None;
                 }
@@ -1324,7 +1338,7 @@ pub(super) async fn run_play(
                                     })
                                     .unwrap_or_default(),
                                 );
-                                continue;
+                                return Some(());
                             }
                             let prev_state = state
                                 .world
@@ -2011,6 +2025,55 @@ pub(super) async fn run_play(
             && let Ok(req) = frame.decode_as::<CommandSuggestionsRequest>()
         {
             commands::handle_command_suggestions(&state, &tx, &username, &req).await;
+        }
+                Some(())
+            }.await;
+            outcome.map(|()| {
+                (
+                    effective_view_distance,
+                    open_chest_pos,
+                    open_furnace_pos,
+                    _anvil_rename,
+                    last_projectile_tick,
+                    loaded_chunks,
+                    pending_outer_chunks,
+                    cur_x,
+                    cur_y,
+                    cur_z,
+                    cur_yaw,
+                    cur_pitch,
+                    cur_cx,
+                    cur_cz,
+                    last_move_at,
+                    mining_target,
+                )
+            })
+        };
+        match outcome {
+            Some(next) => {
+                (
+                    effective_view_distance,
+                    open_chest_pos,
+                    open_furnace_pos,
+                    _anvil_rename,
+                    last_projectile_tick,
+                    loaded_chunks,
+                    pending_outer_chunks,
+                    cur_x,
+                    cur_y,
+                    cur_z,
+                    cur_yaw,
+                    cur_pitch,
+                    cur_cx,
+                    cur_cz,
+                    last_move_at,
+                    mining_target,
+                ) = next
+            }
+            None => {
+                disconnect_reason = "play_dispatch_ended";
+                break;
+            }
         }
     }
 

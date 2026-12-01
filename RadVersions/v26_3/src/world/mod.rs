@@ -286,6 +286,110 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    /// Encodes the in-memory chunk cache for a same-version gameplay checkpoint.
+    /// Includes unsaved columns and their dirty revisions.
+    pub fn save_chunk_checkpoint(&self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = b"RB26CH01".to_vec();
+        bytes.extend_from_slice(&self.access_counter.to_le_bytes());
+        let count = u32::try_from(self.chunks.len()).map_err(std::io::Error::other)?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for (&coord, column) in &self.chunks {
+            let (dim, x, z) = coord;
+            let mut payload = Vec::new();
+            column.encode_raw_checkpoint(&mut payload);
+            let size = u32::try_from(payload.len()).map_err(std::io::Error::other)?;
+            if bytes.len().saturating_add(30).saturating_add(payload.len()) > 256 * 1024 * 1024 {
+                return Err(std::io::Error::other(
+                    "chunk checkpoint exceeds blob capacity",
+                ));
+            }
+            bytes.push(dim as u8);
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&z.to_le_bytes());
+            bytes.push(
+                u8::from(column.dirty) | (u8::from(self.protected_chunks.contains(&coord)) << 1),
+            );
+            bytes.extend_from_slice(&column.revision.to_le_bytes());
+            bytes.extend_from_slice(
+                &self
+                    .access_order
+                    .get(&coord)
+                    .copied()
+                    .unwrap_or(0)
+                    .to_le_bytes(),
+            );
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&payload);
+        }
+        Ok(bytes)
+    }
+
+    /// Validates and restores a chunk checkpoint into a world using the same registries.
+    /// A rejected checkpoint leaves the existing cache intact.
+    pub fn restore_chunk_checkpoint(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        fn take<const N: usize>(bytes: &mut &[u8]) -> std::io::Result<[u8; N]> {
+            let mut value = [0; N];
+            bytes.read_exact(&mut value)?;
+            Ok(value)
+        }
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid 26.3 chunk checkpoint",
+            )
+        };
+        if bytes.len() > 256 * 1024 * 1024 || &take::<8>(&mut bytes)? != b"RB26CH01" {
+            return Err(invalid());
+        }
+        let access_counter = u64::from_le_bytes(take(&mut bytes)?);
+        let count = u32::from_le_bytes(take(&mut bytes)?) as usize;
+        // Each entry has a 30-byte header, even before its chunk payload.
+        if count > bytes.len() / 30 {
+            return Err(invalid());
+        }
+        let mut chunks = HashMap::new();
+        let mut access_order = HashMap::new();
+        let mut protected_chunks = HashSet::new();
+        for _ in 0..count {
+            let dim = match take::<1>(&mut bytes)?[0] {
+                0 => worldgen::DimensionId::Overworld,
+                1 => worldgen::DimensionId::Nether,
+                2 => worldgen::DimensionId::End,
+                _ => return Err(invalid()),
+            };
+            let x = i32::from_le_bytes(take(&mut bytes)?);
+            let z = i32::from_le_bytes(take(&mut bytes)?);
+            let flags = take::<1>(&mut bytes)?[0];
+            if flags > 3 {
+                return Err(invalid());
+            }
+            let revision = u64::from_le_bytes(take(&mut bytes)?);
+            let access = u64::from_le_bytes(take(&mut bytes)?);
+            let size = u32::from_le_bytes(take(&mut bytes)?) as usize;
+            let (payload, remaining) = bytes.split_at_checked(size).ok_or_else(invalid)?;
+            bytes = remaining;
+            let mut column = ChunkColumn::decode_raw_checkpoint(payload).map_err(|_| invalid())?;
+            column.dirty = flags & 1 != 0;
+            column.revision = revision;
+            let coord = (dim, x, z);
+            if chunks.insert(coord, column).is_some() {
+                return Err(invalid());
+            }
+            access_order.insert(coord, access);
+            if flags & 2 != 0 {
+                protected_chunks.insert(coord);
+            }
+        }
+        if !bytes.is_empty() {
+            return Err(invalid());
+        }
+        self.chunks = chunks;
+        self.access_order = access_order;
+        self.protected_chunks = protected_chunks;
+        self.access_counter = access_counter;
+        Ok(())
+    }
+
     /// Creates a new [`WorldState`] backed by `registries`. When `world_dir` is `Some`, dirty chunks are persisted to `.mca`.
     #[must_use]
     pub fn new_with_registries(

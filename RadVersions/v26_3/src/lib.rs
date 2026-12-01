@@ -3,7 +3,9 @@
 #![warn(missing_docs)]
 
 pub mod abi;
+pub mod checkpoint;
 pub mod config;
+pub mod dll_gameplay;
 pub mod gameplay;
 pub mod net;
 pub mod radon;
@@ -18,7 +20,8 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use crate::config::{SERVER_CONFIG_VERSION, ServerConfig};
-use crate::net::{ServerState, handle_connection, spawn_tick_loop_with_shutdown};
+pub use crate::net::tick::{TickHook, TickPhase};
+use crate::net::{ServerState, handle_connection};
 
 async fn shutdown_signal() {
     #[cfg(windows)]
@@ -42,6 +45,15 @@ async fn shutdown_signal() {
 /// Runs the Minecraft 26.3 (`protocol 777`) server using `cfg_path` (`rad.properties`)
 /// and `versions_dir` (`versions/`). Returns `0` on clean shutdown or non-zero on error.
 pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
+    run_server_with_tick_hook(cfg_path, versions_dir, None)
+}
+
+/// Runs the built-in runtime with a synchronous hook at each tick boundary.
+pub fn run_server_with_tick_hook(
+    cfg_path: &Path,
+    versions_dir: &Path,
+    hook: Option<TickHook>,
+) -> i32 {
     let startup_started = std::time::Instant::now();
     let _ = tracing_subscriber::fmt()
         .with_target(false)
@@ -149,7 +161,7 @@ pub fn run_server(cfg_path: &Path, versions_dir: &Path) -> i32 {
             version_package,
         ));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let tick_handle = spawn_tick_loop_with_shutdown(Arc::clone(&state), shutdown_rx);
+        let tick_handle = net::tick::spawn_tick_loop_with_hook(Arc::clone(&state), shutdown_rx, hook);
         if let Some(metrics_addr) = metrics_bind_addr {
             spawn_server_metrics_server(metrics_addr, Arc::clone(&state));
         }

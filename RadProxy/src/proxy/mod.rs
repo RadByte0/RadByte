@@ -136,8 +136,10 @@ pub struct ProxyState {
     config_path: String,
     server_players: Mutex<HashMap<String, usize>>,
     active_players: Mutex<HashMap<String, ActivePlayer>>,
+    reload_lock: Mutex<()>,
     status_cache: ArcSwapOption<CachedStatus>,
     passthrough_cache: Mutex<Option<CachedPassthrough>>,
+    backend_probes: login::BackendProbes,
     motd_counter: AtomicU64,
 }
 
@@ -160,8 +162,10 @@ impl ProxyState {
             config_path: "radproxy.toml".to_owned(),
             server_players: Mutex::new(HashMap::new()),
             active_players: Mutex::new(HashMap::new()),
+            reload_lock: Mutex::new(()),
             status_cache: ArcSwapOption::empty(),
             passthrough_cache: Mutex::new(None),
+            backend_probes: login::BackendProbes::default(),
             motd_counter: AtomicU64::new(0),
         }
     }
@@ -485,6 +489,10 @@ impl ProxyState {
 
     /// Hot-reloads `rad.toml` and `radons/` from disk without dropping active players.
     pub fn reload(&self, config_path: &str) -> Result<usize> {
+        // A watcher and an operator can request reload at the same time.
+        // Serialize the whole lifecycle so neither reload disables the other's
+        // newly installed Radons or publishes an older configuration last.
+        let _reload_guard = self.reload_lock.lock().expect("reload lock poisoned");
         let new_cfg = ProxyConfig::load_or_create(config_path)?;
         let mut new_radons = RadonManager::new();
         new_radons.load_from_dirs(&new_cfg.radons_dir, &new_cfg.radonfigs_dir)?;

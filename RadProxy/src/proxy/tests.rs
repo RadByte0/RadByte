@@ -256,6 +256,21 @@ async fn e2e_velocity_modern_forwarding() {
 #[test]
 fn parses_proxy_chat_commands() {
     let mut out = BytesMut::new();
+    for alias in ["rp reload", "radproxy reload"] {
+        out.clear();
+        encode_packet(
+            &ChatCommand {
+                command: alias.into(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_proxy_command(&out, None),
+            Some(ProxyCommand::RadProxy("reload"))
+        ));
+    }
+    out.clear();
     encode_packet(
         &ChatCommand {
             command: "server".into(),
@@ -673,6 +688,8 @@ async fn e2e_play_disconnect_moves_to_fallback() {
         )
         .unwrap();
         sock.write_all(&out).await.unwrap();
+        // The backend remains reachable: a normal kick must not trigger a restart hold.
+        tokio::time::sleep(Duration::from_millis(500)).await;
     });
 
     let fallback_task = tokio::spawn(async move {
@@ -733,6 +750,7 @@ async fn e2e_play_disconnect_moves_to_fallback() {
     let mut cfg = test_config(Some(lobby_addr), ForwardingMode::None);
     cfg.servers.insert("fallback".into(), fallback_addr);
     cfg.try_servers = vec!["lobby".into(), "fallback".into()];
+    cfg.seamless_restart = true;
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -803,12 +821,16 @@ async fn e2e_play_disconnect_moves_to_fallback() {
         .decode_as::<DeclareCommands>()
         .unwrap();
 
-    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
-        .await
-        .unwrap()
-        .unwrap()
-        .decode_as::<StartConfiguration>()
-        .unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(400),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await
+    .expect("an ordinary kick should switch promptly")
+    .unwrap()
+    .unwrap()
+    .decode_as::<StartConfiguration>()
+    .unwrap();
 
     out.clear();
     encode_packet(&ConfigurationAcknowledged, &mut out).unwrap();
@@ -1655,6 +1677,16 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
         .unwrap();
         srv1.write_all(&out).await.unwrap();
         tokio::time::sleep(Duration::from_millis(60)).await;
+        out.clear();
+        let reason = NbtTag::Compound(std::collections::BTreeMap::from([
+            ("color".to_owned(), NbtTag::String("#FF2A85".to_owned())),
+            (
+                "text".to_owned(),
+                NbtTag::String("Будь ласка, зачекайте.".to_owned()),
+            ),
+        ]));
+        encode_packet(&PlayDisconnect { reason }, &mut out).unwrap();
+        srv1.write_all(&out).await.unwrap();
         drop(srv1);
         drop(backend_listener);
         let _ = dropped_tx.send(());
@@ -1802,13 +1834,12 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
     assert_eq!(freeze_pos1.x, 10.5);
     assert_eq!(freeze_pos1.z, -3.5);
 
-    let bossbar_add: rad_core::packet::play::BossBar =
-        read_next_frame(&mut client, &mut in_buf, 65536)
-            .await
-            .unwrap()
-            .unwrap()
-            .decode_as()
-            .unwrap();
+    let bossbar_frame = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bossbar_frame.id, 0x09, "26.3 boss event packet ID");
+    let bossbar_add: rad_core::packet::play::BossBar = bossbar_frame.decode_as().unwrap();
     assert!(matches!(
         bossbar_add.action,
         rad_core::packet::play::BossBarAction::Add { .. }

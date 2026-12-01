@@ -1,8 +1,14 @@
 //! C ABI exports for the loadable Minecraft Java 26.3 (`protocol 777`) version library.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
+use rad_core::codec::RawPacket;
+use rad_core::logic_abi::{
+    ByteView, HostContext, LOGIC_ABI_VERSION, LOGIC_OK, LogicVTable, PlaySessionInit,
+};
+use rad_core::prelude::Decode;
 use rad_core::version_package::{
     LoadedVersionPackage, RAD_VERSION_ABI_VERSION, RAD_VERSION_ERR_BUFFER_TOO_SMALL,
     RAD_VERSION_ERR_INTERNAL, RAD_VERSION_ERR_INVALID_ARG, RAD_VERSION_ERR_NOT_FOUND,
@@ -11,6 +17,20 @@ use rad_core::version_package::{
 use rad_version::MC_26_3;
 
 static ACTIVE_PKG: OnceLock<Arc<LoadedVersionPackage>> = OnceLock::new();
+static DLL_GAMEPLAY: Mutex<Option<crate::dll_gameplay::DllGameplayState>> = Mutex::new(None);
+static DLL_CONFIG: OnceLock<crate::config::ServerConfig> = OnceLock::new();
+
+fn dll_config() -> &'static crate::config::ServerConfig {
+    DLL_CONFIG.get_or_init(|| {
+        crate::config::ServerConfig::load_or_create(std::path::Path::new("server.toml"))
+            .unwrap_or_else(|_| {
+                crate::config::ServerConfig::from_file_struct(
+                    toml::from_str("").expect("default ServerConfigFile"),
+                )
+                .expect("default ServerConfig")
+            })
+    })
+}
 
 pub(crate) fn set_active_package(pkg: Arc<LoadedVersionPackage>) {
     let _ = ACTIVE_PKG.set(pkg);
@@ -249,6 +269,221 @@ pub unsafe extern "C" fn rad_version_format_status_json(
     unsafe { write_out_str(&json, out_ptr, out_cap, out_len) }
 }
 
+unsafe extern "C" fn v26_3_on_load(_host: *const std::ffi::c_void) -> i32 {
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_some() {
+        return LOGIC_OK;
+    }
+    if let Some(pkg) = ACTIVE_PKG.get().cloned() {
+        let _cfg = dll_config();
+        let world_dir = PathBuf::from("world");
+        let world_gen = crate::world::worldgen::WorldGenerator::Flat;
+        match crate::dll_gameplay::DllGameplayState::from_version_package(pkg, world_dir, world_gen)
+        {
+            Ok(state) => {
+                *guard = Some(state);
+                return LOGIC_OK;
+            }
+            Err(_) => return RAD_VERSION_ERR_INTERNAL,
+        }
+    }
+    RAD_VERSION_ERR_INTERNAL
+}
+
+unsafe extern "C" fn v26_3_on_unload(_host: *const std::ffi::c_void) -> i32 {
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = None;
+    LOGIC_OK
+}
+
+unsafe extern "C" fn v26_3_tick(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    tick_number: u64,
+) -> i32 {
+    if host.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_mut() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    let probe_id = if tick_number.is_multiple_of(200) {
+        Some(tick_number as i64)
+    } else {
+        None
+    };
+    match unsafe { gameplay.tick_keep_alive(host, Duration::from_millis(50), probe_id) } {
+        Ok(()) => LOGIC_OK,
+        Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+unsafe extern "C" fn v26_3_on_session_joined(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    init: *const PlaySessionInit,
+) -> i32 {
+    if host.is_null() || init.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let init = unsafe { &*init };
+    let Some(username) = (unsafe { read_utf8_slice(init.username.ptr, init.username.len) }) else {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    };
+    let cfg = dll_config();
+    let entity_id = (init.session_id & 0x7FFF_FFFF) as i32;
+    let uuid = uuid::Uuid::from_bytes(init.uuid);
+    let player = crate::net::DllPlayerState::new_for_join(
+        entity_id,
+        uuid,
+        username.to_string(),
+        (cfg.spawn_x, cfg.spawn_y, cfg.spawn_z, 0.0, 0.0),
+        crate::world::worldgen::DimensionId::Overworld,
+        cfg.game_mode,
+    );
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_mut() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    match unsafe { gameplay.handle_session_joined(host, init.session_id, player, cfg) } {
+        Ok(true) => LOGIC_OK,
+        Ok(false) | Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+unsafe extern "C" fn v26_3_on_play_frame(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    session_id: u64,
+    seq: u64,
+    frame: ByteView,
+) -> i32 {
+    if host.is_null() || frame.ptr.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let mut slice = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
+    let Ok(id) = rad_core::types::VarInt::decode(&mut slice) else {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    };
+    let pkt = RawPacket {
+        id: id.0,
+        payload: bytes::Bytes::copy_from_slice(slice),
+    };
+    let cfg = dll_config();
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_mut() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    match unsafe { gameplay.handle_play_frame(host, session_id, seq, &pkt, cfg) } {
+        Ok(true) => LOGIC_OK,
+        Ok(false) | Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+unsafe extern "C" fn v26_3_on_session_left(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    session_id: u64,
+) -> i32 {
+    if host.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_mut() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    match unsafe { gameplay.handle_session_left(host, session_id) } {
+        Ok(()) => LOGIC_OK,
+        Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+unsafe extern "C" fn v26_3_save_state(host: *const HostContext) -> i32 {
+    if host.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_ref() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    match unsafe { gameplay.save_state(host) } {
+        Ok(()) => LOGIC_OK,
+        Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+unsafe extern "C" fn v26_3_restore_state(host: *const HostContext) -> i32 {
+    if host.is_null() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let host = unsafe { &*host };
+    let mut guard = match DLL_GAMEPLAY.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(gameplay) = guard.as_mut() else {
+        return RAD_VERSION_ERR_INTERNAL;
+    };
+    match unsafe { gameplay.restore_state(host) } {
+        Ok(()) => LOGIC_OK,
+        Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
+}
+
+/// Exports the ABI v6 `LogicVTable` for `RadVersions/v26_3`.
+///
+/// # Safety
+/// `out` must be a valid, non-null, properly aligned pointer to [`LogicVTable`]
+/// with `size == size_of::<LogicVTable>()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rad_logic_get_vtable(out: *mut LogicVTable, size: usize) -> i32 {
+    if out.is_null() || size != std::mem::size_of::<LogicVTable>() {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
+    let table = LogicVTable {
+        abi_version: LOGIC_ABI_VERSION,
+        struct_size: std::mem::size_of::<LogicVTable>() as u32,
+        on_load: Some(v26_3_on_load),
+        tick: Some(v26_3_tick),
+        handle_play_packet: None,
+        on_unload: Some(v26_3_on_unload),
+        on_session_joined: Some(v26_3_on_session_joined),
+        on_play_frame: Some(v26_3_on_play_frame),
+        on_session_left: Some(v26_3_on_session_left),
+        save_state: Some(v26_3_save_state),
+        restore_state: Some(v26_3_restore_state),
+    };
+    unsafe { *out = table };
+    LOGIC_OK
+}
+
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
@@ -352,5 +587,254 @@ mod boundary_tests {
         }
         assert_eq!(output, [0xAB; 8]);
         assert_eq!(written, 99);
+    }
+
+    #[test]
+    fn release_hot_swap_continuity_under_2ms() {
+        use rad_core::logic_abi::{
+            ByteView, HostContext, LOGIC_ABI_VERSION, LOGIC_OK, LogicVTable,
+        };
+        use rad_core::packet::play::{MovePlayerPos, SetCarriedItem};
+        use rad_core::types::VarInt;
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        struct TestHost {
+            blobs: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+            emitted: Mutex<Vec<(u64, Vec<u8>)>>,
+            disconnected: Mutex<Vec<u64>>,
+        }
+
+        unsafe extern "C" fn test_emit(
+            ctx: *mut c_void,
+            session_id: u64,
+            ptr: *const u8,
+            len: usize,
+        ) -> bool {
+            let host = unsafe { &*(ctx as *const TestHost) };
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            host.emitted
+                .lock()
+                .unwrap()
+                .push((session_id, bytes.to_vec()));
+            true
+        }
+
+        unsafe extern "C" fn test_disconnect(ctx: *mut c_void, session_id: u64) -> bool {
+            let host = unsafe { &*(ctx as *const TestHost) };
+            host.disconnected.lock().unwrap().push(session_id);
+            true
+        }
+
+        unsafe extern "C" fn test_get_blob(
+            ctx: *mut c_void,
+            key: ByteView,
+            out: *mut u8,
+            cap: usize,
+        ) -> usize {
+            let host = unsafe { &*(ctx as *const TestHost) };
+            let k = unsafe { std::slice::from_raw_parts(key.ptr, key.len) };
+            let blobs = host.blobs.lock().unwrap();
+            let Some(val) = blobs.get(k) else {
+                return usize::MAX;
+            };
+            if !out.is_null() && cap >= val.len() {
+                unsafe { std::ptr::copy_nonoverlapping(val.as_ptr(), out, val.len()) };
+            }
+            val.len()
+        }
+
+        unsafe extern "C" fn test_set_blob(ctx: *mut c_void, key: ByteView, val: ByteView) -> bool {
+            let host = unsafe { &*(ctx as *const TestHost) };
+            let k = unsafe { std::slice::from_raw_parts(key.ptr, key.len) }.to_vec();
+            let v = unsafe { std::slice::from_raw_parts(val.ptr, val.len) }.to_vec();
+            host.blobs.lock().unwrap().insert(k, v);
+            true
+        }
+
+        let mut vtable = LogicVTable {
+            abi_version: 0,
+            struct_size: 0,
+            on_load: None,
+            tick: None,
+            handle_play_packet: None,
+            on_unload: None,
+            on_session_joined: None,
+            on_play_frame: None,
+            on_session_left: None,
+            save_state: None,
+            restore_state: None,
+        };
+        assert_eq!(
+            unsafe { rad_logic_get_vtable(&mut vtable, std::mem::size_of::<LogicVTable>()) },
+            LOGIC_OK
+        );
+        assert_eq!(vtable.abi_version, LOGIC_ABI_VERSION);
+
+        let host_state = TestHost {
+            blobs: Mutex::new(HashMap::new()),
+            emitted: Mutex::new(Vec::new()),
+            disconnected: Mutex::new(Vec::new()),
+        };
+        let host = HostContext {
+            ctx: (&host_state as *const TestHost) as *mut c_void,
+            emit_packet: test_emit,
+            disconnect_session: test_disconnect,
+            get_state_blob: test_get_blob,
+            set_state_blob: test_set_blob,
+        };
+
+        struct NoopRegistryProvider;
+        impl rad_core::registry_provider::RegistryProvider for NoopRegistryProvider {
+            fn metadata(&self) -> rad_core::registry_provider::VersionMetadata {
+                rad_core::registry_provider::VersionMetadata {
+                    game_version: MC_26_3.game_version.into(),
+                    protocol_version: MC_26_3.protocol_version,
+                    world_data_version: MC_26_3.world_data_version,
+                    is_synthetic_fixture: false,
+                    source: "test".into(),
+                }
+            }
+            fn block_by_name(
+                &self,
+                name: &str,
+            ) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+                Some(rad_core::registry_provider::BlockRegistryEntry {
+                    name: name.to_string(),
+                    block_id: 0,
+                    default_state: 0,
+                    min_state: 0,
+                    max_state: 0,
+                })
+            }
+            fn block_by_state(
+                &self,
+                _: u16,
+            ) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+                Some(rad_core::registry_provider::BlockRegistryEntry {
+                    name: "minecraft:air".to_string(),
+                    block_id: 0,
+                    default_state: 0,
+                    min_state: 0,
+                    max_state: 0,
+                })
+            }
+            fn item_by_name(&self, _: &str) -> Option<i32> {
+                Some(0)
+            }
+            fn item_name_by_id(&self, _: i32) -> Option<&str> {
+                None
+            }
+            fn entity_by_name(&self, _: &str) -> Option<i32> {
+                Some(0)
+            }
+            fn menu_by_name(&self, _: &str) -> Option<i32> {
+                Some(0)
+            }
+            fn block_tags(
+                &self,
+            ) -> Result<
+                Vec<rad_core::registry_provider::TagDefinition>,
+                rad_core::registry_provider::RegistryProviderError,
+            > {
+                Ok(Vec::new())
+            }
+            fn item_tags(
+                &self,
+            ) -> Result<
+                Vec<rad_core::registry_provider::TagDefinition>,
+                rad_core::registry_provider::RegistryProviderError,
+            > {
+                Ok(Vec::new())
+            }
+            fn core_registry_tags(
+                &self,
+            ) -> Result<
+                Vec<rad_core::registry_provider::RegistryTagSet>,
+                rad_core::registry_provider::RegistryProviderError,
+            > {
+                Ok(Vec::new())
+            }
+        }
+        let reg = Arc::new(
+            crate::registries::Version26_3Registries::from_provider(
+                Arc::new(NoopRegistryProvider),
+                true,
+            )
+            .unwrap(),
+        );
+        let mut dll1 = crate::dll_gameplay::DllGameplayState::new(
+            crate::world::WorldState::new_with_registries(None, Arc::clone(&reg)),
+            crate::world::containers::ContainerStore::default(),
+        );
+        let cfg = dll_config();
+        let player = crate::net::DllPlayerState::new_for_join(
+            1,
+            uuid::Uuid::from_bytes([1; 16]),
+            "BenchPlayer".into(),
+            (0.0, 64.0, 0.0, 0.0, 0.0),
+            crate::world::worldgen::DimensionId::Overworld,
+            0,
+        );
+        assert!(unsafe { dll1.handle_session_joined(&host, 1, player, cfg) }.unwrap());
+
+        for seq in 1..=20u64 {
+            let mut buf = bytes::BytesMut::new();
+            rad_core::codec::encode_packet(
+                &MovePlayerPos {
+                    x: seq as f64,
+                    y: 64.0,
+                    z: 0.0,
+                    flags: 1,
+                },
+                &mut buf,
+            )
+            .unwrap();
+            let mut slice = &buf[..];
+            let _len = VarInt::decode(&mut slice).unwrap();
+            let id = VarInt::decode(&mut slice).unwrap();
+            let pkt = rad_core::codec::RawPacket {
+                id: id.0,
+                payload: bytes::Bytes::copy_from_slice(slice),
+            };
+            assert!(unsafe { dll1.handle_play_frame(&host, 1, seq, &pkt, cfg) }.unwrap());
+        }
+
+        let mut dll2 = crate::dll_gameplay::DllGameplayState::new(
+            crate::world::WorldState::new_with_registries(None, reg),
+            crate::world::containers::ContainerStore::default(),
+        );
+        let t0 = std::time::Instant::now();
+        unsafe { dll1.save_state(&host) }.unwrap();
+        unsafe { dll2.restore_state(&host) }.unwrap();
+        let swap_elapsed = t0.elapsed();
+        println!("HOT_SWAP_PAUSE_US={}", swap_elapsed.as_micros());
+
+        for seq in 21..=40u64 {
+            let mut buf = bytes::BytesMut::new();
+            rad_core::codec::encode_packet(
+                &SetCarriedItem {
+                    slot: (seq % 9) as i16,
+                },
+                &mut buf,
+            )
+            .unwrap();
+            let mut slice = &buf[..];
+            let _len = VarInt::decode(&mut slice).unwrap();
+            let id = VarInt::decode(&mut slice).unwrap();
+            let pkt = rad_core::codec::RawPacket {
+                id: id.0,
+                payload: bytes::Bytes::copy_from_slice(slice),
+            };
+            assert!(unsafe { dll2.handle_play_frame(&host, 1, seq, &pkt, cfg) }.unwrap());
+        }
+
+        assert!(host_state.disconnected.lock().unwrap().is_empty());
+        assert!(
+            swap_elapsed < std::time::Duration::from_millis(2),
+            "swap took {:?}",
+            swap_elapsed
+        );
     }
 }
