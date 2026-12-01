@@ -29,11 +29,11 @@ uuid.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+cfb8.workspace = true
 criterion = "0.5"
 fastnbt.workspace = true
 
 [[bench]]
 name = "protocol_bench"
 harness = false
-
-cfb8.workspace = true
