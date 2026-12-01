@@ -838,7 +838,9 @@ pub fn should_auto_restart_now(cfg_path: &Path, online_players: usize) -> bool {
 }
 
 /// Applies a staged `<current_exe>.new` binary, spawns the updated binary, and exits.
-pub fn apply_staged_binary_and_restart() -> Result<(), String> {
+/// Atomically promotes a staged `.new` binary into the running executable path on disk,
+/// returning the updated executable path without restarting the process.
+pub fn promote_staged_binary_on_disk() -> Result<std::path::PathBuf, String> {
     let (exe, new_path, tag_path) = staged_update_paths()?;
     if !new_path.is_file() {
         return Err("No staged update binary found".into());
@@ -862,6 +864,12 @@ pub fn apply_staged_binary_and_restart() -> Result<(), String> {
         return Err(format!("Failed to install updated executable: {e}"));
     }
     let _ = std::fs::remove_file(&tag_path);
+    Ok(exe)
+}
+
+/// Atomically swaps the staged `.new` binary into place and relaunches the current executable.
+pub fn apply_staged_binary_and_restart() -> Result<(), String> {
+    let exe = promote_staged_binary_on_disk()?;
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]

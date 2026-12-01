@@ -10,6 +10,7 @@ pub mod upgrade;
 #[cfg(test)]
 mod tests;
 
+pub use login::resume_adopted_session;
 use login::*;
 use play::*;
 use routing::*;

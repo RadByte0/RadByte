@@ -2538,3 +2538,45 @@ async fn hot_upgrade_snapshot_restores_rsa_and_favicon_under_5ms() {
         "RSA/favicon restore took {elapsed:?}, expected < 5ms"
     );
 }
+
+#[tokio::test]
+async fn e2e_hot_upgrade_cipher_continuity_zero_disconnects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client_raw = TcpStream::connect(addr).await.unwrap();
+    let (server_raw, _) = listener.accept().await.unwrap();
+
+    let shared_secret = [0x42u8; 16];
+    let mut server_enc = EncryptedStream::new(server_raw);
+    server_enc.enable_encryption(&shared_secret);
+
+    let mut client_enc = EncryptedStream::new(client_raw);
+    client_enc.enable_encryption(&shared_secret);
+
+    // Pre-upgrade encrypted traffic
+    tokio::io::AsyncWriteExt::write_all(&mut client_enc, b"pre-upgrade-frame")
+        .await
+        .unwrap();
+    let mut pre = [0u8; 17];
+    tokio::io::AsyncReadExt::read_exact(&mut server_enc, &mut pre)
+        .await
+        .unwrap();
+    assert_eq!(&pre, b"pre-upgrade-frame");
+
+    // Export cipher state + stream as done in ProxyExit::HotUpgradeExport
+    let exported_state = server_enc.cipher_state().expect("cipher_state");
+    let raw_stream = server_enc.into_inner();
+
+    // Reconstruct in adopted session without resetting cipher or disconnecting TCP
+    let mut adopted_enc = EncryptedStream::from_cipher_state(raw_stream, Some(exported_state));
+    tokio::io::AsyncWriteExt::write_all(&mut client_enc, b"post-upgrade-frame")
+        .await
+        .unwrap();
+    let mut post = [0u8; 18];
+    tokio::io::AsyncReadExt::read_exact(&mut adopted_enc, &mut post)
+        .await
+        .unwrap();
+    assert_eq!(&post, b"post-upgrade-frame");
+    client_raw = client_enc.into_inner();
+    drop(client_raw);
+}

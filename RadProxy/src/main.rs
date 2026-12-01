@@ -123,14 +123,22 @@ fn main() {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    auto_update::run_startup_auto_update(&rad_cfg_path, work_dir);
-    let config = match ProxyConfig::load_or_create(&cfg_path) {
+    if adopted_upgrade.is_none() {
+        auto_update::run_startup_auto_update(&rad_cfg_path, work_dir);
+    }
+    let mut config = match ProxyConfig::load_or_create(&cfg_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             error!(%err, path = %cfg_path.display(), "failed to load config");
             exit_with_pause(1);
         }
     };
+    if let Some(fav) = adopted_upgrade
+        .as_ref()
+        .and_then(|s| s.favicon_data_uri.clone())
+    {
+        config.favicon = Some(fav);
+    }
     info!(config_version = config.config_version, config = %cfg_path.display(), "loaded config");
 
     let mut radons = RadonManager::new();
@@ -231,6 +239,7 @@ fn main() {
         server_count,
         state,
         rad_cfg_path,
+        adopted_upgrade,
     );
 
     #[cfg(not(unix))]
@@ -247,6 +256,7 @@ fn main() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_thread_per_core(
     bind_addr: std::net::SocketAddr,
     online_mode: bool,
@@ -255,6 +265,7 @@ fn run_thread_per_core(
     server_count: usize,
     state: Arc<ProxyState>,
     rad_cfg_path: std::path::PathBuf,
+    mut adopted_upgrade: Option<proxy::upgrade::UpgradeSnapshot>,
 ) {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -273,10 +284,22 @@ fn run_thread_per_core(
     );
     println!("Done ({elapsed:.2}s)! For help, type \"help\"");
 
+    let adopted_sessions = adopted_upgrade
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.sessions))
+        .unwrap_or_default();
+    let mut adopted_listeners: Vec<Option<i64>> = adopted_upgrade
+        .as_ref()
+        .map(|s| s.listeners.iter().map(|l| Some(l.raw_fd)).collect())
+        .unwrap_or_default();
+    let adopted_listener_count = adopted_listeners.len();
+    let adopted_session_count = adopted_sessions.len();
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     for idx in 0..workers {
         let state = Arc::clone(&state);
         let mut worker_shutdown = shutdown_rx.clone();
+        let adopted_fd = adopted_listeners.get_mut(idx).and_then(Option::take);
         std::thread::Builder::new()
             .name(format!("rad-worker-{idx}"))
             .spawn(move || {
@@ -286,13 +309,23 @@ fn run_thread_per_core(
                     .expect("failed to build worker runtime");
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(async move {
-                    let listener = match bind_reuseport_listener(bind_addr, tcp_fast_open) {
-                        Ok(l) => l,
-                        Err(err) => {
-                            error!(%bind_addr, worker = idx, %err, "failed to bind TCP listener");
-                            exit_with_pause(1);
-                        }
-                    };
+                    let adopted_listener = adopted_fd.and_then(|fd| {
+                        use std::os::unix::io::{FromRawFd, RawFd};
+                        let std_l = unsafe { std::net::TcpListener::from_raw_fd(fd as RawFd) };
+                        let _ = std_l.set_nonblocking(true);
+                        tokio::net::TcpListener::from_std(std_l).ok()
+                    });
+                    let listener = Arc::new(match adopted_listener {
+                        Some(l) => l,
+                        None => match bind_reuseport_listener(bind_addr, tcp_fast_open) {
+                            Ok(l) => l,
+                            Err(err) => {
+                                error!(%bind_addr, worker = idx, %err, "failed to bind TCP listener");
+                                exit_with_pause(1);
+                            }
+                        },
+                    });
+                    state.register_upgrade_listener(Arc::clone(&listener));
                     loop {
                         tokio::select! {
                             _ = worker_shutdown.changed() => break,
@@ -320,7 +353,23 @@ fn run_thread_per_core(
         .enable_all()
         .build()
         .expect("failed to build control runtime");
-    rt.block_on(run_control_loop(state, shutdown_tx, None, rad_cfg_path));
+    rt.block_on(async move {
+        if adopted_session_count > 0 || adopted_listener_count > 0 {
+            for sess in adopted_sessions {
+                let sess_state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    proxy::resume_adopted_session(sess, sess_state).await;
+                });
+            }
+            info!(
+                sessions = adopted_session_count,
+                listeners = adopted_listener_count,
+                elapsed_ms = startup_started.elapsed().as_millis() as u64,
+                "Adopted {adopted_session_count} active sessions and {adopted_listener_count} listeners from hot upgrade"
+            );
+        }
+        run_control_loop(state, shutdown_tx, None, rad_cfg_path).await;
+    });
 }
 
 #[cfg(not(unix))]
@@ -374,9 +423,19 @@ fn run_multi_thread(
         });
         state.register_upgrade_listener(Arc::clone(&listener));
         if let Some(snap) = adopted_upgrade {
+            let sess_count = snap.sessions.len();
+            let listener_count = snap.listeners.len();
             for sess in snap.sessions {
-                info!(username = %sess.username, "resuming adopted hot-upgrade session");
+                let sess_state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    proxy::resume_adopted_session(sess, sess_state).await;
+                });
             }
+            info!(
+                sessions = sess_count,
+                listeners = listener_count,
+                "Adopted {sess_count} active sessions and {listener_count} listeners from hot upgrade"
+            );
         }
 
         let elapsed = std::time::Instant::now()
@@ -422,7 +481,19 @@ fn run_multi_thread(
 }
 
 async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe = rad_core::auto_update::promote_staged_binary_on_disk()?;
+    let passthrough_args: Vec<std::ffi::OsString> = {
+        let mut out = Vec::new();
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--hot-upgrade-fd" || arg == "--hot-upgrade-pipe" {
+                let _ = args.next();
+                continue;
+            }
+            out.push(arg);
+        }
+        out
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -431,6 +502,7 @@ async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
         let fd = proxy::upgrade::write_snapshot_memfd(&encoded)
             .map_err(|e| format!("write_snapshot_memfd: {e}"))?;
         let err = std::process::Command::new(exe)
+            .args(&passthrough_args)
             .arg("--hot-upgrade-fd")
             .arg(fd.to_string())
             .exec();
@@ -441,6 +513,7 @@ async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
         use std::io::Write;
         let pipe_name = format!(r"\\.\pipe\radproxy-upgrade-{}", std::process::id());
         let mut child = std::process::Command::new(&exe)
+            .args(&passthrough_args)
             .arg("--hot-upgrade-pipe")
             .arg(&pipe_name)
             .spawn()

@@ -861,6 +861,158 @@ pub(super) enum WireState {
     Play,
 }
 
+/// Reconstructs and immediately resumes an adopted `Play` session from a hot-upgrade snapshot.
+pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state: Arc<ProxyState>) {
+    #[cfg(unix)]
+    let (client_std, backend_std) = {
+        use std::os::unix::io::{FromRawFd, RawFd};
+        let c = unsafe { std::net::TcpStream::from_raw_fd(sess.client_fd as RawFd) };
+        let b = unsafe { std::net::TcpStream::from_raw_fd(sess.backend_fd as RawFd) };
+        (c, b)
+    };
+    #[cfg(windows)]
+    let (client_std, backend_std) = {
+        use std::os::windows::io::FromRawSocket;
+        let Ok(c_raw) = super::upgrade::adopt_wsa_socket(&sess.client_wsa_protocol_info) else {
+            return;
+        };
+        let Ok(b_raw) = super::upgrade::adopt_wsa_socket(&sess.backend_wsa_protocol_info) else {
+            return;
+        };
+        let c = unsafe { std::net::TcpStream::from_raw_socket(c_raw) };
+        let b = unsafe { std::net::TcpStream::from_raw_socket(b_raw) };
+        (c, b)
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (sess, state);
+        return;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let _ = client_std.set_nonblocking(true);
+        let _ = backend_std.set_nonblocking(true);
+        let Ok(client_tokio) = TcpStream::from_std(client_std) else {
+            return;
+        };
+        let Ok(mut backend) = TcpStream::from_std(backend_std) else {
+            return;
+        };
+        let mut client = EncryptedStream::from_cipher_state(client_tokio, sess.client_cipher);
+        let mut client_buf = BytesMut::from(&sess.client_buf[..]);
+        let backend_buf = BytesMut::from(&sess.backend_buf[..]);
+        let cfg = state.config.load();
+        let client_compression = sess
+            .client_compression_threshold
+            .and_then(|t| usize::try_from(t).ok())
+            .map(|threshold| CompressionConfig {
+                threshold,
+                max_uncompressed_size: cfg.max_packet_size,
+            });
+        let backend_compression = sess
+            .backend_compression_threshold
+            .and_then(|t| usize::try_from(t).ok())
+            .map(|threshold| CompressionConfig {
+                threshold,
+                max_uncompressed_size: cfg.max_packet_size,
+            });
+        let uuid = Uuid::from_bytes(sess.uuid);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        state.register_player(
+            sess.username.clone(),
+            uuid,
+            sess.target_server.clone(),
+            sess.protocol_version,
+            String::new(),
+            0,
+            control_tx.clone(),
+        );
+        state.online_players.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref server_name) = sess.target_server {
+            state.increment_server_player(server_name);
+        }
+
+        let mut client_state = WireState::Play;
+        let mut last_pos = PlayerHoldPos::default();
+        let mut player_lang = PlayerLocaleState::default();
+        let exit = super::play::proxy_with_server_switch(
+            &mut client,
+            &mut backend,
+            &mut client_buf,
+            backend_buf,
+            &mut client_state,
+            WireState::Play,
+            client_compression,
+            backend_compression,
+            None,
+            &state,
+            sess.peer_addr,
+            &sess.username,
+            sess.target_server.as_deref(),
+            &mut control_rx,
+            &mut last_pos,
+            &mut player_lang,
+            false,
+            sess.protocol_version,
+            None,
+            &cfg,
+        )
+        .await;
+
+        if let Some(ref server_name) = sess.target_server {
+            state.decrement_server_player(server_name);
+        }
+        if let ProxyExit::HotUpgradeExport { backend_buf } = exit {
+            let client_cipher = client.cipher_state();
+            let client_std = client.into_inner().into_std().ok();
+            let backend_std = backend.into_std().ok();
+            if let (Some(c_stream), Some(b_stream)) = (client_std, backend_std) {
+                #[cfg(unix)]
+                let (client_fd, backend_fd, client_wsa_protocol_info, backend_wsa_protocol_info) = {
+                    use std::os::unix::io::AsRawFd;
+                    let c_fd = c_stream.as_raw_fd();
+                    let b_fd = b_stream.as_raw_fd();
+                    let _ = super::upgrade::clear_cloexec(c_fd);
+                    let _ = super::upgrade::clear_cloexec(b_fd);
+                    (i64::from(c_fd), i64::from(b_fd), Vec::new(), Vec::new())
+                };
+                #[cfg(windows)]
+                let (client_fd, backend_fd, client_wsa_protocol_info, backend_wsa_protocol_info) = {
+                    use std::os::windows::io::AsRawSocket;
+                    (
+                        c_stream.as_raw_socket() as i64,
+                        b_stream.as_raw_socket() as i64,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+                std::mem::forget(c_stream);
+                std::mem::forget(b_stream);
+                state.send_upgrade_session(super::upgrade::SessionSnapshot {
+                    peer_addr: sess.peer_addr,
+                    username: sess.username.clone(),
+                    uuid: sess.uuid,
+                    target_server: sess.target_server.clone(),
+                    protocol_version: sess.protocol_version,
+                    client_compression_threshold: sess.client_compression_threshold,
+                    backend_compression_threshold: sess.backend_compression_threshold,
+                    client_cipher,
+                    backend_cipher: None,
+                    client_buf: client_buf.to_vec(),
+                    backend_buf: backend_buf.to_vec(),
+                    client_fd,
+                    backend_fd,
+                    client_wsa_protocol_info,
+                    backend_wsa_protocol_info,
+                });
+            }
+            return;
+        }
+        state.unregister_player(&sess.username, &control_tx);
+        state.online_players.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(super) enum ProxyExit {
     Closed,
     BackendClosed { kick_reason: Option<NbtTag> },
