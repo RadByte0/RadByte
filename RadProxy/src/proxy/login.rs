@@ -293,7 +293,8 @@ pub(super) async fn handle_login(
                     && handshake.protocol_version.0 == rad_core::PROTOCOL_VERSION
                     && cfg.seamless_restart;
                 let reason_matches_restart = kick_reason.as_ref().is_some_and(|r| {
-                    let s = format!("{r:?}").to_lowercase();
+                    let plain = super::play::format_nbt_reason(r);
+                    let s = strip_formatting_and_tags(&plain).to_lowercase();
                     cfg.restart_disconnect_reasons
                         .iter()
                         .any(|pat| !pat.is_empty() && s.contains(&pat.to_lowercase()))
@@ -525,39 +526,25 @@ pub(super) struct BackendProbes {
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>>,
 }
 
-async fn probe_status_ping(addr: SocketAddr) -> bool {
-    let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(addr)).await
-    else {
-        return false;
-    };
-    let hs = Handshake {
-        protocol_version: VarInt(rad_core::PROTOCOL_VERSION),
-        server_address: addr.ip().to_string(),
-        server_port: addr.port(),
-        next_state: rad_core::state::ConnectionState::Status,
-    };
-    let mut out = BytesMut::new();
-    if encode_packet_with_compression(&hs, &mut out, None).is_err()
-        || encode_packet_with_compression(&StatusRequest, &mut out, None).is_err()
-    {
-        return false;
+fn strip_formatting_and_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        if c == '<' {
+            for inner in chars.by_ref() {
+                if inner == '>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
     }
-    if tokio::time::timeout(Duration::from_millis(100), stream.write_all(&out))
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    let mut buf = BytesMut::with_capacity(1024);
-    matches!(
-        tokio::time::timeout(
-            Duration::from_millis(150),
-            read_next_frame(&mut stream, &mut buf, 65_536),
-        )
-        .await,
-        Ok(Ok(Some(pkt))) if pkt.id == StatusResponse::ID
-    )
+    out
 }
 
 impl BackendProbes {
@@ -587,8 +574,11 @@ impl BackendProbes {
             return true;
         }
         self.check_with(addr, async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            !probe_status_ping(addr).await
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            !matches!(
+                tokio::time::timeout(Duration::from_millis(50), TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            )
         })
         .await
     }
@@ -1443,5 +1433,18 @@ mod disconnect_component_tests {
             super::super::play::format_nbt_reason(&reason),
             "Вас забанено!"
         );
+    }
+
+    #[test]
+    fn strip_formatting_and_tags_matches_localized_restart_reason() {
+        let stripped = strip_formatting_and_tags(
+            "§cТехнічний рестарт сервера!\n<gray>Повертайтесь за мить.</gray>",
+        )
+        .to_lowercase();
+        assert_eq!(
+            stripped,
+            "технічний рестарт сервера!\nповертайтесь за мить."
+        );
+        assert!(stripped.contains("технічний рестарт"));
     }
 }

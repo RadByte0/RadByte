@@ -366,12 +366,22 @@ fn default_compression_level() -> i32 {
 
 fn default_restart_disconnect_reasons() -> Vec<String> {
     vec![
-        "Server closed".into(),
-        "Server is restarting".into(),
-        "Stopping the server".into(),
-        "Server shutting down".into(),
-        "Proxy restarting".into(),
-        "Сервер рестартится".into(),
+        "server closed".into(),
+        "server restarting".into(),
+        "server is restarting".into(),
+        "restarting".into(),
+        "shutting down".into(),
+        "server stopping".into(),
+        "stopping the server".into(),
+        "proxy restarting".into(),
+        "сервер рестартится".into(),
+        "технічний рестарт".into(),
+        "рестарт сервера".into(),
+        "перезавантаження сервера".into(),
+        "сервер перезавантажується".into(),
+        "сервер выключается".into(),
+        "перезагрузка сервера".into(),
+        "техработы".into(),
     ]
 }
 

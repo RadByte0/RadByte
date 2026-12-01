@@ -86,10 +86,58 @@ public final class RestartBroadcaster {
                 }
             } else if ("PlayerKickEvent".equals(name)) {
                 boolean stopping = (Boolean) bukkit.getMethod("isStopping").invoke(null);
-                if (stopping) {
+                if (stopping || isRestartKickReason(event)) {
+                    Object player = event.getClass().getMethod("getPlayer").invoke(event);
+                    sendToPlayer(plugin, player);
                     broadcastBukkit(plugin);
                 }
             }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isRestartKickReason(Object event) {
+        try {
+            Object raw = null;
+            try {
+                raw = event.getClass().getMethod("getReason").invoke(event);
+            } catch (Throwable ignored) {}
+            if (raw == null) {
+                return false;
+            }
+            String plain = stripColorCodes(raw.toString()).toLowerCase(Locale.ROOT);
+            return plain.contains("restart")
+                || plain.contains("\u0440\u0435\u0441\u0442\u0430\u0440\u0442") // рестарт
+                || plain.contains("\u043f\u0435\u0440\u0435\u0437\u0430\u0432\u0430\u043d\u0442\u0430\u0436\u0435\u043d\u043d\u044f") // перезавантаження
+                || plain.contains("shutting down")
+                || plain.contains("server closed")
+                || plain.contains("\u0442\u0435\u0445\u0440\u0430\u0431\u043e\u0442\u044b"); // техработы
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String stripColorCodes(String input) {
+        StringBuilder sb = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if ((c == '\u00a7' || c == '&') && i + 1 < input.length()) {
+                i++;
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static void sendToPlayer(Object plugin, Object player) {
+        if (player == null) {
+            return;
+        }
+        try {
+            Class<?> pluginClass = Class.forName("org.bukkit.plugin.Plugin");
+            Method send = player.getClass()
+                .getMethod("sendPluginMessage", pluginClass, String.class, byte[].class);
+            send.invoke(player, plugin, CHANNEL, PAYLOAD);
         } catch (Throwable ignored) {}
     }
 
