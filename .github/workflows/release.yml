@@ -22,7 +22,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes || true
+          gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
+            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes
 
   build:
     name: Build (${{ matrix.target }})
@@ -104,11 +105,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
       - name: Upload assets to GitHub Release (Windows)
         if: ${{ startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$env:GITHUB_REF_NAME" (Get-ChildItem release-assets).FullName --clobber
+          gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets).FullName --clobber
