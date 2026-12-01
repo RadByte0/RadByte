@@ -158,6 +158,7 @@ pub fn translate_motd_colors(input: &str) -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ProxyConfigFile {
     /// Configuration schema version (currently `1`).
     #[serde(default = "default_config_version")]
@@ -2046,6 +2047,83 @@ mod hold_and_ping_tests {
         assert_eq!(custom_ping.max_players, 50);
         assert_eq!(custom_ping.online_players_mode, "fake_plus_one");
         assert_eq!(custom_ping.cache_seconds, 5);
+    }
+
+    #[test]
+    fn exact_proxy_toml_schema_parses_cleanly() {
+        let toml_text = r#"
+config_version = 1
+
+[network]
+server_ip = "51.195.148.135"
+server_port = 30000
+online_mode = false
+prevent_client_proxy_connections = false
+haproxy_protocol = false
+haproxy_allow_untrusted = false
+haproxy_trusted_proxies = []
+tcp_fast_open = false
+
+[forwarding]
+forwarding_mode = "none"
+forwarding_secret = "change-me-radbyte-secret"
+proxy_brand = "RadProxy"
+bungeecord_messaging = true
+
+[status]
+motd = "RadProxy"
+motds = []
+reloading_motd = "§e§lRadProxy §7| §6Server is restarting..."
+favicon_path = "server-icon.png"
+max_players = 90
+enforce_max_players = false
+ping_passthrough = "none"
+sample_players_in_ping = false
+hover_sample = []
+online_players_mode = "actual"
+fixed_online_players = 0
+version_name = ""
+override_version_display = false
+cache_seconds = 3
+announce_forge = false
+
+[routing]
+backend_addr = "10.0.0.1:40000"
+default_server = "mayak"
+try_servers = ["mayak"]
+load_balance_strategy = "least_players"
+
+[servers.mayak]
+ip = "10.0.0.1"
+port = 40000
+
+[restart]
+seamless_restart = true
+seamless_restart_timeout_secs = 600
+seamless_restart_poll_ms = 300
+seamless_restart_keepalive_secs = 10
+seamless_restart_freeze = true
+seamless_restart_bossbar = true
+seamless_restart_actionbar = "Server is restarting, holding your session..."
+seamless_restart_message = "Server is restarting, please wait..."
+transfer_on_restart = true
+auto_return_from_fallback = true
+
+[timeouts]
+handshake_timeout_ms = 3000
+connect_timeout_ms = 3000
+read_timeout_ms = 30000
+compression_threshold = -1
+compression_level = -1
+max_packet_size = 2097152
+"#;
+        let path = std::env::temp_dir().join("radproxy_exact_schema_test.toml");
+        std::fs::write(&path, toml_text).unwrap();
+        let cfg = ProxyConfig::load_or_create(&path).expect("exact proxy.toml schema must parse");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.bind_addr, "51.195.148.135:30000".parse().unwrap());
+        assert!(cfg.seamless_restart);
+        assert_eq!(cfg.max_packet_size, 2_097_152);
     }
 
     #[test]
