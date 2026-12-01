@@ -1648,6 +1648,16 @@ async fn handle_server_command_inner(
             return;
         }
         let started = std::time::Instant::now();
+        if std::path::Path::new("server.toml").exists()
+            && let Err(err) =
+                crate::config::ServerConfig::load_or_create(std::path::Path::new("server.toml"))
+        {
+            reply_cmd(
+                tx,
+                format!("Reload aborted: invalid server.toml ({err}). Previous config kept."),
+            );
+            return;
+        }
         let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
         let mut kicked_whitelist = 0usize;
         if let Some(ref dir) = world_dir {

@@ -625,10 +625,20 @@ impl ProxyState {
         // Serialize the whole lifecycle so neither reload disables the other's
         // newly installed Radons or publishes an older configuration last.
         let _reload_guard = self.reload_lock.lock().expect("reload lock poisoned");
+        let started = Instant::now();
+        let prev_bind = self.config.load().bind_addr;
         let new_cfg = ProxyConfig::load_or_create(config_path)?;
         let mut new_radons = RadonManager::new();
         new_radons.load_from_dirs(&new_cfg.radons_dir, &new_cfg.radonfigs_dir)?;
         let count = new_radons.len();
+
+        if new_cfg.bind_addr != prev_bind {
+            warn!(
+                old = %prev_bind,
+                new = %new_cfg.bind_addr,
+                "network.server_ip / server_port changed; run 'rp update' or restart RadProxy to rebind"
+            );
+        }
 
         self.config.store(Arc::new(new_cfg.clone()));
         let prev_radons = self.radons.swap(Arc::new(new_radons));
@@ -662,6 +672,11 @@ impl ProxyState {
                 ));
             }
         }
+        info!(
+            radons = count,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Reload complete: proxy.toml, favicon, and {count} radon(s) reloaded"
+        );
         Ok(count)
     }
 
