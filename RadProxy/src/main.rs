@@ -558,12 +558,12 @@ async fn apply_proxy_update_and_restart(
     accept_handle: Option<tokio::task::JoinHandle<()>>,
 ) {
     state.current_radons().disable_all();
-    let _ = shutdown_tx.send(true);
-    if let Some(handle) = accept_handle {
-        let _ = handle.await;
-    }
     if let Err(err) = try_hot_upgrade_handoff(state).await {
         tracing::warn!(error = %err, "hot-upgrade socket handoff failed; falling back to transfer/restart");
+        let _ = shutdown_tx.send(true);
+        if let Some(handle) = accept_handle {
+            let _ = handle.await;
+        }
         let (transferred, kicked) =
             state.transfer_or_kick_all("Proxy is restarting to apply an update.");
         if transferred > 0 || kicked > 0 {

@@ -856,7 +856,15 @@ async fn hold_player_during_restart(
         }
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(hold_timeout_secs);
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(hold_timeout_secs);
+    let initial_cooldown = if cfg.seamless_restart_poll_ms >= 200 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(cfg.seamless_restart_poll_ms * 2)
+    };
+    let cooldown_until = now + initial_cooldown;
+    let mut consecutive_ready: u8 = 0;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(cfg.seamless_restart_poll_ms));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
@@ -882,6 +890,23 @@ async fn hold_player_during_restart(
         }
         tokio::select! {
             _ = poll_tick.tick() => {
+                if tokio::time::Instant::now() < cooldown_until {
+                    continue;
+                }
+                let ready = if cfg.seamless_restart_poll_ms >= 200 {
+                    if probe_status_ping(backend_addr).await {
+                        consecutive_ready = consecutive_ready.saturating_add(1);
+                        consecutive_ready >= 2
+                    } else {
+                        consecutive_ready = 0;
+                        false
+                    }
+                } else {
+                    true
+                };
+                if !ready {
+                    continue;
+                }
                 if let Ok(Ok(probe)) = tokio::time::timeout(
                     Duration::from_millis(400),
                     TcpStream::connect(backend_addr),

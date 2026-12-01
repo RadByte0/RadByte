@@ -2673,3 +2673,96 @@ async fn e2e_hold_on_join_waits_for_offline_backend_and_connects() {
     assert_eq!(success.username, "HoldJoiner");
     backend_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn quiesce_and_export_upgrade_captures_active_idle_play_session() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    cfg.seamless_restart = false;
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    let _backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536).await;
+        let login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<LoginStart>()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: login.player_uuid,
+                username: login.username,
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536).await;
+        out.clear();
+        encode_packet(
+            &rad_core::packet::configuration::FinishConfiguration,
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536).await;
+        out.clear();
+        encode_packet_with_compression(&test_play_login(), &mut out, None).unwrap();
+        sock.write_all(&out).await.unwrap();
+        // Keep backend socket idle while quiesce_and_export_upgrade runs
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: proxy_addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "IdlePlayer".into(),
+            player_uuid: Uuid::from_u128(0x1234),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536).await;
+    out.clear();
+    encode_packet(&rad_core::packet::login::LoginAcknowledged, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536).await;
+    out.clear();
+    encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536).await;
+
+    // Now the player is idle in Play; trigger quiesce_and_export_upgrade!
+    let snap = state.quiesce_and_export_upgrade(None).await;
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].username, "IdlePlayer");
+}
