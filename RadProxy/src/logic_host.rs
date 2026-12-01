@@ -1,4 +1,5 @@
 //! ABI v6 host runtime for RadProxy.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
