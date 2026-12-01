@@ -281,6 +281,12 @@ pub struct ProxyConfigFile {
     /// `[ping]` server list ping configuration.
     #[serde(default)]
     pub ping: PingConfig,
+    /// Disconnect reasons that trigger seamless restart holding even without `RadBridge`.
+    #[serde(default = "default_restart_disconnect_reasons")]
+    pub restart_disconnect_reasons: Vec<String>,
+    /// Hold players on unexpected backend TCP EOF / reset when `seamless_restart = true`.
+    #[serde(default = "default_true")]
+    pub hold_on_unexpected_eof: bool,
     /// Hold players in-world and reconnect automatically when the backend restarts.
     #[serde(default = "default_true")]
     pub seamless_restart: bool,
@@ -356,6 +362,17 @@ fn default_compression_threshold() -> i32 {
 
 fn default_compression_level() -> i32 {
     -1
+}
+
+fn default_restart_disconnect_reasons() -> Vec<String> {
+    vec![
+        "Server closed".into(),
+        "Server is restarting".into(),
+        "Stopping the server".into(),
+        "Server shutting down".into(),
+        "Proxy restarting".into(),
+        "Сервер рестартится".into(),
+    ]
 }
 
 fn default_query_port() -> u16 {
@@ -466,6 +483,8 @@ impl Default for ProxyConfigFile {
             query_show_plugins: false,
             hold: HoldConfig::default(),
             ping: PingConfig::default(),
+            restart_disconnect_reasons: default_restart_disconnect_reasons(),
+            hold_on_unexpected_eof: true,
         }
     }
 }
@@ -598,6 +617,10 @@ pub struct ProxyConfig {
     /// `[ping]` server list ping configuration.
     #[allow(dead_code)]
     pub ping: PingConfig,
+    /// Disconnect reasons that trigger seamless restart holding.
+    pub restart_disconnect_reasons: Vec<String>,
+    /// Hold players on unexpected backend TCP EOF / reset.
+    pub hold_on_unexpected_eof: bool,
 }
 
 impl ProxyConfig {
@@ -856,6 +879,8 @@ impl ProxyConfig {
             query_show_plugins: raw.query_show_plugins,
             hold: raw.hold,
             ping: raw.ping,
+            restart_disconnect_reasons: raw.restart_disconnect_reasons,
+            hold_on_unexpected_eof: raw.hold_on_unexpected_eof,
         })
     }
 }
@@ -2124,6 +2149,21 @@ max_packet_size = 2097152
         assert_eq!(cfg.bind_addr, "51.195.148.135:30000".parse().unwrap());
         assert!(cfg.seamless_restart);
         assert_eq!(cfg.max_packet_size, 2_097_152);
+    }
+
+    #[test]
+    fn restart_disconnect_reasons_match_expected_and_ignore_kicks() {
+        let reasons = default_restart_disconnect_reasons();
+        let matches = |msg: &str| {
+            let lower = msg.to_lowercase();
+            reasons
+                .iter()
+                .any(|pat| !pat.is_empty() && lower.contains(&pat.to_lowercase()))
+        };
+        assert!(matches("Server closed"));
+        assert!(matches("Server is restarting, please wait..."));
+        assert!(matches("Сервер рестартится!"));
+        assert!(!matches("You have been kicked by an operator"));
     }
 
     #[test]
