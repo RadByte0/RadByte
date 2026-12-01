@@ -22,8 +22,69 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || \
-            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes
+          if ! gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+            sed 's/^          //' <<EOF > release-notes.md
+          Download the binaries for your operating system and architecture, plus the universal **RadBridge** plugin/mod for seamless backend restarts.
+          See the repository [README](https://github.com/${GITHUB_REPOSITORY}#readme) for setup and configuration details.
+
+          <details>
+          <summary>RadServer</summary>
+
+          - [rad-server-x86_64-unknown-linux-gnu](${BASE}/rad-server-x86_64-unknown-linux-gnu)
+          - [rad-server-x86_64-unknown-linux-musl](${BASE}/rad-server-x86_64-unknown-linux-musl)
+          - [rad-server-aarch64-unknown-linux-gnu](${BASE}/rad-server-aarch64-unknown-linux-gnu)
+          - [rad-server-aarch64-unknown-linux-musl](${BASE}/rad-server-aarch64-unknown-linux-musl)
+          - [rad-server-x86_64-pc-windows-msvc.exe](${BASE}/rad-server-x86_64-pc-windows-msvc.exe)
+          - [rad-server-aarch64-pc-windows-msvc.exe](${BASE}/rad-server-aarch64-pc-windows-msvc.exe)
+          - [rad-server-x86_64-apple-darwin](${BASE}/rad-server-x86_64-apple-darwin)
+          - [rad-server-aarch64-apple-darwin](${BASE}/rad-server-aarch64-apple-darwin)
+
+          </details>
+
+          <details>
+          <summary>RadProxy</summary>
+
+          Supports zero-disconnect in-place upgrades via \`rp update\`.
+
+          - [rad-proxy-x86_64-unknown-linux-gnu](${BASE}/rad-proxy-x86_64-unknown-linux-gnu)
+          - [rad-proxy-x86_64-unknown-linux-musl](${BASE}/rad-proxy-x86_64-unknown-linux-musl)
+          - [rad-proxy-aarch64-unknown-linux-gnu](${BASE}/rad-proxy-aarch64-unknown-linux-gnu)
+          - [rad-proxy-aarch64-unknown-linux-musl](${BASE}/rad-proxy-aarch64-unknown-linux-musl)
+          - [rad-proxy-x86_64-pc-windows-msvc.exe](${BASE}/rad-proxy-x86_64-pc-windows-msvc.exe)
+          - [rad-proxy-aarch64-pc-windows-msvc.exe](${BASE}/rad-proxy-aarch64-pc-windows-msvc.exe)
+          - [rad-proxy-x86_64-apple-darwin](${BASE}/rad-proxy-x86_64-apple-darwin)
+          - [rad-proxy-aarch64-apple-darwin](${BASE}/rad-proxy-aarch64-apple-darwin)
+
+          </details>
+
+          <details>
+          <summary>RadLimbo</summary>
+
+          Supports self-updates via \`rl update\`.
+
+          - [rad-limbo-x86_64-unknown-linux-gnu](${BASE}/rad-limbo-x86_64-unknown-linux-gnu)
+          - [rad-limbo-x86_64-unknown-linux-musl](${BASE}/rad-limbo-x86_64-unknown-linux-musl)
+          - [rad-limbo-aarch64-unknown-linux-gnu](${BASE}/rad-limbo-aarch64-unknown-linux-gnu)
+          - [rad-limbo-aarch64-unknown-linux-musl](${BASE}/rad-limbo-aarch64-unknown-linux-musl)
+          - [rad-limbo-x86_64-pc-windows-msvc.exe](${BASE}/rad-limbo-x86_64-pc-windows-msvc.exe)
+          - [rad-limbo-aarch64-pc-windows-msvc.exe](${BASE}/rad-limbo-aarch64-pc-windows-msvc.exe)
+          - [rad-limbo-x86_64-apple-darwin](${BASE}/rad-limbo-x86_64-apple-darwin)
+          - [rad-limbo-aarch64-apple-darwin](${BASE}/rad-limbo-aarch64-apple-darwin)
+
+          </details>
+
+          <details>
+          <summary>RadBridge</summary>
+
+          Supports **Java 8–27** and **Minecraft 1.7.2 – latest** across **Paper / Spigot / Bukkit / Folia / Fabric / Forge / NeoForge** (drop into \`plugins/\` or \`mods/\`).
+
+          - [RadBridge-${GITHUB_REF_NAME}.jar](${BASE}/RadBridge-${GITHUB_REF_NAME}.jar)
+
+          </details>
+          EOF
+            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md --generate-notes
+          fi
 
   build:
     name: Build (${{ matrix.target }})
