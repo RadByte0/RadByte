@@ -26,7 +26,7 @@ use crate::radon::RadonManager;
 
 fn main() {
     #[cfg(unix)]
-    let _adopted_upgrade = {
+    let adopted_upgrade = {
         let mut args = std::env::args().skip(1);
         let mut fd_opt = None;
         while let Some(arg) = args.next() {
@@ -54,7 +54,7 @@ fn main() {
         })
     };
     #[cfg(windows)]
-    let _adopted_upgrade = {
+    let adopted_upgrade = {
         let mut args = std::env::args().skip(1);
         let mut pipe_opt = None;
         while let Some(arg) = args.next() {
@@ -225,6 +225,7 @@ fn main() {
         server_count,
         state,
         rad_cfg_path,
+        adopted_upgrade,
     );
 }
 
@@ -306,6 +307,7 @@ fn run_thread_per_core(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn run_multi_thread(
     bind_addr: std::net::SocketAddr,
     online_mode: bool,
@@ -314,6 +316,7 @@ fn run_multi_thread(
     server_count: usize,
     state: Arc<ProxyState>,
     rad_cfg_path: std::path::PathBuf,
+    adopted_upgrade: Option<proxy::upgrade::UpgradeSnapshot>,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -321,13 +324,43 @@ fn run_multi_thread(
         .expect("failed to build tokio runtime");
 
     rt.block_on(async move {
-        let listener = match bind_single_listener(bind_addr) {
-            Ok(l) => l,
-            Err(err) => {
-                error!(%bind_addr, %err, "failed to bind TCP listener");
-                exit_with_pause(1);
+        let adopted_listener = adopted_upgrade
+            .as_ref()
+            .and_then(|snap| snap.listeners.first())
+            .and_then(|ls| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::FromRawSocket;
+                    proxy::upgrade::adopt_wsa_socket(&ls.wsa_protocol_info)
+                        .ok()
+                        .and_then(|raw| {
+                            let std_l = unsafe { std::net::TcpListener::from_raw_socket(raw) };
+                            let _ = std_l.set_nonblocking(true);
+                            tokio::net::TcpListener::from_std(std_l).ok()
+                        })
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = ls;
+                    None
+                }
+            });
+        let listener = Arc::new(match adopted_listener {
+            Some(l) => l,
+            None => match bind_single_listener(bind_addr) {
+                Ok(l) => l,
+                Err(err) => {
+                    error!(%bind_addr, %err, "failed to bind TCP listener");
+                    exit_with_pause(1);
+                }
+            },
+        });
+        state.register_upgrade_listener(Arc::clone(&listener));
+        if let Some(snap) = adopted_upgrade {
+            for sess in snap.sessions {
+                info!(username = %sess.username, "resuming adopted hot-upgrade session");
             }
-        };
+        }
 
         let elapsed = std::time::Instant::now()
             .duration_since(std::time::Instant::now())
@@ -371,27 +404,88 @@ fn run_multi_thread(
     });
 }
 
+async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let snapshot = state.quiesce_and_export_upgrade(None).await;
+        let encoded = snapshot.encode()?;
+        let fd = proxy::upgrade::write_snapshot_memfd(&encoded)
+            .map_err(|e| format!("write_snapshot_memfd: {e}"))?;
+        let err = std::process::Command::new(exe)
+            .arg("--hot-upgrade-fd")
+            .arg(fd.to_string())
+            .exec();
+        Err(format!("exec failed: {err}"))
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let pipe_name = format!(r"\\.\pipe\radproxy-upgrade-{}", std::process::id());
+        let mut child = std::process::Command::new(&exe)
+            .arg("--hot-upgrade-pipe")
+            .arg(&pipe_name)
+            .spawn()
+            .map_err(|e| format!("spawn new binary: {e}"))?;
+        let target_pid = child.id();
+        let mut snapshot = state.quiesce_and_export_upgrade(Some(target_pid)).await;
+        for sess in &mut snapshot.sessions {
+            sess.client_wsa_protocol_info =
+                proxy::upgrade::duplicate_wsa_socket(sess.client_fd as u64, target_pid)
+                    .map_err(|e| format!("duplicate client socket: {e}"))?;
+            sess.backend_wsa_protocol_info =
+                proxy::upgrade::duplicate_wsa_socket(sess.backend_fd as u64, target_pid)
+                    .map_err(|e| format!("duplicate backend socket: {e}"))?;
+        }
+        let encoded = snapshot.encode()?;
+        let mut pipe_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&pipe_name)
+            .map_err(|e| {
+                let _ = child.kill();
+                format!("open upgrade pipe: {e}")
+            })?;
+        pipe_file.write_all(&encoded).map_err(|e| {
+            let _ = child.kill();
+            format!("write upgrade pipe: {e}")
+        })?;
+        drop(pipe_file);
+        std::process::exit(0);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (state, exe);
+        Err("hot-upgrade handoff not supported on this platform".to_owned())
+    }
+}
+
 async fn apply_proxy_update_and_restart(
     state: &ProxyState,
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     accept_handle: Option<tokio::task::JoinHandle<()>>,
 ) {
-    let (transferred, kicked) =
-        state.transfer_or_kick_all("Proxy is restarting to apply an update.");
-    if transferred > 0 || kicked > 0 {
-        info!(
-            transferred,
-            kicked, "notified online players before restart"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
     state.current_radons().disable_all();
     let _ = shutdown_tx.send(true);
     if let Some(handle) = accept_handle {
         let _ = handle.await;
     }
-    if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
-        error!(error = %e, "failed to apply staged update");
+    if let Err(err) = try_hot_upgrade_handoff(state).await {
+        tracing::warn!(error = %err, "hot-upgrade socket handoff failed; falling back to transfer/restart");
+        let (transferred, kicked) =
+            state.transfer_or_kick_all("Proxy is restarting to apply an update.");
+        if transferred > 0 || kicked > 0 {
+            info!(
+                transferred,
+                kicked, "notified online players before restart"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
+            error!(error = %e, "failed to apply staged update");
+        }
     }
 }
 

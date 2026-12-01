@@ -2437,3 +2437,31 @@ async fn e2e_slow_client_and_abrupt_backend_disconnect_bounded() {
         t.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn hot_upgrade_quiesce_exports_listeners_without_transfer() {
+    let tmp = std::env::temp_dir().join(format!(
+        "radproxy-hot-upgrade-test-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let cfg = ProxyConfig::load_or_create(&tmp).expect("default proxy config");
+    let _ = std::fs::remove_file(&tmp);
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let listener = Arc::new(
+        tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral listener"),
+    );
+    let addr = listener.local_addr().unwrap();
+    state.register_upgrade_listener(Arc::clone(&listener));
+
+    let quiesce_rx = state.subscribe_quiesce();
+    assert!(!*quiesce_rx.borrow());
+
+    let snapshot = state.quiesce_and_export_upgrade(None).await;
+    assert!(*quiesce_rx.borrow());
+    assert!(quiesce_rx.has_changed().unwrap_or(true));
+    assert_eq!(snapshot.listeners.len(), 1);
+    assert_eq!(snapshot.listeners[0].addr, addr);
+}

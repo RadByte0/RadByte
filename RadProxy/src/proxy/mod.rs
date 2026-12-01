@@ -142,6 +142,10 @@ pub struct ProxyState {
     passthrough_cache: Mutex<Option<CachedPassthrough>>,
     backend_probes: login::BackendProbes,
     motd_counter: AtomicU64,
+    quiesce_tx: tokio::sync::watch::Sender<bool>,
+    upgrade_snapshot_tx:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<upgrade::SessionSnapshot>>>,
+    upgrade_listeners: Mutex<Vec<Arc<tokio::net::TcpListener>>>,
 }
 
 impl ProxyState {
@@ -168,6 +172,9 @@ impl ProxyState {
             passthrough_cache: Mutex::new(None),
             backend_probes: login::BackendProbes::default(),
             motd_counter: AtomicU64::new(0),
+            quiesce_tx: tokio::sync::watch::channel(false).0,
+            upgrade_snapshot_tx: Mutex::new(None),
+            upgrade_listeners: Mutex::new(Vec::new()),
         }
     }
 
@@ -416,6 +423,103 @@ impl ProxyState {
             }
         }
         (transferred, kicked)
+    }
+
+    /// Registers a bound [`tokio::net::TcpListener`] for zero-disconnect hot-upgrade handoff.
+    pub fn register_upgrade_listener(&self, listener: Arc<tokio::net::TcpListener>) {
+        self.upgrade_listeners
+            .lock()
+            .expect("upgrade_listeners poisoned")
+            .push(listener);
+    }
+
+    /// Subscribes to the hot-upgrade quiesce signal.
+    pub(crate) fn subscribe_quiesce(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.quiesce_tx.subscribe()
+    }
+
+    /// Sends an exported [`upgrade::SessionSnapshot`] during hot-upgrade quiesce.
+    pub(crate) fn send_upgrade_session(&self, snap: upgrade::SessionSnapshot) {
+        if let Some(tx) = self
+            .upgrade_snapshot_tx
+            .lock()
+            .expect("upgrade_snapshot_tx poisoned")
+            .as_ref()
+        {
+            let _ = tx.send(snap);
+        }
+    }
+
+    /// Signals all active Play sessions to quiesce at the next frame boundary and collects
+    /// their [`upgrade::SessionSnapshot`]s alongside all registered listeners.
+    pub async fn quiesce_and_export_upgrade(
+        &self,
+        #[allow(unused_variables)] target_pid: Option<u32>,
+    ) -> upgrade::UpgradeSnapshot {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .upgrade_snapshot_tx
+            .lock()
+            .expect("upgrade_snapshot_tx poisoned") = Some(tx);
+
+        let expected = self
+            .active_players
+            .lock()
+            .expect("active_players poisoned")
+            .len();
+        let _ = self.quiesce_tx.send(true);
+
+        let mut sessions = Vec::with_capacity(expected);
+        if expected > 0 {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+            while sessions.len() < expected {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(snap)) => sessions.push(snap),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        *self
+            .upgrade_snapshot_tx
+            .lock()
+            .expect("upgrade_snapshot_tx poisoned") = None;
+
+        let listeners_guard = self
+            .upgrade_listeners
+            .lock()
+            .expect("upgrade_listeners poisoned");
+        let mut listeners = Vec::with_capacity(listeners_guard.len());
+        for listener in listeners_guard.iter() {
+            let Ok(addr) = listener.local_addr() else {
+                continue;
+            };
+            #[cfg(unix)]
+            let (raw_fd, wsa_protocol_info) = {
+                use std::os::unix::io::AsRawFd;
+                let fd = listener.as_raw_fd();
+                let _ = upgrade::clear_cloexec(fd);
+                (i64::from(fd), Vec::new())
+            };
+            #[cfg(windows)]
+            let (raw_fd, wsa_protocol_info) = {
+                use std::os::windows::io::AsRawSocket;
+                let sock = listener.as_raw_socket();
+                let info = target_pid
+                    .and_then(|pid| upgrade::duplicate_wsa_socket(sock, pid).ok())
+                    .unwrap_or_default();
+                (sock as i64, info)
+            };
+            listeners.push(upgrade::ListenerSnapshot {
+                addr,
+                raw_fd,
+                wsa_protocol_info,
+            });
+        }
+
+        upgrade::UpgradeSnapshot {
+            listeners,
+            sessions,
+        }
     }
 
     fn player_uuid(&self, username: &str) -> Option<Uuid> {

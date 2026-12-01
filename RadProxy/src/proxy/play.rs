@@ -92,10 +92,19 @@ pub(super) async fn proxy_with_server_switch(
     let mut auto_return_tick = tokio::time::interval(Duration::from_secs(5));
     auto_return_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     auto_return_tick.tick().await;
+    let mut quiesce_rx = state.subscribe_quiesce();
 
     loop {
+        if *quiesce_rx.borrow() {
+            return ProxyExit::HotUpgradeExport { backend_buf };
+        }
         let read_deadline = cfg.read_timeout.map(|d| last_activity + d);
         tokio::select! {
+            _ = quiesce_rx.changed() => {
+                if *quiesce_rx.borrow() {
+                    return ProxyExit::HotUpgradeExport { backend_buf };
+                }
+            }
             ctrl = control_rx.recv() => {
                 if let Some(msg) = ctrl {
                     match msg {

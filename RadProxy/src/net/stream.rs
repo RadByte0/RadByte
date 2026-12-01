@@ -31,6 +31,32 @@ impl EncryptedStream {
     pub fn enable_encryption(&mut self, shared_secret: &[u8; 16]) {
         self.cipher = Some(MinecraftCipher::new(shared_secret));
     }
+
+    /// Exports the current `AES-128-CFB8` cipher state, if encryption is enabled.
+    #[must_use]
+    pub fn cipher_state(&self) -> Option<rad_core::security::crypto::MinecraftCipherState> {
+        self.cipher.as_ref().map(MinecraftCipher::snapshot)
+    }
+
+    /// Restores an [`EncryptedStream`] from a [`TcpStream`] and optional [`MinecraftCipherState`].
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn from_cipher_state(
+        inner: TcpStream,
+        state: Option<rad_core::security::crypto::MinecraftCipherState>,
+    ) -> Self {
+        Self {
+            inner,
+            cipher: state.map(MinecraftCipher::from_snapshot),
+            enc_buf: Vec::new(),
+        }
+    }
+
+    /// Consumes the [`EncryptedStream`] and returns the underlying [`TcpStream`].
+    #[must_use]
+    pub fn into_inner(self) -> TcpStream {
+        self.inner
+    }
 }
 
 impl AsyncRead for EncryptedStream {

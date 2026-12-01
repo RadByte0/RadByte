@@ -415,6 +415,64 @@ pub(super) async fn handle_login(
                 break;
             }
             ProxyExit::Closed => break,
+            ProxyExit::HotUpgradeExport { backend_buf } => {
+                let client_cipher = client.cipher_state();
+                let client_std = client.into_inner().into_std().ok();
+                let backend_std = backend.into_std().ok();
+                if let (Some(c_stream), Some(b_stream)) = (client_std, backend_std) {
+                    #[cfg(unix)]
+                    let (
+                        client_fd,
+                        backend_fd,
+                        client_wsa_protocol_info,
+                        backend_wsa_protocol_info,
+                    ) = {
+                        use std::os::unix::io::AsRawFd;
+                        let c_fd = c_stream.as_raw_fd();
+                        let b_fd = b_stream.as_raw_fd();
+                        let _ = super::upgrade::clear_cloexec(c_fd);
+                        let _ = super::upgrade::clear_cloexec(b_fd);
+                        (i64::from(c_fd), i64::from(b_fd), Vec::new(), Vec::new())
+                    };
+                    #[cfg(windows)]
+                    let (
+                        client_fd,
+                        backend_fd,
+                        client_wsa_protocol_info,
+                        backend_wsa_protocol_info,
+                    ) = {
+                        use std::os::windows::io::AsRawSocket;
+                        (
+                            c_stream.as_raw_socket() as i64,
+                            b_stream.as_raw_socket() as i64,
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    };
+                    std::mem::forget(c_stream);
+                    std::mem::forget(b_stream);
+                    state.send_upgrade_session(super::upgrade::SessionSnapshot {
+                        peer_addr,
+                        username: identity.username.clone(),
+                        uuid: *identity.uuid.as_bytes(),
+                        target_server: current_server.clone(),
+                        protocol_version: handshake.protocol_version.into(),
+                        client_compression_threshold: client_compression
+                            .map(|c| c.threshold as i32),
+                        backend_compression_threshold: backend_compression
+                            .map(|c| c.threshold as i32),
+                        client_cipher,
+                        backend_cipher: None,
+                        client_buf: Vec::new(),
+                        backend_buf: backend_buf.to_vec(),
+                        client_fd,
+                        backend_fd,
+                        client_wsa_protocol_info,
+                        backend_wsa_protocol_info,
+                    });
+                }
+                return;
+            }
         }
     }
 
@@ -726,6 +784,7 @@ pub(super) enum ProxyExit {
     Closed,
     BackendClosed { kick_reason: Option<NbtTag> },
     Switch { name: String, addr: SocketAddr },
+    HotUpgradeExport { backend_buf: BytesMut },
 }
 
 pub(super) enum ProxyCommand<'a> {
