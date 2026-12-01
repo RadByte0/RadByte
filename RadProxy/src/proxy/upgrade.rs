@@ -42,6 +42,10 @@ pub struct SessionSnapshot {
 pub struct UpgradeSnapshot {
     pub listeners: Vec<ListenerSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
+    #[serde(default)]
+    pub rsa_pkcs8_der: Option<Vec<u8>>,
+    #[serde(default)]
+    pub favicon_data_uri: Option<String>,
 }
 
 impl UpgradeSnapshot {
@@ -228,6 +232,7 @@ mod tests {
                 client_wsa_protocol_info: Vec::new(),
                 backend_wsa_protocol_info: Vec::new(),
             }],
+            ..Default::default()
         };
 
         let encoded = snap.encode().unwrap();

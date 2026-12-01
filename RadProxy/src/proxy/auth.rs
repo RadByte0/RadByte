@@ -2,7 +2,7 @@
 
 use rad_core::error::{Error, Result};
 use rad_core::packet::login::GameProfileProperty;
-use rsa::pkcs8::EncodePublicKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -27,6 +27,30 @@ impl ProxyKeypair {
             .as_bytes()
             .to_vec();
 
+        Ok(Self {
+            private_key,
+            public_key_der,
+        })
+    }
+
+    /// Exports the RSA private key as PKCS#8 DER bytes for zero-downtime hot upgrade.
+    pub fn to_pkcs8_der(&self) -> Result<Vec<u8>> {
+        self.private_key
+            .to_pkcs8_der()
+            .map(|doc| doc.as_bytes().to_vec())
+            .map_err(|e| Error::Crypto(format!("PKCS#8 encode failed: {e}")))
+    }
+
+    /// Restores a [`ProxyKeypair`] from PKCS#8 DER bytes.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        let private_key = RsaPrivateKey::from_pkcs8_der(der)
+            .map_err(|e| Error::Crypto(format!("PKCS#8 decode failed: {e}")))?;
+        let public_key_der = private_key
+            .to_public_key()
+            .to_public_key_der()
+            .map_err(|e| Error::Crypto(format!("SPKI encode failed: {e}")))?
+            .as_bytes()
+            .to_vec();
         Ok(Self {
             private_key,
             public_key_der,

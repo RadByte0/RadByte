@@ -219,8 +219,13 @@ async fn async_main() {
                         );
                     }
                     "reload" | "rl reload" | "radlimbo reload" => {
+                        let started = std::time::Instant::now();
                         match state.reload_from_disk(&cfg_path) {
-                            Ok(()) => info!(config = %cfg_path.display(), "reloaded RadLimbo configuration"),
+                            Ok(()) => info!(
+                                config = %cfg_path.display(),
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                "Reload complete: limbo.properties and favicon reloaded"
+                            ),
                             Err(e) => error!(error = %e, "failed to reload RadLimbo configuration"),
                         }
                     }

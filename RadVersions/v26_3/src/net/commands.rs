@@ -1647,7 +1647,16 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Permission denied.".into());
             return;
         }
+        let started = std::time::Instant::now();
+        let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
+        let mut kicked_whitelist = 0usize;
+        if let Some(ref dir) = world_dir {
+            let loaded_access = AccessControl::load_from_dir(dir);
+            *state.access.write().await = loaded_access;
+            kicked_whitelist = state.enforce_whitelist_online().await;
+        }
         let reloaded = crate::radon::ServerRadonManager::load_dir(std::path::Path::new("radons"));
+        let radon_count = reloaded.list().len();
         *state.radons.write().await = reloaded;
         let loaded_recipes = {
             let world = state.world.read().await;
@@ -1658,9 +1667,27 @@ async fn handle_server_command_inner(
         };
         let rcount = loaded_recipes.len();
         *state.recipes.write().await = loaded_recipes;
+
+        // Push refreshed declare_commands to all online players without disconnecting them.
+        let targets: Vec<super::OutboundSender> = {
+            let players = state.players.read().await;
+            players.values().map(|p| p.tx.clone()).collect()
+        };
+        let mut pkt_buf = bytes::BytesMut::new();
+        if rad_core::protocol::codec::encode_packet(&build_declare_commands(), &mut pkt_buf).is_ok()
+        {
+            let pkt = pkt_buf.freeze();
+            for ptx in targets {
+                let _ = ptx.try_send(pkt.clone());
+            }
+        }
+
+        let elapsed_ms = started.elapsed().as_millis();
         reply_cmd(
             tx,
-            format!("Reloaded server radons and {rcount} custom recipe(s)."),
+            format!(
+                "Reload complete: access lists (kicked={kicked_whitelist}), {radon_count} radon(s), and {rcount} custom recipe(s) reloaded in {elapsed_ms}ms."
+            ),
         );
     } else if cmd.eq_ignore_ascii_case("radons") {
         if perm_level < 4 {

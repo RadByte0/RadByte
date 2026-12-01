@@ -517,9 +517,14 @@ impl ProxyState {
             });
         }
 
+        let rsa_pkcs8_der = self.keypair.as_ref().and_then(|kp| kp.to_pkcs8_der().ok());
+        let favicon_data_uri = self.config.load().favicon.clone();
+
         upgrade::UpgradeSnapshot {
             listeners,
             sessions,
+            rsa_pkcs8_der,
+            favicon_data_uri,
         }
     }
 
@@ -604,7 +609,7 @@ impl ProxyState {
         new_radons.load_from_dirs(&new_cfg.radons_dir, &new_cfg.radonfigs_dir)?;
         let count = new_radons.len();
 
-        self.config.store(Arc::new(new_cfg));
+        self.config.store(Arc::new(new_cfg.clone()));
         let prev_radons = self.radons.swap(Arc::new(new_radons));
         prev_radons.disable_all();
         self.status_cache.store(None);
@@ -612,6 +617,30 @@ impl ProxyState {
             .passthrough_cache
             .lock()
             .expect("passthrough_cache poisoned") = None;
+
+        // Immediately enforce newly added bans (or whitelist if kick_existing_players is enabled).
+        let guard = self.active_players.lock().expect("active_players poisoned");
+        for (lower_name, player) in guard.iter() {
+            let banned = new_cfg
+                .banned_players
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(lower_name));
+            let not_whitelisted = new_cfg.whitelist_enabled
+                && new_cfg.kick_existing_players
+                && !new_cfg
+                    .whitelist
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(lower_name));
+            if banned {
+                let _ = player.tx.send(PlayerControl::Kick(
+                    "You have been banned from this proxy.".to_owned(),
+                ));
+            } else if not_whitelisted {
+                let _ = player.tx.send(PlayerControl::Kick(
+                    "You are not whitelisted on this proxy.".to_owned(),
+                ));
+            }
+        }
         Ok(count)
     }
 

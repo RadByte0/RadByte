@@ -139,12 +139,28 @@ fn main() {
     }
 
     let keypair = if config.online_mode {
-        info!("generating 1024-bit RSA keypair for online-mode");
-        match ProxyKeypair::generate() {
-            Ok(kp) => Some(kp),
-            Err(err) => {
-                error!(%err, "failed to generate RSA keypair");
-                exit_with_pause(1);
+        if let Some(der) = adopted_upgrade
+            .as_ref()
+            .and_then(|s| s.rsa_pkcs8_der.as_deref())
+        {
+            match ProxyKeypair::from_pkcs8_der(der) {
+                Ok(kp) => {
+                    info!("restored 1024-bit RSA keypair from hot-upgrade snapshot");
+                    Some(kp)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to restore RSA keypair from snapshot; regenerating");
+                    ProxyKeypair::generate().ok()
+                }
+            }
+        } else {
+            info!("generating 1024-bit RSA keypair for online-mode");
+            match ProxyKeypair::generate() {
+                Ok(kp) => Some(kp),
+                Err(err) => {
+                    error!(%err, "failed to generate RSA keypair");
+                    exit_with_pause(1);
+                }
             }
         }
     } else {

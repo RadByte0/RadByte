@@ -2465,3 +2465,64 @@ async fn hot_upgrade_quiesce_exports_listeners_without_transfer() {
     assert_eq!(snapshot.listeners.len(), 1);
     assert_eq!(snapshot.listeners[0].addr, addr);
 }
+
+#[test]
+fn proxy_reload_updates_valid_config_and_rolls_back_on_broken_toml() {
+    let tmp =
+        std::env::temp_dir().join(format!("radproxy-reload-test-{}.toml", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let cfg = ProxyConfig::load_or_create(&tmp).expect("initial config");
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+    let path_str = tmp.to_string_lossy().to_string();
+
+    // Update max_players on disk and reload
+    let original = std::fs::read_to_string(&tmp).expect("read initial toml");
+    let updated = original.replace("max_players = 1000", "max_players = 250");
+    std::fs::write(&tmp, updated).expect("write updated toml");
+    assert!(state.reload(&path_str).is_ok());
+    assert_eq!(state.config.load().max_players, 250);
+
+    // Write broken TOML and verify reload fails while preserving max_players = 250
+    std::fs::write(&tmp, "this is not = [valid toml").expect("write broken toml");
+    assert!(state.reload(&path_str).is_err());
+    assert_eq!(state.config.load().max_players, 250);
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn hot_upgrade_snapshot_restores_rsa_and_favicon_under_5ms() {
+    let tmp = std::env::temp_dir().join(format!(
+        "radproxy-rsa-upgrade-test-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut cfg = ProxyConfig::load_or_create(&tmp).expect("initial config");
+    cfg.favicon = Some("data:image/png;base64,AAAA".to_owned());
+    let _ = std::fs::remove_file(&tmp);
+
+    let keypair = crate::proxy::auth::ProxyKeypair::generate().expect("generate RSA keypair");
+    let expected_pub = keypair.public_key_der.clone();
+    let state = ProxyState::new(cfg, RadonManager::new(), Some(keypair));
+
+    let snap = state.quiesce_and_export_upgrade(None).await;
+    let encoded = snap.encode().expect("encode UpgradeSnapshot");
+
+    let start = std::time::Instant::now();
+    let decoded = crate::proxy::upgrade::UpgradeSnapshot::decode(&encoded).expect("decode");
+    let restored = crate::proxy::auth::ProxyKeypair::from_pkcs8_der(
+        decoded.rsa_pkcs8_der.as_deref().expect("rsa_pkcs8_der"),
+    )
+    .expect("restore RSA keypair");
+    let elapsed = start.elapsed();
+
+    assert_eq!(restored.public_key_der, expected_pub);
+    assert_eq!(
+        decoded.favicon_data_uri.as_deref(),
+        Some("data:image/png;base64,AAAA")
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(5),
+        "RSA/favicon restore took {elapsed:?}, expected < 5ms"
+    );
+}
