@@ -521,15 +521,74 @@ pub(super) struct BackendProbes {
             std::collections::HashMap<SocketAddr, tokio::sync::watch::Receiver<Option<bool>>>,
         >,
     >,
+    restarting:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>>,
+}
+
+async fn probe_status_ping(addr: SocketAddr) -> bool {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(addr)).await
+    else {
+        return false;
+    };
+    let hs = Handshake {
+        protocol_version: VarInt(rad_core::PROTOCOL_VERSION),
+        server_address: addr.ip().to_string(),
+        server_port: addr.port(),
+        next_state: rad_core::state::ConnectionState::Status,
+    };
+    let mut out = BytesMut::new();
+    if encode_packet_with_compression(&hs, &mut out, None).is_err()
+        || encode_packet_with_compression(&StatusRequest, &mut out, None).is_err()
+    {
+        return false;
+    }
+    if tokio::time::timeout(Duration::from_millis(100), stream.write_all(&out))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = BytesMut::with_capacity(1024);
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            read_next_frame(&mut stream, &mut buf, 65_536),
+        )
+        .await,
+        Ok(Ok(Some(pkt))) if pkt.id == StatusResponse::ID
+    )
 }
 
 impl BackendProbes {
+    pub(super) fn mark_restarting(&self, addr: SocketAddr) {
+        self.restarting
+            .lock()
+            .expect("restarting backends poisoned")
+            .insert(addr, std::time::Instant::now());
+    }
+
+    pub(super) fn is_marked_restarting(&self, addr: SocketAddr) -> bool {
+        let mut guard = self
+            .restarting
+            .lock()
+            .expect("restarting backends poisoned");
+        if let Some(ts) = guard.get(&addr) {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return true;
+            }
+            guard.remove(&addr);
+        }
+        false
+    }
+
     async fn stopped_accepting(&self, addr: SocketAddr) -> bool {
+        if self.is_marked_restarting(addr) {
+            return true;
+        }
         self.check_with(addr, async move {
-            !matches!(
-                tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await,
-                Ok(Ok(_))
-            )
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            !probe_status_ping(addr).await
         })
         .await
     }
@@ -1294,10 +1353,35 @@ mod disconnect_component_tests {
     async fn only_holds_when_backend_stops_accepting() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = BytesMut::with_capacity(512);
+                let _ = s.read_buf(&mut buf).await;
+                let mut out = BytesMut::new();
+                let resp = StatusResponse {
+                    json: r#"{"version":{"name":"26.3","protocol":777},"players":{"max":100,"online":0},"description":{"text":"ok"}}"#.to_owned(),
+                };
+                let _ = encode_packet_with_compression(&resp, &mut out, None);
+                let _ = s.write_all(&out).await;
+            }
+        });
         let probes = BackendProbes::default();
         assert!(!probes.stopped_accepting(addr).await);
-        drop(listener);
+        server_task.abort();
+        let _ = server_task.await;
         assert!(probes.stopped_accepting(addr).await);
+    }
+
+    #[tokio::test]
+    async fn mark_restarting_returns_true_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let probes = BackendProbes::default();
+        probes.mark_restarting(addr);
+        let start = std::time::Instant::now();
+        assert!(probes.stopped_accepting(addr).await);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        drop(listener);
     }
 
     #[tokio::test]

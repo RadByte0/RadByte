@@ -909,6 +909,9 @@ async fn process_backend_buf(
                     PlayClientboundPluginMessage::decode_body(&mut &pkt.payload[..])
                 && plugin_pkt.channel == "rp:r"
             {
+                if let Ok(addr) = backend.peer_addr() {
+                    state.backend_probes.mark_restarting(addr);
+                }
                 if !out.is_empty() && client.write_all(out).await.is_err() {
                     return Err(ProxyExit::Closed);
                 }

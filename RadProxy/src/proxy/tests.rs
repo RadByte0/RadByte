@@ -699,8 +699,20 @@ async fn e2e_play_disconnect_moves_to_fallback() {
         )
         .unwrap();
         sock.write_all(&out).await.unwrap();
-        // The backend remains reachable: a normal kick must not trigger a restart hold.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The backend remains reachable and answers Status Ping: a normal kick must not trigger a restart hold.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Ok(Ok((mut probe_sock, _))) =
+            tokio::time::timeout_at(deadline, lobby_listener.accept()).await
+        {
+            let mut pbuf = BytesMut::new();
+            let _ = read_next_frame(&mut probe_sock, &mut pbuf, 65536).await;
+            let mut pout = BytesMut::new();
+            let resp = rad_core::packet::status::StatusResponse {
+                json: r#"{"version":{"name":"26.3","protocol":777},"players":{"max":100,"online":0},"description":{"text":"ok"}}"#.to_owned(),
+            };
+            let _ = encode_packet(&resp, &mut pout);
+            let _ = probe_sock.write_all(&pout).await;
+        }
     });
 
     let fallback_task = tokio::spawn(async move {
@@ -833,7 +845,7 @@ async fn e2e_play_disconnect_moves_to_fallback() {
         .unwrap();
 
     let _ = tokio::time::timeout(
-        Duration::from_millis(400),
+        Duration::from_millis(600),
         read_next_frame(&mut client, &mut in_buf, 65536),
     )
     .await

@@ -1,11 +1,13 @@
 package dev.radbyte.bridge;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.Collection;
+import java.util.Locale;
 
 /**
- * Pure-reflection broadcaster that sends the 7-byte {@code rp:r} ({@code [0x01]})
- * plugin message to connected players when the backend server shuts down.
+ * Pure-reflection broadcaster that sends the {@code rp:r} ({@code [0x01]})
+ * plugin message to connected players before the backend server kicks anyone on shutdown.
  */
 public final class RestartBroadcaster {
     public static final String CHANNEL = "rp:r";
@@ -13,7 +15,8 @@ public final class RestartBroadcaster {
 
     private RestartBroadcaster() {}
 
-    /** Registers the outgoing {@code rp:r} plugin channel on Bukkit/Spigot/Paper/Folia. */
+    /** Registers the outgoing {@code rp:r} plugin channel and early shutdown listeners on Bukkit/Spigot/Paper/Folia. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public static void registerBukkit(Object plugin) {
         try {
             Class<?> bukkit = Class.forName("org.bukkit.Bukkit");
@@ -22,7 +25,88 @@ public final class RestartBroadcaster {
             messenger.getClass()
                 .getMethod("registerOutgoingPluginChannel", pluginClass, String.class)
                 .invoke(messenger, plugin, CHANNEL);
+
+            Object pm = bukkit.getMethod("getPluginManager").invoke(null);
+            Class<?> listenerClass = Class.forName("org.bukkit.event.Listener");
+            Class<?> priorityClass = Class.forName("org.bukkit.event.EventPriority");
+            Class<?> executorClass = Class.forName("org.bukkit.plugin.EventExecutor");
+            Object lowest = Enum.valueOf((Class<Enum>) priorityClass, "LOWEST");
+
+            ClassLoader cl = plugin.getClass().getClassLoader();
+            Object listener = Proxy.newProxyInstance(cl, new Class<?>[] { listenerClass }, (p, m, a) -> null);
+            Object executor = Proxy.newProxyInstance(cl, new Class<?>[] { executorClass }, (p, m, args) -> {
+                if (args != null && args.length >= 2 && args[1] != null) {
+                    handleBukkitEvent(plugin, bukkit, args[1]);
+                }
+                return null;
+            });
+
+            Method registerEvent = pm.getClass().getMethod(
+                "registerEvent",
+                Class.class,
+                listenerClass,
+                priorityClass,
+                executorClass,
+                pluginClass
+            );
+
+            for (String eventName : new String[] {
+                "org.bukkit.event.player.PlayerJoinEvent",
+                "org.bukkit.event.player.PlayerCommandPreprocessEvent",
+                "org.bukkit.event.server.ServerCommandEvent",
+                "org.bukkit.event.server.RemoteServerCommandEvent",
+                "org.bukkit.event.player.PlayerKickEvent"
+            }) {
+                try {
+                    Class<?> eventClass = Class.forName(eventName);
+                    registerEvent.invoke(pm, eventClass, listener, lowest, executor, plugin);
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable ignored) {}
+    }
+
+    private static void handleBukkitEvent(Object plugin, Class<?> bukkit, Object event) {
+        try {
+            String name = event.getClass().getSimpleName();
+            if ("PlayerJoinEvent".equals(name)) {
+                Object messenger = bukkit.getMethod("getMessenger").invoke(null);
+                Class<?> pluginClass = Class.forName("org.bukkit.plugin.Plugin");
+                messenger.getClass()
+                    .getMethod("registerOutgoingPluginChannel", pluginClass, String.class)
+                    .invoke(messenger, plugin, CHANNEL);
+            } else if ("PlayerCommandPreprocessEvent".equals(name)) {
+                String msg = (String) event.getClass().getMethod("getMessage").invoke(event);
+                if (isRestartOrStopCommand(msg)) {
+                    broadcastBukkit(plugin);
+                }
+            } else if ("ServerCommandEvent".equals(name) || "RemoteServerCommandEvent".equals(name)) {
+                String cmd = (String) event.getClass().getMethod("getCommand").invoke(event);
+                if (isRestartOrStopCommand(cmd)) {
+                    broadcastBukkit(plugin);
+                }
+            } else if ("PlayerKickEvent".equals(name)) {
+                boolean stopping = (Boolean) bukkit.getMethod("isStopping").invoke(null);
+                if (stopping) {
+                    broadcastBukkit(plugin);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isRestartOrStopCommand(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.startsWith("/")) {
+            trimmed = trimmed.substring(1);
+        }
+        int space = trimmed.indexOf(' ');
+        String label = space >= 0 ? trimmed.substring(0, space) : trimmed;
+        return "restart".equals(label)
+            || "stop".equals(label)
+            || "spigot:restart".equals(label)
+            || "minecraft:stop".equals(label);
     }
 
     /** Sends {@code rp:r} to all online Bukkit/Spigot/Paper/Folia players. */
