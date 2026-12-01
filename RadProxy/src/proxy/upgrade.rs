@@ -1,0 +1,247 @@
+//! Zero-disconnect binary self-upgrade (`UpgradeSnapshot` + live socket handoff).
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+
+use rad_core::security::crypto::MinecraftCipherState;
+use serde::{Deserialize, Serialize};
+
+/// Magic header for serialized `UpgradeSnapshot` payloads.
+pub const UPGRADE_MAGIC: &[u8; 8] = b"RBPXUP01";
+
+/// Snapshot of a bound listener socket.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListenerSnapshot {
+    pub addr: SocketAddr,
+    pub raw_fd: i64,
+    pub wsa_protocol_info: Vec<u8>,
+}
+
+/// Snapshot of an active encrypted/compressed Play session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub peer_addr: SocketAddr,
+    pub username: String,
+    pub uuid: [u8; 16],
+    pub target_server: Option<String>,
+    pub protocol_version: i32,
+    pub client_compression_threshold: Option<i32>,
+    pub backend_compression_threshold: Option<i32>,
+    pub client_cipher: Option<MinecraftCipherState>,
+    pub backend_cipher: Option<MinecraftCipherState>,
+    pub client_buf: Vec<u8>,
+    pub backend_buf: Vec<u8>,
+    pub client_fd: i64,
+    pub backend_fd: i64,
+    pub client_wsa_protocol_info: Vec<u8>,
+    pub backend_wsa_protocol_info: Vec<u8>,
+}
+
+/// Complete serialized state handed off across a `RadProxy` binary self-upgrade.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpgradeSnapshot {
+    pub listeners: Vec<ListenerSnapshot>,
+    pub sessions: Vec<SessionSnapshot>,
+}
+
+impl UpgradeSnapshot {
+    /// Serializes the snapshot with the `RBPXUP01` magic header.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(UPGRADE_MAGIC.len() + json.len());
+        out.extend_from_slice(UPGRADE_MAGIC);
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    /// Validates the `RBPXUP01` magic header and deserializes the snapshot.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let rest = bytes
+            .strip_prefix(UPGRADE_MAGIC)
+            .ok_or_else(|| "invalid UpgradeSnapshot magic".to_string())?;
+        serde_json::from_slice(rest).map_err(|e| e.to_string())
+    }
+}
+
+/// Clears `FD_CLOEXEC` on a Unix file descriptor so it survives `exec`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn clear_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Creates an anonymous memory-backed FD (`memfd_create` on Linux, unlinked temp file on macOS)
+/// with `FD_CLOEXEC` cleared, writes `data` into it, and rewinds to offset 0.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn write_snapshot_memfd(data: &[u8]) -> std::io::Result<std::os::unix::io::RawFd> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::io::IntoRawFd;
+
+    #[cfg(target_os = "linux")]
+    let mut file = {
+        use std::os::unix::io::FromRawFd;
+        let name = c"radproxy_upgrade";
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let mut file = {
+        let path =
+            std::env::temp_dir().join(format!("radproxy-upgrade-{}.bin", std::process::id()));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        let _ = std::fs::remove_file(&path);
+        f
+    };
+
+    file.write_all(data)?;
+    file.seek(SeekFrom::Start(0))?;
+    let fd = file.into_raw_fd();
+    clear_cloexec(fd)?;
+    Ok(fd)
+}
+
+/// Reads an `UpgradeSnapshot` from `--hot-upgrade-fd <fd>` and closes the FD.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn read_snapshot_memfd(fd: std::os::unix::io::RawFd) -> Result<UpgradeSnapshot, String> {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    UpgradeSnapshot::decode(&buf)
+}
+
+/// Duplicates a WinSock2 socket for `target_pid` via `WSADuplicateSocketW`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn duplicate_wsa_socket(
+    sock: std::os::windows::io::RawSocket,
+    target_pid: u32,
+) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Networking::WinSock::{WSADuplicateSocketW, WSAPROTOCOL_INFOW};
+
+    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
+    let rc = unsafe { WSADuplicateSocketW(sock as usize, target_pid, &mut info) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&info as *const WSAPROTOCOL_INFOW).cast::<u8>(),
+            std::mem::size_of::<WSAPROTOCOL_INFOW>(),
+        )
+    };
+    Ok(bytes.to_vec())
+}
+
+/// Reconstructs a WinSock2 socket from `WSAPROTOCOL_INFOW` bytes via `WSASocketW`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn adopt_wsa_socket(proto_bytes: &[u8]) -> std::io::Result<std::os::windows::io::RawSocket> {
+    use windows_sys::Win32::Networking::WinSock::{
+        FROM_PROTOCOL_INFO, INVALID_SOCKET, WSA_FLAG_OVERLAPPED, WSAPROTOCOL_INFOW, WSASocketW,
+    };
+
+    if proto_bytes.len() != std::mem::size_of::<WSAPROTOCOL_INFOW>() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid WSAPROTOCOL_INFOW size",
+        ));
+    }
+    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            proto_bytes.as_ptr(),
+            (&mut info as *mut WSAPROTOCOL_INFOW).cast::<u8>(),
+            proto_bytes.len(),
+        );
+    }
+    let sock = unsafe {
+        WSASocketW(
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            FROM_PROTOCOL_INFO,
+            &info,
+            0,
+            WSA_FLAG_OVERLAPPED,
+        )
+    };
+    if sock == INVALID_SOCKET {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(sock as std::os::windows::io::RawSocket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rad_core::security::crypto::MinecraftCipher;
+
+    #[test]
+    fn upgrade_snapshot_preserves_aes_cfb8_and_compression_continuity() {
+        let secret = [0x42u8; 16];
+        let mut client_cipher = MinecraftCipher::new(&secret);
+        let mut backend_cipher = MinecraftCipher::new(&secret);
+
+        // Advance cipher state by encrypting/decrypting an odd-length chunk (19 bytes).
+        let mut pre = b"hello-pre-upgrade!!".to_vec();
+        client_cipher.encrypt(&mut pre);
+        backend_cipher.decrypt(&mut pre);
+        assert_eq!(&pre, b"hello-pre-upgrade!!");
+
+        let snap = UpgradeSnapshot {
+            listeners: vec![ListenerSnapshot {
+                addr: "0.0.0.0:30000".parse().unwrap(),
+                raw_fd: 3,
+                wsa_protocol_info: Vec::new(),
+            }],
+            sessions: vec![SessionSnapshot {
+                peer_addr: "127.0.0.1:55555".parse().unwrap(),
+                username: "AnarchByte".into(),
+                uuid: [1u8; 16],
+                target_server: Some("mayak".into()),
+                protocol_version: 777,
+                client_compression_threshold: Some(256),
+                backend_compression_threshold: Some(256),
+                client_cipher: Some(client_cipher.snapshot()),
+                backend_cipher: Some(backend_cipher.snapshot()),
+                client_buf: vec![1, 2, 3],
+                backend_buf: vec![4, 5],
+                client_fd: 10,
+                backend_fd: 11,
+                client_wsa_protocol_info: Vec::new(),
+                backend_wsa_protocol_info: Vec::new(),
+            }],
+        };
+
+        let encoded = snap.encode().unwrap();
+        let decoded = UpgradeSnapshot::decode(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Restore ciphers in the new process and verify stream continuity.
+        let mut new_client =
+            MinecraftCipher::from_snapshot(decoded.sessions[0].client_cipher.unwrap());
+        let mut new_backend =
+            MinecraftCipher::from_snapshot(decoded.sessions[0].backend_cipher.unwrap());
+        let mut post = b"post-upgrade-packet-payload".to_vec();
+        new_client.encrypt(&mut post);
+        new_backend.decrypt(&mut post);
+        assert_eq!(&post, b"post-upgrade-packet-payload");
+    }
+}

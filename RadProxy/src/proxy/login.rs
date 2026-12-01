@@ -293,17 +293,7 @@ pub(super) async fn handle_login(
                     && handshake.protocol_version.0 == rad_core::PROTOCOL_VERSION
                     && cfg.seamless_restart;
                 let backend_down = if should_check_backend {
-                    let check = async {
-                        for attempt in 0..10 {
-                            if state.backend_probes.stopped_accepting(backend_addr).await {
-                                return true;
-                            }
-                            if attempt < 9 {
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                            }
-                        }
-                        false
-                    };
+                    let check = state.backend_probes.stopped_accepting(backend_addr);
                     tokio::pin!(check);
                     loop {
                         tokio::select! {
@@ -558,19 +548,25 @@ async fn hold_player_during_restart(
     last_pos: PlayerHoldPos,
     cfg: &ProxyConfig,
 ) -> HoldResult {
-    if send_hold_chat(
-        client,
-        client_compression,
-        &cfg.seamless_restart_message,
-        false,
-    )
-    .await
-    .is_err()
+    let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
+        cfg.hold.max_hold_seconds
+    } else {
+        cfg.seamless_restart_timeout_secs
+    };
+    let freeze = cfg.seamless_restart_freeze && cfg.hold.freeze_in_place;
+    let hold_msg = if !cfg.hold.status_actionbar.is_empty() {
+        &cfg.hold.status_actionbar
+    } else {
+        &cfg.seamless_restart_message
+    };
+    if send_hold_chat(client, client_compression, hold_msg, false)
+        .await
+        .is_err()
     {
         return HoldResult::ClientClosed;
     }
     let mut tp_id = 900_000i32;
-    if cfg.seamless_restart_freeze
+    if freeze
         && send_freeze_position(client, client_compression, last_pos, tp_id)
             .await
             .is_err()
@@ -599,8 +595,7 @@ async fn hold_player_during_restart(
         }
     }
 
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(cfg.seamless_restart_timeout_secs);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(hold_timeout_secs);
     let mut poll_tick = tokio::time::interval(Duration::from_millis(cfg.seamless_restart_poll_ms));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));

@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rad_core::logic_abi::{ByteView, HostContext, LOGIC_OK, LogicVTable, PlaySessionInit};
+use rad_core::logic_abi::{ByteView, HostContext, PlaySessionInit};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -89,33 +89,12 @@ unsafe extern "C" fn proxy_set_state_blob(ctx: *mut c_void, key: ByteView, val: 
     true
 }
 
-fn load_proxy_vtable() -> LogicVTable {
-    let mut table = LogicVTable {
-        abi_version: 0,
-        struct_size: 0,
-        on_load: None,
-        tick: None,
-        handle_play_packet: None,
-        on_unload: None,
-        on_session_joined: None,
-        on_play_frame: None,
-        on_session_left: None,
-        save_state: None,
-        restore_state: None,
-    };
-    let status = unsafe {
-        rad_proxy_logic::rad_logic_get_vtable(&mut table, std::mem::size_of::<LogicVTable>())
-    };
-    assert_eq!(status, LOGIC_OK, "rad_proxy_logic vtable init failed");
-    table
-}
-
 /// Spawns the 20 TPS synchronous ABI v6 tick loop for RadProxy.
 pub fn spawn_proxy_tick_loop(
     mut rx: mpsc::Receiver<ProxyTickInput>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let table = load_proxy_vtable();
+        let table = rad_core::proxy_logic::proxy_logic_vtable();
         if let Some(on_load) = table.on_load {
             unsafe { on_load(std::ptr::null()) };
         }

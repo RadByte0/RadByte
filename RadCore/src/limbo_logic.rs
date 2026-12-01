@@ -1,20 +1,21 @@
 //! Synchronous ABI v6 logic module for RadLimbo.
+#![allow(missing_docs)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use bytes::{BufMut, BytesMut};
-use rad_core::codec::{RawPacket, encode_packet};
-use rad_core::logic_abi::{
+use crate::codec::{RawPacket, encode_packet};
+use crate::logic_abi::{
     ByteView, HostContext, LOGIC_ABI_VERSION, LOGIC_OK, LogicVTable, PlaySessionInit,
 };
-use rad_core::packet::Packet;
-use rad_core::packet::play::{
+use crate::packet::Packet;
+use crate::packet::play::{
     KeepAliveClientbound, KeepAliveServerbound, PlayLogin, SynchronizePlayerPosition,
 };
-use rad_core::prelude::Decode;
-use rad_core::types::VarInt;
+use crate::prelude::Decode;
+use crate::types::VarInt;
+use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
 const CHECKPOINT_KEY: &[u8] = b"rad_limbo_checkpoint";
@@ -190,15 +191,7 @@ impl LimboLogicState {
         let mut blob = Vec::with_capacity(MAGIC.len() + json.len());
         blob.put_slice(MAGIC);
         blob.put_slice(&json);
-        let key = ByteView {
-            ptr: CHECKPOINT_KEY.as_ptr(),
-            len: CHECKPOINT_KEY.len(),
-        };
-        let val = ByteView {
-            ptr: blob.as_ptr(),
-            len: blob.len(),
-        };
-        unsafe { (host.set_state_blob)(host.ctx, key, val) }
+        unsafe { crate::logic_abi::write_blob(host, CHECKPOINT_KEY, &blob) }
     }
 
     /// Restores Limbo state from the host blob store.
@@ -206,19 +199,9 @@ impl LimboLogicState {
     /// # Safety
     /// `host` must be valid for the duration of this call.
     pub unsafe fn restore_state(&mut self, host: &HostContext) -> bool {
-        let key = ByteView {
-            ptr: CHECKPOINT_KEY.as_ptr(),
-            len: CHECKPOINT_KEY.len(),
+        let Some(buf) = (unsafe { crate::logic_abi::read_blob(host, CHECKPOINT_KEY) }) else {
+            return false;
         };
-        let size = unsafe { (host.get_state_blob)(host.ctx, key, std::ptr::null_mut(), 0) };
-        if size == 0 || size == usize::MAX {
-            return false;
-        }
-        let mut buf = vec![0u8; size];
-        let copied = unsafe { (host.get_state_blob)(host.ctx, key, buf.as_mut_ptr(), size) };
-        if copied != size {
-            return false;
-        }
         let Some(rest) = buf.strip_prefix(MAGIC) else {
             return false;
         };
@@ -358,16 +341,10 @@ unsafe extern "C" fn limbo_restore_state(host: *const HostContext) -> i32 {
     }
 }
 
-/// Exports the ABI v6 `LogicVTable` for `rad_limbo_logic`.
-///
-/// # Safety
-/// `out` must be a valid, non-null pointer to [`LogicVTable`] with `size == size_of::<LogicVTable>()`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rad_logic_get_vtable(out: *mut LogicVTable, size: usize) -> i32 {
-    if out.is_null() || size != std::mem::size_of::<LogicVTable>() {
-        return LOGIC_ERR_INVALID_ARG;
-    }
-    let table = LogicVTable {
+/// Returns the ABI v6 `LogicVTable` for RadLimbo.
+#[must_use]
+pub fn limbo_logic_vtable() -> LogicVTable {
+    LogicVTable {
         abi_version: LOGIC_ABI_VERSION,
         struct_size: std::mem::size_of::<LogicVTable>() as u32,
         on_load: Some(limbo_on_load),
@@ -379,9 +356,7 @@ pub unsafe extern "C" fn rad_logic_get_vtable(out: *mut LogicVTable, size: usize
         on_session_left: Some(limbo_on_session_left),
         save_state: Some(limbo_save_state),
         restore_state: Some(limbo_restore_state),
-    };
-    unsafe { *out = table };
-    LOGIC_OK
+    }
 }
 
 #[cfg(test)]

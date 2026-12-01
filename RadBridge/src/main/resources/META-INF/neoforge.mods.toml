@@ -3,7 +3,7 @@ loaderVersion="[1,)"
 license="MIT"
 
 [[mods]]
-modId="rad_restart_bridge"
-version="1.0.0"
-displayName="RadRestartBridge"
+modId="radbridge"
+version="${VERSION}"
+displayName="RadBridge"
 description="Notifies RadProxy when the backend server is restarting."

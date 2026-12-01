@@ -93,3 +93,49 @@ pub struct LogicVTable {
     /// Validates and restores the checkpoint into the candidate module.
     pub restore_state: Option<unsafe extern "C" fn(*const HostContext) -> i32>,
 }
+
+/// Decodes a borrowed [`ByteView`] as UTF-8 (lossy), returning an empty string if null or empty.
+///
+/// # Safety
+/// `view.ptr` must be valid for `view.len` bytes if non-null.
+pub unsafe fn read_utf8_view(view: ByteView) -> String {
+    if view.ptr.is_null() || view.len == 0 {
+        return String::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(view.ptr, view.len) };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/// Writes a state blob into the host's 256 MiB blob store.
+///
+/// # Safety
+/// `host` must be valid for the duration of this call.
+pub unsafe fn write_blob(host: &HostContext, key: &[u8], data: &[u8]) -> bool {
+    let k = ByteView {
+        ptr: key.as_ptr(),
+        len: key.len(),
+    };
+    let v = ByteView {
+        ptr: data.as_ptr(),
+        len: data.len(),
+    };
+    unsafe { (host.set_state_blob)(host.ctx, k, v) }
+}
+
+/// Reads a state blob from the host's 256 MiB blob store.
+///
+/// # Safety
+/// `host` must be valid for the duration of this call.
+pub unsafe fn read_blob(host: &HostContext, key: &[u8]) -> Option<Vec<u8>> {
+    let k = ByteView {
+        ptr: key.as_ptr(),
+        len: key.len(),
+    };
+    let size = unsafe { (host.get_state_blob)(host.ctx, k, std::ptr::null_mut(), 0) };
+    if size == 0 || size == usize::MAX {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let copied = unsafe { (host.get_state_blob)(host.ctx, k, buf.as_mut_ptr(), size) };
+    if copied == size { Some(buf) } else { None }
+}

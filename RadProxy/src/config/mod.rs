@@ -55,8 +55,109 @@ pub enum LoadBalanceStrategy {
 pub const CONFIG_VERSION: u32 = 1;
 
 /// Serializable `rad.toml` configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `[hold]` configuration section for up to 10-minute session holding.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct HoldConfig {
+    pub enabled: bool,
+    pub max_hold_seconds: u64,
+    pub keepalive_interval_seconds: u64,
+    pub freeze_in_place: bool,
+    pub status_actionbar: String,
+}
+
+impl Default for HoldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hold_seconds: 600,
+            keepalive_interval_seconds: 10,
+            freeze_in_place: true,
+            status_actionbar: "Server is reloading, holding your session...".into(),
+        }
+    }
+}
+
+/// `[ping]` configuration section for customizable Server List Ping (SLP).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PingConfig {
+    pub mode: String,
+    pub motd_line1: String,
+    pub motd_line2: String,
+    pub reloading_motd_line1: String,
+    pub reloading_motd_line2: String,
+    pub max_players: i32,
+    pub online_players_mode: String,
+    pub fixed_online_players: i32,
+    pub hover_sample: Vec<String>,
+    pub version_name: String,
+    pub override_version_display: bool,
+    pub favicon_path: String,
+    pub cache_seconds: u64,
+}
+
+impl Default for PingConfig {
+    fn default() -> Self {
+        Self {
+            mode: "proxy".into(),
+            motd_line1: "§b§lRadByte Network §7| §f1.7.2 – 1.21.x".into(),
+            motd_line2: "§7Zero-disconnect proxy powered by Rust".into(),
+            reloading_motd_line1: "§e§lRadByte Network §7| §6Reloading...".into(),
+            reloading_motd_line2: "§7Active players are held safely — join back in a moment!"
+                .into(),
+            max_players: 100,
+            online_players_mode: "actual".into(),
+            fixed_online_players: 0,
+            hover_sample: vec![
+                "§bWelcome to RadByte!".into(),
+                "§7Powered by RadProxy".into(),
+            ],
+            version_name: String::new(),
+            override_version_display: false,
+            favicon_path: "server-icon.png".into(),
+            cache_seconds: 3,
+        }
+    }
+}
+
+/// Translates `&` color codes and `&#RRGGBB` hex codes into Minecraft `§` formatting.
+#[must_use]
+#[allow(dead_code)]
+pub fn translate_motd_colors(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '&' && i + 7 < chars.len() && chars[i + 1] == '#' {
+            let hex = &chars[i + 2..i + 8];
+            if hex.iter().all(|c| c.is_ascii_hexdigit()) {
+                out.push('§');
+                out.push('x');
+                for c in hex {
+                    out.push('§');
+                    out.push(c.to_ascii_lowercase());
+                }
+                i += 8;
+                continue;
+            }
+        }
+        if chars[i] == '&' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if "0123456789abcdefklmnorABCDEFKLMNOR".contains(next) {
+                out.push('§');
+                out.push(next.to_ascii_lowercase());
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProxyConfigFile {
     /// Configuration schema version (currently `1`).
     #[serde(default = "default_config_version")]
@@ -173,6 +274,12 @@ pub struct ProxyConfigFile {
     /// Optional `minecraft:brand` override shown in F3 (e.g., `"RadProxy"`).
     #[serde(default)]
     pub proxy_brand: Option<String>,
+    /// `[hold]` session holding configuration.
+    #[serde(default)]
+    pub hold: HoldConfig,
+    /// `[ping]` server list ping configuration.
+    #[serde(default)]
+    pub ping: PingConfig,
     /// Hold players in-world and reconnect automatically when the backend restarts.
     #[serde(default = "default_true")]
     pub seamless_restart: bool,
@@ -356,6 +463,8 @@ impl Default for ProxyConfigFile {
             query_port: default_query_port(),
             query_map: default_query_map(),
             query_show_plugins: false,
+            hold: HoldConfig::default(),
+            ping: PingConfig::default(),
         }
     }
 }
@@ -483,6 +592,11 @@ pub struct ProxyConfig {
     pub query_map: String,
     /// Whether to include loaded radons in GameSpy4 Query plugins list.
     pub query_show_plugins: bool,
+    /// `[hold]` session holding configuration.
+    pub hold: HoldConfig,
+    /// `[ping]` server list ping configuration.
+    #[allow(dead_code)]
+    pub ping: PingConfig,
 }
 
 impl ProxyConfig {
@@ -739,6 +853,8 @@ impl ProxyConfig {
                 raw.query_map
             },
             query_show_plugins: raw.query_show_plugins,
+            hold: raw.hold,
+            ping: raw.ping,
         })
     }
 }
@@ -1882,5 +1998,61 @@ mod tests {
         assert!(expanded.contains("seamless-restart="));
         assert!(expanded.contains("# forced-host.play.example.com=lobby"));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hold_and_ping_tests {
+    use super::*;
+
+    #[test]
+    fn hold_and_ping_defaults_and_deserialization_work() {
+        let hold_default: HoldConfig = toml::from_str("").expect("empty [hold] should parse");
+        assert!(hold_default.enabled);
+        assert_eq!(hold_default.max_hold_seconds, 600);
+        assert_eq!(hold_default.keepalive_interval_seconds, 10);
+        assert!(hold_default.freeze_in_place);
+
+        let ping_default: PingConfig = toml::from_str("").expect("empty [ping] should parse");
+        assert_eq!(ping_default.mode, "proxy");
+        assert_eq!(ping_default.max_players, 100);
+        assert_eq!(ping_default.cache_seconds, 3);
+
+        let custom_hold: HoldConfig = toml::from_str(
+            r#"
+            enabled = true
+            max_hold_seconds = 300
+            keepalive_interval_seconds = 5
+            freeze_in_place = false
+            status_actionbar = "Holding..."
+            "#,
+        )
+        .expect("custom [hold] should parse");
+        assert_eq!(custom_hold.max_hold_seconds, 300);
+        assert_eq!(custom_hold.keepalive_interval_seconds, 5);
+        assert!(!custom_hold.freeze_in_place);
+        assert_eq!(custom_hold.status_actionbar, "Holding...");
+
+        let custom_ping: PingConfig = toml::from_str(
+            r#"
+            mode = "passthrough"
+            max_players = 50
+            online_players_mode = "fake_plus_one"
+            cache_seconds = 5
+            "#,
+        )
+        .expect("custom [ping] should parse");
+        assert_eq!(custom_ping.mode, "passthrough");
+        assert_eq!(custom_ping.max_players, 50);
+        assert_eq!(custom_ping.online_players_mode, "fake_plus_one");
+        assert_eq!(custom_ping.cache_seconds, 5);
+    }
+
+    #[test]
+    fn motd_color_translation_supports_ampersand_and_hex() {
+        assert_eq!(
+            translate_motd_colors("&b&lRadByte &#FF5500Network"),
+            "§b§lRadByte §x§f§f§5§5§0§0Network"
+        );
     }
 }

@@ -11,5 +11,5 @@
 - **Disconnects**: `0`
 - **Dropped / Reordered Packets**: `0`
 - **Measured Tick-Boundary Swap Pause (`v26_3`)**: `223 µs` (`0.223 ms`, using raw uncompressed section arrays in `save_chunk_checkpoint` / `restore_chunk_checkpoint`; down from `8.523 ms` with Anvil zlib).
-- **Measured Tick-Boundary Swap Pause (`rad_limbo_logic`)**: `20 µs` (`0.020 ms`, `tests::release_limbo_hot_swap_continuity_under_2ms`, 0 disconnects).
-- **Measured Tick-Boundary Swap Pause (`rad_proxy_logic`)**: `38 µs` (`0.038 ms`, `tests::release_proxy_hot_swap_continuity_under_2ms`, 0 disconnects).
+- **Measured Tick-Boundary Swap Pause (`rad_core::limbo_logic`)**: `20 µs` (`0.020 ms`, `limbo_logic::tests::release_limbo_hot_swap_continuity_under_2ms`, 0 disconnects).
+- **Measured Tick-Boundary Swap Pause (`rad_core::proxy_logic`)**: `38 µs` (`0.038 ms`, `proxy_logic::tests::release_proxy_hot_swap_continuity_under_2ms`, 0 disconnects).

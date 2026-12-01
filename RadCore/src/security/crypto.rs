@@ -2,10 +2,20 @@
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};
-use cfb8::Encryptor;
-use cfb8::cipher::{BlockEncryptMut, KeyIvInit};
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
+
+/// Serializable snapshot of [`MinecraftCipher`] for zero-disconnect binary upgrades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinecraftCipherState {
+    /// 16-byte AES-128 key (shared secret).
+    pub key: [u8; 16],
+    /// 16-byte CFB-8 encryptor feedback shift register.
+    pub encrypt_iv: [u8; 16],
+    /// 16-byte CFB-8 decryptor feedback shift register.
+    pub decrypt_iv: [u8; 16],
+}
 
 /// Minecraft `AES-128-CFB8` symmetric stream cipher pair.
 ///
@@ -13,8 +23,9 @@ use uuid::Uuid;
 /// and the initial 16-byte IV. State is preserved across consecutive `encrypt` / `decrypt` calls.
 #[derive(Clone)]
 pub struct MinecraftCipher {
-    encryptor: Encryptor<Aes128>,
-    decrypt_aes: Aes128,
+    key: [u8; 16],
+    aes: Aes128,
+    encrypt_iv: [u8; 16],
     decrypt_iv: [u8; 16],
 }
 
@@ -22,20 +33,43 @@ impl MinecraftCipher {
     /// Creates a new [`MinecraftCipher`] from the 16-byte `shared_secret`.
     #[must_use]
     pub fn new(shared_secret: &[u8; 16]) -> Self {
-        Self {
-            encryptor: Encryptor::new_from_slices(shared_secret, shared_secret)
-                .expect("16-byte AES-128 key and IV are always valid"),
-            decrypt_aes: Aes128::new_from_slice(shared_secret)
-                .expect("16-byte AES-128 key is always valid"),
+        Self::from_snapshot(MinecraftCipherState {
+            key: *shared_secret,
+            encrypt_iv: *shared_secret,
             decrypt_iv: *shared_secret,
+        })
+    }
+
+    /// Captures the exact AES-128-CFB8 key and 16-byte feedback registers.
+    #[must_use]
+    pub fn snapshot(&self) -> MinecraftCipherState {
+        MinecraftCipherState {
+            key: self.key,
+            encrypt_iv: self.encrypt_iv,
+            decrypt_iv: self.decrypt_iv,
+        }
+    }
+
+    /// Restores a [`MinecraftCipher`] from a previously captured [`MinecraftCipherState`].
+    #[must_use]
+    pub fn from_snapshot(state: MinecraftCipherState) -> Self {
+        Self {
+            key: state.key,
+            aes: Aes128::new_from_slice(&state.key).expect("16-byte AES-128 key is always valid"),
+            encrypt_iv: state.encrypt_iv,
+            decrypt_iv: state.decrypt_iv,
         }
     }
 
     /// Encrypts `data` in place, advancing the CFB-8 stream state.
     pub fn encrypt(&mut self, data: &mut [u8]) {
         for byte in data {
-            let block = core::slice::from_mut(byte).into();
-            self.encryptor.encrypt_block_mut(block);
+            let mut block = aes::Block::from(self.encrypt_iv);
+            self.aes.encrypt_block(&mut block);
+            let cipher_byte = *byte ^ block[0];
+            *byte = cipher_byte;
+            self.encrypt_iv.copy_within(1..16, 0);
+            self.encrypt_iv[15] = cipher_byte;
         }
     }
 
@@ -59,7 +93,7 @@ impl MinecraftCipher {
                 b.into()
             });
 
-            self.decrypt_aes.encrypt_blocks(&mut blocks);
+            self.aes.encrypt_blocks(&mut blocks);
             for (j, byte) in chunk.iter_mut().enumerate() {
                 *byte ^= blocks[j][0];
             }
@@ -69,7 +103,7 @@ impl MinecraftCipher {
         for byte in remainder {
             let cipher_byte = *byte;
             let mut block = aes::Block::from(self.decrypt_iv);
-            self.decrypt_aes.encrypt_block(&mut block);
+            self.aes.encrypt_block(&mut block);
             *byte = cipher_byte ^ block[0];
             self.decrypt_iv.copy_within(1..16, 0);
             self.decrypt_iv[15] = cipher_byte;
@@ -146,6 +180,7 @@ mod tests {
     fn aes_cfb8_batched_decrypt_matches_reference() {
         use cfb8::Decryptor;
         use cfb8::cipher::BlockDecryptMut;
+        use cfb8::cipher::KeyIvInit;
 
         let secret = [0xA5_u8; 16];
         let mut enc = MinecraftCipher::new(&secret);

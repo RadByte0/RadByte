@@ -14,7 +14,6 @@ libloading.workspace = true
 mimalloc.workspace = true
 rad-api = { path = "../RadAPI" }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
-rad-proxy-logic = { path = "../RadProxyLogic" }
 rand.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 rsa.workspace = true
@@ -27,3 +26,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 wasmi.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

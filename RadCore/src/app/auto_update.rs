@@ -1042,9 +1042,10 @@ fn fetch_latest_release_tag_with_asset(
             .get("assets")
             .and_then(|v| v.as_array())
             .is_some_and(|assets| {
-                assets
-                    .iter()
-                    .any(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name))
+                assets.iter().any(|a| {
+                    a.get("name").and_then(|n| n.as_str()) == Some(asset_name)
+                        && a.get("size").and_then(|s| s.as_u64()).unwrap_or(0) > 0
+                })
             });
         if has_asset {
             return Some(tag.to_string());
@@ -1053,6 +1054,7 @@ fn fetch_latest_release_tag_with_asset(
     None
 }
 
+/// Checks for a newer launcher release and stages it, falling back to earlier releases if the latest asset is unavailable.
 #[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_with_clients(
     api_client: &reqwest::blocking::Client,
@@ -1069,40 +1071,32 @@ pub fn check_and_stage_launcher_with_clients(
         return Ok(None);
     }
     let asset = format!("{asset_prefix}-{target}{exe_ext}");
-    let mut url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-    let resp = match dl_client
-        .get(&url)
-        .send()
-        .and_then(|r| r.error_for_status())
-    {
-        Ok(r) => Some(r),
-        Err(primary_err) => {
-            if let Some(fallback_tag) =
-                fetch_latest_release_tag_with_asset(api_client, repo, &asset)
-            {
-                if !is_newer_version(&fallback_tag, current_version) {
-                    cleanup_stale_staged_update(current_version);
-                    return Ok(None);
-                }
-                latest_tag = fallback_tag;
-                url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-                None
-            } else {
-                return Err(format!("failed to download {url}: {primary_err}"));
-            }
-        }
+    let Some(ready_tag) = fetch_latest_release_tag_with_asset(api_client, repo, &asset) else {
+        tracing::debug!(tag = %latest_tag, %asset, "release asset not uploaded yet; skipping update check");
+        return Ok(None);
     };
+    if ready_tag != latest_tag {
+        tracing::debug!(
+            latest = %latest_tag,
+            fallback = %ready_tag,
+            %asset,
+            "latest release asset not uploaded yet; using earlier release"
+        );
+        latest_tag = ready_tag;
+    }
+    if !is_newer_version(&latest_tag, current_version) {
+        cleanup_stale_staged_update(current_version);
+        return Ok(None);
+    }
+    let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
     let need_download = !has_staged_binary_update()
         || staged_binary_update_tag().is_none_or(|staged| is_newer_version(&latest_tag, &staged));
     if need_download {
-        let resp = match resp {
-            Some(r) => r,
-            None => dl_client
-                .get(&url)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| format!("failed to download {url}: {e}"))?,
-        };
+        let resp = dl_client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("failed to download {url}: {e}"))?;
         stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))?;
     }
     Ok(Some(latest_tag))

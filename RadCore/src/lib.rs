@@ -46,10 +46,12 @@ pub const PROTOCOL_VERSION: i32 = 777;
 pub mod app;
 pub mod client;
 /// C ABI for experimental synchronous game logic modules.
+pub mod limbo_logic;
 pub mod logic_abi;
 pub mod logic_reload;
 pub mod packet;
 pub mod protocol;
+pub mod proxy_logic;
 pub mod registry_provider;
 pub mod security;
 pub mod version_package;

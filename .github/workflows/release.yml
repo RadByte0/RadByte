@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
-          for lib in rad_version_26_3 rad_limbo_logic rad_proxy_logic; do
+          for lib in rad_version_26_3; do
             for ext in dll so dylib; do
               for prefix in "" "lib"; do
                 src="target/${{ matrix.target }}/release/${prefix}${lib}.${ext}"
@@ -113,3 +113,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets).FullName --clobber
+
+  build-radbridge:
+    name: Build RadBridge JAR
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build RadBridge JAR
+        run: bash RadBridge/build.sh "${GITHUB_REF_NAME}"
+      - name: Upload RadBridge JAR to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar" --clobber

@@ -5,6 +5,7 @@ mod login;
 mod play;
 pub mod plugin_msg;
 mod routing;
+pub mod upgrade;
 
 #[cfg(test)]
 mod tests;

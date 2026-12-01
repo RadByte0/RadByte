@@ -1,5 +1,5 @@
-name: RadRestartBridge
-version: 1.0.0
-main: com.radbyte.restartbridge.RadRestartBridge
+name: RadBridge
+version: ${VERSION}
+main: dev.radbyte.bridge.RadBridgeBukkit
 folia-supported: true
 description: Notifies RadProxy when the backend server is restarting.
