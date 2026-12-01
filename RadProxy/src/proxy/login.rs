@@ -746,7 +746,15 @@ async fn hold_joining_player_until_backend_ready(
         .poll_interval_ms
         .max(50)
         .min(cfg.seamless_restart_poll_ms.max(50));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(hold_timeout_secs);
+    let now = tokio::time::Instant::now();
+    let deadline = now + Duration::from_secs(hold_timeout_secs);
+    let initial_cooldown = if poll_ms >= 200 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(poll_ms * 2)
+    };
+    let cooldown_until = now + initial_cooldown;
+    let mut consecutive_ready: u8 = 0;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(poll_ms));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(5));
@@ -759,6 +767,23 @@ async fn hold_joining_player_until_backend_ready(
         }
         tokio::select! {
             _ = poll_tick.tick() => {
+                if tokio::time::Instant::now() < cooldown_until {
+                    continue;
+                }
+                let ready = if poll_ms >= 200 {
+                    if probe_status_ping(backend_addr).await {
+                        consecutive_ready = consecutive_ready.saturating_add(1);
+                        consecutive_ready >= 2
+                    } else {
+                        consecutive_ready = 0;
+                        false
+                    }
+                } else {
+                    true
+                };
+                if !ready {
+                    continue;
+                }
                 if let Some((name, addr, stream)) = connect_with_fallback(
                     username,
                     current_server,
@@ -1068,81 +1093,159 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
             state.increment_server_player(server_name);
         }
 
+        let backend_addr = backend.peer_addr().ok().or_else(|| {
+            sess.target_server
+                .as_deref()
+                .and_then(|s| cfg.servers.get(s).copied())
+        });
         let mut client_state = WireState::Play;
+        let mut backend_state = WireState::Play;
         let mut last_pos = PlayerHoldPos::default();
         let mut player_lang = PlayerLocaleState::default();
-        let exit = super::play::proxy_with_server_switch(
-            &mut client,
-            &mut backend,
-            &mut client_buf,
-            backend_buf,
-            &mut client_state,
-            WireState::Play,
-            client_compression,
-            backend_compression,
-            None,
-            &state,
-            sess.peer_addr,
-            &sess.username,
-            sess.target_server.as_deref(),
-            &mut control_rx,
-            &mut last_pos,
-            &mut player_lang,
-            false,
-            sess.protocol_version,
-            None,
-            &cfg,
-        )
-        .await;
+        let mut backend_buf_cur = backend_buf;
+        let mut pending_chat: Option<String> = None;
 
-        if let Some(ref server_name) = sess.target_server {
-            state.decrement_server_player(server_name);
-        }
-        if let ProxyExit::HotUpgradeExport { backend_buf } = exit {
-            let client_cipher = client.cipher_state();
-            let client_std = client.into_inner().into_std().ok();
-            let backend_std = backend.into_std().ok();
-            if let (Some(c_stream), Some(b_stream)) = (client_std, backend_std) {
-                #[cfg(unix)]
-                let (client_fd, backend_fd, client_wsa_protocol_info, backend_wsa_protocol_info) = {
-                    use std::os::unix::io::AsRawFd;
-                    let c_fd = c_stream.as_raw_fd();
-                    let b_fd = b_stream.as_raw_fd();
-                    let _ = super::upgrade::clear_cloexec(c_fd);
-                    let _ = super::upgrade::clear_cloexec(b_fd);
-                    (i64::from(c_fd), i64::from(b_fd), Vec::new(), Vec::new())
-                };
-                #[cfg(windows)]
-                let (client_fd, backend_fd, client_wsa_protocol_info, backend_wsa_protocol_info) = {
-                    use std::os::windows::io::AsRawSocket;
-                    (
-                        c_stream.as_raw_socket() as i64,
-                        b_stream.as_raw_socket() as i64,
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                };
-                std::mem::forget(c_stream);
-                std::mem::forget(b_stream);
-                state.send_upgrade_session(super::upgrade::SessionSnapshot {
-                    peer_addr: sess.peer_addr,
-                    username: sess.username.clone(),
-                    uuid: sess.uuid,
-                    target_server: sess.target_server.clone(),
-                    protocol_version: sess.protocol_version,
-                    client_compression_threshold: sess.client_compression_threshold,
-                    backend_compression_threshold: sess.backend_compression_threshold,
-                    client_cipher,
-                    backend_cipher: None,
-                    client_buf: client_buf.to_vec(),
-                    backend_buf: backend_buf.to_vec(),
-                    client_fd,
-                    backend_fd,
-                    client_wsa_protocol_info,
-                    backend_wsa_protocol_info,
-                });
+        loop {
+            let live_cfg = state.config.load();
+            let exit = super::play::proxy_with_server_switch(
+                &mut client,
+                &mut backend,
+                &mut client_buf,
+                backend_buf_cur,
+                &mut client_state,
+                backend_state,
+                client_compression,
+                backend_compression,
+                pending_chat.take(),
+                &state,
+                sess.peer_addr,
+                &sess.username,
+                sess.target_server.as_deref(),
+                &mut control_rx,
+                &mut last_pos,
+                &mut player_lang,
+                false,
+                sess.protocol_version,
+                None,
+                &live_cfg,
+            )
+            .await;
+
+            if let Some(ref server_name) = sess.target_server {
+                state.decrement_server_player(server_name);
             }
-            return;
+            match exit {
+                ProxyExit::BackendClosed { kick_reason } if live_cfg.seamless_restart => {
+                    if let Some(b_addr) = backend_addr {
+                        let reason_matches = kick_reason.as_ref().is_some_and(|r| {
+                            let plain = super::play::format_nbt_reason(r);
+                            let s = strip_formatting_and_tags(&plain).to_lowercase();
+                            live_cfg
+                                .restart_disconnect_reasons
+                                .iter()
+                                .any(|pat| !pat.is_empty() && s.contains(&pat.to_lowercase()))
+                        });
+                        let unexpected_eof =
+                            kick_reason.is_none() && live_cfg.hold_on_unexpected_eof;
+                        let backend_down = reason_matches
+                            || unexpected_eof
+                            || state.backend_probes.stopped_accepting(b_addr).await;
+                        if backend_down {
+                            info!(
+                                peer_addr = %sess.peer_addr,
+                                username = %sess.username,
+                                backend_addr = %b_addr,
+                                "adopted session backend closed during play; holding player for seamless restart"
+                            );
+                            match hold_player_during_restart(
+                                &mut client,
+                                &mut client_buf,
+                                client_compression,
+                                b_addr,
+                                last_pos,
+                                &live_cfg,
+                            )
+                            .await
+                            {
+                                HoldResult::Reconnected(new_stream) => {
+                                    backend = new_stream;
+                                    let _ = backend.set_nodelay(true);
+                                    client_state = WireState::Configuration;
+                                    backend_state = WireState::Login;
+                                    backend_buf_cur = BytesMut::new();
+                                    pending_chat = Some(rad_core::i18n::translate(
+                                        player_lang.effective(),
+                                        rad_core::i18n::ClientMsg::Reconnected,
+                                    ));
+                                    if let Some(ref server_name) = sess.target_server {
+                                        state.increment_server_player(server_name);
+                                    }
+                                    continue;
+                                }
+                                HoldResult::ClientClosed | HoldResult::Timeout => break,
+                            }
+                        }
+                    }
+                    break;
+                }
+                ProxyExit::HotUpgradeExport { backend_buf } => {
+                    let client_cipher = client.cipher_state();
+                    let client_std = client.into_inner().into_std().ok();
+                    let backend_std = backend.into_std().ok();
+                    if let (Some(c_stream), Some(b_stream)) = (client_std, backend_std) {
+                        #[cfg(unix)]
+                        let (
+                            client_fd,
+                            backend_fd,
+                            client_wsa_protocol_info,
+                            backend_wsa_protocol_info,
+                        ) = {
+                            use std::os::unix::io::AsRawFd;
+                            let c_fd = c_stream.as_raw_fd();
+                            let b_fd = b_stream.as_raw_fd();
+                            let _ = super::upgrade::clear_cloexec(c_fd);
+                            let _ = super::upgrade::clear_cloexec(b_fd);
+                            (i64::from(c_fd), i64::from(b_fd), Vec::new(), Vec::new())
+                        };
+                        #[cfg(windows)]
+                        let (
+                            client_fd,
+                            backend_fd,
+                            client_wsa_protocol_info,
+                            backend_wsa_protocol_info,
+                        ) = {
+                            use std::os::windows::io::AsRawSocket;
+                            (
+                                c_stream.as_raw_socket() as i64,
+                                b_stream.as_raw_socket() as i64,
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        };
+                        std::mem::forget(c_stream);
+                        std::mem::forget(b_stream);
+                        state.send_upgrade_session(super::upgrade::SessionSnapshot {
+                            peer_addr: sess.peer_addr,
+                            username: sess.username.clone(),
+                            uuid: sess.uuid,
+                            target_server: sess.target_server.clone(),
+                            protocol_version: sess.protocol_version,
+                            client_compression_threshold: sess.client_compression_threshold,
+                            backend_compression_threshold: sess.backend_compression_threshold,
+                            client_cipher,
+                            backend_cipher: None,
+                            client_buf: client_buf.to_vec(),
+                            backend_buf: backend_buf.to_vec(),
+                            client_fd,
+                            backend_fd,
+                            client_wsa_protocol_info,
+                            backend_wsa_protocol_info,
+                        });
+                    }
+                    return;
+                }
+                _ => break,
+            }
         }
         state.unregister_player(&sess.username, &control_tx);
         state.online_players.fetch_sub(1, Ordering::Relaxed);
