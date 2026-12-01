@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "rad_restart_bridge",
+  "version": "1.0.0",
+  "name": "RadRestartBridge",
+  "description": "Notifies RadProxy when the backend server is restarting.",
+  "environment": "server",
+  "entrypoints": {
+    "server": [
+      "com.radbyte.restartbridge.RadRestartBridge::onFabricInit"
+    ]
+  }
+}

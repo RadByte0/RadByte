@@ -156,6 +156,18 @@ pub(crate) fn spawn_tick_loop_with_hook(
             tokio::select! {
                 biased;
                 _ = async { let _ = shutdown_rx.wait_for(|&s| s).await; } => {
+                    let pkt = rad_core::packet::play::PlayClientboundPluginMessage {
+                        channel: "rp:r".into(),
+                        data: vec![1],
+                    };
+                    let mut buf = bytes::BytesMut::new();
+                    if rad_core::codec::encode_packet(&pkt, &mut buf).is_ok() {
+                        let bytes = buf.freeze();
+                        let players = state.players.read().await;
+                        for player in players.values() {
+                            let _ = player.tx.try_send(bytes.clone());
+                        }
+                    }
                     break;
                 }
                 _ = ticker.tick() => {}

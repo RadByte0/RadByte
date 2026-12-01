@@ -360,7 +360,7 @@ async fn run_control_loop(
             Some(line) = cmd_rx.recv() => {
                 let cmd = line.trim();
                 ConsoleUi::echo_command(cmd);
-                if cmd.eq_ignore_ascii_case("update") {
+                if cmd.eq_ignore_ascii_case("rp update") || cmd.eq_ignore_ascii_case("update") {
                     let ready = if rad_core::auto_update::has_staged_binary_update() {
                         Ok(true)
                     } else {

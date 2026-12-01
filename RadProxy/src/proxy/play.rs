@@ -895,6 +895,19 @@ async fn process_backend_buf(
             }
 
             if *backend_state == WireState::Play
+                && pkt.id == PlayClientboundPluginMessage::ID
+                && let Ok(plugin_pkt) =
+                    PlayClientboundPluginMessage::decode_body(&mut &pkt.payload[..])
+                && plugin_pkt.channel == "rp:r"
+            {
+                if !out.is_empty() && client.write_all(out).await.is_err() {
+                    return Err(ProxyExit::Closed);
+                }
+                backend_buf.advance(frame_end);
+                return Err(ProxyExit::BackendClosed { kick_reason: None });
+            }
+
+            if *backend_state == WireState::Play
                 && cfg.bungeecord_messaging
                 && pkt.id == PlayClientboundPluginMessage::ID
                 && let Ok(plugin_pkt) =

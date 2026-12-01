@@ -239,7 +239,7 @@ async fn async_main() {
                             }
                         }
                     }
-                    "update" => {
+                    "rl update" | "update" => {
                         let ready = if rad_core::auto_update::has_staged_binary_update() {
                             Ok(true)
                         } else {
