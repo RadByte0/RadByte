@@ -25,6 +25,65 @@ use crate::proxy::{ProxyState, handle_connection};
 use crate::radon::RadonManager;
 
 fn main() {
+    #[cfg(unix)]
+    let _adopted_upgrade = {
+        let mut args = std::env::args().skip(1);
+        let mut fd_opt = None;
+        while let Some(arg) = args.next() {
+            if arg == "--hot-upgrade-fd"
+                && let Some(val) = args.next()
+                && let Ok(fd) = val.parse::<std::os::unix::io::RawFd>()
+            {
+                fd_opt = Some(fd);
+                break;
+            }
+        }
+        fd_opt.and_then(|fd| match proxy::upgrade::read_snapshot_memfd(fd) {
+            Ok(snap) => {
+                tracing::info!(
+                    sessions = snap.sessions.len(),
+                    listeners = snap.listeners.len(),
+                    "adopted active sessions from hot upgrade"
+                );
+                Some(snap)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read hot-upgrade snapshot");
+                None
+            }
+        })
+    };
+    #[cfg(windows)]
+    let _adopted_upgrade = {
+        let mut args = std::env::args().skip(1);
+        let mut pipe_opt = None;
+        while let Some(arg) = args.next() {
+            if arg == "--hot-upgrade-pipe" {
+                pipe_opt = args.next();
+                break;
+            }
+        }
+        pipe_opt.and_then(|pipe| match std::fs::read(&pipe) {
+            Ok(bytes) => match proxy::upgrade::UpgradeSnapshot::decode(&bytes) {
+                Ok(snap) => {
+                    tracing::info!(
+                        sessions = snap.sessions.len(),
+                        listeners = snap.listeners.len(),
+                        "adopted active sessions from hot upgrade"
+                    );
+                    Some(snap)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decode hot-upgrade snapshot");
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read hot-upgrade pipe");
+                None
+            }
+        })
+    };
     let _console_ui = ConsoleUi::start(
         "RadProxy",
         env!("CARGO_PKG_VERSION"),
