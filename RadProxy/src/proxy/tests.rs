@@ -2766,3 +2766,46 @@ async fn quiesce_and_export_upgrade_captures_active_idle_play_session() {
     assert_eq!(snap.sessions.len(), 1);
     assert_eq!(snap.sessions[0].username, "IdlePlayer");
 }
+
+#[test]
+fn set_available_update_notifies_admins_once_per_tag() {
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.admins.insert("AdminUser".into());
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+
+    let (admin_tx, mut admin_rx) = mpsc::unbounded_channel();
+    let (user_tx, mut user_rx) = mpsc::unbounded_channel();
+    state.register_player(
+        "AdminUser".into(),
+        Uuid::from_u128(1),
+        None,
+        PROTOCOL_VERSION,
+        String::new(),
+        0,
+        admin_tx,
+    );
+    state.register_player(
+        "NormalUser".into(),
+        Uuid::from_u128(2),
+        None,
+        PROTOCOL_VERSION,
+        String::new(),
+        0,
+        user_tx,
+    );
+
+    assert!(state.set_available_update("v0.8.4"));
+    assert!(!state.set_available_update("v0.8.4"));
+
+    match admin_rx.try_recv() {
+        Ok(PlayerControl::SystemChat(msg)) => assert!(msg.contains("v0.8.4")),
+        other => panic!("expected SystemChat for admin, got {other:?}"),
+    }
+    assert!(admin_rx.try_recv().is_err());
+    assert!(user_rx.try_recv().is_err());
+    assert!(
+        state
+            .available_update_notice()
+            .is_some_and(|m| m.contains("v0.8.4"))
+    );
+}

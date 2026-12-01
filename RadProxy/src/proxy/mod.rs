@@ -147,6 +147,7 @@ pub struct ProxyState {
     upgrade_snapshot_tx:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<upgrade::SessionSnapshot>>>,
     upgrade_listeners: Mutex<Vec<Arc<tokio::net::TcpListener>>>,
+    latest_available_update: Mutex<Option<String>>,
 }
 
 impl ProxyState {
@@ -176,6 +177,7 @@ impl ProxyState {
             quiesce_tx: tokio::sync::watch::channel(false).0,
             upgrade_snapshot_tx: Mutex::new(None),
             upgrade_listeners: Mutex::new(Vec::new()),
+            latest_available_update: Mutex::new(None),
         }
     }
 
@@ -527,6 +529,40 @@ impl ProxyState {
             rsa_pkcs8_der,
             favicon_data_uri,
         }
+    }
+
+    /// Records a newly detected `RadProxy` release tag and notifies online admins once per tag.
+    pub fn set_available_update(&self, tag: &str) -> bool {
+        let mut guard = self
+            .latest_available_update
+            .lock()
+            .expect("latest_available_update poisoned");
+        if guard.as_deref() == Some(tag) {
+            return false;
+        }
+        *guard = Some(tag.to_owned());
+        drop(guard);
+        let msg = format!(
+            "§b[RadProxy] §eДоступне оновлення §a{tag} §7(поточна: v{})§e! Напишіть §b/rp update §eдля оновлення без кіку.",
+            env!("CARGO_PKG_VERSION")
+        );
+        self.notify_admins(&msg);
+        true
+    }
+
+    /// Returns the formatted in-game update notice if a newer release tag is known.
+    #[must_use]
+    pub fn available_update_notice(&self) -> Option<String> {
+        let guard = self
+            .latest_available_update
+            .lock()
+            .expect("latest_available_update poisoned");
+        guard.as_deref().map(|tag| {
+            format!(
+                "§b[RadProxy] §eДоступне оновлення §a{tag} §7(поточна: v{})§e! Напишіть §b/rp update §eдля оновлення без кіку.",
+                env!("CARGO_PKG_VERSION")
+            )
+        })
     }
 
     /// Sends a system chat notification to all online proxy admins (`[security].admins`).

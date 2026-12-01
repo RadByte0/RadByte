@@ -151,6 +151,14 @@ pub(super) async fn handle_login(
         control_tx.clone(),
     );
     state.online_players.fetch_add(1, Ordering::Relaxed);
+    if cfg
+        .admins
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(&identity.username))
+        && let Some(notice) = state.available_update_notice()
+    {
+        let _ = control_tx.send(PlayerControl::SystemChat(notice));
+    }
     if cfg.log_player_connections {
         info!(%peer_addr, username = %identity.username, uuid = %identity.uuid, "player connected");
     }
@@ -1103,7 +1111,15 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
         let mut last_pos = PlayerHoldPos::default();
         let mut player_lang = PlayerLocaleState::default();
         let mut backend_buf_cur = backend_buf;
-        let mut pending_chat: Option<String> = None;
+        let mut pending_chat: Option<String> = if cfg
+            .admins
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&sess.username))
+        {
+            state.available_update_notice()
+        } else {
+            None
+        };
 
         loop {
             let live_cfg = state.config.load();

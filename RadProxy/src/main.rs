@@ -633,9 +633,7 @@ async fn run_control_loop(
                                 %asset,
                                 "New version {tag} is available, but release asset '{asset}' is still building in CI — retry shortly."
                             );
-                            state.notify_admins(&format!(
-                                "§e[RadProxy] New version {tag} is available, but release asset '{asset}' is still building in CI."
-                            ));
+                            state.set_available_update(&tag);
                         }
                         Ok(rad_core::auto_update::UpdateCheckOutcome::UpToDate) => {
                             info!(

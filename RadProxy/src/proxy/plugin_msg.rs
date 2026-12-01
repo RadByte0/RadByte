@@ -222,15 +222,13 @@ pub fn build_proxy_declare_commands(is_admin: bool) -> DeclareCommands {
             ("ban-ip", "ip"),
             ("unban-ip", "ip"),
             ("whitelist", "subcommand"),
-            ("radproxy", "subcommand"),
-            ("rp", "subcommand"),
         ] {
             let cmd_idx = nodes.len() as i32;
             let arg_idx = cmd_idx + 1;
             nodes[0].children.push(VarInt(cmd_idx));
             nodes.push(CommandNode::literal(
                 cmd,
-                cmd == "radproxy" || cmd == "rp" || cmd == "whitelist",
+                cmd == "whitelist",
                 vec![VarInt(arg_idx)],
             ));
             let node = if cmd == "alert" || cmd == "kick" || cmd == "whitelist" {
@@ -239,6 +237,24 @@ pub fn build_proxy_declare_commands(is_admin: bool) -> DeclareCommands {
                 CommandNode::word_arg(arg, true, vec![], None)
             };
             nodes.push(node);
+        }
+
+        // /radproxy and /rp with literal subcommands
+        for cmd in ["radproxy", "rp"] {
+            let cmd_idx = nodes.len() as i32;
+            nodes[0].children.push(VarInt(cmd_idx));
+            let mut sub_indices = Vec::new();
+            let first_sub = cmd_idx + 1;
+            for (offset, _) in ["reload", "update", "status", "info", "list", "help"]
+                .iter()
+                .enumerate()
+            {
+                sub_indices.push(VarInt(first_sub + offset as i32));
+            }
+            nodes.push(CommandNode::literal(cmd, true, sub_indices));
+            for sub in ["reload", "update", "status", "info", "list", "help"] {
+                nodes.push(CommandNode::literal(sub, true, vec![]));
+            }
         }
 
         // /send <player|all> <server>
