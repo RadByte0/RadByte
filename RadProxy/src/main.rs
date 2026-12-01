@@ -627,13 +627,14 @@ async fn run_control_loop(
                             apply_proxy_update_and_restart(&state, &shutdown_tx, accept_handle.take()).await;
                             break;
                         }
-                        Ok(rad_core::auto_update::UpdateCheckOutcome::Building { tag }) => {
+                        Ok(rad_core::auto_update::UpdateCheckOutcome::Building { tag, asset }) => {
                             info!(
                                 %tag,
-                                "New version {tag} is available, but release assets are still building in CI — retry shortly."
+                                %asset,
+                                "New version {tag} is available, but release asset '{asset}' is still building in CI — retry shortly."
                             );
                             state.notify_admins(&format!(
-                                "§e[RadProxy] New version {tag} is available, but release assets are still building in CI."
+                                "§e[RadProxy] New version {tag} is available, but release asset '{asset}' is still building in CI."
                             ));
                         }
                         Ok(rad_core::auto_update::UpdateCheckOutcome::UpToDate) => {

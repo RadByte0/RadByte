@@ -897,8 +897,6 @@ pub fn replace_current_binary_and_restart(new_bytes: &[u8]) -> Result<(), String
     apply_staged_binary_and_restart()
 }
 
-/// Fetches the latest GitHub release tag, falling back to the web redirect URL if `api.github.com` fails.
-#[cfg(feature = "updater")]
 /// Selects the highest SemVer tag from an iterator of release tag strings.
 #[must_use]
 pub fn select_highest_semver_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -924,7 +922,8 @@ pub fn fetch_latest_release_tag(
     client: &reqwest::blocking::Client,
     repo: &str,
 ) -> Result<String, String> {
-    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let cb = cache_bust_param();
+    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5&_cb={cb}");
     if let Ok(releases) = client
         .get(&list_url)
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
@@ -1066,42 +1065,50 @@ pub fn check_and_stage_launcher_update(
     )
 }
 
-/// Checks GitHub Releases using pre-built clients and streams a newer launcher binary to `<current_exe>.new`.
+#[cfg(feature = "updater")]
+fn cache_bust_param() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(feature = "updater")]
+fn release_has_asset(rel: &serde_json::Value, asset_name: &str) -> bool {
+    rel.get("assets")
+        .and_then(|v| v.as_array())
+        .is_some_and(|assets| {
+            assets.iter().any(|a| {
+                a.get("name").and_then(|n| n.as_str()) == Some(asset_name)
+                    && a.get("size").and_then(|s| s.as_u64()).unwrap_or(0) > 0
+            })
+        })
+}
+
+/// Checks GitHub Releases using pre-built clients and returns the highest SemVer tag that has `asset_name`.
 #[cfg(feature = "updater")]
 fn fetch_latest_release_tag_with_asset(
     client: &reqwest::blocking::Client,
     repo: &str,
     asset_name: &str,
 ) -> Option<String> {
-    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let cb = cache_bust_param();
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10&_cb={cb}");
     let releases: Vec<serde_json::Value> = client
         .get(&api_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
         .and_then(|r| r.error_for_status())
         .ok()?
         .json()
         .ok()?;
-    for rel in releases {
+    let matching_tags = releases.iter().filter_map(|rel| {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
-            continue;
+            return None;
         }
-        let Some(tag) = rel.get("tag_name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let has_asset = rel
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .is_some_and(|assets| {
-                assets.iter().any(|a| {
-                    a.get("name").and_then(|n| n.as_str()) == Some(asset_name)
-                        && a.get("size").and_then(|s| s.as_u64()).unwrap_or(0) > 0
-                })
-            });
-        if has_asset {
-            return Some(tag.to_string());
-        }
-    }
-    None
+        let tag = rel.get("tag_name").and_then(|v| v.as_str())?;
+        release_has_asset(rel, asset_name).then_some(tag)
+    });
+    select_highest_semver_tag(matching_tags)
 }
 
 /// Detailed result of checking GitHub Releases for a launcher update.
@@ -1113,6 +1120,8 @@ pub enum UpdateCheckOutcome {
     Building {
         /// The newer release tag discovered on GitHub.
         tag: String,
+        /// The exact expected platform asset filename that was missing.
+        asset: String,
     },
     /// A newer release binary was downloaded/staged and is ready to apply.
     Staged {
@@ -1167,13 +1176,31 @@ pub fn check_and_stage_launcher_detailed_with_clients(
         return Ok(UpdateCheckOutcome::UpToDate);
     }
     let asset = format!("{asset_prefix}-{target}{exe_ext}");
-    let Some(ready_tag) = fetch_latest_release_tag_with_asset(api_client, repo, &asset) else {
+    let ready_tag = fetch_latest_release_tag_with_asset(api_client, repo, &asset).or_else(|| {
+        // Direct HEAD fallback on /releases/download/<latest_tag>/<asset> in case the API list was rate-limited or lagged.
+        let direct_url =
+            format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
+        dl_client
+            .head(&direct_url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .map(|_| latest_tag.clone())
+    });
+    let Some(ready_tag) = ready_tag else {
         tracing::debug!(tag = %latest_tag, %asset, "release asset not uploaded yet");
-        return Ok(UpdateCheckOutcome::Building { tag: latest_tag });
+        return Ok(UpdateCheckOutcome::Building {
+            tag: latest_tag,
+            asset,
+        });
     };
     if !is_newer_version(&ready_tag, current_version) {
         tracing::debug!(latest = %latest_tag, fallback = %ready_tag, %asset, "latest release asset not uploaded yet");
-        return Ok(UpdateCheckOutcome::Building { tag: latest_tag });
+        return Ok(UpdateCheckOutcome::Building {
+            tag: latest_tag,
+            asset,
+        });
     }
     let url = format!("https://github.com/{repo}/releases/download/{ready_tag}/{asset}");
     let need_download = !has_staged_binary_update()
@@ -1576,5 +1603,28 @@ mod tests {
         assert_eq!(selected.as_deref(), Some("v0.7.20"));
         assert!(is_newer_version("v0.7.20", "0.7.18"));
         assert!(!is_newer_version("v0.7.18", "0.7.20"));
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn release_has_asset_matches_standalone_binary_without_logic_libs() {
+        let rel = serde_json::json!({
+            "tag_name": "v0.7.24",
+            "draft": false,
+            "assets": [
+                {"name": "rad-proxy-x86_64-unknown-linux-gnu", "size": 5_000_000},
+                {"name": "rad-proxy-x86_64-pc-windows-msvc.exe", "size": 5_000_000},
+                {"name": "RadBridge-v0.7.24.jar", "size": 4500}
+            ]
+        });
+        assert!(release_has_asset(
+            &rel,
+            "rad-proxy-x86_64-unknown-linux-gnu"
+        ));
+        assert!(release_has_asset(
+            &rel,
+            "rad-proxy-x86_64-pc-windows-msvc.exe"
+        ));
+        assert!(!release_has_asset(&rel, "rad-proxy-aarch64-apple-darwin"));
     }
 }
