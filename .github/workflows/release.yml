@@ -13,9 +13,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-required:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,10 +35,6 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             zigbuild: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -69,23 +66,85 @@ jobs:
         run: cargo zigbuild --workspace --release --locked --target ${{ matrix.target }}
       - name: Stage individual release files
         run: cargo run --locked --release -p rad-tools -- stage-release ${{ matrix.target }}
+      - name: Stage ABI v6 logic libraries
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          for lib in rad_version_26_3 rad_limbo_logic rad_proxy_logic; do
+            for ext in dll so dylib; do
+              for prefix in "" "lib"; do
+                src="target/${{ matrix.target }}/release/${prefix}${lib}.${ext}"
+                if [ -f "$src" ]; then
+                  cp "$src" "release-assets/${prefix}${lib}-${{ matrix.target }}.${ext}"
+                fi
+              done
+            done
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: radbyte-${{ matrix.target }}
+          name: radbyte-req-${{ matrix.target }}
           path: release-assets/*
           if-no-files-found: error
           compression-level: 0
 
+  build-optional:
+    name: Build Optional (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build workspace (standard)
+        env:
+          RADBYTE_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
+        run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - name: Stage individual release files
+        run: cargo run --locked --release -p rad-tools -- stage-release ${{ matrix.target }}
+      - name: Stage ABI v6 logic libraries
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          for lib in rad_version_26_3 rad_limbo_logic rad_proxy_logic; do
+            for prefix in "" "lib"; do
+              src="target/${{ matrix.target }}/release/${prefix}${lib}.dylib"
+              if [ -f "$src" ]; then
+                cp "$src" "release-assets/${prefix}${lib}-${{ matrix.target }}.dylib"
+              fi
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radbyte-opt-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: ignore
+          compression-level: 0
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build-required]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
+          pattern: radbyte-req-*
           path: release-assets
           merge-multiple: true
       - name: Generate grouped release downloads
@@ -100,3 +159,22 @@ jobs:
           fail_on_unmatched_files: true
           body_path: release-notes.md
           files: release-assets/*
+
+  release-optional:
+    name: Attach Optional macOS Assets
+    needs: [release, build-optional]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-optional.result == 'success' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: radbyte-opt-*
+          path: release-assets
+          merge-multiple: true
+      - name: Upload macOS assets to existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if compgen -G "release-assets/*" > /dev/null; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          fi
