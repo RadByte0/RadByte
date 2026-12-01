@@ -461,11 +461,11 @@ impl Default for ProxyConfigFile {
             haproxy_allow_untrusted: false,
             forwarding_mode: ForwardingMode::Modern,
             forwarding_secret: "change-me-radbyte-secret".into(),
-            online_mode: false,
+            online_mode: true,
             motd: "RadProxy".into(),
             motds: Vec::new(),
             favicon_path: "server-icon.png".into(),
-            max_players: 1000,
+            max_players: 100,
             enforce_max_players: false,
             ping_passthrough: PingPassthroughMode::None,
             sample_players_in_ping: false,
@@ -1027,7 +1027,7 @@ fn write_proxy_toml(file: &ProxyConfigFile) -> String {
 # |  _ <  / ___ \| |_| |  __/|  _ <| |_| |/  \   | |
 # |_| \_\/_/   \_\____/|_|   |_| \_\\___//_/\_\  |_|
 #
-# proxy.toml — RadProxy Configuration (Minecraft 1.7.2 – 26.3+)
+# proxy.toml — RadProxy Configuration
 # ==============================================================================
 
 # Configuration schema version (do not change manually).

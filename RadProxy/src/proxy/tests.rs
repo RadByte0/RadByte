@@ -2489,7 +2489,7 @@ fn proxy_reload_updates_valid_config_and_rolls_back_on_broken_toml() {
 
     // Update max_players on disk and reload
     let original = std::fs::read_to_string(&tmp).expect("read initial toml");
-    let updated = original.replace("max_players = 1000", "max_players = 250");
+    let updated = original.replace("max_players = 100", "max_players = 250");
     std::fs::write(&tmp, updated).expect("write updated toml");
     assert!(state.reload(&path_str).is_ok());
     assert_eq!(state.config.load().max_players, 250);
