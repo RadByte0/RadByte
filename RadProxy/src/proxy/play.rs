@@ -746,6 +746,30 @@ async fn handle_proxy_command(
                     Ok(radons) => translate(lang, ClientMsg::Reloaded(radons)),
                     Err(err) => format!("Failed to reload proxy config: {err}"),
                 }
+            } else if let Some(arg) = subcmd.strip_prefix("maintenance").map(str::trim) {
+                match arg.to_ascii_lowercase().as_str() {
+                    "on" => match crate::config::set_maintenance_mode(state.config_path(), true) {
+                        Ok(changed) => {
+                            if changed {
+                                let _ = state.reload_current();
+                            }
+                            "Maintenance mode enabled.".to_owned()
+                        }
+                        Err(err) => format!("Failed to enable maintenance mode: {err}"),
+                    },
+                    "off" => {
+                        match crate::config::set_maintenance_mode(state.config_path(), false) {
+                            Ok(changed) => {
+                                if changed {
+                                    let _ = state.reload_current();
+                                }
+                                "Maintenance mode disabled.".to_owned()
+                            }
+                            Err(err) => format!("Failed to disable maintenance mode: {err}"),
+                        }
+                    }
+                    _ => "Usage: /rp maintenance <on|off>".to_owned(),
+                }
             } else {
                 let snap = state.metrics.snapshot();
                 format!(

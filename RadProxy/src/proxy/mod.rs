@@ -716,7 +716,10 @@ impl ProxyState {
         Ok(count)
     }
 
-    fn pick_motd(&self, cfg: &ProxyConfig) -> TextComponent {
+    pub(crate) fn pick_motd(&self, cfg: &ProxyConfig) -> TextComponent {
+        if cfg.maintenance_mode {
+            return TextComponent::text(&cfg.maintenance_motd);
+        }
         if cfg.motds.is_empty() {
             return cfg.motd.clone();
         }

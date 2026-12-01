@@ -69,6 +69,9 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         rate_limit_per_sec: 50,
         kick_existing_players: true,
         whitelist_enabled: false,
+        maintenance_mode: false,
+        maintenance_motd: String::new(),
+        maintenance_kick_message: String::new(),
         whitelist: std::collections::HashSet::new(),
         banned_players: std::collections::HashSet::new(),
         banned_ips: std::collections::HashSet::new(),
@@ -2807,5 +2810,46 @@ fn set_available_update_notifies_admins_once_per_tag() {
         state
             .available_update_notice()
             .is_some_and(|m| m.contains("v0.8.4"))
+    );
+}
+
+#[test]
+fn validate_login_pre_auth_rejects_invalid_handshake_and_username() {
+    let valid_hs = Handshake {
+        protocol_version: VarInt(777),
+        server_address: "play.example.com".to_owned(),
+        server_port: 25565,
+        next_state: ConnectionState::Login,
+    };
+    let valid_login = LoginStart {
+        username: "PI3AHUHA".to_owned(),
+        player_uuid: Uuid::nil(),
+    };
+    assert!(super::login::validate_login_pre_auth(&valid_hs, &valid_login).is_ok());
+
+    let bad_proto = Handshake {
+        protocol_version: VarInt(0),
+        ..valid_hs.clone()
+    };
+    assert!(super::login::validate_login_pre_auth(&bad_proto, &valid_login).is_err());
+
+    let bad_name = LoginStart {
+        username: "bad name!".to_owned(),
+        player_uuid: Uuid::nil(),
+    };
+    assert!(super::login::validate_login_pre_auth(&valid_hs, &bad_name).is_err());
+}
+
+#[test]
+fn maintenance_mode_overrides_status_motd() {
+    let mut cfg = test_config(None, ForwardingMode::Modern);
+    cfg.motd = TextComponent::text("Normal MOTD");
+    cfg.maintenance_mode = true;
+    cfg.maintenance_motd = "Maintenance MOTD".to_owned();
+
+    let state = ProxyState::new(cfg.clone(), RadonManager::new(), None);
+    assert_eq!(
+        state.pick_motd(&cfg),
+        TextComponent::text("Maintenance MOTD")
     );
 }

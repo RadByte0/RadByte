@@ -238,6 +238,15 @@ pub struct ProxyConfigFile {
     /// Enable player whitelist (`whitelist` + `admins` are allowed).
     #[serde(default)]
     pub whitelist_enabled: bool,
+    /// Enable maintenance mode (blocks non-admin logins and overrides status MOTD).
+    #[serde(default)]
+    pub maintenance_mode: bool,
+    /// Status MOTD shown when `maintenance_mode` is enabled.
+    #[serde(default = "default_maintenance_motd")]
+    pub maintenance_motd: String,
+    /// Disconnect message shown to non-admin players when `maintenance_mode` is enabled.
+    #[serde(default = "default_maintenance_kick_message")]
+    pub maintenance_kick_message: String,
     /// Whitelisted player usernames (case-insensitive).
     #[serde(default)]
     pub whitelist: Vec<String>,
@@ -476,6 +485,9 @@ impl Default for ProxyConfigFile {
             rate_limit_per_sec: 25,
             kick_existing_players: true,
             whitelist_enabled: false,
+            maintenance_mode: false,
+            maintenance_motd: default_maintenance_motd(),
+            maintenance_kick_message: default_maintenance_kick_message(),
             whitelist: Vec::new(),
             banned_players: Vec::new(),
             banned_ips: Vec::new(),
@@ -576,6 +588,12 @@ pub struct ProxyConfig {
     pub kick_existing_players: bool,
     /// Enable player whitelist.
     pub whitelist_enabled: bool,
+    /// Enable maintenance mode.
+    pub maintenance_mode: bool,
+    /// Status MOTD shown when maintenance mode is enabled.
+    pub maintenance_motd: String,
+    /// Disconnect message shown to non-admins when maintenance mode is enabled.
+    pub maintenance_kick_message: String,
     /// Lowercased whitelisted usernames.
     pub whitelist: HashSet<String>,
     /// Lowercased banned usernames.
@@ -873,6 +891,9 @@ impl ProxyConfig {
             rate_limit_per_sec: raw.rate_limit_per_sec,
             kick_existing_players: raw.kick_existing_players,
             whitelist_enabled: raw.whitelist_enabled,
+            maintenance_mode: raw.maintenance_mode,
+            maintenance_motd: raw.maintenance_motd,
+            maintenance_kick_message: raw.maintenance_kick_message,
             whitelist: raw
                 .whitelist
                 .into_iter()
@@ -1392,6 +1413,26 @@ pub fn set_player_ban(config_path: &str, player: &str, ban: bool) -> Result<bool
 pub fn set_ip_ban(config_path: &str, ip: &str, ban: bool) -> Result<bool> {
     modify_proxy_config(config_path, |file| {
         mutate_ci_list(&mut file.banned_ips, ip, ban)
+    })
+}
+
+fn default_maintenance_motd() -> String {
+    "§c§lТехнічні роботи §8• §7Повернемося зовсім скоро".to_owned()
+}
+
+fn default_maintenance_kick_message() -> String {
+    "§cСервер на технічних роботах. Повернемося зовсім скоро!".to_owned()
+}
+
+/// Toggles `maintenance_mode` in the proxy config.
+pub fn set_maintenance_mode(config_path: &str, enabled: bool) -> Result<bool> {
+    modify_proxy_config(config_path, |file| {
+        if file.maintenance_mode == enabled {
+            false
+        } else {
+            file.maintenance_mode = enabled;
+            true
+        }
     })
 }
 

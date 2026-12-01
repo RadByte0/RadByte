@@ -229,6 +229,42 @@ fn main() {
             .expect("failed to spawn metrics thread");
     }
 
+    let is_hot_upgraded =
+        std::env::args().any(|a| a == "--hot-upgrade-fd" || a == "--hot-upgrade-pipe");
+    let rollback_guard = if is_hot_upgraded {
+        std::env::current_exe().ok().map(|exe| {
+            let prev = rad_core::hot_upgrade::backup_path_for(&exe);
+            let mut passthrough_args = Vec::new();
+            let mut args = std::env::args_os().skip(1);
+            while let Some(arg) = args.next() {
+                if arg == "--hot-upgrade-fd" || arg == "--hot-upgrade-pipe" {
+                    let _ = args.next();
+                    continue;
+                }
+                passthrough_args.push(arg);
+            }
+            let guard = rad_core::hot_upgrade::RollbackGuard::new(prev, passthrough_args);
+            let watchdog = guard.clone();
+            std::thread::Builder::new()
+                .name("radproxy-rollback-watchdog".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if watchdog.is_armed() {
+                        tracing::error!(
+                            "hot-upgrade startup timed out before becoming healthy; triggering rollback"
+                        );
+                        if let Err(err) = watchdog.trigger_rollback_now() {
+                            tracing::error!(error = %err, "hot-upgrade rollback failed");
+                        }
+                    }
+                })
+                .ok();
+            guard
+        })
+    } else {
+        None
+    };
+
     #[cfg(unix)]
     run_thread_per_core(
         bind_addr,
@@ -239,6 +275,7 @@ fn main() {
         state,
         rad_cfg_path,
         adopted_upgrade,
+        rollback_guard,
     );
 
     #[cfg(not(unix))]
@@ -251,6 +288,7 @@ fn main() {
         state,
         rad_cfg_path,
         adopted_upgrade,
+        rollback_guard,
     );
 }
 
@@ -265,6 +303,7 @@ fn run_thread_per_core(
     state: Arc<ProxyState>,
     rad_cfg_path: std::path::PathBuf,
     mut adopted_upgrade: Option<proxy::upgrade::UpgradeSnapshot>,
+    rollback_guard: Option<rad_core::hot_upgrade::RollbackGuard>,
 ) {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -369,6 +408,9 @@ fn run_thread_per_core(
         }
         run_control_loop(state, shutdown_tx, None, rad_cfg_path).await;
     });
+    if let Some(guard) = rollback_guard {
+        guard.mark_healthy();
+    }
 }
 
 #[cfg(not(unix))]
@@ -382,6 +424,7 @@ fn run_multi_thread(
     state: Arc<ProxyState>,
     rad_cfg_path: std::path::PathBuf,
     adopted_upgrade: Option<proxy::upgrade::UpgradeSnapshot>,
+    rollback_guard: Option<rad_core::hot_upgrade::RollbackGuard>,
 ) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -473,11 +516,25 @@ fn run_multi_thread(
             }
         });
 
+        if let Some(guard) = rollback_guard {
+            guard.mark_healthy();
+        }
+
         run_control_loop(state, shutdown_tx, Some(accept_handle), rad_cfg_path).await;
     });
 }
 
 async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
+    if let Ok(current_exe) = std::env::current_exe() {
+        match rad_core::hot_upgrade::backup_current_binary(&current_exe) {
+            Ok(prev) => {
+                tracing::info!(prev = %prev.display(), "backed up current binary before hot upgrade")
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to back up current binary before hot upgrade")
+            }
+        }
+    }
     let exe = rad_core::auto_update::promote_staged_binary_on_disk()?;
     let passthrough_args: Vec<std::ffi::OsString> = {
         let mut out = Vec::new();
@@ -873,7 +930,30 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
                     return false;
                 }
             }
-            if let Some(rest) = other.strip_prefix("whitelist ") {
+            if let Some(rest) = other.strip_prefix("maintenance ") {
+                let mut parts = rest.split_whitespace();
+                match parts.next() {
+                    Some("on") => match config::set_maintenance_mode(state.config_path(), true) {
+                        Ok(changed) => {
+                            if changed {
+                                let _ = state.reload_current();
+                            }
+                            info!("proxy maintenance mode enabled");
+                        }
+                        Err(err) => error!(%err, "failed to enable maintenance mode"),
+                    },
+                    Some("off") => match config::set_maintenance_mode(state.config_path(), false) {
+                        Ok(changed) => {
+                            if changed {
+                                let _ = state.reload_current();
+                            }
+                            info!("proxy maintenance mode disabled");
+                        }
+                        Err(err) => error!(%err, "failed to disable maintenance mode"),
+                    },
+                    _ => info!("usage: maintenance <on|off>"),
+                }
+            } else if let Some(rest) = other.strip_prefix("whitelist ") {
                 let mut parts = rest.split_whitespace();
                 match parts.next() {
                     Some("on") => match config::set_whitelist_enabled(state.config_path(), true) {

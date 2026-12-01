@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// Validates handshake and `LoginStart` fields before RSA decryption or Mojang API calls.
+pub(crate) fn validate_login_pre_auth(
+    handshake: &Handshake,
+    login: &LoginStart,
+) -> std::result::Result<(), &'static str> {
+    if handshake.protocol_version.0 <= 0 {
+        return Err("Invalid protocol version.");
+    }
+    if handshake.server_address.is_empty()
+        || handshake.server_address.len() > 255
+        || handshake.server_address.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid handshake server address.");
+    }
+    if !matches!(handshake.next_state, ConnectionState::Login) {
+        return Err("Invalid handshake next state.");
+    }
+    let name = login.username.as_str();
+    if name.is_empty()
+        || name.len() > 16
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("Invalid Minecraft username.");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_login(
     mut client: EncryptedStream,
@@ -51,6 +78,18 @@ pub(super) async fn handle_login(
         online_players: state.online_players.load(Ordering::Relaxed),
     };
 
+    if let Err(msg) = validate_login_pre_auth(handshake, &login) {
+        let reason = TextComponent::text(msg).color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+
+    if cfg.banned_ips.contains(&peer_addr.ip()) {
+        let reason = TextComponent::text("Your IP address is banned from this proxy.").color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+
     match radons.dispatch_login(ctx, handshake, &login) {
         RadonAction::Continue => {}
         RadonAction::RouteTo(addr) => target_backend = Some(addr),
@@ -88,6 +127,12 @@ pub(super) async fn handle_login(
 
     if cfg.banned_players.contains(&lower_name) {
         let reason = TextComponent::text("You are banned from this proxy.").color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+
+    if cfg.maintenance_mode && !is_admin {
+        let reason = TextComponent::text(&cfg.maintenance_kick_message).color("red");
         send_login_disconnect(&mut client, &reason).await;
         return;
     }
