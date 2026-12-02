@@ -5,6 +5,8 @@ pub mod ai;
 pub mod anvil;
 pub mod async_chunks;
 pub mod containers;
+#[allow(missing_docs, dead_code)]
+pub mod gamerules;
 pub mod migrate;
 pub mod parallel_tick;
 pub mod physics;

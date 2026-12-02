@@ -1,5 +1,8 @@
 //! Built-in server chat commands (/help, /summon, /heal, /save, /gamemode, /tp, /give, ...).
 
+#[allow(missing_docs, dead_code)]
+pub mod selectors;
+
 use super::*;
 use crate::gameplay::inventory::PlayerInventory;
 use rad_core::packet::play::SimpleSlot;
