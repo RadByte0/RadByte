@@ -1,0 +1,20 @@
+name: RadByte Bench Smoke
+
+on:
+  pull_request:
+    branches: [ main, master ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile benchmarks
+        run: cargo bench --workspace --no-run
+      - name: Run smoke benchmarks
+        run: cargo bench -p rad-core --bench protocol_bench -- --warm-up-time 1 --measurement-time 2 --sample-size 10
