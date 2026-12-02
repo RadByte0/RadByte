@@ -3,6 +3,8 @@
 pub mod anvil;
 pub mod brewing;
 pub mod enchanting;
+#[allow(missing_docs, dead_code)]
+pub mod loot_and_clicks;
 mod recipes;
 pub mod workstations;
 
