@@ -417,10 +417,50 @@ impl RadonManager {
             match path.extension().and_then(|e| e.to_str()) {
                 Some("toml") => self.load_toml_manifest(&path),
                 Some("wasm") => self.load_wasm_file(&path),
+                Some("radon") => self.load_radon_package(&path),
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    fn load_radon_package(&mut self, path: &Path) {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(path = %path.display(), %err, "failed to read .radon package");
+                return;
+            }
+        };
+        let pkg = match radon_abi::package::RadonPackage::decode(&bytes) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(path = %path.display(), reason = err, "skipping malformed .radon package");
+                return;
+            }
+        };
+        if let Err(reason) = pkg.check_compatibility(
+            radon_abi::targets::PROXY,
+            radon_abi::targets::PROXY,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ) {
+            warn!(
+                path = %path.display(),
+                id = %pkg.id,
+                version = %pkg.version,
+                reason,
+                "skipping incompatible .radon package"
+            );
+            return;
+        }
+        info!(
+            path = %path.display(),
+            id = %pkg.id,
+            version = %pkg.version,
+            payload_bytes = pkg.payload.len(),
+            "validated compatible .radon package"
+        );
     }
 
     fn load_toml_manifest(&mut self, path: &Path) {

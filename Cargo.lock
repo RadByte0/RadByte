@@ -1232,6 +1232,7 @@ dependencies = [
  "mimalloc",
  "rad-api",
  "rad-core",
+ "radon-abi",
  "rand 0.8.8",
  "reqwest",
  "rsa",

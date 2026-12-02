@@ -2,6 +2,8 @@
 
 #![warn(missing_docs)]
 
+pub mod package;
+
 /// Current `RadON` C-ABI version.
 pub const RADON_ABI_VERSION: u32 = 1;
 

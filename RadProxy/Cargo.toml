@@ -13,6 +13,7 @@ bytes.workspace = true
 libloading.workspace = true
 mimalloc.workspace = true
 rad-api = { path = "../RadAPI" }
+radon-abi = { path = "../RadON/abi" }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
 rand.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
