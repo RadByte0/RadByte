@@ -1,8 +1,10 @@
 //! Flat world chunk generation, Anvil persistence, and voxel physics.
 
 pub mod anvil;
+pub mod async_chunks;
 pub mod containers;
 pub mod migrate;
+pub mod parallel_tick;
 pub mod physics;
 pub mod portals;
 pub mod sim;
