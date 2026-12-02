@@ -29,10 +29,17 @@ pub fn backup_current_binary(current_exe: &Path) -> Result<PathBuf, String> {
 /// Replaces the current process with `prev_binary` and `args`.
 pub fn rollback_to_prev(prev_binary: &Path, args: &[OsString]) -> Result<(), String> {
     if !prev_binary.exists() {
-        return Err(format!(
-            "rollback binary does not exist: {}",
+        #[cfg(feature = "updater")]
+        tracing::warn!(
+            prev = %prev_binary.display(),
+            "rollback binary missing; keeping current running process"
+        );
+        #[cfg(not(feature = "updater"))]
+        eprintln!(
+            "rollback binary missing ({}); keeping current running process",
             prev_binary.display()
-        ));
+        );
+        return Ok(());
     }
     #[cfg(feature = "updater")]
     tracing::warn!(

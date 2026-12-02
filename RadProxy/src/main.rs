@@ -406,11 +406,11 @@ fn run_thread_per_core(
                 "Adopted {adopted_session_count} active sessions and {adopted_listener_count} listeners from hot upgrade"
             );
         }
+        if let Some(guard) = rollback_guard {
+            guard.mark_healthy();
+        }
         run_control_loop(state, shutdown_tx, None, rad_cfg_path).await;
     });
-    if let Some(guard) = rollback_guard {
-        guard.mark_healthy();
-    }
 }
 
 #[cfg(not(unix))]
