@@ -54,6 +54,18 @@ pub(super) async fn handle_login_and_play(
                 return;
             }
         };
+    let properties = if state.trusts_forwarded_identity() {
+        let (properties, result) =
+            state
+                .profile_cache
+                .resolve_verified(player_uuid, &username, properties);
+        if let Err(error) = result {
+            warn!(%peer_addr, player = %username, %error, "could not persist forwarded profile cache");
+        }
+        properties
+    } else {
+        properties
+    };
 
     {
         let trusted = state.trusts_forwarded_identity();
@@ -171,16 +183,16 @@ pub(super) async fn verify_forwarding(
     validate_player_name(&login_start.username)?;
     match cfg.forwarding_mode {
         ServerForwardingMode::None => Ok((
-            login_start.player_uuid,
+            rad_core::crypto::offline_player_uuid(&login_start.username),
             login_start.username.clone(),
             Vec::new(),
         )),
-        ServerForwardingMode::Legacy => parse_legacy_handshake(&hs.server_address, None)
-            .map(|uuid| (uuid, login_start.username.clone(), Vec::new())),
+        ServerForwardingMode::Legacy => parse_legacy_identity(&hs.server_address, None)
+            .map(|(uuid, properties)| (uuid, login_start.username.clone(), properties)),
         ServerForwardingMode::BungeeGuard => {
             let token = std::str::from_utf8(&cfg.forwarding_secret).unwrap_or("");
-            parse_legacy_handshake(&hs.server_address, Some(token))
-                .map(|uuid| (uuid, login_start.username.clone(), Vec::new()))
+            parse_legacy_identity(&hs.server_address, Some(token))
+                .map(|(uuid, properties)| (uuid, login_start.username.clone(), properties))
         }
         ServerForwardingMode::Modern => {
             let req = LoginPluginRequest {
@@ -202,7 +214,7 @@ pub(super) async fn verify_forwarding(
             if !resp.successful || resp.message_id.0 != 1 {
                 if cfg.allow_direct_lan && is_lan_or_loopback(peer_addr.ip()) {
                     return Ok((
-                        login_start.player_uuid,
+                        rad_core::crypto::offline_player_uuid(&login_start.username),
                         login_start.username.clone(),
                         Vec::new(),
                     ));
@@ -232,10 +244,18 @@ fn validate_forwarded_name(requested: &str, forwarded: &str) -> Result<(), &'sta
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn parse_legacy_handshake(
     server_address: &str,
     required_bungeeguard_token: Option<&str>,
 ) -> Result<Uuid, &'static str> {
+    parse_legacy_identity(server_address, required_bungeeguard_token).map(|(uuid, _)| uuid)
+}
+
+fn parse_legacy_identity(
+    server_address: &str,
+    required_bungeeguard_token: Option<&str>,
+) -> Result<(Uuid, Vec<GameProfileProperty>), &'static str> {
     let parts: Vec<&str> = server_address.split('\0').collect();
     if !(3..=4).contains(&parts.len()) {
         return Err("Missing legacy forwarding data in Handshake");
@@ -244,6 +264,30 @@ pub(super) fn parse_legacy_handshake(
         .parse::<std::net::IpAddr>()
         .map_err(|_| "Invalid forwarded IP address")?;
     let uuid = Uuid::parse_str(parts[2]).map_err(|_| "Invalid forwarded UUID")?;
+    let mut properties = Vec::new();
+    if let Some(raw_properties) = parts.get(3) {
+        #[derive(serde::Deserialize)]
+        struct ForwardedProperty {
+            name: String,
+            value: String,
+            #[serde(default)]
+            signature: Option<String>,
+        }
+        let parsed: Vec<ForwardedProperty> =
+            serde_json::from_str(raw_properties).map_err(|_| "Invalid forwarded properties")?;
+        if parsed.len() > 64 {
+            return Err("Too many forwarded profile properties");
+        }
+        properties = parsed
+            .into_iter()
+            .filter(|property| property.name != "bungeeguard-token")
+            .map(|property| GameProfileProperty {
+                name: property.name,
+                value: property.value,
+                signature: property.signature,
+            })
+            .collect();
+    }
     if let Some(expected_token) = required_bungeeguard_token {
         if expected_token.is_empty() {
             return Err("BungeeGuard token must not be empty");
@@ -259,7 +303,7 @@ pub(super) fn parse_legacy_handshake(
             return Err("Invalid BungeeGuard token");
         }
     }
-    Ok(uuid)
+    Ok((uuid, properties))
 }
 
 pub(super) async fn run_configuration(
@@ -435,5 +479,25 @@ mod identity_validation_tests {
         let guarded = format!("{valid}\0{properties}");
         assert!(parse_legacy_handshake(&guarded, Some("test-key")).is_ok());
         assert!(parse_legacy_handshake(&guarded, Some("wrong-key")).is_err());
+    }
+
+    #[test]
+    fn legacy_forwarding_retains_signed_textures_but_strips_guard_token() {
+        let uuid = Uuid::from_u128(42);
+        let props = serde_json::json!([
+            {"name":"textures", "value":"skin-value", "signature":"skin-signature"},
+            {"name":"bungeeguard-token", "value":"secret"}
+        ]);
+        let address = format!("localhost\0127.0.0.1\0{uuid}\0{props}");
+        let (received_uuid, received_props) =
+            parse_legacy_identity(&address, Some("secret")).unwrap();
+        assert_eq!(received_uuid, uuid);
+        assert_eq!(received_props.len(), 1);
+        assert_eq!(received_props[0].name, "textures");
+        assert_eq!(received_props[0].value, "skin-value");
+        assert_eq!(
+            received_props[0].signature.as_deref(),
+            Some("skin-signature")
+        );
     }
 }

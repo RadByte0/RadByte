@@ -3,20 +3,28 @@
 use std::sync::Arc;
 
 use bytes::BytesMut;
-use rad_core::packet::configuration::{AcknowledgeFinishConfiguration, FinishConfiguration};
+use rad_core::packet::configuration::{
+    AcknowledgeFinishConfiguration, ClientboundKnownPacks, FinishConfiguration,
+    ServerboundKnownPacks,
+};
 use rad_core::packet::handshake::Handshake;
-use rad_core::packet::login::{LoginAcknowledged, LoginStart, LoginSuccess};
-use rad_core::packet::play::{LevelChunkWithLight, PlayLogin};
+use rad_core::packet::login::{
+    GameProfileProperty, LoginAcknowledged, LoginPluginRequest, LoginPluginResponse, LoginStart,
+    LoginSuccess,
+};
+use rad_core::packet::play::{
+    LevelChunkWithLight, MoveEntityPosRot, PlayLogin, PlayerInfoUpdate, RotateHead, SpawnEntity,
+};
 use rad_core::prelude::*;
 use rad_core::version_package::LoadedVersionPackage;
-use rad_version_26_3::config::{ServerConfig, ServerConfigFile};
+use rad_version_26_3::config::{ServerConfig, ServerConfigFile, ServerForwardingMode};
 use rad_version_26_3::gameplay::crafting::{
     CraftingGrid, ShapedRecipe, ShapelessRecipe, match_shaped, match_shapeless,
 };
 use rad_version_26_3::gameplay::survival::{
     Aabb, DEFAULT_MAX_MOBS, can_spawn_mob, compute_fall_damage,
 };
-use rad_version_26_3::net::{ServerState, handle_connection};
+use rad_version_26_3::net::{ServerState, handle_connection, spawn_tick_loop_with_shutdown};
 use rad_version_26_3::world::WorldState;
 use rad_version_26_3::world::worldgen::DimensionId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,13 +38,230 @@ async fn send_pkt<P: Packet>(stream: &mut TcpStream, pkt: &P) {
 }
 
 async fn recv_frame_id(stream: &mut TcpStream, buf: &mut BytesMut) -> i32 {
+    recv_frame(stream, buf).await.id
+}
+
+async fn recv_frame(stream: &mut TcpStream, buf: &mut BytesMut) -> rad_core::codec::RawPacket {
     loop {
         if let Some(frame) = decode_frame(buf, DEFAULT_MAX_PACKET_SIZE).unwrap() {
-            return frame.id;
+            return frame;
         }
         let n = stream.read_buf(buf).await.unwrap();
         assert!(n > 0, "unexpected EOF from RadServer");
     }
+}
+
+async fn connect_modern_forwarded_player(
+    addr: std::net::SocketAddr,
+    username: &str,
+    uuid: Uuid,
+    properties: Vec<GameProfileProperty>,
+    forwarding_secret: &[u8],
+) -> (TcpStream, BytesMut, LoginSuccess, Vec<PlayerInfoUpdate>) {
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+    send_pkt(
+        &mut client,
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "127.0.0.1".into(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        },
+    )
+    .await;
+    send_pkt(
+        &mut client,
+        &LoginStart {
+            username: username.to_owned(),
+            player_uuid: Uuid::nil(),
+        },
+    )
+    .await;
+
+    let request = recv_frame(&mut client, &mut buf)
+        .await
+        .decode_as::<LoginPluginRequest>()
+        .unwrap();
+    assert_eq!(request.channel, "velocity:player_info");
+    let payload = rad_core::forwarding::encode_velocity_forwarding(
+        &rad_core::forwarding::ForwardingData {
+            address: "127.0.0.1".into(),
+            uuid,
+            username: username.to_owned(),
+            properties,
+        },
+        forwarding_secret,
+    )
+    .unwrap();
+    send_pkt(
+        &mut client,
+        &LoginPluginResponse {
+            message_id: request.message_id,
+            successful: true,
+            data: payload,
+        },
+    )
+    .await;
+
+    let login = recv_frame(&mut client, &mut buf)
+        .await
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    send_pkt(&mut client, &LoginAcknowledged).await;
+
+    loop {
+        let frame = recv_frame(&mut client, &mut buf).await;
+        if frame.id == ClientboundKnownPacks::ID {
+            let packs = frame.decode_as::<ClientboundKnownPacks>().unwrap().packs;
+            send_pkt(&mut client, &ServerboundKnownPacks { packs }).await;
+        } else if frame.id == FinishConfiguration::ID {
+            send_pkt(&mut client, &AcknowledgeFinishConfiguration).await;
+            break;
+        }
+    }
+
+    let mut saw_play_login = false;
+    let mut updates = Vec::new();
+    while !saw_play_login || updates.is_empty() {
+        let frame = recv_frame(&mut client, &mut buf).await;
+        if frame.id == PlayLogin::ID {
+            saw_play_login = true;
+        } else if frame.id == PlayerInfoUpdate::ID {
+            updates.push(frame.decode_as::<PlayerInfoUpdate>().unwrap());
+        }
+    }
+    (client, buf, login, updates)
+}
+
+async fn serve_n_connections(state: Arc<ServerState>, count: usize) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..count {
+            let Ok((socket, peer)) = listener.accept().await else {
+                return;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { handle_connection(socket, peer, state).await });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn authenticated_profiles_keep_skins_through_forwarding_and_server_restart() {
+    let dir = std::env::temp_dir().join(format!("rad-profile-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = b"profile-forwarding-test-secret";
+    let config = ServerConfig::from_file_struct(ServerConfigFile {
+        forwarding_mode: ServerForwardingMode::Modern,
+        forwarding_secret: String::from_utf8_lossy(secret).into_owned(),
+        view_distance: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let pkg = Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[]));
+    let provider = rad_version_26_3::registries::synthetic_26_3_test_provider();
+    let registries = Arc::new(
+        rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(provider),
+            true,
+        )
+        .unwrap(),
+    );
+    let state = Arc::new(ServerState::new_with_world_dir_and_registries(
+        config.clone(),
+        Some(dir.clone()),
+        Arc::clone(&pkg),
+        Arc::clone(&registries),
+    ));
+    let addr = serve_n_connections(Arc::clone(&state), 2).await;
+    let alice_uuid = Uuid::from_u128(0x1234_5678);
+    let bob_uuid = Uuid::from_u128(0x8765_4321);
+    let alice_texture = GameProfileProperty {
+        name: "textures".into(),
+        value: "base64-signed-skin".into(),
+        signature: Some("mojang-signature".into()),
+    };
+    let (mut alice, mut alice_buf, alice_login, _) = connect_modern_forwarded_player(
+        addr,
+        "SkinAlice",
+        alice_uuid,
+        vec![alice_texture.clone()],
+        secret,
+    )
+    .await;
+    assert_eq!(alice_login.uuid, alice_uuid);
+    assert_eq!(alice_login.properties, vec![alice_texture.clone()]);
+
+    let bob_texture = GameProfileProperty {
+        name: "textures".into(),
+        value: "bob-skin".into(),
+        signature: Some("bob-signature".into()),
+    };
+    let (bob, _bob_buf, bob_login, bob_updates) = connect_modern_forwarded_player(
+        addr,
+        "SkinBob",
+        bob_uuid,
+        vec![bob_texture.clone()],
+        secret,
+    )
+    .await;
+    assert_eq!(bob_login.uuid, bob_uuid);
+    assert!(
+        bob_updates.iter().any(|update| {
+            update.entries.iter().any(|entry| {
+                entry.uuid == alice_uuid && entry.properties == vec![alice_texture.clone()]
+            })
+        }),
+        "joining player must receive Alice's signed textures in PlayerInfoUpdate"
+    );
+    let alice_update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = recv_frame(&mut alice, &mut alice_buf).await;
+            if frame.id == PlayerInfoUpdate::ID {
+                break frame.decode_as::<PlayerInfoUpdate>().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        alice_update.entries.iter().any(|entry| {
+            entry.uuid == bob_uuid && entry.properties == vec![bob_texture.clone()]
+        }),
+        "existing player must receive Bob's signed textures in PlayerInfoUpdate"
+    );
+
+    drop(alice);
+    drop(bob);
+    drop(state);
+
+    // A fresh server process loads the persisted profile cache. A new authenticated forwarding
+    // record with the same verified UUID but no properties restores only its signed textures.
+    let restarted = Arc::new(ServerState::new_with_world_dir_and_registries(
+        config,
+        Some(dir.clone()),
+        pkg,
+        registries,
+    ));
+    let restarted_addr = serve_n_connections(Arc::clone(&restarted), 1).await;
+    let (_client, _buf, relogin, _) = connect_modern_forwarded_player(
+        restarted_addr,
+        "SkinAlice",
+        alice_uuid,
+        Vec::new(),
+        secret,
+    )
+    .await;
+    assert_eq!(
+        relogin.uuid, alice_uuid,
+        "forwarded identity must not downgrade to offline UUID"
+    );
+    assert_eq!(relogin.properties, vec![alice_texture]);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -47,21 +272,24 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
 
     let file = ServerConfigFile {
         view_distance: 2,
+        spawn_y: 48.1,
         ..Default::default()
     };
     let cfg = ServerConfig::from_file_struct(file).unwrap();
 
-    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("versions");
-    if let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") {
-        let state = Arc::new(ServerState::new_with_world_dir_and_package(
+    {
+        let pkg = LoadedVersionPackage::minimal_synthetic_for_tests(&[]);
+        let provider = rad_version_26_3::registries::synthetic_26_3_test_provider();
+        let registries = rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(provider),
+            true,
+        )
+        .unwrap();
+        let state = Arc::new(ServerState::new_with_world_dir_and_registries(
             cfg,
             Some(dir.clone()),
             Arc::new(pkg),
+            Arc::new(registries),
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -90,18 +318,24 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
             &mut client,
             &LoginStart {
                 username: "E2EBot".to_owned(),
-                player_uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:E2EBot"),
+                player_uuid: Uuid::nil(),
             },
         )
         .await;
 
-        let frame_id = recv_frame_id(&mut client, &mut buf).await;
-        assert_eq!(frame_id, LoginSuccess::ID);
+        let login = recv_frame(&mut client, &mut buf)
+            .await
+            .decode_as::<LoginSuccess>()
+            .unwrap();
+        assert_eq!(login.uuid, rad_core::crypto::offline_player_uuid("E2EBot"));
         send_pkt(&mut client, &LoginAcknowledged).await;
 
         loop {
-            let frame_id = recv_frame_id(&mut client, &mut buf).await;
-            if frame_id == FinishConfiguration::ID {
+            let frame = recv_frame(&mut client, &mut buf).await;
+            if frame.id == ClientboundKnownPacks::ID {
+                let packs = frame.decode_as::<ClientboundKnownPacks>().unwrap().packs;
+                send_pkt(&mut client, &ServerboundKnownPacks { packs }).await;
+            } else if frame.id == FinishConfiguration::ID {
                 send_pkt(&mut client, &AcknowledgeFinishConfiguration).await;
                 break;
             }
@@ -122,6 +356,58 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
         }
         assert!(saw_play_login, "expected PlayLogin");
         assert!(saw_chunk, "expected LevelChunkWithLight around spawn");
+
+        let (x, y, z) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(player) = state.players.read().await.values().next() {
+                    break (player.x, player.y, player.z);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mob_id = state
+            .next_entity_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.entities.write().await.spawn_mob_in(
+            DimensionId::Overworld,
+            mob_id,
+            rad_version_26_3::gameplay::entity::MobKind::Skeleton,
+            x + 10.0,
+            y,
+            z,
+        );
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let tick = spawn_tick_loop_with_shutdown(Arc::clone(&state), shutdown);
+        let (mut moved, mut turned, mut arrow) = (false, false, false);
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !moved || !turned || !arrow {
+                let frame = recv_frame(&mut client, &mut buf).await;
+                if frame.id == MoveEntityPosRot::ID {
+                    let update = frame.decode_as::<MoveEntityPosRot>().unwrap();
+                    moved |= update.entity_id.0 == mob_id
+                        && [update.dx, update.dz]
+                            .iter()
+                            .any(|delta| delta.abs_diff(0) % 4096 != 0);
+                } else if frame.id == RotateHead::ID {
+                    turned |= frame.decode_as::<RotateHead>().unwrap().entity_id.0 == mob_id;
+                } else if frame.id == SpawnEntity::ID {
+                    arrow |= frame.decode_as::<SpawnEntity>().unwrap().entity_type.0
+                        == state.registries.entities.arrow;
+                }
+            }
+            while state.tick_count.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "expected live packets: moved={moved}, turned={turned}, arrow={arrow}"
+        );
+        stop.send(true).unwrap();
+        tick.await.unwrap();
 
         {
             let mut world = state.world.write().await;

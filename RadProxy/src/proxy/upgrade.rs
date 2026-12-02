@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 
+use rad_core::packet::login::GameProfileProperty;
 use rad_core::security::crypto::MinecraftCipherState;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,9 @@ pub struct SessionSnapshot {
     pub peer_addr: SocketAddr,
     pub username: String,
     pub uuid: [u8; 16],
+    /// Authenticated Mojang profile properties retained across a binary hot upgrade.
+    #[serde(default)]
+    pub properties: Vec<GameProfileProperty>,
     pub target_server: Option<String>,
     pub protocol_version: i32,
     pub client_compression_threshold: Option<i32>,
@@ -219,6 +223,11 @@ mod tests {
                 peer_addr: "127.0.0.1:55555".parse().unwrap(),
                 username: "AnarchByte".into(),
                 uuid: [1u8; 16],
+                properties: vec![GameProfileProperty {
+                    name: "textures".into(),
+                    value: "profile-skin".into(),
+                    signature: Some("profile-signature".into()),
+                }],
                 target_server: Some("mayak".into()),
                 protocol_version: 777,
                 client_compression_threshold: Some(256),

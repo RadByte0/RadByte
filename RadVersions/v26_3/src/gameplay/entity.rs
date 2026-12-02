@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::gameplay::pathfinding::{GridPos, find_mob_path};
 use crate::registries::EntityIds;
 use crate::world::WorldState;
+use crate::world::ai::{AiGoal, GoalSelector, MobArchetype, SmoothMobBody, should_recalc_path};
 use crate::world::physics::{Aabb, WorldAabbExt};
 use crate::world::sim::SimulationArea;
 use crate::world::worldgen::DimensionId;
@@ -17,7 +18,6 @@ use crate::world::worldgen::DimensionId;
 struct MobPath {
     goal: GridPos,
     points: Vec<GridPos>,
-    refresh_in: u8,
 }
 
 /// Supported mob archetypes in `RadServer`.
@@ -48,6 +48,16 @@ pub enum MobKind {
 }
 
 impl MobKind {
+    const fn archetype(self) -> MobArchetype {
+        match self {
+            Self::Zombie => MobArchetype::Zombie,
+            Self::Skeleton => MobArchetype::Skeleton,
+            Self::Creeper => MobArchetype::Creeper,
+            Self::Spider => MobArchetype::Spider,
+            Self::Enderman => MobArchetype::Enderman,
+            _ => MobArchetype::Passive,
+        }
+    }
     /// Parses a mob name from `/summon`.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -198,26 +208,12 @@ pub struct MobEntity {
     pub kind: MobKind,
     /// Dimension containing this mob.
     pub dimension: DimensionId,
-    /// World X coordinate.
-    pub x: f64,
-    /// World Y coordinate.
-    pub y: f64,
-    /// World Z coordinate.
-    pub z: f64,
-    /// Facing yaw in degrees.
-    pub yaw: f32,
-    /// Facing pitch in degrees.
-    pub pitch: f32,
-    /// Velocity X (blocks/tick).
-    pub vx: f64,
-    /// Velocity Y (blocks/tick).
-    pub vy: f64,
-    /// Velocity Z (blocks/tick).
-    pub vz: f64,
+    /// Persistent position, velocity, and orientation.
+    pub body: SmoothMobBody,
+    /// Priority goals for this mob's archetype.
+    goals: GoalSelector,
     /// Current health points.
     pub hp: f32,
-    /// Ticks remaining before next melee attack.
-    pub attack_cooldown: u8,
     /// Internal wander direction timer.
     pub wander_ticks: u16,
     /// Current wander yaw in radians.
@@ -316,6 +312,20 @@ impl ProjectileEntity {
     }
 }
 
+impl std::ops::Deref for MobEntity {
+    type Target = SmoothMobBody;
+
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+
+impl std::ops::DerefMut for MobEntity {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.body
+    }
+}
+
 impl MobEntity {
     /// Builds a [`SpawnEntity`] packet for this mob using `entities`.
     #[must_use]
@@ -395,6 +405,17 @@ pub enum MobTickEvent {
         knockback_z: f64,
         /// Attack yaw for hurt animation.
         yaw: f32,
+    },
+    /// A skeleton released an arrow.
+    ShotArrow {
+        /// Dimension containing the shooter.
+        dimension: DimensionId,
+        /// Entity that fired the arrow.
+        shooter: i32,
+        /// Initial arrow coordinates.
+        position: [f64; 3],
+        /// Initial arrow velocity.
+        velocity: [f64; 3],
     },
     /// Projectile moved along its trajectory.
     ProjectileMoved {
@@ -553,6 +574,7 @@ impl DroppedItemEntity {
 /// Spatial-indexed mob, projectile, and dropped item manager.
 #[derive(Debug, Default)]
 pub struct EntityManager {
+    tick_number: u64,
     mobs: HashMap<i32, MobEntity>,
     mob_paths: HashMap<i32, MobPath>,
     chunk_buckets: HashMap<(DimensionId, i32, i32), Vec<i32>>,
@@ -596,16 +618,9 @@ impl EntityManager {
             uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, &entity_id.to_be_bytes()),
             kind,
             dimension,
-            x,
-            y,
-            z,
-            yaw: 0.0,
-            pitch: 0.0,
-            vx: 0.0,
-            vy: 0.0,
-            vz: 0.0,
+            body: SmoothMobBody::new(x, y, z),
+            goals: GoalSelector::for_archetype(kind.archetype()),
             hp: kind.max_hp(),
-            attack_cooldown: 0,
             wander_ticks: 0,
             wander_angle: 0.0,
             flee_ticks: 0,
@@ -1032,6 +1047,7 @@ impl EntityManager {
         let mut chunk_moves: Vec<ChunkMove> = Vec::new();
         self.mob_paths.retain(|id, _| self.mobs.contains_key(id));
         let mut path_budget = 4;
+        self.tick_number = self.tick_number.wrapping_add(1);
 
         for mob in self.mobs.values_mut() {
             if !area.contains_pos(mob.dimension, mob.x, mob.z) {
@@ -1056,6 +1072,8 @@ impl EntityManager {
             let old_x = mob.x;
             let old_y = mob.y;
             let old_z = mob.z;
+            let old_yaw = degrees_to_angle_byte(mob.yaw);
+            let old_pitch = degrees_to_angle_byte(mob.pitch);
             let old_chunk = mob.chunk_coords();
 
             // AI steering (only target players in the same dimension)
@@ -1078,7 +1096,54 @@ impl EntityManager {
             }
 
             let speed = mob.kind.speed_per_tick();
-            if let Some((pid, px, py, pz, dist_sq)) = target_player {
+            let goal = mob.goals.select_best(|goal| match goal {
+                AiGoal::LeapAtTarget => {
+                    mob.on_ground
+                        && mob.body.attack_cooldown == 0
+                        && target_player
+                            .is_some_and(|(_, _, _, _, distance)| (4.0..=16.0).contains(&distance))
+                }
+                AiGoal::Panic => mob.flee_ticks > 0,
+                _ => false,
+            });
+            if goal == Some(AiGoal::LeapAtTarget) {
+                mob.vy = 0.42;
+                mob.on_ground = false;
+            }
+            if mob.kind == MobKind::Skeleton
+                && let Some((_, px, py, pz, _)) = target_player
+            {
+                let (dx, dz) = (px - mob.x, pz - mob.z);
+                let range = dx.hypot(dz);
+                if range > 0.001 {
+                    let (nx, nz) = (dx / range, dz / range);
+                    let radial = if range < 8.0 {
+                        -speed
+                    } else if range > 14.0 {
+                        speed
+                    } else {
+                        0.0
+                    };
+                    let strafe = speed * 0.55 * mob.strafe_dir;
+                    mob.vx = nx * radial - nz * strafe;
+                    mob.vz = nz * radial + nx * strafe;
+                    mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
+                }
+                mob.bow_charge_ticks = mob.bow_charge_ticks.saturating_add(1);
+                if mob.bow_charge_ticks >= 30 {
+                    mob.bow_charge_ticks = 0;
+                    mob.strafe_dir = -mob.strafe_dir;
+                    let y = mob.y + 1.5;
+                    let dy = py + 1.0 - y + range * 0.08;
+                    let speed = 1.6 / range.hypot(dy).max(0.001);
+                    events.push(MobTickEvent::ShotArrow {
+                        dimension: mob.dimension,
+                        shooter: mob.entity_id,
+                        position: [mob.x, y, mob.z],
+                        velocity: [dx * speed, dy * speed, dz * speed],
+                    });
+                }
+            } else if let Some((pid, px, py, pz, dist_sq)) = target_player {
                 let dx = px - mob.x;
                 let dz = pz - mob.z;
                 let dist = dist_sq.sqrt().max(0.001);
@@ -1091,21 +1156,24 @@ impl EntityManager {
                         mob.y.floor() as i32,
                         mob.z.floor() as i32,
                     );
+                    let new_path = !self.mob_paths.contains_key(&mob.entity_id);
                     let entry = self
                         .mob_paths
                         .entry(mob.entity_id)
                         .or_insert_with(|| MobPath {
                             goal,
                             points: Vec::new(),
-                            refresh_in: 0,
                         });
-                    entry.refresh_in = entry.refresh_in.saturating_sub(1);
-                    if (entry.goal != goal || entry.refresh_in == 0) && path_budget > 0 {
+                    if should_recalc_path(
+                        mob.entity_id,
+                        self.tick_number,
+                        new_path || entry.goal != goal,
+                    ) && path_budget > 0
+                    {
                         path_budget -= 1;
                         entry.goal = goal;
-                        entry.refresh_in = 20;
                         let regs = std::sync::Arc::clone(world.registries());
-                        entry.points = find_mob_path(start, goal, 256, |x, y, z| {
+                        entry.points = find_mob_path(start, goal, 128, |x, y, z| {
                             if !area.contains_block(mob.dimension, x, z) {
                                 return true;
                             }
@@ -1158,7 +1226,7 @@ impl EntityManager {
                         yaw: mob.yaw,
                     });
                 }
-            } else if mob.flee_ticks > 0 {
+            } else if goal == Some(AiGoal::Panic) {
                 mob.flee_ticks -= 1;
                 let dx = mob.wander_angle.cos();
                 let dz = mob.wander_angle.sin();
@@ -1166,6 +1234,7 @@ impl EntityManager {
                 mob.vz = mob.vz * 0.5 + dz * speed * 1.6 * 0.5;
                 mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
             } else {
+                mob.bow_charge_ticks = 0;
                 // Gentle passive wander
                 if mob.wander_ticks == 0 {
                     mob.wander_ticks = 60;
@@ -1186,10 +1255,24 @@ impl EntityManager {
             }
 
             // Gravity + axis-separated AABB resolution
-            mob.vy = (mob.vy - 0.08).max(-1.5);
             let (hw, h) = mob.kind.dimensions();
             let regs = std::sync::Arc::clone(world.registries());
             let provider = regs.provider();
+            let in_water = world
+                .cached_block_in(
+                    mob.dimension,
+                    mob.x.floor() as i32,
+                    mob.y.floor() as i32,
+                    mob.z.floor() as i32,
+                )
+                .is_some_and(|state| crate::registries::state_in_entry(&regs.blocks.water, state));
+            mob.in_water = in_water;
+            mob.vy = if in_water {
+                (mob.vy * 0.8 + 0.04).min(0.3)
+            } else {
+                (mob.vy - 0.08).max(-1.5)
+            };
+            let mut hit_wall = false;
 
             if mob.vx.abs() > 1e-4 {
                 let nx = mob.x + mob.vx;
@@ -1200,6 +1283,7 @@ impl EntityManager {
                 ) {
                     mob.x = nx;
                 } else {
+                    hit_wall = true;
                     mob.vx = 0.0;
                 }
             }
@@ -1212,10 +1296,14 @@ impl EntityManager {
                 ) {
                     mob.z = nz;
                 } else {
+                    hit_wall = true;
                     mob.vz = 0.0;
                 }
             }
 
+            if hit_wall && mob.kind == MobKind::Spider && target_player.is_some() && !in_water {
+                mob.vy = 0.2;
+            }
             let mut on_ground = false;
             let ny = mob.y + mob.vy;
             if !Aabb::from_entity(mob.x, ny, mob.z, hw, h).intersects_solid_in_with(
@@ -1231,23 +1319,26 @@ impl EntityManager {
                 mob.vy = 0.0;
             }
 
+            mob.on_ground = on_ground;
+            mob.head_yaw = mob.yaw;
             let new_chunk = mob.chunk_coords();
             if new_chunk != old_chunk {
                 chunk_moves.push((mob.entity_id, old_chunk, new_chunk));
             }
 
-            let dx = ((mob.x - old_x) * 4096.0).round() as i16;
-            let dy = ((mob.y - old_y) * 4096.0).round() as i16;
-            let dz = ((mob.z - old_z) * 4096.0).round() as i16;
-            if dx != 0 || dy != 0 || dz != 0 {
+            let yaw = degrees_to_angle_byte(mob.yaw);
+            let pitch = degrees_to_angle_byte(mob.pitch);
+            if let Some((dx, dy, dz)) = mob.body.encode_relative_delta((old_x, old_y, old_z))
+                && (dx != 0 || dy != 0 || dz != 0 || yaw != old_yaw || pitch != old_pitch)
+            {
                 events.push(MobTickEvent::Moved {
                     dimension: mob.dimension,
                     entity_id: mob.entity_id,
                     dx,
                     dy,
                     dz,
-                    yaw: degrees_to_angle_byte(mob.yaw),
-                    pitch: degrees_to_angle_byte(mob.pitch),
+                    yaw,
+                    pitch,
                     on_ground,
                 });
             }
@@ -1832,17 +1923,17 @@ fn decode_entities_chunk_payload(
                 entity_id: eid,
                 uuid,
                 kind,
+                goals: GoalSelector::for_archetype(kind.archetype()),
                 dimension: dim,
-                x: *x,
-                y: *y,
-                z: *z,
-                yaw,
-                pitch,
-                vx,
-                vy,
-                vz,
+                body: SmoothMobBody {
+                    yaw,
+                    pitch,
+                    vx,
+                    vy,
+                    vz,
+                    ..SmoothMobBody::new(*x, *y, *z)
+                },
                 hp,
-                attack_cooldown: 0,
                 wander_ticks: 0,
                 wander_angle: 0.0,
                 flee_ticks: 0,
@@ -2299,17 +2390,14 @@ mod tests {
             entity_id: 42,
             uuid: mob_uuid,
             kind: MobKind::Pig,
+            goals: GoalSelector::for_archetype(MobKind::Pig.archetype()),
             dimension: DimensionId::Overworld,
-            x: 12.25,
-            y: 64.0,
-            z: 7.5,
-            yaw: 45.0,
-            pitch: -10.0,
-            vx: 0.0,
-            vy: 0.0,
-            vz: 0.0,
+            body: SmoothMobBody {
+                yaw: 45.0,
+                pitch: -10.0,
+                ..SmoothMobBody::new(12.25, 64.0, 7.5)
+            },
             hp: 8.5,
-            attack_cooldown: 0,
             wander_ticks: 0,
             wander_angle: 0.0,
             flee_ticks: 0,

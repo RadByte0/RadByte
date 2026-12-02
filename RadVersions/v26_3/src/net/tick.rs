@@ -632,6 +632,30 @@ pub async fn step_world_tick_in_area(
 
     for event in events {
         match event {
+            MobTickEvent::ShotArrow {
+                dimension,
+                shooter,
+                position,
+                velocity,
+            } => {
+                let entity_id = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                let spawn = state
+                    .entities
+                    .write()
+                    .await
+                    .spawn_projectile_in(
+                        dimension,
+                        entity_id,
+                        crate::gameplay::entity::ProjectileKind::Arrow,
+                        shooter,
+                        position,
+                        velocity,
+                    )
+                    .to_spawn_packet_with(&state.registries.entities);
+                state
+                    .broadcast_in_dimension_except(dimension, &spawn, None)
+                    .await;
+            }
             MobTickEvent::Moved {
                 dimension,
                 entity_id,

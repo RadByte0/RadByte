@@ -50,6 +50,7 @@ pub mod config;
 pub mod logic_abi;
 pub mod logic_reload;
 pub mod packet;
+pub mod profile_cache;
 pub mod protocol;
 pub mod registry_provider;
 pub mod security;

@@ -546,6 +546,7 @@ pub(super) async fn handle_login(
                             .map(|c| c.threshold as i32),
                         client_cipher,
                         backend_cipher: None,
+                        properties: identity.properties.clone(),
                         client_buf: Vec::new(),
                         backend_buf: backend_buf.to_vec(),
                         client_fd,
@@ -1287,7 +1288,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                                         address: sess.peer_addr.ip().to_string(),
                                                         uuid,
                                                         username: sess.username.clone(),
-                                                        properties: Vec::new(),
+                                                        properties: sess.properties.clone(),
                                                     },
                                                     &live_cfg.forwarding_secret,
                                                 )
@@ -1395,6 +1396,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             backend_compression_threshold: sess.backend_compression_threshold,
                             client_cipher,
                             backend_cipher: None,
+                            properties: sess.properties.clone(),
                             client_buf: client_buf.to_vec(),
                             backend_buf: backend_buf.to_vec(),
                             client_fd,
@@ -1499,9 +1501,26 @@ pub(super) async fn authenticate_online_client(
 
     let server_hash = mojang_server_hash("", &secret, &keypair.public_key_der);
     let client_ip = cfg.prevent_client_proxy_connections.then(|| peer_addr.ip());
-    let profile = verify_mojang_session(&state.http, &login.username, &server_hash, client_ip)
+    let mut profile = verify_mojang_session(&state.http, &login.username, &server_hash, client_ip)
         .await
-        .map_err(|_| TextComponent::text("Failed to verify username with Mojang.").color("red"))?;
+        .map_err(|error| {
+            warn!(
+                player = %login.username,
+                %error,
+                "Rejecting player: invalid Mojang session (set online_mode = false in rad.properties only for offline/proxy clients)"
+            );
+            TextComponent::text("Failed to verify username with Mojang.").color("red")
+        })?;
+
+    let (properties, cache_result) = state.profile_cache.resolve_verified(
+        profile.uuid,
+        &profile.name,
+        std::mem::take(&mut profile.properties),
+    );
+    if let Err(error) = cache_result {
+        warn!(username = %profile.name, %error, "could not persist authenticated profile cache");
+    }
+    profile.properties = properties;
 
     Ok(PlayerIdentity {
         uuid: profile.uuid,

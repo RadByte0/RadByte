@@ -391,6 +391,8 @@ pub struct ServerState {
     pub player_stats: RwLock<HashMap<Uuid, PlayerStats>>,
     /// Server-wide scoreboard objectives and scores.
     pub scoreboard: RwLock<crate::gameplay::scoreboard::ScoreboardState>,
+    /// Persistent profiles from trusted proxy forwarding, used to recover skin properties.
+    pub profile_cache: rad_core::profile_cache::ProfileCache,
     /// Per-player advancement progress keyed by player UUID.
     pub advancements: RwLock<HashMap<Uuid, crate::gameplay::advancements::AdvancementTracker>>,
     /// Dimension-keyed Brewing Stand states.
@@ -543,6 +545,12 @@ impl ServerState {
             .as_deref()
             .map(crate::gameplay::inventory::load_custom_recipes_from_dir)
             .unwrap_or_default();
+        let profile_cache = world_dir
+            .as_deref()
+            .map(rad_core::profile_cache::ProfileCache::load_from_dir)
+            .unwrap_or_else(|| {
+                rad_core::profile_cache::ProfileCache::load_from_dir(std::path::Path::new("."))
+            });
         let is_vanilla_3d_world = world_dir
             .as_deref()
             .is_some_and(|dir| dir.join("dimensions").is_dir());
@@ -593,6 +601,7 @@ impl ServerState {
             bed_spawns: RwLock::new(HashMap::new()),
             player_stats: RwLock::new(HashMap::new()),
             scoreboard: RwLock::new(crate::gameplay::scoreboard::ScoreboardState::default()),
+            profile_cache,
             advancements: RwLock::new(HashMap::new()),
             brewing_stands: RwLock::new(
                 crate::gameplay::inventory::brewing::BrewingStandStore::default(),

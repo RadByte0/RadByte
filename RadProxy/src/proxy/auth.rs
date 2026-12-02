@@ -98,19 +98,43 @@ pub async fn verify_mojang_session(
     server_hash: &str,
     client_ip: Option<std::net::IpAddr>,
 ) -> Result<VerifiedProfile> {
-    let mut url = format!(
-        "https://sessionserver.mojang.com/session/minecraft/hasJoined?username={username}&serverId={server_hash}"
-    );
-    if let Some(ip) = client_ip {
-        use std::fmt::Write;
-        let _ = write!(url, "&ip={ip}");
+    let mut query = vec![("username", username), ("serverId", server_hash)];
+    let ip_string = client_ip.map(|ip| ip.to_string());
+    if let Some(ip) = ip_string.as_deref() {
+        query.push(("ip", ip));
     }
-    let resp = http
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| Error::Crypto(format!("Mojang session request failed: {e}")))?;
-
+    let mut resp = None;
+    let mut last_error = None;
+    for attempt in 0..3 {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            http.get("https://sessionserver.mojang.com/session/minecraft/hasJoined")
+                .query(&query)
+                .send(),
+        )
+        .await;
+        match response {
+            Ok(Ok(response)) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                if attempt == 2 {
+                    resp = Some(response);
+                    break;
+                }
+            }
+            Ok(Ok(response)) => {
+                resp = Some(response);
+                break;
+            }
+            Ok(Err(error)) => last_error = Some(error.to_string()),
+            Err(_) => last_error = Some("request timed out".to_owned()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await;
+    }
+    let resp = resp.ok_or_else(|| {
+        Error::Crypto(format!(
+            "Mojang session request failed after retries: {}",
+            last_error.unwrap_or_else(|| "unknown network error".into())
+        ))
+    })?;
     if !resp.status().is_success() {
         return Err(Error::Crypto(format!(
             "Mojang session rejected ({})",
@@ -118,10 +142,11 @@ pub async fn verify_mojang_session(
         )));
     }
 
-    let body: MojangHasJoinedResponse = resp
-        .json()
-        .await
-        .map_err(|e| Error::Crypto(format!("invalid Mojang session JSON: {e}")))?;
+    let body: MojangHasJoinedResponse =
+        tokio::time::timeout(std::time::Duration::from_secs(8), resp.json())
+            .await
+            .map_err(|_| Error::Crypto("Mojang session response timed out".into()))?
+            .map_err(|e| Error::Crypto(format!("invalid Mojang session JSON: {e}")))?;
 
     let uuid = Uuid::parse_str(&body.id)
         .map_err(|e| Error::Crypto(format!("invalid Mojang UUID: {e}")))?;

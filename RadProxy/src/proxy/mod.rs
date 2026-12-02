@@ -131,6 +131,8 @@ pub struct ProxyState {
     pub keypair: Option<ProxyKeypair>,
     /// Shared HTTP client for Mojang session verification.
     pub http: reqwest::Client,
+    /// Persistent profiles from successful online authentication.
+    pub profile_cache: Arc<rad_core::profile_cache::ProfileCache>,
     /// Atomic proxy metrics.
     pub metrics: ProxyMetrics,
     /// Current number of active proxied players.
@@ -166,6 +168,9 @@ impl ProxyState {
             radons: ArcSwap::from_pointee(radons),
             keypair,
             http: reqwest::Client::new(),
+            profile_cache: Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
+                std::path::Path::new("."),
+            )),
             metrics: ProxyMetrics::default(),
             online_players: AtomicI32::new(0),
             config_path: "radproxy.toml".to_owned(),
@@ -188,6 +193,13 @@ impl ProxyState {
     #[must_use]
     pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
         self.config_path = path.into();
+        let cache_dir = std::path::Path::new(&self.config_path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        self.profile_cache = Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
+            cache_dir,
+        ));
         self
     }
 

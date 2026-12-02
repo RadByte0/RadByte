@@ -174,3 +174,54 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar" --clobber
+      - name: Publish RadBridge to Modrinth
+        if: ${{ vars.MODRINTH_PROJECT_ID != '' }}
+        shell: bash
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MODRINTH_PROJECT_ID: ${{ vars.MODRINTH_PROJECT_ID }}
+          MODRINTH_GAME_VERSIONS: ${{ vars.MODRINTH_GAME_VERSIONS }}
+          MODRINTH_LOADERS: ${{ vars.MODRINTH_LOADERS }}
+        run: |
+          : "${MODRINTH_TOKEN:?Set the MODRINTH_TOKEN repository secret}"
+          : "${MODRINTH_LOADERS:?Set MODRINTH_LOADERS to a JSON array}"
+          [[ "$MODRINTH_PROJECT_ID" =~ ^[A-Za-z0-9]+$ ]]
+          jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
+          version="${GITHUB_REF_NAME#v}"
+          api="https://api.modrinth.com/v2"
+          agent="${GITHUB_REPOSITORY}/RadBridge GitHub Actions"
+          games="$MODRINTH_GAME_VERSIONS"
+          if [[ -z "$games" ]]; then
+            games=$(curl --fail-with-body --silent --show-error --max-time 60 \
+              --user-agent "$agent" "$api/tag/game_version" | jq -ce '
+                [.[] | select(.version_type == "release") | .version
+                 | select(test("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"))
+                 | select((split(".") | map(tonumber)) >= [1,7,2])]
+                | if length > 0 then . else error("No stable Minecraft releases found") end')
+          fi
+          metadata=$(jq -cn --arg project "$MODRINTH_PROJECT_ID" \
+            --arg version "$version" --arg release "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" \
+            --argjson games "$games" --argjson loaders "$MODRINTH_LOADERS" '
+              def valid_list: type == "array" and length > 0 and all(.[]; type == "string" and length > 0);
+              if ($games | valid_list) and ($loaders | valid_list) then {
+                project_id: $project, name: ("RadBridge " + $version), version_number: $version,
+                changelog: ("[GitHub release](" + $release + ")"), dependencies: [],
+                game_versions: $games, loaders: $loaders, version_type: "release",
+                featured: false, file_parts: ["jar"], primary_file: "jar"
+              } else error("Game versions and loaders must be nonempty JSON arrays of strings") end')
+          published=$(mktemp)
+          trap 'rm -f "$published"' EXIT
+          status=$(curl --silent --show-error --max-time 60 --output "$published" \
+            --write-out '%{http_code}' --user-agent "$agent" "$api/project/$MODRINTH_PROJECT_ID/version")
+          if [[ "$status" == 200 ]] && jq -e --arg version "$version" 'any(.[]; .version_number == $version)' "$published" >/dev/null; then
+            echo "RadBridge $version already exists on Modrinth."
+            exit 0
+          fi
+          if [[ "$status" != 200 && "$status" != 404 ]]; then
+            echo "Modrinth version lookup failed (HTTP $status)." >&2
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error --max-time 180 \
+            --user-agent "$agent" --header "Authorization: $MODRINTH_TOKEN" \
+            --form-string "data=$metadata" --form "jar=@$jar;type=application/java-archive" \
+            "$api/version" | jq -r '"Published Modrinth version " + .id'

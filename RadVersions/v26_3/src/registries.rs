@@ -404,9 +404,9 @@ impl Version26_3Registries {
     }
 }
 
-#[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct Synthetic26_3TestProvider {
+#[doc(hidden)]
+pub struct Synthetic26_3TestProvider {
     blocks: Vec<BlockRegistryEntry>,
     items: std::collections::HashMap<String, i32>,
     item_names: std::collections::HashMap<i32, String>,
@@ -414,7 +414,6 @@ pub(crate) struct Synthetic26_3TestProvider {
     menus: std::collections::HashMap<String, i32>,
 }
 
-#[cfg(test)]
 impl RegistryProvider for Synthetic26_3TestProvider {
     fn metadata(&self) -> rad_core::registry_provider::VersionMetadata {
         rad_core::registry_provider::VersionMetadata {
@@ -484,8 +483,9 @@ impl RegistryProvider for Synthetic26_3TestProvider {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
+/// Supplies synthetic IDs for tests that exercise the in-process server.
+#[doc(hidden)]
+pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
     use std::collections::HashMap;
 
     let block_names = [

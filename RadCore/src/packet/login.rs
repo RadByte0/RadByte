@@ -102,7 +102,7 @@ impl Packet for LoginDisconnect {
 }
 
 /// A signed Mojang profile property (e.g., `"textures"` for player skins).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GameProfileProperty {
     /// Property name (e.g., `"textures"`).
     pub name: String,
