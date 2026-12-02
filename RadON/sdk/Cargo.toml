@@ -1,0 +1,10 @@
+[package]
+name = "radon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safe Rust developer SDK for RadON plugins (native + wasm32)."
+
+[dependencies]
+radon-abi = { path = "../abi" }
