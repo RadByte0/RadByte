@@ -2,6 +2,8 @@
 
 pub mod advancements;
 #[allow(missing_docs, dead_code)]
+pub mod bosses_and_beacons;
+#[allow(missing_docs, dead_code)]
 pub mod combat;
 pub mod crafting;
 #[allow(missing_docs, dead_code)]
