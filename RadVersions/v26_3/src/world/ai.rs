@@ -519,8 +519,8 @@ impl SmoothMobBody {
                 self.vx = nx * speed;
                 self.vz = nz * speed;
                 let target_yaw = (-nx).atan2(nz).to_degrees() as f32;
-                self.yaw = target_yaw;
-                self.head_yaw = target_yaw;
+                self.yaw = step_yaw_limited(self.yaw, target_yaw, 12.0);
+                self.head_yaw = step_yaw_limited(self.head_yaw, target_yaw, 18.0);
             } else {
                 self.vx *= 0.5;
                 self.vz *= 0.5;
@@ -619,5 +619,121 @@ mod smooth_ai_tests {
         assert!(should_recalc_path(13, 23, false));
         assert!(!should_recalc_path(13, 24, false));
         assert!(should_recalc_path(13, 24, true));
+    }
+}
+
+/// Per-entity seeded xorshift64 PRNG so mobs never share lockstep timers.
+#[derive(Debug, Clone)]
+pub struct MobRng {
+    state: u64,
+}
+
+impl MobRng {
+    /// Seeds a per-mob PRNG from `entity_id`, `world_seed`, and `spawn_tick`.
+    #[must_use]
+    pub fn new(entity_id: i32, world_seed: u64, spawn_tick: u64) -> Self {
+        let mut s = (entity_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ world_seed
+            ^ spawn_tick.rotate_left(17);
+        if s == 0 {
+            s = 0xDEAD_BEEF_CAFE_BABE;
+        }
+        Self { state: s }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    pub fn gen_range_u16(&mut self, min: u16, max: u16) -> u16 {
+        if max <= min {
+            return min;
+        }
+        let span = u64::from(max - min) + 1;
+        min + (self.next_u64() % span) as u16
+    }
+}
+
+/// Staggered per-mob initial cooldowns to eliminate lockstep movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesyncTimers {
+    pub wander_cooldown: u16,
+    pub look_cooldown: u16,
+    pub idle_pause_ticks: u16,
+}
+
+impl DesyncTimers {
+    #[must_use]
+    pub fn new(rng: &mut MobRng) -> Self {
+        Self {
+            wander_cooldown: rng.gen_range_u16(0, 160),
+            look_cooldown: rng.gen_range_u16(0, 80),
+            idle_pause_ticks: rng.gen_range_u16(30, 140),
+        }
+    }
+}
+
+/// Limits yaw rotation per tick to `max_step_deg` so mobs steer smoothly.
+#[must_use]
+pub fn step_yaw_limited(current: f32, target: f32, max_step_deg: f32) -> f32 {
+    let mut diff = (target - current) % 360.0;
+    if diff > 180.0 {
+        diff -= 360.0;
+    } else if diff < -180.0 {
+        diff += 360.0;
+    }
+    current + diff.clamp(-max_step_deg, max_step_deg)
+}
+
+/// Computes a soft horizontal separation impulse away from nearby entities.
+#[must_use]
+pub fn compute_separation_impulse(
+    pos: (f64, f64),
+    others: &[(f64, f64)],
+    min_dist: f64,
+) -> (f64, f64) {
+    let min_sq = min_dist * min_dist;
+    let mut ix = 0.0;
+    let mut iz = 0.0;
+    for &(ox, oz) in others {
+        let dx = pos.0 - ox;
+        let dz = pos.1 - oz;
+        let d_sq = dx * dx + dz * dz;
+        if d_sq > 1e-6 && d_sq < min_sq {
+            let d = d_sq.sqrt();
+            let push = (min_dist - d) / min_dist * 0.05;
+            ix += (dx / d) * push;
+            iz += (dz / d) * push;
+        }
+    }
+    (ix, iz)
+}
+
+#[cfg(test)]
+mod desync_tests {
+    use super::*;
+
+    #[test]
+    fn mob_rng_and_timers_diverge_across_entities() {
+        let t0 = DesyncTimers::new(&mut MobRng::new(1, 42, 0));
+        let t1 = DesyncTimers::new(&mut MobRng::new(2, 42, 0));
+        assert_ne!(
+            (t0.wander_cooldown, t0.look_cooldown, t0.idle_pause_ticks),
+            (t1.wander_cooldown, t1.look_cooldown, t1.idle_pause_ticks)
+        );
+    }
+
+    #[test]
+    fn yaw_steering_and_separation_work() {
+        let stepped = step_yaw_limited(0.0, 90.0, 12.0);
+        assert!((stepped - 12.0).abs() < 1e-4);
+        let (ix, iz) = compute_separation_impulse((0.0, 0.0), &[(0.5, 0.0)], 1.0);
+        assert!(ix < 0.0);
+        assert!(iz.abs() < 1e-6);
     }
 }

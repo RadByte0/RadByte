@@ -1002,3 +1002,73 @@ fn survival_e2e_smooth_subblock_mob_ai_and_staggered_pathing() {
     assert_eq!(recalc_count, 12);
     assert!(start.elapsed().as_secs_f64() * 1000.0 < 2.0);
 }
+
+#[test]
+fn survival_e2e_v12_32_multi_noise_terrain_and_desynced_mobs() {
+    use rad_version_26_3::world::ai::{
+        DesyncTimers, MobArchetype, MobRng, SmoothMobBody, compute_separation_impulse,
+    };
+    use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+
+    // 1. Multi-noise terrain elevation variance across chunks
+    let palette = VanillaBlockPalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for cx in (-16..=16).step_by(8) {
+        for cz in (-16..=16).step_by(8) {
+            let chunk = generator.generate_chunk(cx, cz, &palette);
+            for x in (0..16).step_by(8) {
+                for z in (0..16).step_by(8) {
+                    let h = (0..=160)
+                        .rev()
+                        .find(|&y| chunk.get_block(x, y, z) != palette.air)
+                        .unwrap_or(0);
+                    min_y = min_y.min(h);
+                    max_y = max_y.max(h);
+                }
+            }
+        }
+    }
+    assert!(max_y > min_y, "expected terrain elevation variance");
+
+    // 2. Desynchronized mob simulation across 10 simultaneously spawned mobs
+    let mut mobs: Vec<(SmoothMobBody, DesyncTimers, f64)> = (0..10)
+        .map(|id| {
+            let mut rng = MobRng::new(id, 12345, 0);
+            let timers = DesyncTimers::new(&mut rng);
+            let angle = (f64::from(id) * 37.0).to_radians();
+            (SmoothMobBody::new(0.0, 64.0, 0.0), timers, angle)
+        })
+        .collect();
+
+    for tick in 0..40 {
+        let positions: Vec<(f64, f64)> = mobs.iter().map(|(b, _, _)| (b.x, b.z)).collect();
+        for (idx, (body, timers, angle)) in mobs.iter_mut().enumerate() {
+            if timers.idle_pause_ticks > 0 {
+                timers.idle_pause_ticks -= 1;
+            } else {
+                let target = (body.x + angle.cos() * 4.0, 64.0, body.z + angle.sin() * 4.0);
+                body.step_toward_waypoint(
+                    Some(target),
+                    MobArchetype::Passive.base_speed(),
+                    false,
+                    false,
+                );
+                let (ix, iz) = compute_separation_impulse((body.x, body.z), &positions, 0.9);
+                body.x += ix * 0.5;
+                body.z += iz * 0.5;
+            }
+            if tick == 20 {
+                timers.wander_cooldown = timers.wander_cooldown.saturating_sub(1);
+            }
+            let _ = idx;
+        }
+    }
+
+    let distinct_yaws: std::collections::HashSet<i32> = mobs
+        .iter()
+        .map(|(b, _, _)| (b.yaw * 10.0).round() as i32)
+        .collect();
+    assert!(distinct_yaws.len() > 1, "mobs should diverge in heading");
+}

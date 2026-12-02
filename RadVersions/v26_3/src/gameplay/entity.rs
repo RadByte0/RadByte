@@ -745,8 +745,17 @@ impl EntityManager {
             body: SmoothMobBody::new(x, y, z),
             goals: GoalSelector::for_archetype(kind.archetype()),
             hp: kind.max_hp(),
-            wander_ticks: 0,
-            wander_angle: 0.0,
+            wander_ticks: if kind.is_hostile() {
+                0
+            } else {
+                let mut rng = crate::world::ai::MobRng::new(entity_id, 0, self.tick_number);
+                crate::world::ai::DesyncTimers::new(&mut rng).wander_cooldown
+            },
+            wander_angle: if kind.is_hostile() {
+                0.0
+            } else {
+                f64::from(entity_id.unsigned_abs() % 360).to_radians()
+            },
             flee_ticks: 0,
             love_ticks: 0,
             breed_cooldown: 0,
@@ -755,7 +764,12 @@ impl EntityManager {
             creeper_fuse: 0,
             anger_ticks: 0,
             stuck_ticks: 0,
-            idle_pause_ticks: 0,
+            idle_pause_ticks: if kind.is_hostile() {
+                0
+            } else {
+                let mut rng = crate::world::ai::MobRng::new(entity_id, 0, self.tick_number);
+                crate::world::ai::DesyncTimers::new(&mut rng).idle_pause_ticks
+            },
             teleport_pending: false,
         };
         let chunk = mob.chunk_coords();
