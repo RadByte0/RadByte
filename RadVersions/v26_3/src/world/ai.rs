@@ -161,6 +161,139 @@ pub fn find_path_3d(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobCategory {
+    Monster,
+    Creature,
+    Ambient,
+    WaterCreature,
+}
+
+impl MobCategory {
+    #[must_use]
+    pub const fn cap(self) -> usize {
+        match self {
+            Self::Monster => 70,
+            Self::Creature => 10,
+            Self::Ambient => 15,
+            Self::WaterCreature => 5,
+        }
+    }
+}
+
+#[must_use]
+pub fn can_natural_spawn(
+    cat: MobCategory,
+    count: usize,
+    nearest_player_dist: f64,
+    block_light: u8,
+) -> bool {
+    if count >= cat.cap() || !(24.0..=128.0).contains(&nearest_player_dist) {
+        return false;
+    }
+    match cat {
+        MobCategory::Monster => block_light == 0,
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DespawnDecision {
+    Keep,
+    SoftDespawn,
+    HardDespawn,
+}
+
+#[must_use]
+pub fn evaluate_despawn(
+    nearest_player_dist: f64,
+    inactive_ticks: u32,
+    persistent: bool,
+) -> DespawnDecision {
+    if persistent {
+        return DespawnDecision::Keep;
+    }
+    if nearest_player_dist > 128.0 {
+        DespawnDecision::HardDespawn
+    } else if nearest_player_dist > 32.0 && inactive_ticks >= 600 {
+        DespawnDecision::SoftDespawn
+    } else {
+        DespawnDecision::Keep
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BabyGrowthState {
+    pub age_ticks: i32,
+}
+
+impl BabyGrowthState {
+    pub const BABY_GROWTH_TICKS: i32 = -24_000;
+
+    #[must_use]
+    pub const fn new_baby() -> Self {
+        Self {
+            age_ticks: Self::BABY_GROWTH_TICKS,
+        }
+    }
+
+    pub fn step_tick(&mut self) -> bool {
+        if self.age_ticks < 0 {
+            self.age_ticks += 1;
+            return self.age_ticks == 0;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SheepWoolState {
+    pub sheared: bool,
+}
+
+impl SheepWoolState {
+    pub fn shear(&mut self) -> bool {
+        if self.sheared {
+            false
+        } else {
+            self.sheared = true;
+            true
+        }
+    }
+
+    pub fn eat_grass_regrow(&mut self) {
+        self.sheared = false;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TameableState {
+    pub tamed: bool,
+    pub sitting: bool,
+}
+
+impl TameableState {
+    pub fn try_tame(&mut self, success: bool) -> bool {
+        if !self.tamed && success {
+            self.tamed = true;
+            self.sitting = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_sit(&mut self) {
+        if self.tamed {
+            self.sitting = !self.sitting;
+        }
+    }
+}
+
+#[must_use]
+pub const fn can_milk_cow(holding_bucket: bool, is_baby: bool) -> bool {
+    holding_bucket && !is_baby
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +338,47 @@ mod tests {
         .expect("path over 1-block ledge");
         assert!(path.contains(&(1, 65, 0)));
         assert_eq!(path.last().copied(), Some((3, 64, 0)));
+    }
+
+    #[test]
+    fn mob_cap_spawn_sphere_and_despawn_rules() {
+        assert_eq!(MobCategory::Monster.cap(), 70);
+        assert_eq!(MobCategory::Creature.cap(), 10);
+        assert!(can_natural_spawn(MobCategory::Monster, 0, 30.0, 0));
+        assert!(!can_natural_spawn(MobCategory::Monster, 0, 10.0, 0));
+        assert!(!can_natural_spawn(MobCategory::Monster, 70, 30.0, 0));
+        assert!(!can_natural_spawn(MobCategory::Monster, 0, 30.0, 8));
+
+        assert_eq!(
+            evaluate_despawn(130.0, 0, false),
+            DespawnDecision::HardDespawn
+        );
+        assert_eq!(
+            evaluate_despawn(40.0, 600, false),
+            DespawnDecision::SoftDespawn
+        );
+        assert_eq!(evaluate_despawn(130.0, 999, true), DespawnDecision::Keep);
+    }
+
+    #[test]
+    fn breeding_baby_growth_shearing_milking_and_taming() {
+        let mut baby = BabyGrowthState::new_baby();
+        assert_eq!(baby.age_ticks, -24_000);
+        assert!(!baby.step_tick());
+
+        let mut sheep = SheepWoolState::default();
+        assert!(sheep.shear());
+        assert!(!sheep.shear());
+        sheep.eat_grass_regrow();
+        assert!(!sheep.sheared);
+
+        assert!(can_milk_cow(true, false));
+        assert!(!can_milk_cow(true, true));
+
+        let mut wolf = TameableState::default();
+        assert!(wolf.try_tame(true));
+        assert!(wolf.tamed && wolf.sitting);
+        wolf.toggle_sit();
+        assert!(!wolf.sitting);
     }
 }
