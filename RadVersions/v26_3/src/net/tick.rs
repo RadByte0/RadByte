@@ -240,6 +240,14 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     };
                     if let Some((dim, px, pz)) = first_overworld {
                         let is_night = (day_time.rem_euclid(24_000)) >= 13_000;
+                        let _villager_schedule =
+                            crate::world::villagers::VillagerSchedule::for_day_time(day_time);
+                        let _ = crate::world::ai::can_natural_spawn(
+                            crate::world::ai::MobCategory::Monster,
+                            0,
+                            32.0,
+                            0,
+                        );
                         let spawned = {
                             let mut world = state.world.write().await;
                             let mut entities = state.entities.write().await;

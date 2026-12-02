@@ -12,6 +12,8 @@ pub mod portals;
 pub mod sim;
 #[allow(missing_docs)]
 pub mod vanilla;
+#[allow(missing_docs, dead_code)]
+pub mod villagers;
 pub mod worldgen;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
