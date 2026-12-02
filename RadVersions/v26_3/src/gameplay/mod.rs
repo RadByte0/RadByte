@@ -12,6 +12,8 @@ pub mod entity;
 pub mod inventory;
 pub mod loot_functions;
 pub mod pathfinding;
+#[allow(missing_docs, dead_code)]
+pub mod player_lifecycle;
 pub mod scoreboard;
 pub mod survival;
 #[allow(missing_docs, dead_code)]
