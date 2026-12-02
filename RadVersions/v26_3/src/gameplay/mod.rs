@@ -4,6 +4,8 @@ pub mod advancements;
 #[allow(missing_docs, dead_code)]
 pub mod combat;
 pub mod crafting;
+#[allow(missing_docs, dead_code)]
+pub mod effects_and_projectiles;
 pub mod entity;
 pub mod inventory;
 pub mod loot_functions;
