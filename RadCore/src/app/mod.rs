@@ -7,6 +7,7 @@ pub mod console_ui;
 pub mod error;
 pub mod hot_upgrade;
 pub mod i18n;
+pub mod launcher;
 pub mod radon;
 pub mod radon_abi;
 pub mod setup_ui;
