@@ -179,7 +179,7 @@ pub(super) async fn handle_player_move(
             session.fall_start_y = Some(peak);
         } else {
             if !was_on_ground && let Some(start_y) = session.fall_start_y.take() {
-                fall_damage = compute_fall_damage(start_y - ny);
+                fall_damage = crate::gameplay::survival::compute_fall_damage((start_y - ny) as f32);
             }
             session.fall_start_y = None;
         }

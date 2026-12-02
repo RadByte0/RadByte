@@ -130,7 +130,7 @@ use crate::gameplay::entity::{EntityManager, MobKind, MobTickEvent};
 use crate::gameplay::inventory::PlayerInventory;
 use crate::radon::ServerRadonManager;
 use crate::registries::{ArcPackageRegistryProvider, Version26_3Registries};
-use crate::world::physics::{Aabb, MoveValidation, compute_fall_damage};
+use crate::world::physics::{Aabb, MoveValidation};
 use crate::world::{WorldState, chunks_in_radius};
 
 /// Connected player session tracked by [`ServerState`].
