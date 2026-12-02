@@ -5,6 +5,8 @@ pub mod fluids_fire_gravity;
 mod furnace;
 #[allow(missing_docs, dead_code)]
 pub mod lighting_and_growth;
+#[allow(missing_docs, dead_code)]
+pub mod mechanics;
 mod redstone;
 
 pub use furnace::{FurnaceEntity, FurnaceKind, FurnaceStore};
