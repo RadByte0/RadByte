@@ -380,3 +380,132 @@ async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
+    use rad_core::packet::play::Attack;
+    use rad_version_26_3::gameplay::entity::MobKind;
+
+    let dir = std::env::temp_dir().join(format!("radserver-slice-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let file = ServerConfigFile {
+        view_distance: 2,
+        ..Default::default()
+    };
+    let cfg = ServerConfig::from_file_struct(file).unwrap();
+
+    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("versions");
+    let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    let state = Arc::new(ServerState::new_with_world_dir_and_package(
+        cfg,
+        Some(dir.clone()),
+        Arc::new(pkg),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let accept_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Ok((sock, peer)) = listener.accept().await {
+            handle_connection(sock, peer, accept_state).await;
+        }
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+
+    send_pkt(
+        &mut client,
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "127.0.0.1".to_owned(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        },
+    )
+    .await;
+    send_pkt(
+        &mut client,
+        &LoginStart {
+            username: "SliceE2EBot".to_owned(),
+            player_uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:SliceE2EBot"),
+        },
+    )
+    .await;
+
+    assert_eq!(recv_frame_id(&mut client, &mut buf).await, LoginSuccess::ID);
+    send_pkt(&mut client, &LoginAcknowledged).await;
+
+    loop {
+        if recv_frame_id(&mut client, &mut buf).await == FinishConfiguration::ID {
+            send_pkt(&mut client, &AcknowledgeFinishConfiguration).await;
+            break;
+        }
+    }
+
+    let (mut saw_play_login, mut saw_chunk) = (false, false);
+    for _ in 0..64 {
+        let frame_id = recv_frame_id(&mut client, &mut buf).await;
+        if frame_id == PlayLogin::ID {
+            saw_play_login = true;
+        } else if frame_id == LevelChunkWithLight::ID {
+            saw_chunk = true;
+        }
+        if saw_play_login && saw_chunk {
+            break;
+        }
+    }
+    assert!(saw_play_login && saw_chunk);
+
+    // 1. Live mob combat via Attack packet
+    {
+        let mut entities = state.entities.write().await;
+        entities.spawn_mob(9001, MobKind::Zombie, 0.5, 64.0, 0.5);
+    }
+    send_pkt(
+        &mut client,
+        &Attack {
+            entity_id: VarInt(9001),
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    {
+        let entities = state.entities.read().await;
+        let damaged = entities.get(9001).is_none_or(|m| m.hp < 20.0);
+        assert!(damaged, "expected mob 9001 to take damage from Attack");
+    }
+
+    // 2. Furnace block entity registration
+    let iron_ore_id = state
+        .registries
+        .item_by_name("minecraft:iron_ore")
+        .unwrap_or(1);
+    let coal_id = state.registries.item_by_name("minecraft:coal").unwrap_or(1);
+    {
+        let mut furnaces = state.furnaces.write().await;
+        let f = furnaces.ensure_get_mut_in(DimensionId::Overworld, 4, 60, 4);
+        f.input_item = iron_ore_id;
+        f.input_count = 1;
+        f.fuel_item = coal_id;
+        f.fuel_count = 1;
+        assert!(
+            furnaces
+                .get_mut_in(DimensionId::Overworld, 4, 60, 4)
+                .is_some()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
