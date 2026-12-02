@@ -285,6 +285,25 @@ impl Default for ServerConfigFile {
 }
 
 /// Validated runtime configuration for `RadServer`.
+fn format_game_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "creative",
+        2 => "adventure",
+        3 => "spectator",
+        _ => "survival",
+    }
+}
+
+fn format_difficulty_name(diff: u8) -> &'static str {
+    match diff {
+        0 => "peaceful",
+        1 => "easy",
+        3 => "hard",
+        _ => "normal",
+    }
+}
+
+/// Runtime server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Parsed socket address to bind.
@@ -725,12 +744,12 @@ view_distance = {view_distance}
 autosave_interval_secs = {autosave}
 
 [gameplay]
-# Default game mode: 0 = Survival, 1 = Creative, 2 = Adventure, 3 = Spectator.
-game_mode = {game_mode}
+# Default game mode: "survival" | "creative" | "adventure" | "spectator"
+game_mode = {game_mode:?}
 # Force players back into the default game_mode on every join.
 force_gamemode = {force_gamemode}
-# Game difficulty: 0 = Peaceful, 1 = Easy, 2 = Normal, 3 = Hard.
-difficulty = {difficulty}
+# Game difficulty: "peaceful" | "easy" | "normal" | "hard"
+difficulty = {difficulty:?}
 # Hardcore mode (forces Hard difficulty and switches dead players to Spectator).
 hardcore = {hardcore}
 # Allow player-versus-player combat.
@@ -789,9 +808,9 @@ play_read_timeout_secs = {play_timeout}
         max_world_size = file.max_world_size,
         view_distance = file.view_distance,
         tps = file.tps,
-        game_mode = file.game_mode,
+        game_mode = format_game_mode_name(file.game_mode),
         force_gamemode = file.force_gamemode,
-        difficulty = file.difficulty,
+        difficulty = format_difficulty_name(file.difficulty),
         hardcore = file.hardcore,
         pvp = file.pvp,
         spawn_x = file.spawn_x,
