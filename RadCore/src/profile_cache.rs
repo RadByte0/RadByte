@@ -122,9 +122,28 @@ impl ProfileCache {
             .path
             .with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, bytes)?;
+        // `rename` replaces an existing destination atomically on Unix, but fails when the
+        // destination exists on Windows. Move the old cache aside first, then restore it if
+        // installing the new file fails so repeated logins keep refreshing the durable cache.
+        let backup = self
+            .path
+            .with_extension(format!("json.{}.bak", std::process::id()));
+        let had_previous = self.path.exists();
+        if had_previous {
+            if backup.exists() {
+                std::fs::remove_file(&backup)?;
+            }
+            std::fs::rename(&self.path, &backup)?;
+        }
         if let Err(error) = std::fs::rename(&tmp, &self.path) {
             let _ = std::fs::remove_file(&tmp);
+            if had_previous {
+                let _ = std::fs::rename(&backup, &self.path);
+            }
             return Err(error);
+        }
+        if had_previous {
+            std::fs::remove_file(backup)?;
         }
         Ok(())
     }

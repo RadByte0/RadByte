@@ -21,11 +21,15 @@ use rad_version_26_3::config::{ServerConfig, ServerConfigFile, ServerForwardingM
 use rad_version_26_3::gameplay::crafting::{
     CraftingGrid, ShapedRecipe, ShapelessRecipe, match_shaped, match_shapeless,
 };
+use rad_version_26_3::gameplay::entity::{
+    EntityManager, MobKind, MobPlayerTarget, MobTickEvent, ProjectileKind,
+};
 use rad_version_26_3::gameplay::survival::{
     Aabb, DEFAULT_MAX_MOBS, can_spawn_mob, compute_fall_damage,
 };
 use rad_version_26_3::net::{ServerState, handle_connection, spawn_tick_loop_with_shutdown};
 use rad_version_26_3::world::WorldState;
+use rad_version_26_3::world::sim::SimulationArea;
 use rad_version_26_3::world::worldgen::DimensionId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -262,6 +266,123 @@ async fn authenticated_profiles_keep_skins_through_forwarding_and_server_restart
     );
     assert_eq!(relogin.properties, vec![alice_texture]);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn live_mob_tick_creeper_fuse_and_enderman_projectile_escape() {
+    let provider = rad_version_26_3::registries::synthetic_26_3_test_provider();
+    let registries = Arc::new(
+        rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(provider),
+            true,
+        )
+        .unwrap(),
+    );
+    let mut world = WorldState::new_with_registries(None, Arc::clone(&registries));
+    let stone = registries.blocks.bedrock.min_state;
+    for x in -18..=18 {
+        for z in -18..=18 {
+            world.set_block_in(DimensionId::Overworld, x, 63, z, stone);
+        }
+    }
+    let area = SimulationArea::all_active();
+    let player = MobPlayerTarget {
+        entity_id: 77,
+        dimension: DimensionId::Overworld,
+        x: 2.0,
+        y: 64.0,
+        z: 0.5,
+        can_be_targeted: true,
+        yaw: 90.0,
+        pitch: 0.0,
+        held_item: String::new(),
+    };
+    let mut creepers = EntityManager::new();
+    creepers.spawn_mob_in(
+        DimensionId::Overworld,
+        100,
+        MobKind::Creeper,
+        0.5,
+        64.0,
+        0.5,
+    );
+    let mut detonated = false;
+    for _ in 0..30 {
+        let events = creepers.tick_in_area_with_context(
+            &mut world,
+            std::slice::from_ref(&player),
+            &area,
+            6000,
+            false,
+        );
+        detonated |= events.iter().any(|event| {
+            matches!(
+                event,
+                MobTickEvent::CreeperDetonated {
+                    entity_id: 100,
+                    mob_griefing: false,
+                    ..
+                }
+            )
+        });
+    }
+    assert!(
+        detonated,
+        "creeper should reach its 30 tick fuse and respect mobGriefing=false"
+    );
+    assert!(
+        creepers.get(100).is_none(),
+        "detonated creeper should be removed"
+    );
+
+    let mut endermen = EntityManager::new();
+    endermen.spawn_mob_in(
+        DimensionId::Overworld,
+        200,
+        MobKind::Enderman,
+        0.5,
+        64.0,
+        0.5,
+    );
+    endermen.spawn_projectile_in(
+        DimensionId::Overworld,
+        201,
+        ProjectileKind::Arrow,
+        999,
+        [0.5, 65.0, 0.5],
+        [0.1, 0.0, 0.0],
+    );
+    let _ = endermen.tick_in_area_with_context(&mut world, &[], &area, 6000, true);
+    let events = endermen.tick_in_area_with_context(&mut world, &[], &area, 6000, true);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, MobTickEvent::Teleported { entity_id: 200, .. })),
+        "projectile-hit Enderman should escape by teleporting"
+    );
+
+    let mut passives = EntityManager::new();
+    passives.spawn_mob_in(DimensionId::Overworld, 300, MobKind::Cow, 0.5, 64.0, 0.5);
+    let tempted = MobPlayerTarget {
+        x: 5.5,
+        held_item: "minecraft:wheat".into(),
+        ..player.clone()
+    };
+    let _ = passives.tick_in_area_with_context(&mut world, &[tempted], &area, 6000, true);
+    assert!(
+        passives.get(300).is_some_and(|cow| cow.vx > 0.0),
+        "passive mob should approach breeding food"
+    );
+
+    let mut idle_mob = EntityManager::new();
+    idle_mob.spawn_mob_in(DimensionId::Overworld, 2, MobKind::Pig, 0.5, 64.0, 0.5);
+    let _ = idle_mob.tick_in_area_with_context(&mut world, &[], &area, 6000, true);
+    assert!(
+        idle_mob
+            .get(2)
+            .is_some_and(|pig| (40..=100).contains(&pig.idle_pause_ticks)),
+        "passive mob should schedule a grazing pause"
+    );
 }
 
 #[tokio::test]

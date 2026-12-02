@@ -151,6 +151,12 @@ pub struct EntityIds {
     pub creeper: i32,
     /// `minecraft:enderman`
     pub enderman: i32,
+    /// `minecraft:cat` (falls back to pig in minimal registries).
+    pub cat: i32,
+    /// `minecraft:drowned` (falls back to zombie in minimal registries).
+    pub drowned: i32,
+    /// `minecraft:husk` (falls back to zombie in minimal registries).
+    pub husk: i32,
     /// `minecraft:iron_golem`
     pub iron_golem: i32,
     /// `minecraft:item`
@@ -159,6 +165,8 @@ pub struct EntityIds {
     pub pig: i32,
     /// `minecraft:player`
     pub player: i32,
+    /// `minecraft:rabbit` (falls back to pig in minimal registries).
+    pub rabbit: i32,
     /// `minecraft:sheep`
     pub sheep: i32,
     /// `minecraft:skeleton`
@@ -169,6 +177,8 @@ pub struct EntityIds {
     pub spider: i32,
     /// `minecraft:villager`
     pub villager: i32,
+    /// `minecraft:wolf` (falls back to pig in minimal registries).
+    pub wolf: i32,
     /// `minecraft:zombie`
     pub zombie: i32,
 }
@@ -301,6 +311,7 @@ impl Version26_3Registries {
         let zombie = require_entity(provider.as_ref(), "minecraft:zombie")?;
         let entities = EntityIds {
             arrow: require_entity(provider.as_ref(), "minecraft:arrow")?,
+            cat: provider.entity_by_name("minecraft:cat").unwrap_or(pig),
             chicken: provider.entity_by_name("minecraft:chicken").unwrap_or(pig),
             cow: provider.entity_by_name("minecraft:cow").unwrap_or(pig),
             creeper: provider
@@ -309,12 +320,17 @@ impl Version26_3Registries {
             enderman: provider
                 .entity_by_name("minecraft:enderman")
                 .unwrap_or(zombie),
+            drowned: provider
+                .entity_by_name("minecraft:drowned")
+                .unwrap_or(zombie),
+            husk: provider.entity_by_name("minecraft:husk").unwrap_or(zombie),
             iron_golem: provider
                 .entity_by_name("minecraft:iron_golem")
                 .unwrap_or(pig),
             item: require_entity(provider.as_ref(), "minecraft:item")?,
             pig,
             player: require_entity(provider.as_ref(), "minecraft:player")?,
+            rabbit: provider.entity_by_name("minecraft:rabbit").unwrap_or(pig),
             sheep: provider.entity_by_name("minecraft:sheep").unwrap_or(pig),
             skeleton: require_entity(provider.as_ref(), "minecraft:skeleton")?,
             snowball: require_entity(provider.as_ref(), "minecraft:snowball")?,
@@ -322,6 +338,7 @@ impl Version26_3Registries {
                 .entity_by_name("minecraft:spider")
                 .unwrap_or(zombie),
             villager: provider.entity_by_name("minecraft:villager").unwrap_or(pig),
+            wolf: provider.entity_by_name("minecraft:wolf").unwrap_or(pig),
             zombie,
         };
 

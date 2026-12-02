@@ -25,6 +25,10 @@ struct MobPath {
 pub enum MobKind {
     /// Hostile melee undead mob.
     Zombie,
+    /// Hostile undead variant that shares zombie sun-avoidance behavior.
+    Husk,
+    /// Hostile aquatic undead variant that shares zombie melee behavior.
+    Drowned,
     /// Passive farm mob.
     Pig,
     /// Hostile ranged/melee skeleton mob.
@@ -41,6 +45,12 @@ pub enum MobKind {
     Sheep,
     /// Passive chicken mob.
     Chicken,
+    /// Passive rabbit mob.
+    Rabbit,
+    /// Passive wolf mob.
+    Wolf,
+    /// Passive cat mob.
+    Cat,
     /// Passive villager mob.
     Villager,
     /// Neutral iron golem mob.
@@ -50,7 +60,7 @@ pub enum MobKind {
 impl MobKind {
     const fn archetype(self) -> MobArchetype {
         match self {
-            Self::Zombie => MobArchetype::Zombie,
+            Self::Zombie | Self::Husk | Self::Drowned => MobArchetype::Zombie,
             Self::Skeleton => MobArchetype::Skeleton,
             Self::Creeper => MobArchetype::Creeper,
             Self::Spider => MobArchetype::Spider,
@@ -69,6 +79,8 @@ impl MobKind {
     pub const fn entity_type_id_with(self, entities: &EntityIds) -> i32 {
         match self {
             Self::Zombie => entities.zombie,
+            Self::Husk => entities.husk,
+            Self::Drowned => entities.drowned,
             Self::Pig => entities.pig,
             Self::Skeleton => entities.skeleton,
             Self::Creeper => entities.creeper,
@@ -77,6 +89,9 @@ impl MobKind {
             Self::Cow => entities.cow,
             Self::Sheep => entities.sheep,
             Self::Chicken => entities.chicken,
+            Self::Rabbit => entities.rabbit,
+            Self::Wolf => entities.wolf,
+            Self::Cat => entities.cat,
             Self::Villager => entities.villager,
             Self::IronGolem => entities.iron_golem,
         }
@@ -86,7 +101,9 @@ impl MobKind {
     #[must_use]
     pub const fn dimensions(self) -> (f64, f64) {
         match self {
-            Self::Zombie | Self::Skeleton | Self::Villager => (0.3, 1.95),
+            Self::Zombie | Self::Husk | Self::Drowned | Self::Skeleton | Self::Villager => {
+                (0.3, 1.95)
+            }
             Self::Creeper => (0.3, 1.7),
             Self::Spider => (0.7, 0.9),
             Self::Enderman => (0.3, 2.9),
@@ -94,6 +111,8 @@ impl MobKind {
             Self::Cow => (0.45, 1.4),
             Self::Sheep => (0.45, 1.3),
             Self::Chicken => (0.2, 0.7),
+            Self::Rabbit => (0.25, 0.5),
+            Self::Wolf | Self::Cat => (0.3, 0.85),
             Self::IronGolem => (0.7, 2.7),
         }
     }
@@ -102,12 +121,19 @@ impl MobKind {
     #[must_use]
     pub const fn max_hp(self) -> f32 {
         match self {
-            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Villager => 20.0,
+            Self::Zombie
+            | Self::Husk
+            | Self::Drowned
+            | Self::Skeleton
+            | Self::Creeper
+            | Self::Villager => 20.0,
             Self::Spider => 16.0,
             Self::Enderman => 40.0,
             Self::Pig | Self::Cow => 10.0,
             Self::Sheep => 8.0,
             Self::Chicken => 4.0,
+            Self::Rabbit | Self::Cat => 10.0,
+            Self::Wolf => 8.0,
             Self::IronGolem => 100.0,
         }
     }
@@ -116,12 +142,18 @@ impl MobKind {
     #[must_use]
     pub const fn speed_per_tick(self) -> f64 {
         match self {
-            Self::Zombie | Self::Creeper => 0.11,
+            Self::Zombie | Self::Husk | Self::Drowned | Self::Creeper => 0.11,
             Self::Skeleton => 0.12,
             Self::Spider => 0.13,
             Self::Enderman => 0.14,
             Self::Villager | Self::IronGolem => 0.09,
-            Self::Pig | Self::Cow | Self::Sheep | Self::Chicken => 0.08,
+            Self::Pig
+            | Self::Cow
+            | Self::Sheep
+            | Self::Chicken
+            | Self::Rabbit
+            | Self::Wolf
+            | Self::Cat => 0.08,
         }
     }
 
@@ -130,7 +162,12 @@ impl MobKind {
     pub const fn is_hostile(self) -> bool {
         matches!(
             self,
-            Self::Zombie | Self::Skeleton | Self::Creeper | Self::Spider
+            Self::Zombie
+                | Self::Husk
+                | Self::Drowned
+                | Self::Skeleton
+                | Self::Creeper
+                | Self::Spider
         )
     }
 
@@ -139,6 +176,8 @@ impl MobKind {
     pub const fn resource_name(self) -> &'static str {
         match self {
             Self::Zombie => "minecraft:zombie",
+            Self::Husk => "minecraft:husk",
+            Self::Drowned => "minecraft:drowned",
             Self::Pig => "minecraft:pig",
             Self::Skeleton => "minecraft:skeleton",
             Self::Creeper => "minecraft:creeper",
@@ -147,6 +186,9 @@ impl MobKind {
             Self::Cow => "minecraft:cow",
             Self::Sheep => "minecraft:sheep",
             Self::Chicken => "minecraft:chicken",
+            Self::Rabbit => "minecraft:rabbit",
+            Self::Wolf => "minecraft:wolf",
+            Self::Cat => "minecraft:cat",
             Self::Villager => "minecraft:villager",
             Self::IronGolem => "minecraft:iron_golem",
         }
@@ -158,6 +200,8 @@ impl MobKind {
         let trimmed = name.trim().to_ascii_lowercase();
         match trimmed.strip_prefix("minecraft:").unwrap_or(&trimmed) {
             "zombie" => Some(Self::Zombie),
+            "husk" => Some(Self::Husk),
+            "drowned" => Some(Self::Drowned),
             "pig" => Some(Self::Pig),
             "skeleton" => Some(Self::Skeleton),
             "creeper" => Some(Self::Creeper),
@@ -166,6 +210,9 @@ impl MobKind {
             "cow" => Some(Self::Cow),
             "sheep" => Some(Self::Sheep),
             "chicken" => Some(Self::Chicken),
+            "rabbit" => Some(Self::Rabbit),
+            "wolf" => Some(Self::Wolf),
+            "cat" => Some(Self::Cat),
             "villager" => Some(Self::Villager),
             "iron_golem" => Some(Self::IronGolem),
             _ => None,
@@ -183,6 +230,20 @@ impl MobKind {
                 "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
             ),
             Self::Cow | Self::Sheep => item_name == "minecraft:wheat",
+            Self::Rabbit => matches!(
+                item_name,
+                "minecraft:carrot" | "minecraft:golden_carrot" | "minecraft:dandelion"
+            ),
+            Self::Wolf => matches!(
+                item_name,
+                "minecraft:beef"
+                    | "minecraft:chicken"
+                    | "minecraft:porkchop"
+                    | "minecraft:mutton"
+                    | "minecraft:rabbit"
+                    | "minecraft:rotten_flesh"
+            ),
+            Self::Cat => matches!(item_name, "minecraft:cod" | "minecraft:salmon"),
             Self::Chicken => matches!(
                 item_name,
                 "minecraft:wheat_seeds"
@@ -194,6 +255,20 @@ impl MobKind {
             ),
             _ => false,
         }
+    }
+
+    fn is_passive(self) -> bool {
+        matches!(
+            self,
+            Self::Pig
+                | Self::Cow
+                | Self::Sheep
+                | Self::Chicken
+                | Self::Rabbit
+                | Self::Wolf
+                | Self::Cat
+                | Self::Villager
+        )
     }
 }
 
@@ -228,6 +303,31 @@ pub struct MobEntity {
     pub baby: bool,
     /// Age counter in ticks (`-24000..0` while growing up).
     pub age_ticks: i32,
+    /// Remaining creeper fuse ticks, clamped to 30.
+    pub creeper_fuse: u8,
+    /// Remaining Enderman anger ticks.
+    pub anger_ticks: u16,
+    /// Consecutive chase ticks without meaningful movement.
+    pub stuck_ticks: u16,
+    /// Idle standing/grazing ticks for passive mobs.
+    pub idle_pause_ticks: u16,
+    /// Deferred Enderman escape teleport (for projectile hits).
+    pub teleport_pending: bool,
+}
+
+/// Player information used by live mob targeting and temptation goals.
+#[derive(Debug, Clone)]
+#[allow(missing_docs)]
+pub struct MobPlayerTarget {
+    pub entity_id: i32,
+    pub dimension: DimensionId,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub can_be_targeted: bool,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub held_item: String,
 }
 
 /// Supported projectile archetypes.
@@ -371,6 +471,7 @@ pub struct MobDamageOutcome {
 
 /// Events emitted by [`EntityManager::tick`] for network broadcast.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
 pub enum MobTickEvent {
     /// Mob moved and rotated.
     Moved {
@@ -456,6 +557,29 @@ pub enum MobTickEvent {
         dimension: DimensionId,
         /// Mob entity ID.
         entity_id: i32,
+    },
+    /// Creeper fuse metadata changed.
+    CreeperSwell {
+        dimension: DimensionId,
+        entity_id: i32,
+        swell: bool,
+    },
+    /// Creeper detonated and was removed from the world.
+    CreeperDetonated {
+        dimension: DimensionId,
+        entity_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        mob_griefing: bool,
+    },
+    /// Enderman teleported to a safe destination.
+    Teleported {
+        dimension: DimensionId,
+        entity_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
     },
     /// Dropped item moved during physics simulation.
     ItemMoved {
@@ -628,6 +752,11 @@ impl EntityManager {
             breed_cooldown: 0,
             baby: false,
             age_ticks: 0,
+            creeper_fuse: 0,
+            anger_ticks: 0,
+            stuck_ticks: 0,
+            idle_pause_ticks: 0,
+            teleport_pending: false,
         };
         let chunk = mob.chunk_coords();
         self.chunk_buckets.entry(chunk).or_default().push(entity_id);
@@ -987,6 +1116,9 @@ impl EntityManager {
     ) -> Option<MobDamageOutcome> {
         let mob = self.mobs.get_mut(&entity_id)?;
         mob.hp = (mob.hp - amount).max(0.0);
+        if mob.kind == MobKind::Enderman {
+            mob.anger_ticks = 1200;
+        }
 
         let len = (dir_x * dir_x + dir_z * dir_z).sqrt().max(0.001);
         let nx = dir_x / len;
@@ -1042,9 +1174,40 @@ impl EntityManager {
         players: &[(i32, DimensionId, f64, f64, f64, bool)],
         area: &SimulationArea,
     ) -> Vec<MobTickEvent> {
+        let targets: Vec<_> = players
+            .iter()
+            .map(
+                |&(entity_id, dimension, x, y, z, can_be_targeted)| MobPlayerTarget {
+                    entity_id,
+                    dimension,
+                    x,
+                    y,
+                    z,
+                    can_be_targeted,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    held_item: String::new(),
+                },
+            )
+            .collect();
+        self.tick_in_area_with_context(world, &targets, area, 13_000, true)
+    }
+
+    /// Advances the live mob simulation with player look/held-item state and world environment.
+    pub fn tick_in_area_with_context(
+        &mut self,
+        world: &mut WorldState,
+        players: &[MobPlayerTarget],
+        area: &SimulationArea,
+        day_time: i64,
+        mob_griefing: bool,
+    ) -> Vec<MobTickEvent> {
         type ChunkMove = (i32, (DimensionId, i32, i32), (DimensionId, i32, i32));
         let mut events = Vec::new();
         let mut chunk_moves: Vec<ChunkMove> = Vec::new();
+        let mut exploded_mobs = Vec::new();
+        let mut sunburned_mobs = Vec::new();
+        let mut sky_cache = HashMap::new();
         self.mob_paths.retain(|id, _| self.mobs.contains_key(id));
         let mut path_budget = 4;
         self.tick_number = self.tick_number.wrapping_add(1);
@@ -1075,24 +1238,136 @@ impl EntityManager {
             let old_yaw = degrees_to_angle_byte(mob.yaw);
             let old_pitch = degrees_to_angle_byte(mob.pitch);
             let old_chunk = mob.chunk_coords();
+            let mut teleported_this_tick = false;
+
+            if mob.anger_ticks > 0 {
+                mob.anger_ticks -= 1;
+            }
+            if mob.idle_pause_ticks > 0 {
+                mob.idle_pause_ticks -= 1;
+            }
+            if mob.teleport_pending
+                && let Some((x, y, z)) = random_safe_teleport(world, mob, self.tick_number)
+            {
+                mob.x = x;
+                mob.y = y;
+                mob.z = z;
+                mob.vx = 0.0;
+                mob.vy = 0.0;
+                mob.vz = 0.0;
+                mob.teleport_pending = false;
+                teleported_this_tick = true;
+                events.push(MobTickEvent::Teleported {
+                    dimension: mob.dimension,
+                    entity_id: mob.entity_id,
+                    x,
+                    y,
+                    z,
+                });
+            }
 
             // AI steering (only target players in the same dimension)
             let mut target_player: Option<(i32, f64, f64, f64, f64)> = None;
-            if mob.kind.is_hostile() {
-                let mut best_dist_sq = 16.0 * 16.0;
-                for &(pid, pdim, px, py, pz, targetable) in players {
-                    if !targetable || pdim != mob.dimension {
+            let mut sun_avoidance = None;
+            if mob.kind.is_hostile() || mob.kind == MobKind::Enderman {
+                let max_dist_sq = if mob.kind == MobKind::Enderman {
+                    64.0 * 64.0
+                } else {
+                    16.0 * 16.0
+                };
+                let mut best_dist_sq = max_dist_sq;
+                for player in players {
+                    if !player.can_be_targeted || player.dimension != mob.dimension {
                         continue;
                     }
-                    let dx = px - mob.x;
-                    let dy = py - mob.y;
-                    let dz = pz - mob.z;
+                    let dx = player.x - mob.x;
+                    let dy = player.y - mob.y;
+                    let dz = player.z - mob.z;
                     let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < best_dist_sq {
+                    let enderman_aggro = mob.kind == MobKind::Enderman
+                        && (mob.anger_ticks > 0 || player_looks_at_mob(player, mob, d2));
+                    if d2 < best_dist_sq && (mob.kind != MobKind::Enderman || enderman_aggro) {
                         best_dist_sq = d2;
-                        target_player = Some((pid, px, py, pz, d2));
+                        target_player = Some((player.entity_id, player.x, player.y, player.z, d2));
                     }
                 }
+            }
+
+            let temptation_target = if mob.kind.is_passive() {
+                players
+                    .iter()
+                    .filter(|p| p.can_be_targeted && p.dimension == mob.dimension)
+                    .filter(|p| is_breeding_food(&p.held_item))
+                    .map(|p| {
+                        let d2 =
+                            (p.x - mob.x).powi(2) + (p.y - mob.y).powi(2) + (p.z - mob.z).powi(2);
+                        (p, d2)
+                    })
+                    .filter(|(_, d2)| *d2 < 100.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(p, _)| (p.x, p.z))
+            } else {
+                None
+            };
+
+            if mob.kind == MobKind::Creeper {
+                let close = target_player.is_some_and(|(_, x, y, z, _)| {
+                    (x - mob.x).powi(2) + (y - mob.y).powi(2) + (z - mob.z).powi(2) < 9.0
+                });
+                let far = target_player.is_none_or(|(_, x, y, z, _)| {
+                    (x - mob.x).powi(2) + (y - mob.y).powi(2) + (z - mob.z).powi(2) > 49.0
+                });
+                let previous = mob.creeper_fuse;
+                if close {
+                    mob.creeper_fuse = mob.creeper_fuse.saturating_add(1).min(30);
+                } else if far {
+                    mob.creeper_fuse = mob.creeper_fuse.saturating_sub(1);
+                }
+                if (previous == 0) != (mob.creeper_fuse == 0) {
+                    events.push(MobTickEvent::CreeperSwell {
+                        dimension: mob.dimension,
+                        entity_id: mob.entity_id,
+                        swell: mob.creeper_fuse > 0,
+                    });
+                }
+                if mob.creeper_fuse == 30 {
+                    exploded_mobs.push((mob.dimension, mob.entity_id, mob.x, mob.y, mob.z));
+                    mob.hp = 0.0;
+                    events.push(MobTickEvent::CreeperDetonated {
+                        dimension: mob.dimension,
+                        entity_id: mob.entity_id,
+                        x: mob.x,
+                        y: mob.y,
+                        z: mob.z,
+                        mob_griefing,
+                    });
+                    continue;
+                }
+            }
+
+            if matches!(mob.kind, MobKind::Zombie | MobKind::Husk | MobKind::Drowned)
+                && (0..12_000).contains(&day_time.rem_euclid(24_000))
+                && !mob.in_water
+                && self.tick_number.is_multiple_of(20)
+                && is_sky_exposed(
+                    world,
+                    mob.dimension,
+                    mob.x.floor() as i32,
+                    mob.y.floor() as i32,
+                    mob.z.floor() as i32,
+                    &mut sky_cache,
+                )
+            {
+                mob.hp = (mob.hp - 1.0).max(0.0);
+                sunburned_mobs.push((mob.dimension, mob.entity_id, mob.hp <= 0.0));
+                events.push(MobTickEvent::MobDamaged {
+                    dimension: mob.dimension,
+                    entity_id: mob.entity_id,
+                    knockback_vx: (mob.vx * 8000.0).clamp(-32000.0, 32000.0) as i16,
+                    knockback_vy: (mob.vy * 8000.0).clamp(-32000.0, 32000.0) as i16,
+                    knockback_vz: (mob.vz * 8000.0).clamp(-32000.0, 32000.0) as i16,
+                });
+                sun_avoidance = nearest_shade_or_water(world, mob);
             }
 
             let speed = mob.kind.speed_per_tick();
@@ -1233,16 +1508,33 @@ impl EntityManager {
                 mob.vx = mob.vx * 0.5 + dx * speed * 1.6 * 0.5;
                 mob.vz = mob.vz * 0.5 + dz * speed * 1.6 * 0.5;
                 mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
+            } else if let Some((px, pz)) = temptation_target {
+                let dx = px - mob.x;
+                let dz = pz - mob.z;
+                let len = dx.hypot(dz).max(0.001);
+                mob.vx = mob.vx * 0.5 + dx / len * speed * 0.5;
+                mob.vz = mob.vz * 0.5 + dz / len * speed * 0.5;
+                mob.yaw = (-dx).atan2(dz).to_degrees() as f32;
             } else {
                 mob.bow_charge_ticks = 0;
                 // Gentle passive wander
                 if mob.wander_ticks == 0 {
                     mob.wander_ticks = 60;
                     mob.wander_angle = (mob.wander_angle + 1.1) % std::f64::consts::TAU;
+                    if mob.idle_pause_ticks == 0
+                        && (mob.entity_id as u64 ^ self.tick_number).is_multiple_of(3)
+                    {
+                        mob.idle_pause_ticks = 40
+                            + ((mob.entity_id.unsigned_abs() as u64 + self.tick_number * 17) % 61)
+                                as u16;
+                    }
                 } else {
                     mob.wander_ticks -= 1;
                 }
-                if mob.wander_ticks > 35 {
+                if mob.idle_pause_ticks > 0 {
+                    mob.vx *= 0.4;
+                    mob.vz *= 0.4;
+                } else if mob.wander_ticks > 35 {
                     let dx = mob.wander_angle.cos();
                     let dz = mob.wander_angle.sin();
                     mob.vx = mob.vx * 0.6 + dx * speed * 0.4;
@@ -1252,6 +1544,14 @@ impl EntityManager {
                     mob.vx *= 0.6;
                     mob.vz *= 0.6;
                 }
+            }
+
+            if let Some((sx, sz)) = sun_avoidance {
+                let dx = sx - mob.x;
+                let dz = sz - mob.z;
+                let len = dx.hypot(dz).max(0.001);
+                mob.vx = dx / len * speed;
+                mob.vz = dz / len * speed;
             }
 
             // Gravity + axis-separated AABB resolution
@@ -1267,6 +1567,25 @@ impl EntityManager {
                 )
                 .is_some_and(|state| crate::registries::state_in_entry(&regs.blocks.water, state));
             mob.in_water = in_water;
+            if in_water
+                && mob.kind == MobKind::Enderman
+                && let Some((x, y, z)) = random_safe_teleport(world, mob, self.tick_number ^ 0x51ed)
+            {
+                mob.x = x;
+                mob.y = y;
+                mob.z = z;
+                mob.vx = 0.0;
+                mob.vy = 0.0;
+                mob.vz = 0.0;
+                teleported_this_tick = true;
+                events.push(MobTickEvent::Teleported {
+                    dimension: mob.dimension,
+                    entity_id: mob.entity_id,
+                    x,
+                    y,
+                    z,
+                });
+            }
             mob.vy = if in_water {
                 (mob.vy * 0.8 + 0.04).min(0.3)
             } else {
@@ -1321,6 +1640,30 @@ impl EntityManager {
 
             mob.on_ground = on_ground;
             mob.head_yaw = mob.yaw;
+            if mob.kind == MobKind::Enderman && target_player.is_some() {
+                if (mob.x - old_x).hypot(mob.z - old_z) < 0.02 {
+                    mob.stuck_ticks = mob.stuck_ticks.saturating_add(1);
+                } else {
+                    mob.stuck_ticks = 0;
+                }
+                if mob.stuck_ticks >= 20
+                    && let Some((x, y, z)) =
+                        random_safe_teleport(world, mob, self.tick_number ^ 0xa71)
+                {
+                    mob.x = x;
+                    mob.y = y;
+                    mob.z = z;
+                    mob.stuck_ticks = 0;
+                    teleported_this_tick = true;
+                    events.push(MobTickEvent::Teleported {
+                        dimension: mob.dimension,
+                        entity_id: mob.entity_id,
+                        x,
+                        y,
+                        z,
+                    });
+                }
+            }
             let new_chunk = mob.chunk_coords();
             if new_chunk != old_chunk {
                 chunk_moves.push((mob.entity_id, old_chunk, new_chunk));
@@ -1328,7 +1671,8 @@ impl EntityManager {
 
             let yaw = degrees_to_angle_byte(mob.yaw);
             let pitch = degrees_to_angle_byte(mob.pitch);
-            if let Some((dx, dy, dz)) = mob.body.encode_relative_delta((old_x, old_y, old_z))
+            if !teleported_this_tick
+                && let Some((dx, dy, dz)) = mob.body.encode_relative_delta((old_x, old_y, old_z))
                 && (dx != 0 || dy != 0 || dz != 0 || yaw != old_yaw || pitch != old_pitch)
             {
                 events.push(MobTickEvent::Moved {
@@ -1344,7 +1688,39 @@ impl EntityManager {
             }
         }
 
+        for (dimension, entity_id, x, y, z) in exploded_mobs {
+            if let Some(mob) = self.mobs.remove(&entity_id) {
+                let chunk = mob.chunk_coords();
+                if let Some(bucket) = self.chunk_buckets.get_mut(&chunk) {
+                    bucket.retain(|&id| id != entity_id);
+                    if bucket.is_empty() {
+                        self.chunk_buckets.remove(&chunk);
+                    }
+                }
+                self.mob_paths.remove(&entity_id);
+                let _ = (dimension, x, y, z);
+            }
+        }
+        for (dimension, entity_id, killed) in sunburned_mobs {
+            if killed && let Some(mob) = self.mobs.remove(&entity_id) {
+                let chunk = mob.chunk_coords();
+                if let Some(bucket) = self.chunk_buckets.get_mut(&chunk) {
+                    bucket.retain(|&id| id != entity_id);
+                    if bucket.is_empty() {
+                        self.chunk_buckets.remove(&chunk);
+                    }
+                }
+                events.push(MobTickEvent::MobKilled {
+                    dimension,
+                    entity_id,
+                });
+            }
+        }
+
         for (eid, old_c, new_c) in chunk_moves {
+            if !self.mobs.contains_key(&eid) {
+                continue;
+            }
             if let Some(bucket) = self.chunk_buckets.get_mut(&old_c) {
                 bucket.retain(|&id| id != eid);
                 if bucket.is_empty() {
@@ -1411,6 +1787,12 @@ impl EntityManager {
 
             if let Some(mid) = hit_mob {
                 if let Some(outcome) = self.damage_mob(mid, proj.kind.damage(), proj.vx, proj.vz) {
+                    if let Some(mob) = self.mobs.get_mut(&mid)
+                        && mob.kind == MobKind::Enderman
+                    {
+                        mob.teleport_pending = true;
+                        mob.anger_ticks = 1200;
+                    }
                     if outcome.killed {
                         events.push(MobTickEvent::MobKilled {
                             dimension: proj.dimension,
@@ -1433,24 +1815,21 @@ impl EntityManager {
                 continue;
             }
 
-            let hit_player =
-                players
-                    .iter()
-                    .find_map(|&(target_eid, pdim, px, py, pz, targetable)| {
-                        if !targetable
-                            || target_eid == proj.shooter_entity_id
-                            || pdim != proj.dimension
-                        {
-                            return None;
-                        }
-                        let dx = (px - nx).abs();
-                        let dz = (pz - nz).abs();
-                        if dx <= 0.45 && dz <= 0.45 && ny >= py && ny <= py + 1.8 {
-                            Some(target_eid)
-                        } else {
-                            None
-                        }
-                    });
+            let hit_player = players.iter().find_map(|player| {
+                if !player.can_be_targeted
+                    || player.entity_id == proj.shooter_entity_id
+                    || player.dimension != proj.dimension
+                {
+                    return None;
+                }
+                let dx = (player.x - nx).abs();
+                let dz = (player.z - nz).abs();
+                if dx <= 0.45 && dz <= 0.45 && ny >= player.y && ny <= player.y + 1.8 {
+                    Some(player.entity_id)
+                } else {
+                    None
+                }
+            });
             if let Some(target_eid) = hit_player {
                 let len = (proj.vx * proj.vx + proj.vz * proj.vz).sqrt().max(0.001);
                 let yaw = (-proj.vx).atan2(proj.vz).to_degrees() as f32;
@@ -1672,6 +2051,145 @@ impl EntityManager {
 
         events
     }
+}
+
+fn is_breeding_food(item: &str) -> bool {
+    matches!(
+        item,
+        "minecraft:wheat"
+            | "minecraft:carrot"
+            | "minecraft:golden_carrot"
+            | "minecraft:potato"
+            | "minecraft:beetroot"
+            | "minecraft:wheat_seeds"
+            | "minecraft:pumpkin_seeds"
+            | "minecraft:melon_seeds"
+            | "minecraft:beetroot_seeds"
+            | "minecraft:torchflower_seeds"
+            | "minecraft:pitcher_pod"
+    )
+}
+
+fn player_looks_at_mob(player: &MobPlayerTarget, mob: &MobEntity, dist_sq: f64) -> bool {
+    if dist_sq <= f64::EPSILON || dist_sq > 64.0 * 64.0 {
+        return false;
+    }
+    let yaw = f64::from(player.yaw).to_radians();
+    let pitch = f64::from(player.pitch).to_radians();
+    let look = [
+        -yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        yaw.cos() * pitch.cos(),
+    ];
+    let toward = [
+        mob.x - player.x,
+        mob.y + 1.2 - (player.y + 1.62),
+        mob.z - player.z,
+    ];
+    let len = (toward[0].powi(2) + toward[1].powi(2) + toward[2].powi(2)).sqrt();
+    len > 0.0 && (look[0] * toward[0] + look[1] * toward[1] + look[2] * toward[2]) / len > 0.995
+}
+
+fn is_sky_exposed(
+    world: &WorldState,
+    dimension: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    cache: &mut HashMap<(DimensionId, i32, i32), bool>,
+) -> bool {
+    if let Some(exposed) = cache.get(&(dimension, x, z)) {
+        return *exposed;
+    }
+    let regs = world.registries();
+    let provider = regs.provider();
+    let mut exposed = true;
+    for above in ((y + 1).max(0)..320).rev() {
+        let Some(block) = world.cached_block_in(dimension, x, above, z) else {
+            exposed = false;
+            break;
+        };
+        if crate::world::physics::is_solid_block_with(block, provider.as_ref()).unwrap_or(true) {
+            exposed = false;
+            break;
+        }
+    }
+    cache.insert((dimension, x, z), exposed);
+    exposed
+}
+
+fn nearest_shade_or_water(world: &WorldState, mob: &MobEntity) -> Option<(f64, f64)> {
+    let regs = world.registries();
+    let provider = regs.provider();
+    let mut best: Option<(f64, f64, f64)> = None;
+    for radius in 1..=8 {
+        for (dx, dz) in [(radius, 0), (-radius, 0), (0, radius), (0, -radius)] {
+            let x = mob.x.floor() as i32 + dx;
+            let z = mob.z.floor() as i32 + dz;
+            let y = mob.y.floor() as i32;
+            let water = world
+                .cached_block_in(mob.dimension, x, y, z)
+                .is_some_and(|block| crate::registries::state_in_entry(&regs.blocks.water, block));
+            let covered = (y + 1..320).rev().any(|above| {
+                world
+                    .cached_block_in(mob.dimension, x, above, z)
+                    .and_then(|block| {
+                        crate::world::physics::is_solid_block_with(block, provider.as_ref())
+                    })
+                    .unwrap_or(false)
+            });
+            if water || covered {
+                let dist = f64::from(dx * dx + dz * dz);
+                if best.is_none_or(|(_, _, best_dist)| dist < best_dist) {
+                    best = Some((f64::from(x) + 0.5, f64::from(z) + 0.5, dist));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(x, z, _)| (x, z))
+}
+
+fn random_safe_teleport(world: &WorldState, mob: &MobEntity, seed: u64) -> Option<(f64, f64, f64)> {
+    let regs = world.registries();
+    let provider = regs.provider();
+    let seed = seed ^ (mob.entity_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for attempt in 0..16u64 {
+        let mut value = seed.wrapping_add(attempt.wrapping_mul(0x517c_c1b7_2722_0a95));
+        value ^= value >> 30;
+        value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value ^= value >> 27;
+        let dx = (value % 33) as i32 - 16;
+        value = value.rotate_left(21).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let dz = (value % 33) as i32 - 16;
+        if dx * dx + dz * dz > 16 * 16 {
+            continue;
+        }
+        let x = mob.x.floor() as i32 + dx;
+        let z = mob.z.floor() as i32 + dz;
+        let y = mob.y.floor() as i32;
+        let Some(feet) = world.cached_block_in(mob.dimension, x, y, z) else {
+            continue;
+        };
+        let Some(head) = world.cached_block_in(mob.dimension, x, y + 1, z) else {
+            continue;
+        };
+        let Some(ground) = world.cached_block_in(mob.dimension, x, y - 1, z) else {
+            continue;
+        };
+        let clear = !crate::world::physics::is_solid_block_with(feet, provider.as_ref())
+            .unwrap_or(true)
+            && !crate::world::physics::is_solid_block_with(head, provider.as_ref()).unwrap_or(true)
+            && crate::world::physics::is_solid_block_with(ground, provider.as_ref())
+                .unwrap_or(false)
+            && !crate::registries::state_in_entry(&regs.blocks.water, feet);
+        if clear {
+            return Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5));
+        }
+    }
+    None
 }
 
 /// Converts degrees into Minecraft's signed angle byte (`1/256` turn).
@@ -1941,6 +2459,11 @@ fn decode_entities_chunk_payload(
                 breed_cooldown: 0,
                 baby: false,
                 age_ticks: 0,
+                creeper_fuse: 0,
+                anger_ticks: 0,
+                stuck_ticks: 0,
+                idle_pause_ticks: 0,
+                teleport_pending: false,
             });
         }
     }
@@ -2405,6 +2928,11 @@ mod tests {
             breed_cooldown: 0,
             baby: false,
             age_ticks: 0,
+            creeper_fuse: 0,
+            anger_ticks: 0,
+            stuck_ticks: 0,
+            idle_pause_ticks: 0,
+            teleport_pending: false,
         }];
 
         write_entities_to_world_mca(&dir, &[], &mobs, &regs).unwrap();

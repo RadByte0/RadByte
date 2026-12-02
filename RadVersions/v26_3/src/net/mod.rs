@@ -377,6 +377,8 @@ pub struct ServerState {
     pub access: RwLock<AccessControl>,
     /// Vanilla-compatible `level.dat` metadata.
     pub level_meta: RwLock<crate::world::LevelMetadata>,
+    /// Active world rules used by simulation systems such as mob explosions.
+    pub game_rules: RwLock<crate::world::gamerules::GameRules>,
     /// Scheduled-tick world simulation engine (gravity, fluids, crops, fire).
     pub world_sim: RwLock<crate::world::sim::WorldSim>,
     /// Persistent furnace block entities (`world/furnaces.json`).
@@ -594,6 +596,7 @@ impl ServerState {
             containers: RwLock::new(containers),
             access: RwLock::new(access),
             level_meta: RwLock::new(level_meta),
+            game_rules: RwLock::new(crate::world::gamerules::GameRules::default()),
             world_sim: RwLock::new(world_sim),
             furnaces: RwLock::new(furnaces),
             entities: RwLock::new(entity_mgr),

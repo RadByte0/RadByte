@@ -107,6 +107,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Query or set world difficulty",
     },
     CommandSpec {
+        name: "gamerule",
+        min_level: 2,
+        description: "Query or change world rules",
+    },
+    CommandSpec {
         name: "xp",
         min_level: 2,
         description: "Add, set, or query player experience",
@@ -307,6 +312,7 @@ pub(super) fn build_declare_commands_for_level(perm_level: u8) -> DeclareCommand
         for (cmd_name, arg_name) in [("summon", "mob"), ("tp", "coords"), ("give", "item")] {
             push_ask_server_arg_cmd(&mut nodes, cmd_name, arg_name, false);
         }
+        push_ask_server_arg_cmd(&mut nodes, "gamerule", "rule", false);
     }
 
     if perm_level >= 3 {
@@ -807,6 +813,7 @@ async fn handle_server_command_inner(
                 "/clear",
                 "/kill",
                 "/difficulty",
+                "/gamerule",
                 "/xp",
                 "/scoreboard",
                 "/advancement",
@@ -973,6 +980,31 @@ async fn handle_server_command_inner(
                 last_us as f64 / 1000.0
             ),
         );
+    } else if let Some(rule_args) = cmd.strip_prefix("gamerule").map(str::trim) {
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /gamerule.".into());
+            return;
+        }
+        let mut args = rule_args.split_whitespace();
+        let Some(name) = args.next() else {
+            reply_cmd(tx, "Usage: /gamerule <rule> [value]".into());
+            return;
+        };
+        let mut rules = state.game_rules.write().await;
+        if let Some(value) = args.next() {
+            if args.next().is_some() {
+                reply_cmd(tx, "Usage: /gamerule <rule> [value]".into());
+                return;
+            }
+            match rules.set(name, value) {
+                Ok(updated) => reply_cmd(tx, format!("Game rule {name} is now {updated:?}.")),
+                Err(error) => reply_cmd(tx, error),
+            }
+        } else if let Some(current) = rules.get(name) {
+            reply_cmd(tx, format!("Game rule {name} is {current:?}."));
+        } else {
+            reply_cmd(tx, format!("Unknown game rule '{name}'."));
+        }
     } else if let Some(mode_arg) = cmd.strip_prefix("gamemode ").map(str::trim) {
         if perm_level < 2 {
             reply_cmd(tx, "You do not have permission to use /gamemode.".into());

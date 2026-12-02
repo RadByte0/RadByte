@@ -1,6 +1,7 @@
 //! Fixed-rate 20 TPS server tick loop, player survival tick, and world simulation step.
 
 use super::*;
+use crate::gameplay::entity::MobPlayerTarget;
 use rad_core::logic_abi::{ByteView, HostContext};
 use std::ffi::c_void;
 
@@ -565,41 +566,58 @@ pub async fn step_world_tick_in_area(
     state: &ServerState,
     sim_area: &crate::world::sim::SimulationArea,
 ) {
-    let player_targets: Vec<(
-        i32,
-        crate::world::worldgen::DimensionId,
-        f64,
-        f64,
-        f64,
-        bool,
-    )> = {
+    let player_targets: Vec<MobPlayerTarget> = {
         let players = state.players.read().await;
+        let inventories = state.live_inventories.read().await;
         players
             .values()
             .map(|p| {
-                (
-                    p.entity_id,
-                    p.dimension,
-                    p.x,
-                    p.y,
-                    p.z,
-                    !p.dead && (p.game_mode == 0 || p.game_mode == 2),
-                )
+                let held_item = inventories
+                    .get(&p.entity_id)
+                    .and_then(|inv| inv.lock().ok())
+                    .and_then(|inv| {
+                        inv.slots
+                            .get(36 + usize::from(inv.selected_hotbar))
+                            .map(|slot| slot.item_id)
+                    })
+                    .and_then(|item_id| state.registries.provider().item_name_by_id(item_id))
+                    .unwrap_or("")
+                    .to_owned();
+                MobPlayerTarget {
+                    entity_id: p.entity_id,
+                    dimension: p.dimension,
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    can_be_targeted: !p.dead && (p.game_mode == 0 || p.game_mode == 2),
+                    yaw: p.yaw,
+                    pitch: p.pitch,
+                    held_item,
+                }
             })
             .collect()
     };
 
     let sim_coords: Vec<(i32, i32)> = player_targets
         .iter()
-        .map(|&(_, _, x, _, z, _)| ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+        .map(|p| ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4))
         .collect();
     let _region_phases =
         crate::world::parallel_tick::partition_non_adjacent_regions(&sim_coords, 4);
 
+    let day_time = state.level_meta.read().await.day_time;
+    let mob_griefing = state.game_rules.read().await.mob_griefing;
+
     let (events, bred_babies) = {
         let mut world = state.world.write().await;
         let mut entities = state.entities.write().await;
-        let evs = entities.tick_in_area(&mut world, &player_targets, sim_area);
+        let evs = entities.tick_in_area_with_context(
+            &mut world,
+            &player_targets,
+            sim_area,
+            day_time,
+            mob_griefing,
+        );
         let babies = if !sim_area.is_empty() {
             entities.step_breeding(|| state.next_entity_id.fetch_add(1, Ordering::Relaxed))
         } else {
@@ -787,6 +805,124 @@ pub async fn step_world_tick_in_area(
                                 f64::from(knockback_vy) / 8000.0,
                                 f64::from(knockback_vz) / 8000.0,
                             ),
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            MobTickEvent::CreeperSwell {
+                dimension,
+                entity_id,
+                swell,
+            } => {
+                state
+                    .broadcast_in_dimension_except(
+                        dimension,
+                        &rad_core::packet::play::SetEntityData {
+                            entity_id: VarInt(entity_id),
+                            entries: vec![rad_core::packet::play::MetadataEntry {
+                                index: 16,
+                                value: rad_core::packet::play::MetadataValue::VarInt(VarInt(
+                                    if swell { 1 } else { -1 },
+                                )),
+                            }],
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            MobTickEvent::CreeperDetonated {
+                dimension,
+                entity_id,
+                x,
+                y,
+                z,
+                mob_griefing,
+            } => {
+                state
+                    .broadcast_in_dimension_except(
+                        dimension,
+                        &RemoveEntities {
+                            entity_ids: vec![VarInt(entity_id)],
+                        },
+                        None,
+                    )
+                    .await;
+                let targets: Vec<_> = state
+                    .players
+                    .read()
+                    .await
+                    .values()
+                    .filter(|p| {
+                        p.dimension == dimension
+                            && !p.dead
+                            && (p.game_mode == 0 || p.game_mode == 2)
+                    })
+                    .filter_map(|p| {
+                        let dist =
+                            ((p.x - x).powi(2) + (p.y - y).powi(2) + (p.z - z).powi(2)).sqrt();
+                        (dist < 4.0).then_some((p.entity_id, dist, (p.x - x), (p.z - z)))
+                    })
+                    .collect();
+                for (player_id, distance, dx, dz) in targets {
+                    let damage = ((4.0 - distance) * 2.0).max(0.0);
+                    let len = dx.hypot(dz).max(0.001);
+                    apply_player_damage(
+                        state,
+                        player_id,
+                        damage as f32,
+                        0.0,
+                        Some((dx / len * 0.45, 0.32, dz / len * 0.45)),
+                    )
+                    .await;
+                }
+                if mob_griefing {
+                    let air = state.registries.blocks.air.min_state;
+                    let mut world = state.world.write().await;
+                    for bx in (x.floor() as i32 - 3)..=(x.floor() as i32 + 3) {
+                        for by in (y.floor() as i32 - 3)..=(y.floor() as i32 + 3) {
+                            for bz in (z.floor() as i32 - 3)..=(z.floor() as i32 + 3) {
+                                if (f64::from(bx) - x).powi(2)
+                                    + (f64::from(by) - y).powi(2)
+                                    + (f64::from(bz) - z).powi(2)
+                                    > 9.0
+                                {
+                                    continue;
+                                }
+                                let block = world.cached_block_in(dimension, bx, by, bz);
+                                if block.is_some_and(|state_id| {
+                                    state_id != air
+                                        && state_id != state.registries.blocks.bedrock.min_state
+                                }) {
+                                    let _ = world.set_block_in(dimension, bx, by, bz, air);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            MobTickEvent::Teleported {
+                dimension,
+                entity_id,
+                x,
+                y,
+                z,
+            } => {
+                state
+                    .broadcast_in_dimension_except(
+                        dimension,
+                        &rad_core::packet::play::TeleportEntity {
+                            entity_id: VarInt(entity_id),
+                            x,
+                            y,
+                            z,
+                            vx: 0.0,
+                            vy: 0.0,
+                            vz: 0.0,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            flags: 0,
+                            on_ground: false,
                         },
                         None,
                     )
