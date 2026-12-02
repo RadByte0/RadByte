@@ -6,6 +6,8 @@ pub mod enchanting;
 #[allow(missing_docs, dead_code)]
 pub mod loot_and_clicks;
 mod recipes;
+#[allow(missing_docs, dead_code)]
+pub mod vanilla_recipes;
 pub mod workstations;
 
 pub use recipes::{DataPackRecipe, load_custom_recipes_from_dir, match_custom_recipe};
