@@ -8,6 +8,7 @@ pub mod error;
 pub mod hot_upgrade;
 pub mod i18n;
 pub mod radon;
+pub mod radon_abi;
 pub mod setup_ui;
 pub mod text;
 pub mod webhook;

@@ -34,9 +34,15 @@ pub fn rollback_to_prev(prev_binary: &Path, args: &[OsString]) -> Result<(), Str
             prev_binary.display()
         ));
     }
+    #[cfg(feature = "updater")]
     tracing::warn!(
         prev = %prev_binary.display(),
         "hot-upgrade health check failed; rolling back to previous binary"
+    );
+    #[cfg(not(feature = "updater"))]
+    eprintln!(
+        "hot-upgrade health check failed; rolling back to previous binary: {}",
+        prev_binary.display()
     );
 
     #[cfg(unix)]
@@ -105,13 +111,17 @@ impl RollbackGuard {
             .spawn(move || {
                 std::thread::sleep(timeout);
                 if self.is_armed() {
+                    #[cfg(feature = "updater")]
                     tracing::error!(
                         timeout_secs = timeout.as_secs(),
                         prev = %self.prev_binary.display(),
                         "hot-upgrade startup timed out before becoming healthy; triggering rollback"
                     );
                     if let Err(err) = self.trigger_rollback_now() {
+                        #[cfg(feature = "updater")]
                         tracing::error!(error = %err, "hot-upgrade rollback failed");
+                        #[cfg(not(feature = "updater"))]
+                        eprintln!("hot-upgrade rollback failed: {err}");
                     }
                 }
             });

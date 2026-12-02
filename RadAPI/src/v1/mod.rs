@@ -1,6 +1,11 @@
 //! Stable **v1** RadAPI surface (`API_VERSION = 1`).
 
+#[cfg(feature = "proxy")]
+pub mod plugin;
 pub mod wasm;
+
+#[cfg(feature = "proxy")]
+pub use plugin::{RAD_API_VERSION, RadonHost, RadonPlugin, capabilities};
 
 /// Current `RadAPI` v1 version constant.
 pub const API_VERSION: u32 = 1;

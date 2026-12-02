@@ -23,6 +23,15 @@ fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
         keep_alive_interval: Duration::from_secs(30),
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
         metrics_bind_addr: None,
+        title: String::new(),
+        subtitle: String::new(),
+        actionbar: String::new(),
+        bossbar_text: String::new(),
+        bossbar_color: "yellow".into(),
+        bossbar_style: "progress".into(),
+        chat_messages: Vec::new(),
+        chat_interval_secs: 15,
+        schematic_path: String::new(),
     }
 }
 
@@ -278,4 +287,38 @@ async fn e2e_limbo_malformed_frame_and_reload() {
 
     let _ = std::fs::remove_file(&cfg_path);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn rich_waiting_config_parses_with_defaults() {
+    let file = crate::config::LimboConfigFile::default();
+    assert_eq!(file.bossbar_color, "yellow");
+    assert_eq!(file.bossbar_style, "progress");
+    assert_eq!(file.chat_interval_secs, 15);
+    assert!(file.schematic_path.is_empty());
+}
+
+#[test]
+fn prebaked_chunk_cache_stores_and_reuses_encoded_chunks() {
+    let cache = PrebakedChunkCache::default();
+    assert!(cache.is_empty());
+    cache.insert(0, 0, bytes::Bytes::from_static(b"chunk-0-0"));
+    assert_eq!(cache.len(), 1);
+    assert_eq!(
+        cache.get(0, 0),
+        Some(bytes::Bytes::from_static(b"chunk-0-0"))
+    );
+    assert_eq!(cache.get(1, 0), None);
+}
+
+#[test]
+fn limbo_radon_gate_blocks_until_authenticated() {
+    assert_eq!(
+        LimboRadonGate::capabilities(),
+        rad_api::v1::capabilities::LIMBO
+    );
+    let gate = LimboRadonGate::default();
+    assert!(!gate.is_authenticated("PI3AHUHA"));
+    gate.mark_authenticated("pi3ahuha");
+    assert!(gate.is_authenticated("PI3AHUHA"));
 }

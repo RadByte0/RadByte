@@ -56,8 +56,8 @@ pub mod security;
 pub mod version_package;
 
 pub use app::{
-    api_runtime, auto_update, cli, console_ui, error, hot_upgrade, i18n, radon, setup_ui, text,
-    webhook,
+    api_runtime, auto_update, cli, console_ui, error, hot_upgrade, i18n, radon, radon_abi,
+    setup_ui, text, webhook,
 };
 pub use protocol::{codec, nbt, state, types, version};
 pub use security::{crypto, forwarding};

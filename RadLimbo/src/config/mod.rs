@@ -76,6 +76,45 @@ pub struct LimboConfigFile {
     /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9101"`).
     #[serde(default)]
     pub metrics_bind_addr: Option<String>,
+    /// Optional title shown to waiting players.
+    #[serde(default)]
+    pub title: String,
+    /// Optional subtitle shown to waiting players.
+    #[serde(default)]
+    pub subtitle: String,
+    /// Optional actionbar message shown to waiting players.
+    #[serde(default)]
+    pub actionbar: String,
+    /// Optional bossbar text shown to waiting players.
+    #[serde(default)]
+    pub bossbar_text: String,
+    /// Bossbar color (`"yellow"`, `"green"`, `"blue"`, `"red"`, `"purple"`, `"white"`).
+    #[serde(default = "default_bossbar_color")]
+    pub bossbar_color: String,
+    /// Bossbar style (`"progress"`, `"notched_6"`, `"notched_10"`, `"notched_12"`, `"notched_20"`).
+    #[serde(default = "default_bossbar_style")]
+    pub bossbar_style: String,
+    /// Periodic chat messages sent to waiting players.
+    #[serde(default)]
+    pub chat_messages: Vec<String>,
+    /// Interval in seconds between periodic `chat_messages`.
+    #[serde(default = "default_chat_interval_secs")]
+    pub chat_interval_secs: u64,
+    /// Optional path to a static pre-baked schematic/chunk file (defaults to void spawn).
+    #[serde(default)]
+    pub schematic_path: String,
+}
+
+fn default_bossbar_color() -> String {
+    "yellow".into()
+}
+
+fn default_bossbar_style() -> String {
+    "progress".into()
+}
+
+const fn default_chat_interval_secs() -> u64 {
+    15
 }
 
 fn default_config_version() -> u32 {
@@ -110,6 +149,15 @@ impl Default for LimboConfigFile {
             keep_alive_interval_secs: 15,
             max_packet_size: 2 * 1024 * 1024,
             metrics_bind_addr: None,
+            title: String::new(),
+            subtitle: String::new(),
+            actionbar: String::new(),
+            bossbar_text: String::new(),
+            bossbar_color: default_bossbar_color(),
+            bossbar_style: default_bossbar_style(),
+            chat_messages: Vec::new(),
+            chat_interval_secs: default_chat_interval_secs(),
+            schematic_path: String::new(),
         }
     }
 }
@@ -153,6 +201,33 @@ pub struct LimboConfig {
     pub max_packet_size: usize,
     /// Optional HTTP bind address for Prometheus `/metrics`.
     pub metrics_bind_addr: Option<SocketAddr>,
+    /// Optional title shown to waiting players.
+    #[allow(dead_code)]
+    pub title: String,
+    /// Optional subtitle shown to waiting players.
+    #[allow(dead_code)]
+    pub subtitle: String,
+    /// Optional actionbar message shown to waiting players.
+    #[allow(dead_code)]
+    pub actionbar: String,
+    /// Optional bossbar text shown to waiting players.
+    #[allow(dead_code)]
+    pub bossbar_text: String,
+    /// Bossbar color.
+    #[allow(dead_code)]
+    pub bossbar_color: String,
+    /// Bossbar style.
+    #[allow(dead_code)]
+    pub bossbar_style: String,
+    /// Periodic chat messages sent to waiting players.
+    #[allow(dead_code)]
+    pub chat_messages: Vec<String>,
+    /// Interval in seconds between periodic `chat_messages`.
+    #[allow(dead_code)]
+    pub chat_interval_secs: u64,
+    /// Optional path to a static pre-baked schematic/chunk file.
+    #[allow(dead_code)]
+    pub schematic_path: String,
 }
 
 impl LimboConfig {
@@ -209,6 +284,15 @@ impl LimboConfig {
             keep_alive_interval: Duration::from_secs(file.keep_alive_interval_secs.max(1)),
             max_packet_size: file.max_packet_size.max(4096),
             metrics_bind_addr,
+            title: file.title.clone(),
+            subtitle: file.subtitle.clone(),
+            actionbar: file.actionbar.clone(),
+            bossbar_text: file.bossbar_text.clone(),
+            bossbar_color: file.bossbar_color.clone(),
+            bossbar_style: file.bossbar_style.clone(),
+            chat_messages: file.chat_messages.clone(),
+            chat_interval_secs: file.chat_interval_secs.max(1),
+            schematic_path: file.schematic_path.clone(),
         })
     }
 

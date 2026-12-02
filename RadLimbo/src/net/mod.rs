@@ -761,5 +761,81 @@ async fn read_typed_packet<P: Packet>(
     frame.decode_as::<P>().ok()
 }
 
+/// Pre-encoded chunk packet cache for void or static schematic worlds.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct PrebakedChunkCache {
+    chunks: std::sync::Mutex<std::collections::HashMap<(i32, i32), bytes::Bytes>>,
+}
+
+#[allow(dead_code)]
+impl PrebakedChunkCache {
+    /// Stores a pre-encoded chunk packet for `(chunk_x, chunk_z)`.
+    pub fn insert(&self, chunk_x: i32, chunk_z: i32, encoded: bytes::Bytes) {
+        self.chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((chunk_x, chunk_z), encoded);
+    }
+
+    /// Returns a zero-copy `Bytes` handle to the pre-encoded chunk packet, if cached.
+    #[must_use]
+    pub fn get(&self, chunk_x: i32, chunk_z: i32) -> Option<bytes::Bytes> {
+        self.chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(chunk_x, chunk_z))
+            .cloned()
+    }
+
+    /// Returns the number of cached chunks.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.chunks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` if no chunks are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// `RadAPI` v1 gate allowing a Radon to hold movement/chat until a player authenticates.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct LimboRadonGate {
+    authenticated: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[allow(dead_code)]
+impl LimboRadonGate {
+    /// Returns the `RadAPI` v1 capability bitmask for `RadLimbo`.
+    #[must_use]
+    pub const fn capabilities() -> u32 {
+        rad_api::v1::capabilities::LIMBO
+    }
+
+    /// Marks `username` as authenticated, allowing movement and chat.
+    pub fn mark_authenticated(&self, username: &str) {
+        self.authenticated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(username.to_ascii_lowercase());
+    }
+
+    /// Returns `true` if `username` is authenticated.
+    #[must_use]
+    pub fn is_authenticated(&self, username: &str) -> bool {
+        self.authenticated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&username.to_ascii_lowercase())
+    }
+}
+
 #[cfg(test)]
 mod tests;
