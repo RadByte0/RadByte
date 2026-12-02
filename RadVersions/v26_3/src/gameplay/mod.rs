@@ -12,6 +12,8 @@ pub mod loot_functions;
 pub mod pathfinding;
 pub mod scoreboard;
 pub mod survival;
+#[allow(missing_docs, dead_code)]
+pub mod vehicles;
 pub mod vehicles_bosses;
 pub mod villager;
 pub mod xp;
