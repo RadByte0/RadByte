@@ -1,5 +1,7 @@
 //! Flat world chunk generation, Anvil persistence, and voxel physics.
 
+#[allow(missing_docs, dead_code)]
+pub mod ai;
 pub mod anvil;
 pub mod async_chunks;
 pub mod containers;
@@ -874,8 +876,17 @@ fn default_chunk(
         (worldgen::WorldGenerator::Flat, _, Some(pal)) => {
             worldgen::generate_seeded_chunk_with(0, dim, cx, cz, pal)
         }
-        (worldgen::WorldGenerator::Seeded(seed), _, Some(pal)) => {
-            worldgen::generate_seeded_chunk_with(seed, dim, cx, cz, pal)
+        (worldgen::WorldGenerator::Seeded(seed), worldgen::DimensionId::Overworld, Some(pal)) => {
+            let vpal = vanilla::VanillaBlockPalette::from_worldgen(pal);
+            vanilla::VanillaOverworldGenerator::new(seed).generate_chunk(cx, cz, &vpal)
+        }
+        (worldgen::WorldGenerator::Seeded(seed), worldgen::DimensionId::Nether, Some(pal)) => {
+            let npal = vanilla::nether::NetherBlockPalette::from_worldgen(pal);
+            vanilla::nether::VanillaNetherGenerator::new(seed).generate_chunk(cx, cz, &npal)
+        }
+        (worldgen::WorldGenerator::Seeded(seed), worldgen::DimensionId::End, Some(pal)) => {
+            let epal = vanilla::end::EndBlockPalette::from_worldgen(pal);
+            vanilla::end::VanillaEndGenerator::new(seed).generate_chunk(cx, cz, &epal)
         }
         (_, _, None) => ChunkColumn::flat(),
     }

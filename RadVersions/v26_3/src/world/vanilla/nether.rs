@@ -54,6 +54,27 @@ impl Default for NetherBlockPalette {
     }
 }
 
+impl NetherBlockPalette {
+    #[must_use]
+    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        Self {
+            air: pal.air,
+            bedrock: pal.bedrock,
+            netherrack: pal.netherrack,
+            lava: pal.lava,
+            soul_sand: pal.netherrack,
+            basalt: pal.netherrack,
+            blackstone: pal.netherrack,
+            crimson_nylium: pal.netherrack,
+            warped_nylium: pal.netherrack,
+            nether_quartz_ore: pal.nether_quartz_ore,
+            nether_gold_ore: pal.nether_gold_ore,
+            ancient_debris: pal.nether_gold_ore,
+            nether_bricks: pal.nether_bricks,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VanillaNetherGenerator {
     seed: i64,

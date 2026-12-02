@@ -162,7 +162,7 @@ fn default_autosave_interval_secs() -> u64 {
 }
 
 fn default_world_type() -> String {
-    "flat".into()
+    "seeded".into()
 }
 
 fn default_level_name() -> String {

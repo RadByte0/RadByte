@@ -70,6 +70,33 @@ impl Default for VanillaBlockPalette {
     }
 }
 
+impl VanillaBlockPalette {
+    #[must_use]
+    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        Self {
+            air: pal.air,
+            bedrock: pal.bedrock,
+            stone: pal.stone,
+            deepslate: pal.deepslate,
+            dirt: pal.dirt,
+            grass_block: pal.grass_block,
+            sand: pal.sand,
+            terracotta: pal.sandstone,
+            snow_block: pal.stone,
+            water: pal.water,
+            lava: pal.lava,
+            coal_ore: pal.coal_ore,
+            copper_ore: pal.copper_ore,
+            iron_ore: pal.iron_ore,
+            gold_ore: pal.gold_ore,
+            redstone_ore: pal.redstone_ore,
+            lapis_ore: pal.lapis_ore,
+            diamond_ore: pal.diamond_ore,
+            emerald_ore: pal.diamond_ore,
+        }
+    }
+}
+
 /// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `63`).
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {

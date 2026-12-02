@@ -37,6 +37,20 @@ impl Default for EndBlockPalette {
     }
 }
 
+impl EndBlockPalette {
+    #[must_use]
+    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        Self {
+            air: pal.air,
+            end_stone: pal.end_stone,
+            obsidian: pal.obsidian,
+            bedrock: pal.bedrock,
+            purpur_block: pal.end_stone,
+            chorus_plant: pal.end_stone,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VanillaEndGenerator {
     island_noise: NormalNoise,
