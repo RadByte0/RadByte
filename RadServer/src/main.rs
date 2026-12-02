@@ -90,9 +90,7 @@ fn main() {
         "loaded Minecraft version package"
     );
 
-    let lib_path = if version_package.manifest().game_version == rad_core::MINECRAFT_VERSION {
-        None
-    } else {
+    let lib_path = {
         if let Err(e) = version_download::install_missing(&version_package) {
             error!(error = %e, "failed to install missing version library");
             exit_with_pause(1);
@@ -104,6 +102,7 @@ fn main() {
                 error!(
                     error = %e,
                     versions_dir = %versions_dir.display(),
+                    mc_version = %version_package.manifest().game_version,
                     "failed to verify native Minecraft version library before opening port"
                 );
                 exit_with_pause(1);
