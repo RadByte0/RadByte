@@ -1,6 +1,7 @@
 //! Vanilla Minecraft 26.3 Overworld terrain, biome, cave, aquifer, surface-rule, and ore generator.
 
 pub mod biome;
+pub mod datapack;
 pub mod density;
 pub mod end;
 pub mod features;
