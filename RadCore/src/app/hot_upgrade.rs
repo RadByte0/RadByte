@@ -13,17 +13,52 @@ pub fn backup_path_for(binary: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Copies `current_exe` to `<current_exe>.prev` before promoting a new binary.
+/// Copies `current_exe` to `<current_exe>.prev` before promoting a new binary,
+/// ensuring all file handles are closed before returning.
 pub fn backup_current_binary(current_exe: &Path) -> Result<PathBuf, String> {
     let prev = backup_path_for(current_exe);
-    std::fs::copy(current_exe, &prev).map_err(|e| {
-        format!(
-            "failed to back up {} to {}: {e}",
-            current_exe.display(),
-            prev.display()
-        )
-    })?;
+    let bytes = std::fs::read(current_exe)
+        .map_err(|e| format!("failed to read {} for backup: {e}", current_exe.display()))?;
+    let mut file = std::fs::File::create(&prev)
+        .map_err(|e| format!("failed to create backup {}: {e}", prev.display()))?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .map_err(|e| format!("failed to write backup {}: {e}", prev.display()))?;
+    let _ = file.sync_all();
+    drop(file);
     Ok(prev)
+}
+
+/// Replaces the current process with `exe` and `args`, retrying `ETXTBSY` (`os error 26`)
+/// up to 3 times with a 20ms backoff on Unix.
+pub fn exec_with_etxtbsy_retry(exe: &Path, args: &[OsString]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        for attempt in 0..3 {
+            let err = std::process::Command::new(exe).args(args).exec();
+            if err.raw_os_error() == Some(26) && attempt < 2 {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            return Err(format!("exec failed: {err}"));
+        }
+        Err("exec failed after ETXTBSY retries".to_owned())
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new(exe)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("spawn failed: {e}"))?;
+        std::process::exit(0);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (exe, args);
+        Err("exec is not supported on this platform".to_owned())
+    }
 }
 
 /// Replaces the current process with `prev_binary` and `args`.

@@ -550,17 +550,14 @@ async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         let snapshot = state.quiesce_and_export_upgrade(None).await;
         let encoded = snapshot.encode()?;
         let fd = proxy::upgrade::write_snapshot_memfd(&encoded)
             .map_err(|e| format!("write_snapshot_memfd: {e}"))?;
-        let err = std::process::Command::new(exe)
-            .args(&passthrough_args)
-            .arg("--hot-upgrade-fd")
-            .arg(fd.to_string())
-            .exec();
-        Err(format!("exec failed: {err}"))
+        let mut exec_args = passthrough_args;
+        exec_args.push(std::ffi::OsString::from("--hot-upgrade-fd"));
+        exec_args.push(std::ffi::OsString::from(fd.to_string()));
+        rad_core::hot_upgrade::exec_with_etxtbsy_retry(&exe, &exec_args)
     }
     #[cfg(windows)]
     {

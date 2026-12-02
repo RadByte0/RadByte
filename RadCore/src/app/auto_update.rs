@@ -837,13 +837,24 @@ pub fn should_auto_restart_now(cfg_path: &Path, online_players: usize) -> bool {
     )
 }
 
-/// Applies a staged `<current_exe>.new` binary, spawns the updated binary, and exits.
+static PROMOTED_IN_PROCESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Atomically promotes a staged `.new` binary into the running executable path on disk,
 /// returning the updated executable path without restarting the process.
 pub fn promote_staged_binary_on_disk() -> Result<std::path::PathBuf, String> {
     let (exe, new_path, tag_path) = staged_update_paths()?;
     if !new_path.is_file() {
+        if PROMOTED_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst) && exe.is_file() {
+            return Ok(exe);
+        }
         return Err("No staged update binary found".into());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755));
     }
 
     let mut old_os = exe.as_os_str().to_owned();
@@ -864,6 +875,7 @@ pub fn promote_staged_binary_on_disk() -> Result<std::path::PathBuf, String> {
         return Err(format!("Failed to install updated executable: {e}"));
     }
     let _ = std::fs::remove_file(&tag_path);
+    PROMOTED_IN_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(exe)
 }
 
@@ -874,11 +886,8 @@ pub fn apply_staged_binary_and_restart() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(&exe).args(args).exec();
-        Err(format!(
-            "Updated binary saved, but failed to exec relaunch: {err}"
-        ))
+        crate::hot_upgrade::exec_with_etxtbsy_retry(&exe, &args)
+            .map_err(|err| format!("Updated binary saved, but failed to exec relaunch: {err}"))
     }
     #[cfg(not(unix))]
     {
