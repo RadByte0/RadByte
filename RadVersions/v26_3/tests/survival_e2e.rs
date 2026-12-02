@@ -10,8 +10,12 @@ use rad_core::packet::play::{LevelChunkWithLight, PlayLogin};
 use rad_core::prelude::*;
 use rad_core::version_package::LoadedVersionPackage;
 use rad_version_26_3::config::{ServerConfig, ServerConfigFile};
-use rad_version_26_3::gameplay::crafting::{CraftingGrid, ShapedRecipe, match_shaped};
-use rad_version_26_3::gameplay::survival::{DEFAULT_MAX_MOBS, can_spawn_mob, compute_fall_damage};
+use rad_version_26_3::gameplay::crafting::{
+    CraftingGrid, ShapedRecipe, ShapelessRecipe, match_shaped, match_shapeless,
+};
+use rad_version_26_3::gameplay::survival::{
+    Aabb, DEFAULT_MAX_MOBS, can_spawn_mob, compute_fall_damage,
+};
 use rad_version_26_3::net::{ServerState, handle_connection};
 use rad_version_26_3::world::WorldState;
 use rad_version_26_3::world::worldgen::DimensionId;
@@ -145,4 +149,49 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
     assert!(can_spawn_mob(0, DEFAULT_MAX_MOBS, 0, true));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn survival_e2e_crafting_inventory_collision_and_mob_cap() {
+    // 1. Shapeless 2x2 planks + 3x3 crafting table
+    let planks = ShapelessRecipe {
+        ingredients: &["oak_log"],
+        output: "oak_planks",
+        count: 4,
+    };
+    let mut grid2 = CraftingGrid::new(2);
+    grid2.slots[0] = Some("oak_log");
+    assert_eq!(match_shapeless(&grid2, &planks), Some(("oak_planks", 4)));
+
+    let table = ShapedRecipe {
+        width: 2,
+        height: 2,
+        pattern: &[
+            Some("oak_planks"),
+            Some("oak_planks"),
+            Some("oak_planks"),
+            Some("oak_planks"),
+        ],
+        output: "crafting_table",
+        count: 1,
+    };
+    let mut grid3 = CraftingGrid::new(3);
+    grid3.slots[0] = Some("oak_planks");
+    grid3.slots[1] = Some("oak_planks");
+    grid3.slots[3] = Some("oak_planks");
+    grid3.slots[4] = Some("oak_planks");
+    assert_eq!(match_shaped(&grid3, &table), Some(("crafting_table", 1)));
+
+    // 2. AABB collision, fall damage, and mob cap
+    let a = Aabb {
+        min: [0.0, 64.0, 0.0],
+        max: [0.6, 65.8, 0.6],
+    };
+    let b = Aabb {
+        min: [0.4, 64.0, 0.4],
+        max: [1.4, 65.0, 1.4],
+    };
+    assert!(a.intersects(&b));
+    assert_eq!(compute_fall_damage(23.0), 20.0);
+    assert!(!can_spawn_mob(DEFAULT_MAX_MOBS, DEFAULT_MAX_MOBS, 0, true));
 }
