@@ -129,7 +129,7 @@ impl Default for LimboConfigFile {
     fn default() -> Self {
         Self {
             config_version: LIMBO_CONFIG_VERSION,
-            bind_addr: "127.0.0.1:25566".into(),
+            bind_addr: "0.0.0.0:25566".into(),
             server_ip: None,
             server_port: None,
             tcp_fast_open: false,
@@ -381,7 +381,7 @@ fn write_limbo_toml(file: &LimboConfigFile) -> String {
     let base_addr: SocketAddr = file
         .bind_addr
         .parse()
-        .unwrap_or_else(|_| "127.0.0.1:25566".parse().unwrap());
+        .unwrap_or_else(|_| "0.0.0.0:25566".parse().unwrap());
     let server_ip = file
         .server_ip
         .as_deref()
@@ -655,7 +655,7 @@ fn read_limbo_properties(raw: &str) -> Result<LimboConfigFile, String> {
         let default_addr: SocketAddr = cfg
             .bind_addr
             .parse()
-            .unwrap_or_else(|_| "127.0.0.1:25566".parse().unwrap());
+            .unwrap_or_else(|_| "0.0.0.0:25566".parse().unwrap());
         let ip = server_ip
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_addr.ip().to_string());
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn default_limbo_config_validates() {
         let cfg = LimboConfig::from_file_struct(LimboConfigFile::default()).unwrap();
-        assert_eq!(cfg.bind_addr, "127.0.0.1:25566".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "0.0.0.0:25566".parse().unwrap());
         assert_eq!(cfg.forwarding_mode, LimboForwardingMode::None);
         assert_eq!(cfg.game_mode, 3);
     }
@@ -699,7 +699,7 @@ mod tests {
         let props = write_limbo_properties(&defaults).unwrap();
         let parsed = read_limbo_properties(&props).unwrap();
         let cfg = LimboConfig::from_file_struct(parsed).unwrap();
-        assert_eq!(cfg.bind_addr, "127.0.0.1:25566".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "0.0.0.0:25566".parse().unwrap());
         assert_eq!(cfg.game_mode, 3);
         assert_eq!(cfg.view_distance, 2);
     }

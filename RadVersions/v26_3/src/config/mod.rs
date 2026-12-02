@@ -236,7 +236,7 @@ impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
             config_version: SERVER_CONFIG_VERSION,
-            bind_addr: "127.0.0.1:25567".into(),
+            bind_addr: "0.0.0.0:25565".into(),
             server_ip: None,
             server_port: None,
             tcp_fast_open: false,
@@ -651,7 +651,7 @@ fn write_server_toml(file: &ServerConfigFile) -> String {
     let base_addr: SocketAddr = file
         .bind_addr
         .parse()
-        .unwrap_or_else(|_| "127.0.0.1:25567".parse().unwrap());
+        .unwrap_or_else(|_| "0.0.0.0:25565".parse().unwrap());
     let server_ip = file
         .server_ip
         .as_deref()
@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn default_server_config_validates() {
         let cfg = ServerConfig::from_file_struct(ServerConfigFile::default()).unwrap();
-        assert_eq!(cfg.bind_addr, "127.0.0.1:25567".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "0.0.0.0:25565".parse().unwrap());
         assert_eq!(cfg.forwarding_mode, ServerForwardingMode::None);
         assert_eq!(cfg.tps, 20);
         assert_eq!(cfg.game_mode, 2);
