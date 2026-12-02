@@ -2,8 +2,10 @@
 
 pub mod biome;
 pub mod density;
+pub mod features;
 pub mod noise;
 pub mod random;
+pub mod structures;
 
 use biome::{ClimatePoint, VanillaBiome, lookup_biome};
 use density::{CubicSpline, DensityFunction, NoiseChunk};
@@ -153,6 +155,8 @@ impl VanillaOverworldGenerator {
         let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
         let mut col =
             ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        let mut surface_ys = [MIN_WORLD_Y; 256];
+        let mut biomes = [VanillaBiome::Plains; 256];
         let base_x = cx * 16;
         let base_z = cz * 16;
 
@@ -161,6 +165,7 @@ impl VanillaOverworldGenerator {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
                 let surface_biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
+                biomes[lx * 16 + lz] = surface_biome;
                 let detail = self
                     .blended
                     .sample(f64::from(wx) * 0.05, 0.0, f64::from(wz) * 0.05)
@@ -174,6 +179,7 @@ impl VanillaOverworldGenerator {
                         break;
                     }
                 }
+                surface_ys[lx * 16 + lz] = surface_y;
 
                 for wy in MIN_WORLD_Y..320 {
                     let block = if wy == MIN_WORLD_Y {
@@ -224,6 +230,23 @@ impl VanillaOverworldGenerator {
                 }
             }
         }
+
+        features::decorate_chunk(
+            self.seed,
+            cx,
+            cz,
+            &mut col,
+            &surface_ys,
+            &biomes,
+            &features::FeaturePalette::default(),
+        );
+        structures::place_structures_in_chunk(
+            self.seed,
+            cx,
+            cz,
+            &mut col,
+            &structures::StructurePalette::default(),
+        );
 
         col
     }
@@ -366,5 +389,21 @@ mod tests {
 
         let other = VanillaOverworldGenerator::new(99999).generate_chunk(10, -10, &palette);
         assert_eq!(other.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
+    }
+
+    #[test]
+    fn vanilla_phase2_order_independence_vegetation_and_structures() {
+        let generator = VanillaOverworldGenerator::new(777_2026);
+        let palette = VanillaBlockPalette::default();
+
+        let fwd_a = generator.generate_chunk(0, 0, &palette);
+        let fwd_b = generator.generate_chunk(1, 0, &palette);
+
+        let rev_b = generator.generate_chunk(1, 0, &palette);
+        let rev_a = generator.generate_chunk(0, 0, &palette);
+
+        assert_eq!(fwd_a.get_block(4, 65, 4), rev_a.get_block(4, 65, 4));
+        assert_eq!(fwd_b.get_block(4, 65, 4), rev_b.get_block(4, 65, 4));
+        assert_eq!(structures::stronghold_chunks(777_2026).len(), 128);
     }
 }
