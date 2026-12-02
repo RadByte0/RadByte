@@ -56,3 +56,86 @@ fn compatibility_check_and_worldgen_fallback_work() {
     generate_with_fallback(&PassThroughGen, &mut fallback);
     assert_eq!(fallback, [1; 8]);
 }
+
+#[test]
+fn radon_package_encode_decode_materialize_and_hooks_work() {
+    use radon::abi::package::{PayloadKind, RadonPackage};
+
+    let dir = std::env::temp_dir().join(format!("radon-pkg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let payload = b"\0asm\x01\0\0\0".to_vec();
+    let pkg = RadonPackage {
+        abi_version: RADON_ABI_VERSION,
+        target_nodes: targets::SERVER,
+        capabilities: targets::SERVER,
+        payload_kind: PayloadKind::Wasm,
+        id: "custom-worldgen".to_owned(),
+        version: "0.1.0".to_owned(),
+        target_os: std::env::consts::OS.to_owned(),
+        target_arch: std::env::consts::ARCH.to_owned(),
+        payload: payload.clone(),
+    };
+
+    let radon_path = dir.join("custom-worldgen.radon");
+    std::fs::write(&radon_path, pkg.encode()).unwrap();
+
+    let raw = std::fs::read(&radon_path).unwrap();
+    let decoded = RadonPackage::decode(&raw).unwrap();
+    assert!(
+        decoded
+            .check_compatibility(
+                targets::SERVER,
+                targets::SERVER,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .is_ok()
+    );
+
+    let materialized = decoded.materialize_payload(&dir.join("cache")).unwrap();
+    assert!(materialized.exists());
+    assert_eq!(std::fs::read(&materialized).unwrap(), payload);
+
+    struct TestTick(u64);
+    impl TickHook for TestTick {
+        fn on_tick(&mut self, tick: u64) {
+            self.0 = tick;
+        }
+    }
+    let mut tick_hook = TestTick(0);
+    tick_hook.on_tick(42);
+    assert_eq!(tick_hook.0, 42);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn radon_package_incompatible_target_or_os_is_skipped_cleanly() {
+    use radon::abi::package::{PayloadKind, RadonPackage};
+
+    let pkg = RadonPackage {
+        abi_version: RADON_ABI_VERSION,
+        target_nodes: targets::PROXY,
+        capabilities: targets::PROXY,
+        payload_kind: PayloadKind::Native,
+        id: "proxy-only".to_owned(),
+        version: "0.1.0".to_owned(),
+        target_os: "wrong-os".to_owned(),
+        target_arch: std::env::consts::ARCH.to_owned(),
+        payload: vec![1, 2, 3, 4],
+    };
+
+    let decoded = RadonPackage::decode(&pkg.encode()).unwrap();
+    assert!(
+        decoded
+            .check_compatibility(
+                targets::SERVER,
+                targets::SERVER,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .is_err()
+    );
+}

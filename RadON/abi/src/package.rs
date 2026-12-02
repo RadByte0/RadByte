@@ -169,6 +169,34 @@ impl RadonPackage {
         }
         Ok(())
     }
+
+    /// Materializes the embedded native or WASM payload into `cache_dir` and returns its path.
+    pub fn materialize_payload(
+        &self,
+        cache_dir: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        std::fs::create_dir_all(cache_dir)?;
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let id = sanitize(&self.id);
+        let version = sanitize(&self.version);
+        let ext = match self.payload_kind {
+            PayloadKind::Wasm => "wasm",
+            PayloadKind::Native => std::env::consts::DLL_EXTENSION,
+        };
+        let path = cache_dir.join(format!("{id}-{version}.{ext}"));
+        std::fs::write(&path, &self.payload)?;
+        Ok(path)
+    }
 }
 
 #[cfg(test)]
