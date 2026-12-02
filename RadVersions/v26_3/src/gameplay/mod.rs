@@ -1,6 +1,8 @@
 ﻿//! Gameplay entities, mob AI, and player inventory.
 
 pub mod advancements;
+#[allow(missing_docs, dead_code)]
+pub mod combat;
 pub mod crafting;
 pub mod entity;
 pub mod inventory;
