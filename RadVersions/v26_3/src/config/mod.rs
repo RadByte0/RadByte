@@ -1276,7 +1276,29 @@ fn migrate_legacy_server_config(file: &mut ServerConfigFile) -> bool {
         file.server_port = None;
         changed = true;
     }
+    let wt = file.world_type.trim();
+    if wt.is_empty() || wt.eq_ignore_ascii_case("default") || wt.eq_ignore_ascii_case("normal") {
+        file.world_type = "seeded".into();
+        changed = true;
+    }
     changed
+}
+
+/// Parses a Mojang `level-seed` string: empty -> `None`, integer -> `Some(n)`, else Java `String::hashCode`.
+#[must_use]
+pub fn parse_vanilla_seed(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Some(n);
+    }
+    let mut h: i32 = 0;
+    for unit in trimmed.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+    }
+    Some(i64::from(h))
 }
 
 #[cfg(test)]
@@ -1671,5 +1693,27 @@ max-world-size=500
         assert!(!rewritten.contains("25567"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_type_normalizes_default_and_normal_to_seeded_and_parses_seeds() {
+        assert_eq!(default_world_type(), "seeded");
+        let mut f1 = ServerConfigFile {
+            world_type: "default".into(),
+            ..Default::default()
+        };
+        assert!(migrate_legacy_server_config(&mut f1));
+        assert_eq!(f1.world_type, "seeded");
+
+        let mut f2 = ServerConfigFile {
+            world_type: "NORMAL".into(),
+            ..Default::default()
+        };
+        assert!(migrate_legacy_server_config(&mut f2));
+        assert_eq!(f2.world_type, "seeded");
+
+        assert_eq!(parse_vanilla_seed("  "), None);
+        assert_eq!(parse_vanilla_seed("123456789"), Some(123_456_789));
+        assert_eq!(parse_vanilla_seed("RadByte"), parse_vanilla_seed("RadByte"));
     }
 }

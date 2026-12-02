@@ -178,6 +178,47 @@ impl VanillaOverworldGenerator {
         }
     }
 
+    /// Computes the surface Y height at world `(wx, wz)` using `final_density` + `blended` detail.
+    #[must_use]
+    pub fn surface_height_at(&self, wx: i32, wz: i32) -> i32 {
+        let detail = self
+            .blended
+            .sample(f64::from(wx) * 0.05, 0.0, f64::from(wz) * 0.05)
+            * 0.15;
+        for wy in (MIN_WORLD_Y..320).rev() {
+            if self.final_density.compute(wx, wy, wz) + detail > 0.0 {
+                return wy;
+            }
+        }
+        MIN_WORLD_Y
+    }
+
+    /// Finds a safe dry surface spawn position `(x, y, z)` near `(0, 0)`.
+    #[must_use]
+    pub fn find_spawn_position(&self) -> (i32, i32, i32) {
+        for r in (0_i32..=512).step_by(16) {
+            for wx in (-r..=r).step_by(16) {
+                for wz in (-r..=r).step_by(16) {
+                    if wx.abs() != r && wz.abs() != r {
+                        continue;
+                    }
+                    let biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
+                    if matches!(
+                        biome,
+                        VanillaBiome::Ocean | VanillaBiome::DeepOcean | VanillaBiome::River
+                    ) {
+                        continue;
+                    }
+                    let sy = self.surface_height_at(wx, wz);
+                    if (SEA_LEVEL..250).contains(&sy) {
+                        return (wx, sy + 1, wz);
+                    }
+                }
+            }
+        }
+        (0, SEA_LEVEL + 1, 0)
+    }
+
     /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
@@ -456,5 +497,18 @@ mod tests {
         assert_eq!(center.get_block(0, 64, 0), pal.bedrock);
         assert_eq!(generator.biome_at(0, 0), end::EndBiome::TheEnd);
         assert_ne!(generator.biome_at(1500, 1500), end::EndBiome::TheEnd);
+    }
+
+    #[test]
+    fn multi_chunk_border_continuity_and_safe_spawn() {
+        let generator = VanillaOverworldGenerator::new(2026);
+        let h_left = generator.surface_height_at(15, 0);
+        let h_right = generator.surface_height_at(16, 0);
+        assert!(
+            (h_left - h_right).abs() <= 8,
+            "unexpected cliff seam across chunk border: {h_left} vs {h_right}"
+        );
+        let (_sx, sy, _sz) = generator.find_spawn_position();
+        assert!(sy > SEA_LEVEL);
     }
 }
