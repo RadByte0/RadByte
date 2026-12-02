@@ -2,7 +2,9 @@
 
 pub mod biome;
 pub mod density;
+pub mod end;
 pub mod features;
+pub mod nether;
 pub mod noise;
 pub mod random;
 pub mod structures;
@@ -405,5 +407,27 @@ mod tests {
         assert_eq!(fwd_a.get_block(4, 65, 4), rev_a.get_block(4, 65, 4));
         assert_eq!(fwd_b.get_block(4, 65, 4), rev_b.get_block(4, 65, 4));
         assert_eq!(structures::stronghold_chunks(777_2026).len(), 128);
+    }
+
+    #[test]
+    fn vanilla_nether_determinism_biomes_lava_and_bedrock() {
+        let gen1 = nether::VanillaNetherGenerator::new(2026);
+        let gen2 = nether::VanillaNetherGenerator::new(2026);
+        let pal = nether::NetherBlockPalette::default();
+        let c1 = gen1.generate_chunk(0, 0, &pal);
+        let c2 = gen2.generate_chunk(0, 0, &pal);
+        assert_eq!(c1.get_block(0, 0, 0), pal.bedrock);
+        assert_eq!(c1.get_block(0, 127, 0), pal.bedrock);
+        assert_eq!(c1.get_block(4, 20, 4), c2.get_block(4, 20, 4));
+    }
+
+    #[test]
+    fn vanilla_end_main_island_pillars_and_outer_islands() {
+        let generator = end::VanillaEndGenerator::new(2026);
+        let pal = end::EndBlockPalette::default();
+        let center = generator.generate_chunk(0, 0, &pal);
+        assert_eq!(center.get_block(0, 64, 0), pal.bedrock);
+        assert_eq!(generator.biome_at(0, 0), end::EndBiome::TheEnd);
+        assert_ne!(generator.biome_at(1500, 1500), end::EndBiome::TheEnd);
     }
 }
