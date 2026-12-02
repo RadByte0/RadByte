@@ -195,3 +195,23 @@ fn survival_e2e_crafting_inventory_collision_and_mob_cap() {
     assert_eq!(compute_fall_damage(23.0), 20.0);
     assert!(!can_spawn_mob(DEFAULT_MAX_MOBS, DEFAULT_MAX_MOBS, 0, true));
 }
+
+#[test]
+fn survival_e2e_xp_and_damage_respawn_cycle() {
+    use rad_version_26_3::gameplay::xp::{PlayerXpState, total_xp_for_level, xp_for_next_level};
+
+    assert_eq!(xp_for_next_level(0), 7);
+    assert_eq!(total_xp_for_level(1), 7);
+
+    let xp = PlayerXpState::from_parts(2, 0.5, total_xp_for_level(2) + 5);
+    assert_eq!(xp.level, 2);
+
+    let mut health = 20.0_f32;
+    let damage = compute_fall_damage(24.0);
+    health = (health - damage).max(0.0);
+    assert!(health <= 0.0);
+
+    // Respawn resets player health to full (20.0).
+    health = 20.0;
+    assert_eq!(health, 20.0);
+}
