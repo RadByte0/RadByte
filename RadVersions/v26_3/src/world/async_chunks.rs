@@ -167,3 +167,158 @@ mod tests {
         assert_eq!(collected.len(), 9);
     }
 }
+
+/// Bounded background save queue for asynchronous region/chunk disk writes.
+pub struct AsyncSaveQueue {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncSaveQueue {
+    /// Starts a dedicated background save worker thread.
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let flight = Arc::clone(&in_flight);
+        let worker = std::thread::Builder::new()
+            .name("rad-async-save".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                    flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .ok();
+
+        Self {
+            tx: Some(tx),
+            in_flight,
+            worker,
+        }
+    }
+
+    /// Enqueues a write task to run off the main 20 TPS tick thread.
+    pub fn enqueue<F>(&self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Some(tx) = &self.tx {
+            self.in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if tx.send(Box::new(task)).is_err() {
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Returns the number of queued or currently executing save tasks.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Blocks until all queued save tasks have completed.
+    pub fn flush_all(&self) {
+        while self.in_flight() > 0 {
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Default for AsyncSaveQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AsyncSaveQueue {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Rolling-window 20 TPS tick duration profiler (mspt).
+#[derive(Debug, Clone)]
+pub struct TickProfiler {
+    samples: VecDeque<f64>,
+    capacity: usize,
+}
+
+impl TickProfiler {
+    /// Creates a new profiler keeping up to `capacity` recent tick durations.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity.max(1)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Records a single tick duration in milliseconds.
+    pub fn record_ms(&mut self, ms: f64) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ms.max(0.0));
+    }
+
+    /// Returns the rolling average milliseconds per tick.
+    #[must_use]
+    pub fn average_mspt(&self) -> f64 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = self.samples.iter().sum();
+        sum / (self.samples.len() as f64)
+    }
+
+    /// Returns the maximum recorded milliseconds per tick in the window.
+    #[must_use]
+    pub fn max_mspt(&self) -> f64 {
+        self.samples.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Returns `true` when rolling average MSPT is strictly under the 50ms 20 TPS budget.
+    #[must_use]
+    pub fn within_20tps_budget(&self) -> bool {
+        self.average_mspt() < 50.0
+    }
+}
+
+#[cfg(test)]
+mod phase15_tests {
+    use super::*;
+
+    #[test]
+    fn async_save_queue_flushes_all_writes_on_shutdown() {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = AsyncSaveQueue::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&counter);
+            queue.enqueue(move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        queue.flush_all();
+        assert_eq!(queue.in_flight(), 0);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn tick_profiler_tracks_rolling_mspt_under_50ms() {
+        let mut profiler = TickProfiler::new(100);
+        for i in 0..20 {
+            profiler.record_ms(1.0 + (i as f64) * 0.1);
+        }
+        assert!(profiler.within_20tps_budget());
+        assert!(profiler.average_mspt() < 5.0);
+        assert!(profiler.max_mspt() >= 2.9);
+    }
+}

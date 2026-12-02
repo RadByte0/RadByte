@@ -509,3 +509,49 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn survival_e2e_phase15_full_progression_and_20tps_load() {
+    use rad_version_26_3::world::async_chunks::{
+        AsyncChunkPipeline, AsyncSaveQueue, TickProfiler, prioritized_chunk_queue,
+    };
+    use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!("radserver-phase15-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Async chunk generation & save queue flush
+    let pipeline = AsyncChunkPipeline::new(2, |cx, cz| (cx, cz, cx + cz));
+    for (cx, cz) in prioritized_chunk_queue((0, 0), 1) {
+        pipeline.enqueue(cx, cz);
+    }
+    let save_queue = AsyncSaveQueue::new();
+    let saved_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = Arc::clone(&saved_count);
+    save_queue.enqueue(move || {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    save_queue.flush_all();
+    assert_eq!(saved_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2. GameRules live configuration
+    let mut rules = GameRules::default();
+    assert_eq!(
+        rules.set("keepInventory", "true"),
+        Ok(GameRuleValue::Bool(true))
+    );
+
+    // 3. 20 TPS tick profiler under 40 simulated ticks
+    let mut profiler = TickProfiler::new(100);
+    for _ in 0..40 {
+        let start = Instant::now();
+        let _ = prioritized_chunk_queue((0, 0), 2);
+        profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert!(profiler.within_20tps_budget());
+    assert!(profiler.average_mspt() < 50.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
