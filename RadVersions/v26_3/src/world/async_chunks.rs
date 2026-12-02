@@ -290,6 +290,21 @@ impl TickProfiler {
     pub fn within_20tps_budget(&self) -> bool {
         self.average_mspt() < 50.0
     }
+
+    /// Formats a concise `tps` / `mspt` / `status` diagnostic line.
+    #[must_use]
+    pub fn format_tps_report(&self, players: usize, chunks: usize, entities: usize) -> String {
+        let avg = self.average_mspt();
+        let tps = if avg <= 0.0 {
+            20.0
+        } else {
+            (1000.0 / avg).min(20.0)
+        };
+        format!(
+            "TPS: {tps:.2} | MSPT avg={avg:.2}ms max={:.2}ms | players={players} | chunks={chunks} | entities={entities}",
+            self.max_mspt()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -320,5 +335,8 @@ mod phase15_tests {
         assert!(profiler.within_20tps_budget());
         assert!(profiler.average_mspt() < 5.0);
         assert!(profiler.max_mspt() >= 2.9);
+        let report = profiler.format_tps_report(3, 120, 45);
+        assert!(report.contains("TPS: 20.00"));
+        assert!(report.contains("players=3"));
     }
 }

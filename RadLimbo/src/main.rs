@@ -62,6 +62,20 @@ impl RegistryProvider for LimboPackageProvider {
 }
 
 fn main() {
+    let cli = rad_core::app::launcher::parse_launcher_cli_args(std::env::args_os().skip(1));
+    if cli.version {
+        println!(
+            "{}",
+            rad_core::app::launcher::format_startup_metadata(
+                rad_core::app::launcher::LauncherKind::Limbo,
+                env!("CARGO_PKG_VERSION"),
+                "0.0.0.0:25566",
+                3,
+                "mc=26.3"
+            )
+        );
+        return;
+    }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)

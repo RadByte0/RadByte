@@ -24,6 +24,20 @@ use crate::proxy::{ProxyState, handle_connection};
 use crate::radon::RadonManager;
 
 fn main() {
+    let cli = rad_core::app::launcher::parse_launcher_cli_args(std::env::args_os().skip(1));
+    if cli.version {
+        println!(
+            "{}",
+            rad_core::app::launcher::format_startup_metadata(
+                rad_core::app::launcher::LauncherKind::Proxy,
+                env!("CARGO_PKG_VERSION"),
+                "0.0.0.0:25565",
+                3,
+                "multi-version"
+            )
+        );
+        return;
+    }
     #[cfg(unix)]
     #[allow(unused_variables)]
     let adopted_upgrade = {

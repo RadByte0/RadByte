@@ -34,6 +34,20 @@ fn cstr_bytes_to_str(buf: &[u8]) -> &str {
 }
 
 fn main() {
+    let cli = rad_core::app::launcher::parse_launcher_cli_args(std::env::args_os().skip(1));
+    if cli.version {
+        println!(
+            "{}",
+            rad_core::app::launcher::format_startup_metadata(
+                rad_core::app::launcher::LauncherKind::Server,
+                env!("CARGO_PKG_VERSION"),
+                "0.0.0.0:25565",
+                3,
+                "mc=26.3"
+            )
+        );
+        return;
+    }
     tracing_subscriber::fmt()
         .with_target(false)
         .with_writer(make_log_writer)

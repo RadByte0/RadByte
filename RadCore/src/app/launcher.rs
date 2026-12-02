@@ -47,6 +47,10 @@ pub enum LauncherConsoleCommand {
     Stop,
     /// `help` or `<prefix> help`.
     Help,
+    /// `tps`, `mspt`, `status`, or `<prefix> tps|mspt|status`.
+    Tps,
+    /// `save-all`, `save`, or `rs save-all|save`.
+    SaveAll,
 }
 
 /// Parses a console input line into a standardized launcher command, if matched.
@@ -66,6 +70,8 @@ pub fn parse_launcher_console_command(
         "version" => Some(LauncherConsoleCommand::Version),
         "stop" | "end" | "exit" => Some(LauncherConsoleCommand::Stop),
         "help" => Some(LauncherConsoleCommand::Help),
+        "tps" | "mspt" | "status" => Some(LauncherConsoleCommand::Tps),
+        "save-all" | "save" => Some(LauncherConsoleCommand::SaveAll),
         _ => {
             let mut parts = lower.split_whitespace();
             let first = parts.next()?;
@@ -77,6 +83,10 @@ pub fn parse_launcher_console_command(
                 "update" => Some(LauncherConsoleCommand::Update),
                 "version" => Some(LauncherConsoleCommand::Version),
                 "help" => Some(LauncherConsoleCommand::Help),
+                "tps" | "mspt" | "status" => Some(LauncherConsoleCommand::Tps),
+                "save-all" | "save" if kind == LauncherKind::Server => {
+                    Some(LauncherConsoleCommand::SaveAll)
+                }
                 _ => None,
             }
         }
@@ -155,6 +165,21 @@ pub fn format_ready_line(elapsed_secs: f64) -> String {
     format!("Done ({elapsed_secs:.3}s)! For help, type \"help\"")
 }
 
+/// Formats a lightweight status summary for `RadProxy` / `RadLimbo` (`status` / `rp status` / `rl status`).
+#[must_use]
+pub fn format_launcher_status(
+    kind: LauncherKind,
+    active_sessions: usize,
+    uptime_secs: u64,
+) -> String {
+    format!(
+        "[{}] status: sessions={} | uptime={}s",
+        kind.display_name(),
+        active_sessions,
+        uptime_secs
+    )
+}
+
 /// Migrates an older `config_version < 3` TOML config string to `config_version = 3`
 /// while preserving existing user settings. Returns `(updated_toml, changed)`.
 #[must_use]
@@ -222,6 +247,30 @@ mod tests {
         assert_eq!(
             parse_launcher_console_command(LauncherKind::Limbo, "rl help"),
             Some(LauncherConsoleCommand::Help)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Server, "rs tps"),
+            Some(LauncherConsoleCommand::Tps)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Proxy, "rp status"),
+            Some(LauncherConsoleCommand::Tps)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Limbo, "rl status"),
+            Some(LauncherConsoleCommand::Tps)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Server, "save-all"),
+            Some(LauncherConsoleCommand::SaveAll)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Server, "rs save-all"),
+            Some(LauncherConsoleCommand::SaveAll)
+        );
+        assert_eq!(
+            parse_launcher_console_command(LauncherKind::Proxy, "rp save-all"),
+            None
         );
     }
 
