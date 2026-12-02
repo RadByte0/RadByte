@@ -65,8 +65,6 @@ pub struct LimboConfigFile {
     pub spawn_z: f64,
     /// Brand string sent on `minecraft:brand` during Configuration.
     pub brand: String,
-    /// Optional welcome message sent to the player on Play spawn.
-    pub welcome_message: Option<String>,
     /// Optional target server name for `/lobby` / `/hub` via `bungeecord:main` `Connect`.
     pub reconnect_server: Option<String>,
     /// KeepAlive interval in seconds.
@@ -144,7 +142,6 @@ impl Default for LimboConfigFile {
             spawn_y: 64.0,
             spawn_z: 0.5,
             brand: "RadLimbo".into(),
-            welcome_message: Some("Welcome to RadLimbo! Waiting for a backend server...".into()),
             reconnect_server: Some("lobby".into()),
             keep_alive_interval_secs: 15,
             max_packet_size: 2 * 1024 * 1024,
@@ -191,8 +188,6 @@ pub struct LimboConfig {
     pub spawn_z: f64,
     /// `minecraft:brand` string.
     pub brand: String,
-    /// Optional welcome chat message.
-    pub welcome_message: Option<String>,
     /// Optional `bungeecord:main` `Connect` target for `/lobby` / `/hub`.
     pub reconnect_server: Option<String>,
     /// KeepAlive interval.
@@ -279,7 +274,6 @@ impl LimboConfig {
             spawn_y: file.spawn_y,
             spawn_z: file.spawn_z,
             brand: file.brand,
-            welcome_message: file.welcome_message,
             reconnect_server: file.reconnect_server,
             keep_alive_interval: Duration::from_secs(file.keep_alive_interval_secs.max(1)),
             max_packet_size: file.max_packet_size.max(4096),
@@ -468,11 +462,6 @@ max_packet_size = {max_packet_size}
         keep_alive = file.keep_alive_interval_secs,
         max_packet_size = file.max_packet_size,
     );
-    if let Some(ref msg) = file.welcome_message {
-        out.push_str(&format!("welcome_message = {msg:?}\n"));
-    } else {
-        out.push_str("# welcome_message = \"You are in the waiting room.\"\n");
-    }
     if let Some(ref srv) = file.reconnect_server {
         out.push_str(&format!("reconnect_server = {srv:?}\n"));
     } else {
@@ -522,9 +511,6 @@ fn write_limbo_properties(file: &LimboConfigFile) -> Result<String, String> {
     out.push_str(&format!("spawn-z={}\n\n", file.spawn_z));
     out.push_str("# Messages and reconnect target\n");
     out.push_str(&format!("brand={}\n", file.brand));
-    if let Some(ref welcome) = file.welcome_message {
-        out.push_str(&format!("welcome-message={welcome}\n"));
-    }
     if let Some(ref reconnect) = file.reconnect_server {
         out.push_str(&format!("reconnect-server={reconnect}\n"));
     }
@@ -618,13 +604,7 @@ fn read_limbo_properties(raw: &str) -> Result<LimboConfigFile, String> {
                     .map_err(|_| format!("line {}: invalid spawn-z", idx + 1))?;
             }
             "brand" => cfg.brand = val.to_owned(),
-            "welcome-message" => {
-                cfg.welcome_message = if val.is_empty() {
-                    None
-                } else {
-                    Some(val.to_owned())
-                };
-            }
+            "welcome-message" | "welcome_message" => {}
             "reconnect-server" => {
                 cfg.reconnect_server = if val.is_empty() {
                     None

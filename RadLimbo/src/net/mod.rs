@@ -22,7 +22,7 @@ use rad_core::packet::login::{
 use rad_core::packet::play::{
     ChatCommand, ConfirmTeleportation, GameEvent, KeepAliveClientbound, KeepAliveServerbound,
     PlayClientboundPluginMessage, PlayLogin, SetChunkCacheCenter, SetDefaultSpawnPosition,
-    SynchronizePlayerPosition, SystemChatMessage,
+    SynchronizePlayerPosition,
 };
 use rad_core::packet::status::{PingRequest, PongResponse, StatusRequest, StatusResponse};
 use rad_core::registry_provider::RegistryProvider;
@@ -567,18 +567,6 @@ async fn run_play(
         &mut batch,
     )
     .is_err()
-    {
-        return;
-    }
-    if let Some(ref msg) = cfg.welcome_message
-        && encode_packet(
-            &SystemChatMessage {
-                content: NbtTag::String(msg.clone()),
-                overlay: false,
-            },
-            &mut batch,
-        )
-        .is_err()
     {
         return;
     }

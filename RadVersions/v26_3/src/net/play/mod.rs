@@ -469,11 +469,7 @@ pub(super) async fn run_play(
     state
         .broadcast_except(
             &SystemChatMessage {
-                content: translated_text(
-                    "multiplayer.player.joined",
-                    NbtTag::String(username.clone()),
-                    "yellow",
-                ),
+                content: super::vanilla_text::player_joined(&username),
                 overlay: false,
             },
             None,
@@ -2145,11 +2141,7 @@ pub(super) async fn run_play(
     state
         .broadcast_except(
             &SystemChatMessage {
-                content: translated_text(
-                    "multiplayer.player.left",
-                    NbtTag::String(username.clone()),
-                    "yellow",
-                ),
+                content: super::vanilla_text::player_left(&username),
                 overlay: false,
             },
             None,

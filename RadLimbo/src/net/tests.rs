@@ -18,7 +18,6 @@ fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
         spawn_y: 64.0,
         spawn_z: 0.5,
         brand: "RadLimbo".into(),
-        welcome_message: Some("Welcome to Limbo!".into()),
         reconnect_server: Some("lobby".into()),
         keep_alive_interval: Duration::from_secs(30),
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
