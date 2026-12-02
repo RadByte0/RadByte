@@ -1527,14 +1527,6 @@ pub(super) fn send_chat_to(tx: &OutboundSender, text: String) {
     }
 }
 
-/// Minecraft's network text components are NBT compounds, not JSON strings.
-fn styled_text(text: impl Into<String>, color: &str) -> NbtTag {
-    NbtTag::Compound(std::collections::BTreeMap::from([
-        ("text".into(), NbtTag::String(text.into())),
-        ("color".into(), NbtTag::String(color.into())),
-    ]))
-}
-
 fn translated_text(key: &str, argument: NbtTag, color: &str) -> NbtTag {
     NbtTag::Compound(std::collections::BTreeMap::from([
         ("translate".into(), NbtTag::String(key.into())),

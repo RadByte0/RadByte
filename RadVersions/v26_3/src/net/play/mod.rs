@@ -279,16 +279,7 @@ pub(super) async fn run_play(
         }
     }
 
-    let mut post_batch = BytesMut::with_capacity(512);
-    if let Some(ref msg) = cfg.welcome_message {
-        let _ = encode_packet(
-            &SystemChatMessage {
-                content: styled_text(msg, "aqua"),
-                overlay: false,
-            },
-            &mut post_batch,
-        );
-    }
+    let post_batch = BytesMut::with_capacity(512);
     if !tx.send_wait(post_batch.freeze()).await {
         info!(
             %peer_addr,

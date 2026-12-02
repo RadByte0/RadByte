@@ -25,7 +25,6 @@ fn test_server_state() -> ServerState {
         spawn_y: 64.0,
         spawn_z: 0.5,
         brand: "RadServer".into(),
-        welcome_message: None,
         lobby_server: None,
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
         login_timeout_secs: 10,

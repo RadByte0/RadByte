@@ -9,7 +9,7 @@
 # ==============================================================================
 
 # Internal config schema version (do not edit manually).
-config_version = 2
+config_version = 3
 
 [network]
 # IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
@@ -92,8 +92,15 @@ login_timeout_secs = 10
 forwarding_timeout_secs = 5
 configuration_timeout_secs = 10
 play_read_timeout_secs = 35
+
+[metrics]
 # metrics_bind_addr = "127.0.0.1:9102"
-simulation_distance = 8
+
+[security]
 white_list = false
-welcome_message = "Welcome to RadServer 26.3!"
+
+[world_extra]
+simulation_distance = 8
+
+[proxy_links]
 lobby_server = "limbo"

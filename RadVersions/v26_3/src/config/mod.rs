@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Current RadServer configuration schema version.
-pub const SERVER_CONFIG_VERSION: u32 = 2;
+pub const SERVER_CONFIG_VERSION: u32 = 3;
 
 /// Forwarding mode expected from the upstream proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -73,8 +73,6 @@ pub struct ServerConfigFile {
     pub spawn_z: f64,
     /// `minecraft:brand` string.
     pub brand: String,
-    /// Optional welcome chat message on join.
-    pub welcome_message: Option<String>,
     /// Optional `bungeecord:main` `Connect` target for `/lobby` / `/hub`.
     pub lobby_server: Option<String>,
     /// Maximum allowed uncompressed packet size in bytes.
@@ -302,7 +300,6 @@ impl Default for ServerConfigFile {
             spawn_y: 64.0,
             spawn_z: 0.5,
             brand: "RadServer".into(),
-            welcome_message: Some("Welcome to RadServer 26.3!".into()),
             lobby_server: Some("limbo".into()),
             max_packet_size: 2 * 1024 * 1024,
             login_timeout_secs: 10,
@@ -385,8 +382,6 @@ pub struct ServerConfig {
     pub spawn_z: f64,
     /// `minecraft:brand` string.
     pub brand: String,
-    /// Optional welcome chat message.
-    pub welcome_message: Option<String>,
     /// Optional `bungeecord:main` target for `/lobby` / `/hub`.
     pub lobby_server: Option<String>,
     /// Maximum uncompressed packet size.
@@ -564,7 +559,6 @@ impl ServerConfig {
             spawn_y: file.spawn_y,
             spawn_z: file.spawn_z,
             brand: file.brand,
-            welcome_message: file.welcome_message,
             lobby_server: file.lobby_server,
             max_packet_size: file.max_packet_size.max(4096),
             login_timeout_secs: file.login_timeout_secs,
@@ -703,10 +697,14 @@ fn parse_server_toml(raw: &str) -> Result<ServerConfigFile, String> {
         "network",
         "status",
         "world",
+        "world_extra",
         "gameplay",
         "spawn",
         "players",
+        "security",
         "forwarding",
+        "proxy_links",
+        "metrics",
         "timeouts",
     ] {
         if let Some(toml::Value::Table(sub)) = table.remove(section) {
@@ -874,33 +872,34 @@ play_read_timeout_secs = {play_timeout}
         play_timeout = file.play_read_timeout_secs,
     );
     if let Some(ref metrics) = file.metrics_bind_addr {
-        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
+        out.push_str(&format!("\n[metrics]\nmetrics_bind_addr = {metrics:?}\n"));
     } else {
-        out.push_str("# metrics_bind_addr = \"127.0.0.1:9102\"\n");
+        out.push_str("\n[metrics]\n# metrics_bind_addr = \"127.0.0.1:9102\"\n");
     }
-    if !file.admins.is_empty() {
-        let admins: Vec<String> = file.admins.iter().map(|a| format!("{a:?}")).collect();
-        out.push_str(&format!("admins = [{}]\n", admins.join(", ")));
-    }
-    if let Some(sim) = file.simulation_distance {
-        out.push_str(&format!("simulation_distance = {sim}\n"));
+    if !file.admins.is_empty() || file.white_list.is_some() {
+        out.push_str("\n[security]\n");
+        if !file.admins.is_empty() {
+            let admins: Vec<String> = file.admins.iter().map(|a| format!("{a:?}")).collect();
+            out.push_str(&format!("admins = [{}]\n", admins.join(", ")));
+        }
+        if let Some(wl) = file.white_list {
+            out.push_str(&format!("white_list = {wl}\n"));
+        }
     } else {
-        out.push_str("# simulation_distance = 10\n");
+        out.push_str("\n[security]\n# white_list = false\n");
     }
-    if let Some(wl) = file.white_list {
-        out.push_str(&format!("white_list = {wl}\n"));
-    } else {
-        out.push_str("# white_list = false\n");
-    }
-    if let Some(ref msg) = file.welcome_message {
-        out.push_str(&format!("welcome_message = {msg:?}\n"));
-    } else {
-        out.push_str("# welcome_message = \"Welcome to RadServer!\"\n");
-    }
+    out.push_str(&format!(
+        "\n[world_extra]\n{}",
+        if let Some(sim) = file.simulation_distance {
+            format!("simulation_distance = {sim}\n")
+        } else {
+            "# simulation_distance = 10\n".to_owned()
+        }
+    ));
     if let Some(ref lobby) = file.lobby_server {
-        out.push_str(&format!("lobby_server = {lobby:?}\n"));
+        out.push_str(&format!("\n[proxy_links]\nlobby_server = {lobby:?}\n"));
     } else {
-        out.push_str("# lobby_server = \"lobby\"\n");
+        out.push_str("\n[proxy_links]\n# lobby_server = \"lobby\"\n");
     }
     out
 }
@@ -1033,10 +1032,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 "World and spawn",
                 &["world_type", "spawn_x", "spawn_y", "spawn_z", "max_mobs"],
             ),
-            (
-                "Messages and lobby",
-                &["brand", "welcome_message", "lobby_server"],
-            ),
+            ("Messages and lobby", &["brand", "lobby_server"]),
             ("Legacy administrators", &["admins"]),
         ]
     } else {
@@ -1642,23 +1638,24 @@ max-world-size=500
         std::fs::create_dir_all(&dir).unwrap();
 
         let fresh = write_server_toml(&ServerConfigFile::default());
-        assert!(fresh.contains("config_version = 2"));
+        assert!(fresh.contains("config_version = 3"));
         assert!(fresh.contains("server_ip = \"0.0.0.0\""));
         assert!(fresh.contains("server_port = 25565"));
         assert!(fresh.contains("game_mode = \"survival\""));
         assert!(fresh.contains("difficulty = \"normal\""));
+        assert!(!fresh.contains("welcome_message"));
         assert_eq!(
             fresh
                 .matches("# server.toml — RadServer Configuration")
                 .count(),
             1
         );
-        assert_eq!(parse_server_toml(&fresh).unwrap().config_version, 2);
+        assert_eq!(parse_server_toml(&fresh).unwrap().config_version, 3);
 
         let path = dir.join("server.toml");
         std::fs::write(
             &path,
-            "config_version = 1\nserver_ip = \"127.0.0.1\"\nserver_port = 25567\ngame_mode = 2\nmotd = \"Keep Me\"\n",
+            "config_version = 1\nserver_ip = \"127.0.0.1\"\nserver_port = 25567\ngame_mode = 2\nwelcome_message = \"old\"\nmotd = \"Keep Me\"\n",
         )
         .unwrap();
 
@@ -1668,8 +1665,9 @@ max-world-size=500
         assert_eq!(loaded.motd, "Keep Me");
 
         let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(rewritten.contains("config_version = 2"));
+        assert!(rewritten.contains("config_version = 3"));
         assert!(rewritten.contains("game_mode = \"adventure\""));
+        assert!(!rewritten.contains("welcome_message"));
         assert!(!rewritten.contains("25567"));
 
         let _ = std::fs::remove_dir_all(&dir);
