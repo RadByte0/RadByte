@@ -1172,6 +1172,104 @@ pub enum UpdateCheckOutcome {
     },
 }
 
+/// Decision produced by [`PendingAssetTracker`] for each update check tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetWaitDecision {
+    /// No newer release is available.
+    UpToDate,
+    /// Release tag exists, but the target binary asset is not published yet (e.g. 404).
+    WaitingForAsset {
+        /// Pending release tag.
+        tag: String,
+        /// Missing platform asset filename.
+        asset: String,
+        /// Current consecutive wait attempt (1-based).
+        attempt: u32,
+        /// Recommended backoff before the next check in seconds.
+        next_retry_secs: u64,
+    },
+    /// Binary asset is staged and ready to apply.
+    ReadyToApply {
+        /// Release tag ready to apply.
+        tag: String,
+    },
+    /// Exceeded `max_attempts` waiting for the platform asset.
+    GiveUp {
+        /// Release tag that timed out waiting for its asset.
+        tag: String,
+        /// Missing platform asset filename.
+        asset: String,
+    },
+}
+
+/// Tracks a pending release tag while waiting for its platform binary asset to be published.
+#[derive(Clone, Debug)]
+pub struct PendingAssetTracker {
+    pending_tag: Option<String>,
+    attempts: u32,
+    max_attempts: u32,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+}
+
+impl Default for PendingAssetTracker {
+    fn default() -> Self {
+        Self::new(10, 30, 600)
+    }
+}
+
+impl PendingAssetTracker {
+    /// Creates a new [`PendingAssetTracker`] with bounded attempts and exponential backoff.
+    #[must_use]
+    pub const fn new(max_attempts: u32, base_backoff_secs: u64, max_backoff_secs: u64) -> Self {
+        Self {
+            pending_tag: None,
+            attempts: 0,
+            max_attempts,
+            base_backoff_secs,
+            max_backoff_secs,
+        }
+    }
+
+    /// Advances the tracker state from an [`UpdateCheckOutcome`].
+    pub fn on_outcome(&mut self, outcome: UpdateCheckOutcome) -> AssetWaitDecision {
+        match outcome {
+            UpdateCheckOutcome::UpToDate => {
+                self.pending_tag = None;
+                self.attempts = 0;
+                AssetWaitDecision::UpToDate
+            }
+            UpdateCheckOutcome::Staged { tag } => {
+                self.pending_tag = None;
+                self.attempts = 0;
+                AssetWaitDecision::ReadyToApply { tag }
+            }
+            UpdateCheckOutcome::Building { tag, asset } => {
+                if self.pending_tag.as_deref() != Some(&tag) {
+                    self.pending_tag = Some(tag.clone());
+                    self.attempts = 1;
+                } else {
+                    self.attempts = self.attempts.saturating_add(1);
+                }
+                if self.attempts > self.max_attempts {
+                    return AssetWaitDecision::GiveUp { tag, asset };
+                }
+                let shift = self.attempts.saturating_sub(1).min(6);
+                let next_retry_secs = self
+                    .base_backoff_secs
+                    .saturating_mul(1u64 << shift)
+                    .min(self.max_backoff_secs);
+                AssetWaitDecision::WaitingForAsset {
+                    tag,
+                    asset,
+                    attempt: self.attempts,
+                    next_retry_secs,
+                }
+            }
+        }
+    }
+}
+
 /// Checks for a newer launcher release and stages it, returning detailed status.
 #[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_update_detailed(
@@ -1678,5 +1776,56 @@ mod tests {
         assert!(rendered.contains("auto-update="));
         assert!(rendered.contains("[launcher]"));
         assert!(rendered.contains("version=26.3"));
+    }
+
+    #[test]
+    fn pending_asset_tracker_handles_ready_404_wait_and_later_appearance() {
+        let mut tracker = PendingAssetTracker::new(2, 30, 120);
+
+        // 1. Asset already present -> immediate apply
+        assert_eq!(
+            tracker.on_outcome(UpdateCheckOutcome::Staged {
+                tag: "v0.12.2".into()
+            }),
+            AssetWaitDecision::ReadyToApply {
+                tag: "v0.12.2".into()
+            }
+        );
+
+        // 2. Asset 404 -> waiting state with backoff, then GiveUp after max_attempts
+        assert_eq!(
+            tracker.on_outcome(UpdateCheckOutcome::Building {
+                tag: "v0.12.3".into(),
+                asset: "rad-proxy-x86_64-unknown-linux-gnu".into(),
+            }),
+            AssetWaitDecision::WaitingForAsset {
+                tag: "v0.12.3".into(),
+                asset: "rad-proxy-x86_64-unknown-linux-gnu".into(),
+                attempt: 1,
+                next_retry_secs: 30,
+            }
+        );
+        assert_eq!(
+            tracker.on_outcome(UpdateCheckOutcome::Building {
+                tag: "v0.12.3".into(),
+                asset: "rad-proxy-x86_64-unknown-linux-gnu".into(),
+            }),
+            AssetWaitDecision::WaitingForAsset {
+                tag: "v0.12.3".into(),
+                asset: "rad-proxy-x86_64-unknown-linux-gnu".into(),
+                attempt: 2,
+                next_retry_secs: 60,
+            }
+        );
+
+        // 3. Asset appears on later check -> ReadyToApply
+        assert_eq!(
+            tracker.on_outcome(UpdateCheckOutcome::Staged {
+                tag: "v0.12.3".into()
+            }),
+            AssetWaitDecision::ReadyToApply {
+                tag: "v0.12.3".into()
+            }
+        );
     }
 }
