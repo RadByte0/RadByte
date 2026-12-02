@@ -9,6 +9,8 @@ mod persistence;
 mod play;
 mod play_helpers;
 pub(crate) mod tick;
+#[allow(missing_docs, dead_code)]
+pub mod vanilla_text;
 
 pub use access::AccessControl;
 pub(crate) use commands::handle_console_command;
