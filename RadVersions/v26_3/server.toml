@@ -8,14 +8,24 @@
 # server.toml — RadServer Configuration
 # ==============================================================================
 
+# ==============================================================================
+#  ____      _    ____  ____  _____ ______     _______ ____
+# |  _ \    / \  |  _ \/ ___|| ____|  _ \ \   / / ____|  _ \
+# | |_) |  / _ \ | | | \___ \|  _| | |_) \ \ / /|  _| | |_) |
+# |  _ <  / ___ \| |_| |___) | |___|  _ < \ V / | |___|  _ <
+# |_| \_\/_/   \_\____/|____/|_____|_| \_\ \_/  |_____|_| \_\
+#
+# server.toml — RadServer Configuration
+# ==============================================================================
+
 # Internal config schema version (do not edit manually).
 config_version = 1
 
 [network]
 # IP address to listen on ("0.0.0.0" = all interfaces, "127.0.0.1" = local only).
-server_ip = "127.0.0.1"
+server_ip = "0.0.0.0"
 # Port the server listens on.
-server_port = 25567
+server_port = 25565
 # Enable TCP Fast Open on Linux listeners.
 tcp_fast_open = false
 
@@ -46,12 +56,12 @@ view_distance = 12
 autosave_interval_secs = 300
 
 [gameplay]
-# Default game mode: 0 = Survival, 1 = Creative, 2 = Adventure, 3 = Spectator.
-game_mode = 2
+# Default game mode: "survival" | "creative" | "adventure" | "spectator"
+game_mode = "adventure"
 # Force players back into the default game_mode on every join.
 force_gamemode = false
-# Game difficulty: 0 = Peaceful, 1 = Easy, 2 = Normal, 3 = Hard.
-difficulty = 1
+# Game difficulty: "peaceful" | "easy" | "normal" | "hard"
+difficulty = "easy"
 # Hardcore mode (forces Hard difficulty and switches dead players to Spectator).
 hardcore = false
 # Allow player-versus-player combat.

@@ -180,10 +180,15 @@ fn main() {
         drop(_console_ui);
         drop(library);
         let ready = if rad_core::auto_update::has_staged_binary_update() {
+            info!("applying staged RadServer update...");
             Ok(true)
         } else {
+            info!("checking for RadServer updates...");
             match auto_update::check_and_stage_in_background() {
-                Ok(Some(_)) => Ok(true),
+                Ok(Some(tag)) => {
+                    info!(version = %tag, "downloaded RadServer update; restarting...");
+                    Ok(true)
+                }
                 Ok(None) => Ok(false),
                 Err(e) => Err(e),
             }
@@ -196,7 +201,9 @@ fn main() {
                 }
             }
             Ok(false) => {
-                info!("RadServer is already up to date");
+                info!(
+                    "RadServer is already up to date (or waiting for release binary assets to finish building)"
+                );
             }
             Err(e) => {
                 tracing::warn!(error = %e, "failed to check or download RadServer update");

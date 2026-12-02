@@ -265,13 +265,13 @@ pub fn ensure_proxy_setup(cfg_path: &Path) -> Result<(), String> {
         return Ok(());
     }
     if !is_interactive_tty() {
-        apply_headless_env_defaults(cfg_path, "0.0.0.0", "25565", Some("127.0.0.1:25567"))?;
+        apply_headless_env_defaults(cfg_path, "0.0.0.0", "25565", Some("127.0.0.1:25565"))?;
         return Ok(());
     }
 
     let mut ip = "0.0.0.0".to_owned();
     let mut port = "25565".to_owned();
-    let mut backend = "127.0.0.1:25567".to_owned();
+    let mut backend = "127.0.0.1:25565".to_owned();
     let mut fwd_idx = 0usize;
     let mut fwd_open = false;
     let rad_cfg_path = rad_properties_path_for(cfg_path);

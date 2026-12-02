@@ -30,7 +30,7 @@ pub struct ServerConfigFile {
     /// Configuration schema version (currently `1`).
     #[serde(default = "default_config_version")]
     pub config_version: u32,
-    /// Address and port to listen on (e.g., `"127.0.0.1:25567"`).
+    /// Address and port to listen on (e.g., `"0.0.0.0:25565"`).
     pub bind_addr: String,
     /// Optional IP address override (paired with `server_port` in `server.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,8 +565,13 @@ impl ServerConfig {
                         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
                     migrated
                 } else {
-                    parse_server_toml(&raw)
-                        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+                    let mut parsed = parse_server_toml(&raw)
+                        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+                    if migrate_legacy_server_config(&mut parsed) {
+                        std::fs::write(path, write_server_toml(&parsed))
+                            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                    }
+                    parsed
                 }
             } else {
                 let legacy = path.with_file_name("radserver.toml");
@@ -1219,6 +1224,21 @@ fn read_properties(raw: &str) -> Result<ServerConfigFile, String> {
     serde_json::from_value(serde_json::Value::Object(values)).map_err(|e| e.to_string())
 }
 
+fn migrate_legacy_server_config(file: &mut ServerConfigFile) -> bool {
+    let is_legacy_pair =
+        file.server_ip.as_deref() == Some("127.0.0.1") && file.server_port == Some(25567);
+    let is_legacy_bind = file.bind_addr == "127.0.0.1:25567"
+        && (file.server_ip.is_none() || file.server_ip.as_deref() == Some("127.0.0.1"))
+        && (file.server_port.is_none() || file.server_port == Some(25567));
+    if is_legacy_pair || is_legacy_bind {
+        file.bind_addr = "0.0.0.0:25565".into();
+        file.server_ip = None;
+        file.server_port = None;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1520,5 +1540,36 @@ max-world-size=500
             .and_then(ServerConfig::from_file_struct)
             .unwrap();
         assert_eq!(clamped_world.max_world_size, 29_999_984);
+    }
+
+    #[test]
+    fn migrates_legacy_127_0_0_1_25567_server_toml_to_0_0_0_0_25565() {
+        let dir = std::env::temp_dir().join(format!("radserver-cfg-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        std::fs::write(
+            &path,
+            "server_ip = \"127.0.0.1\"\nserver_port = 25567\nmotd = \"Custom MOTD\"\n",
+        )
+        .unwrap();
+
+        let cfg = ServerConfig::load_or_create(&path).unwrap();
+        assert_eq!(cfg.bind_addr, "0.0.0.0:25565".parse().unwrap());
+        assert_eq!(cfg.motd, "Custom MOTD");
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(!rewritten.contains("25567"));
+
+        let custom_path = dir.join("custom.toml");
+        std::fs::write(
+            &custom_path,
+            "server_ip = \"127.0.0.1\"\nserver_port = 25599\n",
+        )
+        .unwrap();
+        let custom_cfg = ServerConfig::load_or_create(&custom_path).unwrap();
+        assert_eq!(custom_cfg.bind_addr, "127.0.0.1:25599".parse().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
