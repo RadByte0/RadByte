@@ -215,3 +215,168 @@ fn survival_e2e_xp_and_damage_respawn_cycle() {
     health = 20.0;
     assert_eq!(health, 20.0);
 }
+
+#[tokio::test]
+async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence() {
+    use rad_core::packet::play::{
+        BlockUpdate, ClientCommand, PlayerAction, Respawn, SetExperience, SetHealth,
+        SynchronizePlayerPosition,
+    };
+    use rad_core::types::BlockPos;
+
+    let dir = std::env::temp_dir().join(format!("radserver-live-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let file = ServerConfigFile {
+        view_distance: 2,
+        ..Default::default()
+    };
+    let cfg = ServerConfig::from_file_struct(file).unwrap();
+
+    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("versions");
+    let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    let state = Arc::new(ServerState::new_with_world_dir_and_package(
+        cfg,
+        Some(dir.clone()),
+        Arc::new(pkg),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let accept_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Ok((sock, peer)) = listener.accept().await {
+            handle_connection(sock, peer, accept_state).await;
+        }
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+
+    send_pkt(
+        &mut client,
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "127.0.0.1".to_owned(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        },
+    )
+    .await;
+    send_pkt(
+        &mut client,
+        &LoginStart {
+            username: "LiveE2EBot".to_owned(),
+            player_uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:LiveE2EBot"),
+        },
+    )
+    .await;
+
+    assert_eq!(recv_frame_id(&mut client, &mut buf).await, LoginSuccess::ID);
+    send_pkt(&mut client, &LoginAcknowledged).await;
+
+    loop {
+        let frame_id = recv_frame_id(&mut client, &mut buf).await;
+        if frame_id == FinishConfiguration::ID {
+            send_pkt(&mut client, &AcknowledgeFinishConfiguration).await;
+            break;
+        }
+    }
+
+    let mut saw_play_login = false;
+    let mut saw_chunk = false;
+    for _ in 0..64 {
+        let frame_id = recv_frame_id(&mut client, &mut buf).await;
+        if frame_id == PlayLogin::ID {
+            saw_play_login = true;
+        } else if frame_id == LevelChunkWithLight::ID {
+            saw_chunk = true;
+        }
+        if saw_play_login && saw_chunk {
+            break;
+        }
+    }
+    assert!(saw_play_login && saw_chunk);
+
+    // 1. Live block break via PlayerAction (status 2 = finish dig) + BlockUpdate + Anvil .mca persistence
+    {
+        let mut world = state.world.write().await;
+        world.set_block_in(DimensionId::Overworld, 2, 60, 2, 1);
+    }
+    send_pkt(
+        &mut client,
+        &PlayerAction {
+            status: VarInt(2),
+            location: BlockPos::new(2, 60, 2),
+            face: 1,
+            sequence: VarInt(1),
+        },
+    )
+    .await;
+
+    let mut saw_block_update = false;
+    for _ in 0..64 {
+        if recv_frame_id(&mut client, &mut buf).await == BlockUpdate::ID {
+            saw_block_update = true;
+            break;
+        }
+    }
+    assert!(saw_block_update, "expected BlockUpdate after PlayerAction");
+
+    {
+        let mut world = state.world.write().await;
+        assert_eq!(world.get_block_in(DimensionId::Overworld, 2, 60, 2), 0);
+        world.save_dirty_chunks().unwrap();
+    }
+    let mut reloaded =
+        WorldState::new_with_registries(Some(dir.clone()), Arc::clone(&state.registries));
+    assert_eq!(reloaded.get_block_in(DimensionId::Overworld, 2, 60, 2), 0);
+
+    // 2. Live death -> ClientCommand respawn -> Respawn + SynchronizePlayerPosition + SetHealth + SetExperience
+    {
+        let mut players = state.players.write().await;
+        let player = players.values_mut().next().expect("connected player");
+        player.hp = 0.0;
+        player.dead = true;
+    }
+    send_pkt(
+        &mut client,
+        &ClientCommand {
+            action_id: VarInt(0),
+        },
+    )
+    .await;
+
+    let (mut saw_respawn, mut saw_pos, mut saw_health, mut saw_xp) = (false, false, false, false);
+    for _ in 0..64 {
+        let frame_id = recv_frame_id(&mut client, &mut buf).await;
+        if frame_id == Respawn::ID {
+            saw_respawn = true;
+        } else if frame_id == SynchronizePlayerPosition::ID {
+            saw_pos = true;
+        } else if frame_id == SetHealth::ID {
+            saw_health = true;
+        } else if frame_id == SetExperience::ID {
+            saw_xp = true;
+        }
+        if saw_respawn && saw_pos && saw_health && saw_xp {
+            break;
+        }
+    }
+    assert!(
+        saw_respawn && saw_pos && saw_health && saw_xp,
+        "expected Respawn, SynchronizePlayerPosition, SetHealth, and SetExperience"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

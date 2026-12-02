@@ -1091,6 +1091,10 @@ pub(super) async fn run_play(
                         },
                         &mut batch,
                     );
+                    let _ = encode_packet(
+                        &crate::gameplay::xp::PlayerXpState::default().as_packet(),
+                        &mut batch,
+                    );
                     let _ = tx.try_send(batch.freeze());
                 }
             }
