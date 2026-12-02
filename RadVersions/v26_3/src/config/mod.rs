@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Current RadServer configuration schema version.
-pub const SERVER_CONFIG_VERSION: u32 = 1;
+pub const SERVER_CONFIG_VERSION: u32 = 2;
 
 /// Forwarding mode expected from the upstream proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -172,7 +172,7 @@ fn default_level_name() -> String {
 }
 
 fn default_difficulty() -> u8 {
-    1
+    2
 }
 
 fn default_true() -> bool {
@@ -750,16 +750,6 @@ fn write_server_toml(file: &ServerConfigFile) -> String {
 # server.toml — RadServer Configuration
 # ==============================================================================
 
-# ==============================================================================
-#  ____      _    ____  ____  _____ ______     _______ ____
-# |  _ \    / \  |  _ \/ ___|| ____|  _ \ \   / / ____|  _ \
-# | |_) |  / _ \ | | | \___ \|  _| | |_) \ \ / /|  _| | |_) |
-# |  _ <  / ___ \| |_| |___) | |___|  _ < \ V / | |___|  _ <
-# |_| \_\/_/   \_\____/|____/|_____|_| \_\ \_/  |_____|_| \_\
-#
-# server.toml — RadServer Configuration
-# ==============================================================================
-
 # Internal config schema version (do not edit manually).
 config_version = {config_version}
 
@@ -1274,6 +1264,11 @@ fn read_properties(raw: &str) -> Result<ServerConfigFile, String> {
 }
 
 fn migrate_legacy_server_config(file: &mut ServerConfigFile) -> bool {
+    let mut changed = false;
+    if file.config_version < SERVER_CONFIG_VERSION {
+        file.config_version = SERVER_CONFIG_VERSION;
+        changed = true;
+    }
     let is_legacy_pair =
         file.server_ip.as_deref() == Some("127.0.0.1") && file.server_port == Some(25567);
     let is_legacy_bind = file.bind_addr == "127.0.0.1:25567"
@@ -1283,9 +1278,9 @@ fn migrate_legacy_server_config(file: &mut ServerConfigFile) -> bool {
         file.bind_addr = "0.0.0.0:25565".into();
         file.server_ip = None;
         file.server_port = None;
-        return true;
+        changed = true;
     }
-    false
+    changed
 }
 
 #[cfg(test)]
@@ -1372,7 +1367,7 @@ mod tests {
         assert!(written.contains("server-ip=127.0.0.1"));
         assert!(written.contains("server-port=25642"));
         assert!(written.contains("gamemode=creative"));
-        assert!(written.contains("difficulty=easy"));
+        assert!(written.contains("difficulty=normal"));
         std::fs::write(&path, "bind-addr=127.0.0.1:25643\nmotd=Different\n").unwrap();
         let reloaded = ServerConfig::load_or_create(&path).unwrap();
         assert_eq!(reloaded.bind_addr.port(), 25643);
@@ -1436,7 +1431,7 @@ mod tests {
         assert_eq!(cfg.tps, 20);
         assert_eq!(cfg.game_mode, 0);
         assert_eq!(cfg.level_name, "world");
-        assert_eq!(cfg.difficulty, 1);
+        assert_eq!(cfg.difficulty, 2);
         assert!(cfg.pvp);
         assert!(!cfg.force_gamemode);
         assert_eq!(cfg.white_list, Some(false));
@@ -1638,5 +1633,45 @@ max-world-size=500
         let num_cfg = parse_server_toml("game_mode = 1\ndifficulty = 2\n").unwrap();
         assert_eq!(num_cfg.game_mode, 1);
         assert_eq!(num_cfg.difficulty, 2);
+    }
+
+    #[test]
+    fn migrates_v1_server_toml_to_v2_without_duplicate_banner() {
+        let dir = std::env::temp_dir().join(format!("radserver-cfg-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh = write_server_toml(&ServerConfigFile::default());
+        assert!(fresh.contains("config_version = 2"));
+        assert!(fresh.contains("server_ip = \"0.0.0.0\""));
+        assert!(fresh.contains("server_port = 25565"));
+        assert!(fresh.contains("game_mode = \"survival\""));
+        assert!(fresh.contains("difficulty = \"normal\""));
+        assert_eq!(
+            fresh
+                .matches("# server.toml — RadServer Configuration")
+                .count(),
+            1
+        );
+        assert_eq!(parse_server_toml(&fresh).unwrap().config_version, 2);
+
+        let path = dir.join("server.toml");
+        std::fs::write(
+            &path,
+            "config_version = 1\nserver_ip = \"127.0.0.1\"\nserver_port = 25567\ngame_mode = 2\nmotd = \"Keep Me\"\n",
+        )
+        .unwrap();
+
+        let loaded = ServerConfig::load_or_create(&path).unwrap();
+        assert_eq!(loaded.bind_addr, "0.0.0.0:25565".parse().unwrap());
+        assert_eq!(loaded.game_mode, 2);
+        assert_eq!(loaded.motd, "Keep Me");
+
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(rewritten.contains("config_version = 2"));
+        assert!(rewritten.contains("game_mode = \"adventure\""));
+        assert!(!rewritten.contains("25567"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
