@@ -906,6 +906,39 @@ pub fn replace_current_binary_and_restart(new_bytes: &[u8]) -> Result<(), String
     apply_staged_binary_and_restart()
 }
 
+/// Formats a canonical, grouped `rad.properties` file shared across all RadByte launchers.
+#[must_use]
+pub fn format_canonical_rad_properties(
+    settings: &AutoUpdateSettings,
+    extra: &[(&str, &str)],
+) -> String {
+    let mut out = String::from(
+        "# ==============================================================================\n\
+         # rad.properties — Canonical RadByte Launcher Configuration\n\
+         # ==============================================================================\n\n\
+         [auto-update]\n",
+    );
+    out.push_str(&format!("auto-update={}\n", settings.enabled));
+    out.push_str(&format!(
+        "auto-update-interval-minutes={}\n",
+        settings.interval_minutes
+    ));
+    out.push_str(&format!("auto-update-launcher={}\n", settings.launcher));
+    out.push_str(&format!("auto-update-radapi={}\n", settings.radapi));
+    out.push_str(&format!("auto-update-versions={}\n", settings.versions));
+    out.push_str(&format!(
+        "auto-update-auto-restart={}\n",
+        settings.auto_restart
+    ));
+    if !extra.is_empty() {
+        out.push_str("\n[launcher]\n");
+        for (k, v) in extra {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+    }
+    out
+}
+
 /// Selects the highest SemVer tag from an iterator of release tag strings.
 #[must_use]
 pub fn select_highest_semver_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -1635,5 +1668,15 @@ mod tests {
             "rad-proxy-x86_64-pc-windows-msvc.exe"
         ));
         assert!(!release_has_asset(&rel, "rad-proxy-aarch64-apple-darwin"));
+    }
+
+    #[test]
+    fn canonical_rad_properties_formats_grouped_sections() {
+        let settings = AutoUpdateSettings::default();
+        let rendered = format_canonical_rad_properties(&settings, &[("version", "26.3")]);
+        assert!(rendered.contains("[auto-update]"));
+        assert!(rendered.contains("auto-update="));
+        assert!(rendered.contains("[launcher]"));
+        assert!(rendered.contains("version=26.3"));
     }
 }

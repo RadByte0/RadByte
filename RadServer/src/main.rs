@@ -169,6 +169,7 @@ fn main() {
             }
             error!(
                 versions_dir = %versions_dir.display(),
+                mc_version = %version_package.manifest().game_version,
                 "no version library found for selected Minecraft version"
             );
             1
