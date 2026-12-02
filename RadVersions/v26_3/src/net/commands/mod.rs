@@ -740,6 +740,13 @@ fn reply_cmd(tx: Option<&OutboundSender>, msg: String) {
 /// Returns `true` if the console requested server shutdown (`stop`/`quit`/`exit`).
 pub(crate) async fn handle_console_command(state: &ServerState, raw_cmd: &str) -> bool {
     let trimmed = raw_cmd.trim().trim_start_matches('/');
+    if rad_core::auto_update::is_console_update_command(trimmed, "rs") {
+        tracing::info!(
+            "update requested from console; saving world and checking for RadServer updates..."
+        );
+        let _ = std::fs::write(".radserver.update", b"1");
+        return true;
+    }
     if matches!(
         trimmed.to_ascii_lowercase().as_str(),
         "stop" | "quit" | "exit"

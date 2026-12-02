@@ -3,6 +3,20 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// Returns `true` if `raw` is a console update command (`"update"` or `"<launcher_prefix> update"`).
+#[must_use]
+pub fn is_console_update_command(raw: &str, launcher_prefix: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let mut parts = trimmed.split_ascii_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), None, None) => a.eq_ignore_ascii_case("update"),
+        (Some(a), Some(b), None) => {
+            a.eq_ignore_ascii_case(launcher_prefix) && b.eq_ignore_ascii_case("update")
+        }
+        _ => false,
+    }
+}
+
 /// Parses a tag like `"v0.3.5"` or `"0.3.5"` into `(major, minor, patch)`.
 #[must_use]
 pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -1880,5 +1894,18 @@ mod tests {
                 tag: "v0.12.3".into()
             }
         );
+    }
+
+    #[test]
+    fn is_console_update_command_matches_update_and_launcher_prefixes() {
+        assert!(is_console_update_command("update", "rs"));
+        assert!(is_console_update_command("/update", "rs"));
+        assert!(is_console_update_command("rs update", "rs"));
+        assert!(is_console_update_command("  RS   UPDATE ", "rs"));
+        assert!(is_console_update_command("/rs update", "rs"));
+        assert!(is_console_update_command("rl update", "rl"));
+        assert!(!is_console_update_command("say update", "rs"));
+        assert!(!is_console_update_command("rs status", "rs"));
+        assert!(!is_console_update_command("", "rs"));
     }
 }
