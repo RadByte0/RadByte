@@ -1,0 +1,314 @@
+//! Vanilla `CubicSpline`, `DensityFunction`, and `NoiseChunk` (`4x8` cell interpolation).
+
+use super::noise::NormalNoise;
+
+/// Piecewise cubic Hermite spline used for Overworld `offset`, `factor`, and `jaggedness`.
+#[derive(Debug, Clone)]
+pub struct CubicSpline {
+    points: Vec<(f64, f64, f64)>,
+}
+
+impl CubicSpline {
+    /// Creates a spline from `(location, value, derivative)` control points.
+    #[must_use]
+    pub fn new(mut points: Vec<(f64, f64, f64)>) -> Self {
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { points }
+    }
+
+    /// Evaluates the spline at `x`.
+    #[must_use]
+    pub fn eval(&self, x: f64) -> f64 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        if x <= self.points[0].0 {
+            let (x0, v0, d0) = self.points[0];
+            return v0 + d0 * (x - x0);
+        }
+        let last = self.points[self.points.len() - 1];
+        if x >= last.0 {
+            return last.1 + last.2 * (x - last.0);
+        }
+        for w in self.points.windows(2) {
+            let (x0, v0, d0) = w[0];
+            let (x1, v1, d1) = w[1];
+            if x >= x0 && x <= x1 {
+                let dx = (x1 - x0).max(1e-9);
+                let t = (x - x0) / dx;
+                let a = d0 * dx - (v1 - v0);
+                let b = -d1 * dx + (v1 - v0);
+                return (1.0 - t) * v0 + t * v1 + t * (1.0 - t) * (a * (1.0 - t) + b * t);
+            }
+        }
+        last.1
+    }
+
+    /// Overworld `offset` spline driven by continentalness.
+    #[must_use]
+    pub fn overworld_offset() -> Self {
+        Self::new(vec![
+            (-1.1, -1.0, 0.0),
+            (-0.45, -0.65, 0.2),
+            (-0.18, -0.05, 0.8),
+            (0.05, 0.06, 0.3),
+            (0.45, 0.25, 0.4),
+            (0.9, 0.55, 0.2),
+        ])
+    }
+
+    /// Overworld `factor` spline driven by erosion.
+    #[must_use]
+    pub fn overworld_factor() -> Self {
+        Self::new(vec![
+            (-0.8, 5.5, 0.0),
+            (-0.3, 3.8, -2.0),
+            (0.2, 2.2, -1.5),
+            (0.7, 1.1, 0.0),
+        ])
+    }
+
+    /// Overworld `jaggedness` spline driven by weirdness.
+    #[must_use]
+    pub fn overworld_jaggedness() -> Self {
+        Self::new(vec![
+            (-1.0, 0.0, 0.0),
+            (0.2, 0.0, 0.0),
+            (0.55, 0.35, 0.8),
+            (1.0, 0.75, 0.0),
+        ])
+    }
+}
+
+/// Vanilla `DensityFunction` AST node.
+#[derive(Debug, Clone)]
+pub enum DensityFunction {
+    /// Constant value.
+    Constant(f64),
+    /// Direct `NormalNoise` sample.
+    Noise(NormalNoise, f64, f64),
+    /// Shifted `NormalNoise` sample.
+    ShiftedNoise {
+        noise: NormalNoise,
+        xz_scale: f64,
+        y_scale: f64,
+        shift_x: Box<DensityFunction>,
+        shift_y: Box<DensityFunction>,
+        shift_z: Box<DensityFunction>,
+    },
+    /// Cubic spline over an input density function.
+    Spline(Box<DensityFunction>, CubicSpline),
+    /// Conditional range choice.
+    RangeChoice {
+        input: Box<DensityFunction>,
+        min_inclusive: f64,
+        max_exclusive: f64,
+        when_in_range: Box<DensityFunction>,
+        when_out_of_range: Box<DensityFunction>,
+    },
+    /// Addition.
+    Add(Box<DensityFunction>, Box<DensityFunction>),
+    /// Multiplication.
+    Mul(Box<DensityFunction>, Box<DensityFunction>),
+    /// Minimum.
+    Min(Box<DensityFunction>, Box<DensityFunction>),
+    /// Maximum.
+    Max(Box<DensityFunction>, Box<DensityFunction>),
+    /// Absolute value.
+    Abs(Box<DensityFunction>),
+    /// Square (`v * v`).
+    Square(Box<DensityFunction>),
+    /// Cube (`v * v * v`).
+    Cube(Box<DensityFunction>),
+    /// `if v < 0.0 { v * 0.5 } else { v }`.
+    HalfNegative(Box<DensityFunction>),
+    /// `if v < 0.0 { v * 0.25 } else { v }`.
+    QuarterNegative(Box<DensityFunction>),
+    /// Vanilla squeeze (`clamp(v, -1, 1)` -> `x/2 - x^3/24`).
+    Squeeze(Box<DensityFunction>),
+    /// Clamp to `[min, max]`.
+    Clamp(Box<DensityFunction>, f64, f64),
+    /// Linear Y gradient clamped to `[from_value, to_value]`.
+    YClampedGradient {
+        from_y: i32,
+        to_y: i32,
+        from_value: f64,
+        to_value: f64,
+    },
+    /// Marker wrappers for chunk-level caching/interpolation.
+    FlatCache(Box<DensityFunction>),
+    /// 2D column cache wrapper.
+    Cache2D(Box<DensityFunction>),
+    /// Single-evaluation cache wrapper.
+    CacheOnce(Box<DensityFunction>),
+    /// Cell-interpolated wrapper.
+    Interpolated(Box<DensityFunction>),
+}
+
+impl DensityFunction {
+    /// Evaluates this density function at block coordinates `(x, y, z)`.
+    #[must_use]
+    pub fn compute(&self, x: i32, y: i32, z: i32) -> f64 {
+        match self {
+            Self::Constant(v) => *v,
+            Self::Noise(n, xz, ys) => {
+                n.sample(f64::from(x) * xz, f64::from(y) * ys, f64::from(z) * xz)
+            }
+            Self::ShiftedNoise {
+                noise,
+                xz_scale,
+                y_scale,
+                shift_x,
+                shift_y,
+                shift_z,
+            } => {
+                let sx = f64::from(x) + shift_x.compute(x, y, z);
+                let sy = f64::from(y) + shift_y.compute(x, y, z);
+                let sz = f64::from(z) + shift_z.compute(x, y, z);
+                noise.sample(sx * xz_scale, sy * y_scale, sz * xz_scale)
+            }
+            Self::Spline(input, spline) => spline.eval(input.compute(x, y, z)),
+            Self::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let v = input.compute(x, y, z);
+                if v >= *min_inclusive && v < *max_exclusive {
+                    when_in_range.compute(x, y, z)
+                } else {
+                    when_out_of_range.compute(x, y, z)
+                }
+            }
+            Self::Add(a, b) => a.compute(x, y, z) + b.compute(x, y, z),
+            Self::Mul(a, b) => a.compute(x, y, z) * b.compute(x, y, z),
+            Self::Min(a, b) => a.compute(x, y, z).min(b.compute(x, y, z)),
+            Self::Max(a, b) => a.compute(x, y, z).max(b.compute(x, y, z)),
+            Self::Abs(a) => a.compute(x, y, z).abs(),
+            Self::Square(a) => {
+                let v = a.compute(x, y, z);
+                v * v
+            }
+            Self::Cube(a) => {
+                let v = a.compute(x, y, z);
+                v * v * v
+            }
+            Self::HalfNegative(a) => {
+                let v = a.compute(x, y, z);
+                if v < 0.0 { v * 0.5 } else { v }
+            }
+            Self::QuarterNegative(a) => {
+                let v = a.compute(x, y, z);
+                if v < 0.0 { v * 0.25 } else { v }
+            }
+            Self::Squeeze(a) => {
+                let c = a.compute(x, y, z).clamp(-1.0, 1.0);
+                c * 0.5 - (c * c * c) / 24.0
+            }
+            Self::Clamp(a, min_v, max_v) => a.compute(x, y, z).clamp(*min_v, *max_v),
+            Self::YClampedGradient {
+                from_y,
+                to_y,
+                from_value,
+                to_value,
+            } => {
+                if y <= *from_y {
+                    *from_value
+                } else if y >= *to_y {
+                    *to_value
+                } else {
+                    let t = f64::from(y - *from_y) / f64::from(*to_y - *from_y);
+                    from_value + t * (to_value - from_value)
+                }
+            }
+            Self::FlatCache(inner)
+            | Self::Cache2D(inner)
+            | Self::CacheOnce(inner)
+            | Self::Interpolated(inner) => inner.compute(x, y, z),
+        }
+    }
+}
+
+/// Chunk-level `4x8` cell trilinear density interpolator (`Y = -64..320`).
+pub struct NoiseChunk {
+    cell_width: i32,
+    cell_height: i32,
+    min_y: i32,
+    cells_xz: usize,
+    cells_y: usize,
+    grid: Vec<f64>,
+}
+
+impl NoiseChunk {
+    /// Builds a `NoiseChunk` for chunk `(cx, cz)` using `final_density`.
+    #[must_use]
+    pub fn for_chunk(cx: i32, cz: i32, final_density: &DensityFunction) -> Self {
+        let cell_width = 4;
+        let cell_height = 8;
+        let min_y = -64;
+        let height = 384;
+        let cells_xz = 16 / (cell_width as usize) + 1;
+        let cells_y = height / (cell_height as usize) + 1;
+        let mut grid = vec![0.0; cells_xz * cells_xz * cells_y];
+        let base_x = cx * 16;
+        let base_z = cz * 16;
+
+        for gx in 0..cells_xz {
+            for gz in 0..cells_xz {
+                for gy in 0..cells_y {
+                    let wx = base_x + (gx as i32) * cell_width;
+                    let wy = min_y + (gy as i32) * cell_height;
+                    let wz = base_z + (gz as i32) * cell_width;
+                    let idx = (gx * cells_xz + gz) * cells_y + gy;
+                    grid[idx] = final_density.compute(wx, wy, wz);
+                }
+            }
+        }
+
+        Self {
+            cell_width,
+            cell_height,
+            min_y,
+            cells_xz,
+            cells_y,
+            grid,
+        }
+    }
+
+    /// Trilinearly interpolates density at local chunk `(lx, wy, lz)`.
+    #[must_use]
+    pub fn sample_local(&self, lx: usize, wy: i32, lz: usize) -> f64 {
+        let gx = (lx / (self.cell_width as usize)).min(self.cells_xz - 2);
+        let gz = (lz / (self.cell_width as usize)).min(self.cells_xz - 2);
+        let gy = (((wy - self.min_y).max(0) as usize) / (self.cell_height as usize))
+            .min(self.cells_y - 2);
+
+        let fx = ((lx % (self.cell_width as usize)) as f64) / f64::from(self.cell_width);
+        let fz = ((lz % (self.cell_width as usize)) as f64) / f64::from(self.cell_width);
+        let fy =
+            (((wy - self.min_y).max(0) % self.cell_height) as f64) / f64::from(self.cell_height);
+
+        let at =
+            |x: usize, y: usize, z: usize| self.grid[(x * self.cells_xz + z) * self.cells_y + y];
+
+        let c000 = at(gx, gy, gz);
+        let c100 = at(gx + 1, gy, gz);
+        let c010 = at(gx, gy + 1, gz);
+        let c110 = at(gx + 1, gy + 1, gz);
+        let c001 = at(gx, gy, gz + 1);
+        let c101 = at(gx + 1, gy, gz + 1);
+        let c011 = at(gx, gy + 1, gz + 1);
+        let c111 = at(gx + 1, gy + 1, gz + 1);
+
+        let x00 = c000 + fx * (c100 - c000);
+        let x10 = c010 + fx * (c110 - c010);
+        let x01 = c001 + fx * (c101 - c001);
+        let x11 = c011 + fx * (c111 - c011);
+
+        let y0 = x00 + fy * (x10 - x00);
+        let y1 = x01 + fy * (x11 - x01);
+        y0 + fz * (y1 - y0)
+    }
+}

@@ -1,0 +1,226 @@
+//! Vanilla `ImprovedNoise`, `PerlinNoise`, `NormalNoise`, and `BlendedNoise`.
+
+use super::random::Xoroshiro128PlusPlus;
+
+const GRAD3: [[f64; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
+];
+
+#[inline]
+fn smoothstep(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[inline]
+fn lerp(t: f64, a: f64, b: f64) -> f64 {
+    a + t * (b - a)
+}
+
+/// Single-octave Mojang `ImprovedNoise`.
+#[derive(Debug, Clone)]
+pub struct ImprovedNoise {
+    p: [u8; 256],
+    /// X origin offset.
+    pub xo: f64,
+    /// Y origin offset.
+    pub yo: f64,
+    /// Z origin offset.
+    pub zo: f64,
+}
+
+impl ImprovedNoise {
+    /// Initializes permutation table and origin offsets from `rng`.
+    #[must_use]
+    pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
+        let xo = rng.next_double() * 256.0;
+        let yo = rng.next_double() * 256.0;
+        let zo = rng.next_double() * 256.0;
+        let mut p = [0_u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = i + rng.next_int_bounded((256 - i) as u32) as usize;
+            p.swap(i, j);
+        }
+        Self { p, xo, yo, zo }
+    }
+
+    #[inline]
+    fn grad_dot(hash: u8, x: f64, y: f64, z: f64) -> f64 {
+        let g = GRAD3[(hash & 15) as usize];
+        g[0] * x + g[1] * y + g[2] * z
+    }
+
+    /// Evaluates 3D Perlin noise at `(x, y, z)`.
+    #[must_use]
+    pub fn noise(&self, x: f64, y: f64, z: f64) -> f64 {
+        let px = x + self.xo;
+        let py = y + self.yo;
+        let pz = z + self.zo;
+        let xi = px.floor() as i32;
+        let yi = yi_floor(py);
+        let zi = pz.floor() as i32;
+        let xf = px - f64::from(xi);
+        let yf = py - f64::from(yi);
+        let zf = pz - f64::from(zi);
+
+        let u = smoothstep(xf);
+        let v = smoothstep(yf);
+        let w = smoothstep(zf);
+
+        let x0 = (xi & 255) as usize;
+        let y0 = (yi & 255) as usize;
+        let z0 = (zi & 255) as usize;
+        let x1 = (x0 + 1) & 255;
+        let y1 = (y0 + 1) & 255;
+        let z1 = (z0 + 1) & 255;
+
+        let a = usize::from(self.p[x0]) + y0;
+        let aa = usize::from(self.p[a & 255]) + z0;
+        let ab = usize::from(self.p[(a + 1) & 255]) + z0;
+        let b = usize::from(self.p[x1]) + y0;
+        let ba = usize::from(self.p[b & 255]) + z0;
+        let bb = usize::from(self.p[(b + 1) & 255]) + z0;
+
+        let g000 = Self::grad_dot(self.p[aa & 255], xf, yf, zf);
+        let g100 = Self::grad_dot(self.p[ba & 255], xf - 1.0, yf, zf);
+        let g010 = Self::grad_dot(self.p[ab & 255], xf, yf - 1.0, zf);
+        let g110 = Self::grad_dot(self.p[bb & 255], xf - 1.0, yf - 1.0, zf);
+        let g001 = Self::grad_dot(self.p[(aa + 1) & 255], xf, yf, zf - 1.0);
+        let g101 = Self::grad_dot(self.p[(ba + 1) & 255], xf - 1.0, yf, zf - 1.0);
+        let g011 = Self::grad_dot(self.p[(ab + 1) & 255], xf, yf - 1.0, zf - 1.0);
+        let g111 = Self::grad_dot(self.p[(bb + 1) & 255], xf - 1.0, yf - 1.0, zf - 1.0);
+
+        let _ = (y1, z1);
+        lerp(
+            w,
+            lerp(v, lerp(u, g000, g100), lerp(u, g010, g110)),
+            lerp(v, lerp(u, g001, g101), lerp(u, g011, g111)),
+        )
+    }
+}
+
+#[inline]
+fn yi_floor(y: f64) -> i32 {
+    y.floor() as i32
+}
+
+/// Multi-octave `PerlinNoise` with `first_octave` and `amplitudes`.
+#[derive(Debug, Clone)]
+pub struct PerlinNoise {
+    octaves: Vec<(ImprovedNoise, f64, f64)>,
+}
+
+impl PerlinNoise {
+    /// Creates a `PerlinNoise` from `rng`, `first_octave`, and `amplitudes`.
+    #[must_use]
+    pub fn new(rng: &mut Xoroshiro128PlusPlus, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let mut octaves = Vec::with_capacity(amplitudes.len());
+        let mut freq = 2.0_f64.powi(first_octave);
+        let mut amp_scale = 2.0_f64.powi(amplitudes.len() as i32 - 1)
+            / (2.0_f64.powi(amplitudes.len() as i32) - 1.0);
+        for &amp in amplitudes {
+            let noise = ImprovedNoise::new(rng);
+            if amp != 0.0 {
+                octaves.push((noise, freq, amp * amp_scale));
+            }
+            freq *= 2.0;
+            amp_scale *= 0.5;
+        }
+        Self { octaves }
+    }
+
+    /// Samples multi-octave Perlin noise at `(x, y, z)`.
+    #[must_use]
+    pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
+        let mut total = 0.0;
+        for &(ref noise, freq, amp) in &self.octaves {
+            total += noise.noise(x * freq, y * freq, z * freq) * amp;
+        }
+        total
+    }
+}
+
+/// Vanilla `NormalNoise` (dual `PerlinNoise` with `INPUT_FACTOR`).
+#[derive(Debug, Clone)]
+pub struct NormalNoise {
+    first: PerlinNoise,
+    second: PerlinNoise,
+    value_factor: f64,
+}
+
+impl NormalNoise {
+    const INPUT_FACTOR: f64 = 1.018_126_888_217_522_7;
+
+    /// Constructs a `NormalNoise` from `rng`, `first_octave`, and `amplitudes`.
+    #[must_use]
+    pub fn new(rng: &mut Xoroshiro128PlusPlus, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let first = PerlinNoise::new(rng, first_octave, amplitudes);
+        let second = PerlinNoise::new(rng, first_octave, amplitudes);
+        let active = amplitudes.iter().filter(|&&a| a != 0.0).count().max(1);
+        let value_factor = 0.166_666_666_666_666_66 / (0.1 * (1.0 + 1.0 / (active as f64)));
+        Self {
+            first,
+            second,
+            value_factor,
+        }
+    }
+
+    /// Samples normalized noise at `(x, y, z)`.
+    #[must_use]
+    pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
+        let a = self.first.sample(x, y, z);
+        let b = self.second.sample(
+            x * Self::INPUT_FACTOR,
+            y * Self::INPUT_FACTOR,
+            z * Self::INPUT_FACTOR,
+        );
+        (a + b) * self.value_factor
+    }
+}
+
+/// Vanilla `BlendedNoise` 3D terrain sampler.
+#[derive(Debug, Clone)]
+pub struct BlendedNoise {
+    min_limit: PerlinNoise,
+    max_limit: PerlinNoise,
+    main_noise: PerlinNoise,
+}
+
+impl BlendedNoise {
+    /// Constructs `BlendedNoise` from `rng`.
+    #[must_use]
+    pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
+        let amps = [1.0; 8];
+        Self {
+            min_limit: PerlinNoise::new(rng, -8, &amps),
+            max_limit: PerlinNoise::new(rng, -8, &amps),
+            main_noise: PerlinNoise::new(rng, -4, &[1.0; 4]),
+        }
+    }
+
+    /// Samples blended 3D terrain noise at `(x, y, z)`.
+    #[must_use]
+    pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
+        let selector = (self.main_noise.sample(x * 0.5, y * 0.5, z * 0.5) * 12.8).clamp(0.0, 1.0);
+        let min_v = self.min_limit.sample(x, y, z);
+        let max_v = self.max_limit.sample(x, y, z);
+        lerp(selector, min_v, max_v)
+    }
+}

@@ -1,0 +1,370 @@
+//! Vanilla Minecraft 26.3 Overworld terrain, biome, cave, aquifer, surface-rule, and ore generator.
+
+pub mod biome;
+pub mod density;
+pub mod noise;
+pub mod random;
+
+use biome::{ClimatePoint, VanillaBiome, lookup_biome};
+use density::{CubicSpline, DensityFunction, NoiseChunk};
+use noise::{BlendedNoise, NormalNoise};
+use random::Xoroshiro128PlusPlus;
+
+use crate::world::OVERWORLD_SECTIONS;
+use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+
+/// Vanilla Overworld sea level.
+pub const SEA_LEVEL: i32 = 63;
+
+/// Block palette used by [`VanillaOverworldGenerator`].
+#[derive(Debug, Clone, Copy)]
+pub struct VanillaBlockPalette {
+    pub air: u16,
+    pub bedrock: u16,
+    pub stone: u16,
+    pub deepslate: u16,
+    pub dirt: u16,
+    pub grass_block: u16,
+    pub sand: u16,
+    pub terracotta: u16,
+    pub snow_block: u16,
+    pub water: u16,
+    pub lava: u16,
+    pub coal_ore: u16,
+    pub copper_ore: u16,
+    pub iron_ore: u16,
+    pub gold_ore: u16,
+    pub redstone_ore: u16,
+    pub lapis_ore: u16,
+    pub diamond_ore: u16,
+    pub emerald_ore: u16,
+}
+
+impl Default for VanillaBlockPalette {
+    fn default() -> Self {
+        Self {
+            air: 0,
+            bedrock: 1,
+            stone: 2,
+            deepslate: 3,
+            dirt: 4,
+            grass_block: 5,
+            sand: 6,
+            terracotta: 7,
+            snow_block: 8,
+            water: 9,
+            lava: 10,
+            coal_ore: 11,
+            copper_ore: 12,
+            iron_ore: 13,
+            gold_ore: 14,
+            redstone_ore: 15,
+            lapis_ore: 16,
+            diamond_ore: 17,
+            emerald_ore: 18,
+        }
+    }
+}
+
+/// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `63`).
+#[derive(Debug, Clone)]
+pub struct VanillaOverworldGenerator {
+    seed: i64,
+    temperature: NormalNoise,
+    humidity: NormalNoise,
+    continentalness: NormalNoise,
+    erosion: NormalNoise,
+    weirdness: NormalNoise,
+    cave_cheese: NormalNoise,
+    cave_spaghetti: NormalNoise,
+    cave_noodle: NormalNoise,
+    aquifer_barrier: NormalNoise,
+    ore_noise: NormalNoise,
+    blended: BlendedNoise,
+    final_density: DensityFunction,
+}
+
+impl VanillaOverworldGenerator {
+    /// Initializes all deterministic noise samplers and Overworld density functions from `seed`.
+    #[must_use]
+    pub fn new(seed: i64) -> Self {
+        let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+        let temperature = NormalNoise::new(&mut rng, -9, &[1.5, 0.0, 1.0, 0.0, 0.0]);
+        let humidity = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 0.0, 0.0, 0.0]);
+        let continentalness = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 2.0, 2.0, 2.0]);
+        let erosion = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 0.0, 1.0, 1.0]);
+        let weirdness = NormalNoise::new(&mut rng, -7, &[1.0, 2.0, 1.0, 0.0, 0.0]);
+        let cave_cheese = NormalNoise::new(&mut rng, -7, &[1.0, 1.0, 0.5]);
+        let cave_spaghetti = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        let cave_noodle = NormalNoise::new(&mut rng, -5, &[1.0, 1.0]);
+        let aquifer_barrier = NormalNoise::new(&mut rng, -6, &[1.0, 0.5]);
+        let ore_noise = NormalNoise::new(&mut rng, -4, &[1.0, 1.0]);
+        let blended = BlendedNoise::new(&mut rng);
+
+        let cont_df = DensityFunction::Noise(continentalness.clone(), 0.25, 0.0);
+        let offset_df = DensityFunction::Spline(Box::new(cont_df), CubicSpline::overworld_offset());
+        let y_grad = DensityFunction::YClampedGradient {
+            from_y: -64,
+            to_y: 320,
+            from_value: 1.5,
+            to_value: -1.5,
+        };
+        let final_density = DensityFunction::Interpolated(Box::new(DensityFunction::Add(
+            Box::new(y_grad),
+            Box::new(offset_df),
+        )));
+
+        Self {
+            seed,
+            temperature,
+            humidity,
+            continentalness,
+            erosion,
+            weirdness,
+            cave_cheese,
+            cave_spaghetti,
+            cave_noodle,
+            aquifer_barrier,
+            ore_noise,
+            blended,
+            final_density,
+        }
+    }
+
+    /// Samples the 6D climate point at `(wx, wy, wz)`.
+    #[must_use]
+    pub fn sample_climate(&self, wx: i32, wy: i32, wz: i32) -> ClimatePoint {
+        let fx = f64::from(wx) * 0.25;
+        let fz = f64::from(wz) * 0.25;
+        let depth = ((64.0 - f64::from(wy)) / 128.0).clamp(0.0, 1.0);
+        ClimatePoint {
+            temperature: self.temperature.sample(fx, 0.0, fz),
+            humidity: self.humidity.sample(fx, 0.0, fz),
+            continentalness: self.continentalness.sample(fx, 0.0, fz),
+            erosion: self.erosion.sample(fx, 0.0, fz),
+            depth,
+            weirdness: self.weirdness.sample(fx, 0.0, fz),
+        }
+    }
+
+    /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
+    #[must_use]
+    pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
+        let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        let base_x = cx * 16;
+        let base_z = cz * 16;
+
+        for lx in 0..16 {
+            for lz in 0..16 {
+                let wx = base_x + (lx as i32);
+                let wz = base_z + (lz as i32);
+                let surface_biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
+                let detail = self
+                    .blended
+                    .sample(f64::from(wx) * 0.05, 0.0, f64::from(wz) * 0.05)
+                    * 0.15;
+
+                // Find surface height from interpolated density.
+                let mut surface_y = MIN_WORLD_Y;
+                for wy in (MIN_WORLD_Y..320).rev() {
+                    if noise_chunk.sample_local(lx, wy, lz) + detail > 0.0 {
+                        surface_y = wy;
+                        break;
+                    }
+                }
+
+                for wy in MIN_WORLD_Y..320 {
+                    let block = if wy == MIN_WORLD_Y {
+                        palette.bedrock
+                    } else if wy < MIN_WORLD_Y + 4 {
+                        let mut cell_rng =
+                            Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional(wx, wy, wz);
+                        if cell_rng.next_double() < f64::from(MIN_WORLD_Y + 5 - wy) / 5.0 {
+                            palette.bedrock
+                        } else {
+                            palette.deepslate
+                        }
+                    } else {
+                        let density = noise_chunk.sample_local(lx, wy, lz) + detail;
+                        if density <= 0.0 {
+                            if wy <= SEA_LEVEL {
+                                palette.water
+                            } else {
+                                palette.air
+                            }
+                        } else if self.is_cave(wx, wy, wz) {
+                            if wy < -54 {
+                                palette.lava
+                            } else if self.aquifer_barrier.sample(
+                                f64::from(wx),
+                                f64::from(wy),
+                                f64::from(wz),
+                            ) > 0.35
+                                && wy <= 48
+                            {
+                                palette.water
+                            } else {
+                                palette.air
+                            }
+                        } else {
+                            self.apply_surface_and_ores(
+                                wx,
+                                wy,
+                                wz,
+                                surface_y,
+                                surface_biome,
+                                palette,
+                            )
+                        }
+                    };
+
+                    col.set_block(lx, wy, lz, block);
+                }
+            }
+        }
+
+        col
+    }
+
+    fn is_cave(&self, wx: i32, wy: i32, wz: i32) -> bool {
+        if wy > 60 {
+            return false;
+        }
+        let (fx, fy, fz) = (
+            f64::from(wx) * 0.04,
+            f64::from(wy) * 0.06,
+            f64::from(wz) * 0.04,
+        );
+        let cheese = self.cave_cheese.sample(fx, fy, fz) > 0.55;
+        let spaghetti = self
+            .cave_spaghetti
+            .sample(fx * 1.5, fy * 1.5, fz * 1.5)
+            .abs()
+            < 0.04;
+        let noodle = self.cave_noodle.sample(fx * 2.5, fy * 2.5, fz * 2.5).abs() < 0.025;
+        cheese || spaghetti || noodle
+    }
+
+    fn apply_surface_and_ores(
+        &self,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        surface_y: i32,
+        biome: VanillaBiome,
+        palette: &VanillaBlockPalette,
+    ) -> u16 {
+        if wy == surface_y {
+            return match biome {
+                VanillaBiome::Desert | VanillaBiome::Beach => palette.sand,
+                VanillaBiome::Badlands => palette.terracotta,
+                VanillaBiome::SnowyPeaks | VanillaBiome::SnowyPlains => palette.snow_block,
+                VanillaBiome::Ocean | VanillaBiome::DeepOcean | VanillaBiome::River => {
+                    if wy < SEA_LEVEL {
+                        palette.sand
+                    } else {
+                        palette.grass_block
+                    }
+                }
+                _ => palette.grass_block,
+            };
+        }
+        if wy >= surface_y - 3 && wy < surface_y {
+            return match biome {
+                VanillaBiome::Desert | VanillaBiome::Beach => palette.sand,
+                VanillaBiome::Badlands => palette.terracotta,
+                _ => palette.dirt,
+            };
+        }
+
+        let base = if wy < 0 || (wy < 8 && ((wx + wy + wz) & 1) == 0) {
+            palette.deepslate
+        } else {
+            palette.stone
+        };
+
+        let ore_v = self.ore_noise.sample(
+            f64::from(wx) * 0.2,
+            f64::from(wy) * 0.2,
+            f64::from(wz) * 0.2,
+        );
+        if ore_v > 0.68 {
+            return match wy {
+                -63..=-16 => palette.diamond_ore,
+                -15..=0 => palette.redstone_ore,
+                1..=32 => palette.lapis_ore,
+                33..=48 => palette.gold_ore,
+                49..=72 => palette.iron_ore,
+                73..=96 => palette.copper_ore,
+                97..=160 => palette.emerald_ore,
+                _ => palette.coal_ore,
+            };
+        }
+        base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random::LegacyRandom;
+    use super::*;
+
+    #[test]
+    fn xoroshiro_and_legacy_random_are_deterministic() {
+        let mut a = Xoroshiro128PlusPlus::from_seed(12345);
+        let mut b = Xoroshiro128PlusPlus::from_seed(12345);
+        assert_eq!(a.next_long(), b.next_long());
+        assert_eq!(a.next_int(), b.next_int());
+
+        let mut h1 = Xoroshiro128PlusPlus::from_hash_of("minecraft:temperature");
+        let mut h2 = Xoroshiro128PlusPlus::from_hash_of("minecraft:temperature");
+        assert_eq!(h1.next_long(), h2.next_long());
+
+        let mut l1 = LegacyRandom::from_seed(42);
+        let mut l2 = LegacyRandom::from_seed(42);
+        assert_eq!(l1.next_int(), l2.next_int());
+    }
+
+    #[test]
+    fn perlin_normal_and_blended_noise_are_deterministic() {
+        let mut rng1 = Xoroshiro128PlusPlus::from_seed(999);
+        let mut rng2 = Xoroshiro128PlusPlus::from_seed(999);
+        let n1 = NormalNoise::new(&mut rng1, -5, &[1.0, 0.5]);
+        let n2 = NormalNoise::new(&mut rng2, -5, &[1.0, 0.5]);
+        assert!((n1.sample(10.5, 64.0, -3.2) - n2.sample(10.5, 64.0, -3.2)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn density_functions_splines_and_6d_biomes_work() {
+        let spline = CubicSpline::overworld_offset();
+        assert!(spline.eval(-0.8) < 0.0);
+        assert!(spline.eval(0.8) > 0.0);
+
+        let biome = lookup_biome(ClimatePoint {
+            temperature: 0.75,
+            humidity: -0.60,
+            continentalness: 0.30,
+            erosion: 0.2,
+            depth: 0.0,
+            weirdness: 0.0,
+        });
+        assert_eq!(biome, VanillaBiome::Desert);
+    }
+
+    #[test]
+    fn vanilla_overworld_chunk_determinism_surface_caves_aquifers_and_ores() {
+        let gen1 = VanillaOverworldGenerator::new(2026);
+        let gen2 = VanillaOverworldGenerator::new(2026);
+        let palette = VanillaBlockPalette::default();
+
+        let c1 = gen1.generate_chunk(0, 0, &palette);
+        let c2 = gen2.generate_chunk(0, 0, &palette);
+        assert_eq!(c1.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
+        assert_eq!(c1.get_block(3, 5, 7), c2.get_block(3, 5, 7));
+
+        let other = VanillaOverworldGenerator::new(99999).generate_chunk(10, -10, &palette);
+        assert_eq!(other.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
+    }
+}

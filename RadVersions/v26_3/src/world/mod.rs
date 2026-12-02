@@ -8,6 +8,8 @@ pub mod parallel_tick;
 pub mod physics;
 pub mod portals;
 pub mod sim;
+#[allow(missing_docs)]
+pub mod vanilla;
 pub mod worldgen;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
