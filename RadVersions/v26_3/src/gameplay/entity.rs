@@ -724,7 +724,10 @@ impl EntityManager {
         max_mobs: usize,
         mut alloc_entity_id: impl FnMut() -> i32,
     ) -> Option<(DimensionId, i32, Uuid, MobKind, f64, f64, f64)> {
-        if dim != DimensionId::Overworld || self.mobs.len() >= max_mobs {
+        let light = if is_night { 0 } else { 15 };
+        if dim != DimensionId::Overworld
+            || !crate::gameplay::survival::can_spawn_mob(self.mobs.len(), max_mobs, light, is_night)
+        {
             return None;
         }
         if is_night && difficulty == 0 {
