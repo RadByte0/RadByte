@@ -1,5 +1,7 @@
 //! World simulation: scheduled block ticks, gravity blocks, fluid spread, crops, redstone, and furnaces.
 
+#[allow(missing_docs, dead_code)]
+pub mod fluids_fire_gravity;
 mod furnace;
 mod redstone;
 
