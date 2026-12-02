@@ -288,9 +288,15 @@ pub(super) async fn sync_player_chunks(
     if force_resync || new_cx != *cur_cx || new_cz != *cur_cz {
         *cur_cx = new_cx;
         *cur_cz = new_cz;
-        let desired: HashSet<(i32, i32)> = chunks_in_radius(new_cx, new_cz, view_distance)
-            .into_iter()
-            .collect();
+        let ordered =
+            crate::world::async_chunks::prioritized_chunk_queue((new_cx, new_cz), view_distance);
+        let loaded_vec: Vec<(i32, i32)> = loaded_chunks.iter().copied().collect();
+        let to_unload = crate::world::async_chunks::chunks_to_unload(
+            (new_cx, new_cz),
+            view_distance,
+            &loaded_vec,
+        );
+        let desired: HashSet<(i32, i32)> = ordered.iter().copied().collect();
         let mut batch = BytesMut::with_capacity(4096);
         let _ = encode_packet(
             &SetChunkCacheCenter {
@@ -299,7 +305,7 @@ pub(super) async fn sync_player_chunks(
             },
             &mut batch,
         );
-        for &(cx, cz) in loaded_chunks.difference(&desired) {
+        for (cx, cz) in to_unload {
             let _ = encode_packet(
                 &UnloadChunk {
                     chunk_x: cx,
@@ -311,7 +317,7 @@ pub(super) async fn sync_player_chunks(
         if !tx.send_wait(batch.freeze()).await {
             return;
         }
-        let to_load: Vec<_> = chunks_in_radius(new_cx, new_cz, view_distance)
+        let to_load: Vec<_> = ordered
             .into_iter()
             .filter(|pos| !loaded_chunks.contains(pos))
             .collect();

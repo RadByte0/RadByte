@@ -581,6 +581,13 @@ pub async fn step_world_tick_in_area(
             .collect()
     };
 
+    let sim_coords: Vec<(i32, i32)> = player_targets
+        .iter()
+        .map(|&(_, _, x, _, z, _)| ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+        .collect();
+    let _region_phases =
+        crate::world::parallel_tick::partition_non_adjacent_regions(&sim_coords, 4);
+
     let (events, bred_babies) = {
         let mut world = state.world.write().await;
         let mut entities = state.entities.write().await;
