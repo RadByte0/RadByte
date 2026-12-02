@@ -60,6 +60,10 @@ pub struct ServerConfigFile {
     /// Target ticks per second (default `20`).
     pub tps: u32,
     /// Default game mode (properties use survival, creative, adventure or spectator).
+    #[serde(
+        default = "default_game_mode",
+        deserialize_with = "deserialize_game_mode"
+    )]
     pub game_mode: u8,
     /// Spawn X coordinate.
     pub spawn_x: f64,
@@ -191,6 +195,51 @@ fn default_favicon_path() -> String {
     "server-icon.png".into()
 }
 
+fn default_game_mode() -> u8 {
+    0
+}
+
+fn deserialize_game_mode<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct GameModeVisitor;
+    impl serde::de::Visitor<'_> for GameModeVisitor {
+        type Value = u8;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("game_mode 0..=3 or \"survival\"|\"creative\"|\"adventure\"|\"spectator\"")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u8, E> {
+            u8::try_from(v)
+                .ok()
+                .filter(|&m| m <= 3)
+                .ok_or_else(|| E::custom(format!("invalid game_mode {v}; expected 0..=3")))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u8, E> {
+            u8::try_from(v)
+                .ok()
+                .filter(|&m| m <= 3)
+                .ok_or_else(|| E::custom(format!("invalid game_mode {v}; expected 0..=3")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u8, E> {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "survival" | "0" => Ok(0),
+                "creative" | "1" => Ok(1),
+                "adventure" | "2" => Ok(2),
+                "spectator" | "3" => Ok(3),
+                _ => Err(E::custom(format!(
+                    "invalid game_mode '{v}'; expected survival/creative/adventure/spectator or 0..=3"
+                ))),
+            }
+        }
+    }
+    deserializer.deserialize_any(GameModeVisitor)
+}
+
 fn deserialize_difficulty<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -248,7 +297,7 @@ impl Default for ServerConfigFile {
             view_distance: 12,
             simulation_distance: Some(8),
             tps: 20,
-            game_mode: 2,
+            game_mode: 0,
             spawn_x: 0.5,
             spawn_y: 64.0,
             spawn_z: 0.5,
@@ -1385,7 +1434,7 @@ mod tests {
         assert_eq!(cfg.bind_addr, "0.0.0.0:25565".parse().unwrap());
         assert_eq!(cfg.forwarding_mode, ServerForwardingMode::None);
         assert_eq!(cfg.tps, 20);
-        assert_eq!(cfg.game_mode, 2);
+        assert_eq!(cfg.game_mode, 0);
         assert_eq!(cfg.level_name, "world");
         assert_eq!(cfg.difficulty, 1);
         assert!(cfg.pvp);
@@ -1571,5 +1620,23 @@ max-world-size=500
         assert_eq!(custom_cfg.bind_addr, "127.0.0.1:25599".parse().unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_toml_roundtrip_accepts_string_and_numeric_game_mode_and_difficulty() {
+        let def = ServerConfigFile::default();
+        assert_eq!(def.game_mode, 0);
+        let toml_text = write_server_toml(&def);
+        let parsed = parse_server_toml(&toml_text).unwrap();
+        assert_eq!(parsed.game_mode, 0);
+
+        let str_cfg =
+            parse_server_toml("game_mode = \"adventure\"\ndifficulty = \"hard\"\n").unwrap();
+        assert_eq!(str_cfg.game_mode, 2);
+        assert_eq!(str_cfg.difficulty, 3);
+
+        let num_cfg = parse_server_toml("game_mode = 1\ndifficulty = 2\n").unwrap();
+        assert_eq!(num_cfg.game_mode, 1);
+        assert_eq!(num_cfg.difficulty, 2);
     }
 }

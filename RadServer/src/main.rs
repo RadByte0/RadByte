@@ -179,35 +179,14 @@ fn main() {
         let _ = std::fs::remove_file(update_marker);
         drop(_console_ui);
         drop(library);
-        let ready = if rad_core::auto_update::has_staged_binary_update() {
-            info!("applying staged RadServer update...");
-            Ok(true)
-        } else {
-            info!("checking for RadServer updates...");
-            match auto_update::check_and_stage_in_background() {
-                Ok(Some(tag)) => {
-                    info!(version = %tag, "downloaded RadServer update; restarting...");
-                    Ok(true)
-                }
-                Ok(None) => Ok(false),
-                Err(e) => Err(e),
-            }
-        };
-        match ready {
-            Ok(true) => {
-                if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
-                    error!(error = %e, "failed to apply staged update");
-                    exit_with_pause(1);
-                }
-            }
-            Ok(false) => {
-                info!(
-                    "RadServer is already up to date (or waiting for release binary assets to finish building)"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to check or download RadServer update");
-            }
+        if let Err(e) = rad_core::auto_update::run_manual_launcher_update(
+            "RadServer",
+            env!("CARGO_PKG_VERSION"),
+            concat!("RadServer/", env!("CARGO_PKG_VERSION")),
+            "rad-server",
+            "RadByte0/RadByte",
+        ) {
+            tracing::warn!(error = %e, "failed to check or download RadServer update");
         }
     }
     if exit_code != 0 {

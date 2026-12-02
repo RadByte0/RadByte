@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use rad_core::api_runtime::{api_library_filename, api_release_asset_name, api_target_info};
 use rad_core::auto_update::{
-    apply_staged_binary_and_restart, check_and_stage_launcher_update, check_and_update_radons,
-    cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
-    format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
-    is_auto_update_radapi_enabled, is_auto_update_radons_enabled, is_auto_update_versions_enabled,
-    spawn_launcher_update_watcher, stage_binary_update_from_reader, stream_reader_to_file,
+    apply_staged_binary_and_restart, check_and_update_radons, cleanup_old_binary,
+    cleanup_stale_staged_update, fetch_latest_release_tag, format_newer_version_notice,
+    is_auto_update_enabled, is_auto_update_launcher_enabled, is_auto_update_radapi_enabled,
+    is_auto_update_radons_enabled, is_auto_update_versions_enabled, spawn_launcher_update_watcher,
+    stage_binary_update_from_reader, stream_reader_to_file,
 };
 
 fn release_repo() -> &'static str {
@@ -147,16 +147,6 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     if is_auto_update_radons_enabled(cfg_path) {
         check_and_update_radons(&client, &dl_client, &work_dir.join("radons"));
     }
-}
-
-/// Downloads and stages a newer `RadServer` binary in the background while the server is running.
-pub fn check_and_stage_in_background() -> Result<Option<String>, String> {
-    check_and_stage_launcher_update(
-        env!("CARGO_PKG_VERSION"),
-        concat!("RadServer/", env!("CARGO_PKG_VERSION")),
-        "rad-server",
-        release_repo(),
-    )
 }
 
 /// Spawns a background watcher that checks for updates at the configured interval while running.

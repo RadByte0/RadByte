@@ -1299,6 +1299,59 @@ pub fn check_and_stage_launcher_update_detailed(
     )
 }
 
+/// Shared manual launcher update pipeline used by console `update` commands across launchers.
+#[cfg(feature = "updater")]
+pub fn run_manual_launcher_update(
+    launcher_name: &str,
+    current_version: &str,
+    user_agent: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<bool, String> {
+    if has_staged_binary_update() {
+        tracing::info!(
+            launcher = launcher_name,
+            "applying staged update and restarting..."
+        );
+        apply_staged_binary_and_restart()?;
+        return Ok(true);
+    }
+    tracing::info!(
+        launcher = launcher_name,
+        current_version,
+        "checking for updates..."
+    );
+    match check_and_stage_launcher_update_detailed(current_version, user_agent, asset_prefix, repo)?
+    {
+        UpdateCheckOutcome::Staged { tag } => {
+            tracing::info!(
+                launcher = launcher_name,
+                version = %tag,
+                "downloaded update; restarting..."
+            );
+            apply_staged_binary_and_restart()?;
+            Ok(true)
+        }
+        UpdateCheckOutcome::Building { tag, asset } => {
+            tracing::info!(
+                launcher = launcher_name,
+                version = %tag,
+                asset = %asset,
+                "new release detected; waiting for binary asset to finish building"
+            );
+            Ok(false)
+        }
+        UpdateCheckOutcome::UpToDate => {
+            tracing::info!(
+                launcher = launcher_name,
+                current_version,
+                "already up to date"
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// Checks for a newer launcher release and stages it, distinguishing missing/building assets from up-to-date.
 #[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_detailed_with_clients(
