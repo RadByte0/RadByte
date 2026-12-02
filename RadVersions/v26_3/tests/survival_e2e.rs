@@ -555,3 +555,43 @@ fn survival_e2e_phase15_full_progression_and_20tps_load() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn survival_e2e_smooth_subblock_mob_ai_and_staggered_pathing() {
+    use rad_version_26_3::world::ai::{
+        AiGoal, GoalSelector, MobArchetype, SmoothMobBody, should_recalc_path,
+    };
+    use std::time::Instant;
+
+    let mut body = SmoothMobBody::new(0.0, 64.0, 0.0);
+    let prev = (body.x, body.y, body.z);
+    body.step_toward_waypoint(
+        Some((12.0, 64.0, 0.0)),
+        MobArchetype::Zombie.base_speed(),
+        false,
+        false,
+    );
+    assert!(body.x > 0.20 && body.x < 0.25);
+    assert!(body.encode_relative_delta(prev).is_some());
+
+    assert_eq!(
+        GoalSelector::for_archetype(MobArchetype::Skeleton)
+            .select_best(|g| g == AiGoal::RangedBowAttack),
+        Some(AiGoal::RangedBowAttack)
+    );
+    assert_eq!(
+        GoalSelector::for_archetype(MobArchetype::Creeper)
+            .select_best(|g| g == AiGoal::CreeperSwell),
+        Some(AiGoal::CreeperSwell)
+    );
+
+    let start = Instant::now();
+    let mut recalc_count = 0usize;
+    for id in 0..120 {
+        if should_recalc_path(id, 5, false) {
+            recalc_count += 1;
+        }
+    }
+    assert_eq!(recalc_count, 12);
+    assert!(start.elapsed().as_secs_f64() * 1000.0 < 2.0);
+}

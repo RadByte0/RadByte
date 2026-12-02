@@ -382,3 +382,242 @@ mod tests {
         assert!(!wolf.sitting);
     }
 }
+
+/// Distinct mob AI archetype profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobArchetype {
+    Zombie,
+    Skeleton,
+    Creeper,
+    Spider,
+    Enderman,
+    Passive,
+}
+
+impl MobArchetype {
+    /// Maps an entity type identifier to its AI archetype.
+    #[must_use]
+    pub fn from_entity_type(entity_type: &str) -> Self {
+        let lower = entity_type.to_ascii_lowercase();
+        if lower.contains("zombie") || lower.contains("husk") || lower.contains("drowned") {
+            Self::Zombie
+        } else if lower.contains("skeleton") || lower.contains("stray") {
+            Self::Skeleton
+        } else if lower.contains("creeper") {
+            Self::Creeper
+        } else if lower.contains("spider") {
+            Self::Spider
+        } else if lower.contains("enderman") {
+            Self::Enderman
+        } else {
+            Self::Passive
+        }
+    }
+
+    /// Returns vanilla-like base movement speed in blocks/tick.
+    #[must_use]
+    pub const fn base_speed(self) -> f64 {
+        match self {
+            Self::Zombie => 0.23,
+            Self::Skeleton | Self::Creeper => 0.25,
+            Self::Spider | Self::Enderman => 0.30,
+            Self::Passive => 0.20,
+        }
+    }
+}
+
+impl GoalSelector {
+    /// Builds a distinct priority goal pipeline for the given mob archetype.
+    #[must_use]
+    pub fn for_archetype(archetype: MobArchetype) -> Self {
+        let mut selector = Self::default();
+        selector.add_goal(AiGoal::Float);
+        match archetype {
+            MobArchetype::Zombie | MobArchetype::Enderman => {
+                selector.add_goal(AiGoal::MeleeAttack);
+            }
+            MobArchetype::Skeleton => {
+                selector.add_goal(AiGoal::RangedBowAttack);
+            }
+            MobArchetype::Creeper => {
+                selector.add_goal(AiGoal::CreeperSwell);
+            }
+            MobArchetype::Spider => {
+                selector.add_goal(AiGoal::LeapAtTarget);
+                selector.add_goal(AiGoal::MeleeAttack);
+            }
+            MobArchetype::Passive => {
+                selector.add_goal(AiGoal::Panic);
+                selector.add_goal(AiGoal::Tempt);
+            }
+        }
+        selector.add_goal(AiGoal::WaterAvoidingRandomStroll);
+        selector.add_goal(AiGoal::LookAtPlayer);
+        selector
+    }
+}
+
+/// Smooth sub-block 3D physics body for 20 TPS mob movement.
+#[derive(Debug, Clone)]
+pub struct SmoothMobBody {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub head_yaw: f32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub idle_ticks: u16,
+    pub panic_ticks: u16,
+    pub attack_cooldown: u8,
+    pub bow_charge_ticks: u8,
+    pub strafe_dir: f64,
+}
+
+impl SmoothMobBody {
+    #[must_use]
+    pub fn new(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            head_yaw: 0.0,
+            on_ground: true,
+            in_water: false,
+            idle_ticks: 0,
+            panic_ticks: 0,
+            attack_cooldown: 0,
+            bow_charge_ticks: 0,
+            strafe_dir: 1.0,
+        }
+    }
+
+    /// Integrates one 20 TPS tick of smooth sub-block velocity, gravity, jump/climb, and rotation.
+    pub fn step_toward_waypoint(
+        &mut self,
+        target: Option<(f64, f64, f64)>,
+        speed: f64,
+        step_up_1_block: bool,
+        wall_climb: bool,
+    ) {
+        if let Some((tx, _ty, tz)) = target {
+            let dx = tx - self.x;
+            let dz = tz - self.z;
+            let horiz_dist = (dx * dx + dz * dz).sqrt();
+            if horiz_dist > 0.05 {
+                let nx = dx / horiz_dist;
+                let nz = dz / horiz_dist;
+                self.vx = nx * speed;
+                self.vz = nz * speed;
+                let target_yaw = (-nx).atan2(nz).to_degrees() as f32;
+                self.yaw = target_yaw;
+                self.head_yaw = target_yaw;
+            } else {
+                self.vx *= 0.5;
+                self.vz *= 0.5;
+            }
+        } else {
+            self.vx *= 0.6;
+            self.vz *= 0.6;
+        }
+
+        if self.in_water {
+            self.vy += 0.04;
+        } else if wall_climb {
+            self.vy = 0.2;
+            self.on_ground = false;
+        } else if step_up_1_block && self.on_ground {
+            self.vy = 0.42;
+            self.on_ground = false;
+        } else if !self.on_ground {
+            self.vy = (self.vy - 0.08) * 0.98;
+        }
+
+        self.x += self.vx;
+        self.y += self.vy;
+        self.z += self.vz;
+
+        if self.y <= 0.0 && !self.in_water {
+            self.y = 0.0;
+            self.vy = 0.0;
+            self.on_ground = true;
+        }
+    }
+
+    /// Encodes a relative `MoveEntityPosRot` delta in `1/4096` block units,
+    /// returning `None` if accumulated drift exceeds 8 blocks (`TeleportEntity` fallback).
+    #[must_use]
+    pub fn encode_relative_delta(&self, prev: (f64, f64, f64)) -> Option<(i16, i16, i16)> {
+        let dx = self.x - prev.0;
+        let dy = self.y - prev.1;
+        let dz = self.z - prev.2;
+        if dx.abs() >= 8.0 || dy.abs() >= 8.0 || dz.abs() >= 8.0 {
+            return None;
+        }
+        Some((
+            (dx * 4096.0).round() as i16,
+            (dy * 4096.0).round() as i16,
+            (dz * 4096.0).round() as i16,
+        ))
+    }
+}
+
+/// Staggers A* path recalculations across 10 ticks (`entity_id % 10 == current_tick % 10`)
+/// unless `target_changed` is true.
+#[must_use]
+pub const fn should_recalc_path(entity_id: i32, current_tick: u64, target_changed: bool) -> bool {
+    target_changed || (entity_id.unsigned_abs() as u64 % 10) == (current_tick % 10)
+}
+
+#[cfg(test)]
+mod smooth_ai_tests {
+    use super::*;
+
+    #[test]
+    fn smooth_mob_body_moves_sub_block_and_encodes_relative_deltas() {
+        let mut body = SmoothMobBody::new(0.0, 0.0, 0.0);
+        let prev = (body.x, body.y, body.z);
+        body.step_toward_waypoint(
+            Some((10.0, 0.0, 0.0)),
+            MobArchetype::Zombie.base_speed(),
+            false,
+            false,
+        );
+        assert!(body.x > 0.20 && body.x < 0.25);
+        let delta = body.encode_relative_delta(prev).expect("relative delta");
+        assert!(delta.0 > 900 && delta.0 < 1000);
+    }
+
+    #[test]
+    fn archetype_goal_selectors_are_distinct_and_staggered() {
+        let z = GoalSelector::for_archetype(MobArchetype::Zombie);
+        let s = GoalSelector::for_archetype(MobArchetype::Skeleton);
+        let c = GoalSelector::for_archetype(MobArchetype::Creeper);
+        let p = GoalSelector::for_archetype(MobArchetype::Passive);
+        assert_eq!(
+            z.select_best(|g| g == AiGoal::MeleeAttack),
+            Some(AiGoal::MeleeAttack)
+        );
+        assert_eq!(
+            s.select_best(|g| g == AiGoal::RangedBowAttack),
+            Some(AiGoal::RangedBowAttack)
+        );
+        assert_eq!(
+            c.select_best(|g| g == AiGoal::CreeperSwell),
+            Some(AiGoal::CreeperSwell)
+        );
+        assert_eq!(p.select_best(|g| g == AiGoal::Panic), Some(AiGoal::Panic));
+        assert!(should_recalc_path(13, 23, false));
+        assert!(!should_recalc_path(13, 24, false));
+        assert!(should_recalc_path(13, 24, true));
+    }
+}
