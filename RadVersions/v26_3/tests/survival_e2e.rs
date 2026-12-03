@@ -1530,3 +1530,45 @@ fn survival_e2e_phase4_v12_43_mob_caps_and_archetype_ai() {
     let t2 = DesyncTimers::new(&mut MobRng::new(102, 999, 0));
     assert_ne!(t1.idle_pause_ticks, t2.idle_pause_ticks);
 }
+
+#[test]
+fn survival_e2e_phase5_v12_44_crafting_smelting_and_combat_loop() {
+    let mut grid = CraftingGrid::new(3);
+    grid.slots[0] = Some("minecraft:iron_ingot");
+    grid.slots[1] = Some("minecraft:iron_ingot");
+    grid.slots[2] = Some("minecraft:iron_ingot");
+    grid.slots[4] = Some("minecraft:stick");
+    grid.slots[7] = Some("minecraft:stick");
+    let recipe = ShapedRecipe {
+        width: 3,
+        height: 3,
+        pattern: &[
+            Some("minecraft:iron_ingot"),
+            Some("minecraft:iron_ingot"),
+            Some("minecraft:iron_ingot"),
+            None,
+            Some("minecraft:stick"),
+            None,
+            None,
+            Some("minecraft:stick"),
+            None,
+        ],
+        output: "minecraft:iron_pickaxe",
+        count: 1,
+    };
+    assert_eq!(
+        match_shaped(&grid, &recipe),
+        Some(("minecraft:iron_pickaxe", 1))
+    );
+    assert!((compute_fall_damage(6.0) - 3.0).abs() < 1e-6);
+
+    let a = Aabb {
+        min: [-0.3, 64.0, -0.3],
+        max: [0.3, 65.8, 0.3],
+    };
+    let b = Aabb {
+        min: [0.1, 64.0, -0.3],
+        max: [0.7, 65.8, 0.3],
+    };
+    assert!(a.intersects(&b));
+}
