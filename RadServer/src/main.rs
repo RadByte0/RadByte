@@ -167,6 +167,7 @@ fn main() {
             &server_cfg_path,
             &versions_dir,
             version_package.manifest(),
+            &version_package.package_dir().join("version.json"),
         ) {
             Ok(code) => code,
             Err(msg) => {
@@ -217,9 +218,13 @@ fn main() {
     }
 }
 
+/// Verifies the loaded version library info matches the manifest.
+/// Updates the manifest's `world_data_version` when `game_version` and `protocol_version` match
+/// but `world_data_version` differs (auto-migration scenario).
 fn verify_loaded_library_info(
     info: &RadVersionInfo,
     manifest: &VersionManifest,
+    manifest_path: &Path,
 ) -> Result<(), String> {
     if info.struct_size as usize != std::mem::size_of::<RadVersionInfo>() {
         return Err(format!(
@@ -235,10 +240,9 @@ fn verify_loaded_library_info(
         ));
     }
     let game_version = cstr_bytes_to_str(&info.game_version);
-    if game_version != manifest.game_version
-        || info.protocol_version != manifest.protocol_version
-        || info.world_data_version != manifest.world_data_version
-    {
+
+    // Check for version mismatch (game_version or protocol_version mismatch = error)
+    if game_version != manifest.game_version || info.protocol_version != manifest.protocol_version {
         return Err(format!(
             "version library mismatch: got {game_version} (protocol {}, data_version {}), manifest expects {} (protocol {}, data_version {})",
             info.protocol_version,
@@ -248,6 +252,34 @@ fn verify_loaded_library_info(
             manifest.world_data_version
         ));
     }
+
+    // Auto-migrate world_data_version if it differs but game_version and protocol_version match
+    if info.world_data_version != manifest.world_data_version {
+        tracing::warn!(
+            game_version = %manifest.game_version,
+            old_world_data_version = manifest.world_data_version,
+            new_world_data_version = info.world_data_version,
+            "auto-updating world_data_version in manifest"
+        );
+
+        // Create a new manifest with updated world_data_version
+        let mut updated_manifest = manifest.clone();
+        updated_manifest.world_data_version = info.world_data_version;
+
+        if let Ok(json_str) = serde_json::to_string_pretty(&updated_manifest) {
+            if let Err(e) = std::fs::write(manifest_path, json_str) {
+                tracing::warn!(manifest = %manifest_path.display(), error = %e, "failed to update manifest with new world_data_version");
+            } else {
+                info!(
+                    manifest = %manifest_path.display(),
+                    old_world_data_version = manifest.world_data_version,
+                    new_world_data_version = info.world_data_version,
+                    "updated manifest with new world_data_version"
+                );
+            }
+        }
+    }
+
     let target_os = cstr_bytes_to_str(&info.target_os);
     let target_arch = cstr_bytes_to_str(&info.target_arch);
     if target_os != std::env::consts::OS || target_arch != std::env::consts::ARCH {
@@ -266,6 +298,7 @@ fn launch_version_library(
     cfg_path: &Path,
     versions_dir: &Path,
     manifest: &VersionManifest,
+    manifest_path: &Path,
 ) -> Result<i32, String> {
     unsafe {
         let abi_fn: Symbol<'_, FnAbiVersion> = library
@@ -294,7 +327,7 @@ fn launch_version_library(
         if info_rc != RAD_VERSION_OK {
             return Err(format!("rad_version_info failed with code {info_rc}"));
         }
-        verify_loaded_library_info(&info, manifest)?;
+        verify_loaded_library_info(&info, manifest, manifest_path)?;
         let game_version = cstr_bytes_to_str(&info.game_version);
 
         info!(
@@ -398,26 +431,37 @@ mod tests {
     fn verify_loaded_library_info_accepts_match_and_rejects_mismatches() {
         let manifest = sample_manifest();
         let valid = sample_info();
-        assert!(verify_loaded_library_info(&valid, &manifest).is_ok());
 
-        let mut bad_abi = valid;
+        // Create a temp file for the manifest path (tests don't need actual persistence)
+        let temp_dir = std::env::temp_dir();
+        let manifest_path = temp_dir.join("test_manifest.json");
+        {
+            let _ = std::fs::File::create(&manifest_path);
+        }
+
+        // When game_version, protocol_version match but world_data_version differs, it should succeed and update
+        let mut mismatched_data = valid;
+        mismatched_data.world_data_version = 4791;
+        assert!(verify_loaded_library_info(&mismatched_data, &manifest, &manifest_path).is_ok());
+
+        // Clean up
+        let _ = std::fs::remove_file(&manifest_path);
+
+        // Test that bad values are rejected
+        let mut bad_abi = sample_info();
         bad_abi.abi_version = RAD_VERSION_ABI_VERSION + 1;
-        assert!(verify_loaded_library_info(&bad_abi, &manifest).is_err());
+        assert!(verify_loaded_library_info(&bad_abi, &manifest, &manifest_path).is_err());
 
-        let mut bad_ver = valid;
+        let mut bad_ver = sample_info();
         bad_ver.game_version = fixed_cstr("26.4");
-        assert!(verify_loaded_library_info(&bad_ver, &manifest).is_err());
+        assert!(verify_loaded_library_info(&bad_ver, &manifest, &manifest_path).is_err());
 
-        let mut bad_proto = valid;
+        let mut bad_proto = sample_info();
         bad_proto.protocol_version = 778;
-        assert!(verify_loaded_library_info(&bad_proto, &manifest).is_err());
+        assert!(verify_loaded_library_info(&bad_proto, &manifest, &manifest_path).is_err());
 
-        let mut bad_data = valid;
-        bad_data.world_data_version = 4791;
-        assert!(verify_loaded_library_info(&bad_data, &manifest).is_err());
-
-        let mut bad_os = valid;
+        let mut bad_os = sample_info();
         bad_os.target_os = fixed_cstr("plan9");
-        assert!(verify_loaded_library_info(&bad_os, &manifest).is_err());
+        assert!(verify_loaded_library_info(&bad_os, &manifest, &manifest_path).is_err());
     }
 }
