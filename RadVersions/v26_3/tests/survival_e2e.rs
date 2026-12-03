@@ -1463,3 +1463,48 @@ fn survival_e2e_phase2_v12_41_spectator_noclip_and_radial_streaming() {
     profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
     assert!(profiler.average_mspt() < 20.0);
 }
+
+#[test]
+fn survival_e2e_phase3_v12_42_profile_cache_and_player_info_textures() {
+    use rad_core::packet::login::GameProfileProperty;
+    use rad_core::packet::play::{PlayerInfoAddEntry, PlayerInfoUpdate};
+    use rad_core::profile_cache::ProfileCache;
+
+    let dir = std::env::temp_dir().join(format!("radserver-v12-42-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let uuid = Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:Phase3Skin");
+    let cache = ProfileCache::load_from_dir(&dir);
+    let (props, res) = cache.resolve_verified(
+        uuid,
+        "Phase3Skin",
+        vec![GameProfileProperty {
+            name: "textures".to_string(),
+            value: "eyJ0ZXh0dXJlcyI6e319".to_string(),
+            signature: Some("sig_phase3".to_string()),
+        }],
+    );
+    res.expect("persist profile_cache.json");
+    assert_eq!(props.len(), 1);
+
+    let reloaded = ProfileCache::load_from_dir(&dir);
+    let (recovered, _) = reloaded.resolve_verified(uuid, "Phase3Skin", Vec::new());
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].signature.as_deref(), Some("sig_phase3"));
+
+    let pkt = PlayerInfoUpdate {
+        entries: vec![PlayerInfoAddEntry {
+            uuid,
+            name: "Phase3Skin".to_string(),
+            properties: recovered,
+            game_mode: VarInt(0),
+            listed: true,
+            latency: VarInt(0),
+        }],
+    };
+    let mut wire = BytesMut::new();
+    encode_packet(&pkt, &mut wire).expect("encode PlayerInfoUpdate");
+    assert!(String::from_utf8_lossy(&wire).contains("sig_phase3"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
