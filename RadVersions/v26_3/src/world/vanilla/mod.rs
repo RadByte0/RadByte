@@ -193,6 +193,17 @@ impl VanillaOverworldGenerator {
         }
     }
 
+    /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`).
+    #[must_use]
+    pub fn fork_with_name(&self, key: &str) -> Xoroshiro128PlusPlus {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Xoroshiro128PlusPlus::from_seed(self.seed ^ (hash as i64))
+    }
+
     /// Samples the 6D climate point at `(wx, wy, wz)`.
     #[must_use]
     pub fn sample_climate(&self, wx: i32, wy: i32, wz: i32) -> ClimatePoint {

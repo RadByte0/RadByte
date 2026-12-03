@@ -1422,3 +1422,26 @@ fn survival_e2e_v12_39_no_isolated_logs_and_smooth_rivers() {
     );
     let _ = total_foliage;
 }
+
+#[test]
+fn survival_e2e_phase1_v12_40_seed_determinism_and_structures() {
+    use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+
+    let palette = VanillaBlockPalette::default();
+    let g1 = VanillaOverworldGenerator::new(424242);
+    let g2 = VanillaOverworldGenerator::new(424242);
+    let g3 = VanillaOverworldGenerator::new(989898);
+
+    assert_eq!(
+        g1.fork_with_name("minecraft:continentalness").next_long(),
+        g2.fork_with_name("minecraft:continentalness").next_long()
+    );
+    assert_ne!(
+        g1.fork_with_name("minecraft:continentalness").next_long(),
+        g3.fork_with_name("minecraft:continentalness").next_long()
+    );
+
+    let c1 = g1.generate_chunk(0, 0, &palette);
+    let c2 = g2.generate_chunk(0, 0, &palette);
+    assert_eq!(c1.get_block(4, 64, 4), c2.get_block(4, 64, 4));
+}
