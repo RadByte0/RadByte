@@ -1,5 +1,9 @@
 //! Vanilla `CubicSpline`, `DensityFunction`, and `NoiseChunk` (`4x8` cell interpolation).
 
+#![allow(clippy::type_complexity)]
+#![allow(clippy::missing_const_for_thread_local)]
+#![allow(clippy::collapsible_if)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 

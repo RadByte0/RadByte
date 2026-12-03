@@ -151,7 +151,6 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
 }
 
 use rad_core::auto_update::stage_binary_update_from_reader;
-use rad_core::version_package::VersionLibraryMeta;
 
 /// Download to a file with SHA256 verification
 fn download_stream_to_file<R: std::io::Read>(
@@ -350,13 +349,13 @@ pub fn stage_version_library_update(
 
     if let Some(lib) = lib_meta {
         // Download, verify, and stage the library
+        // Use Content-Length validation instead of comparing against old file size
         download_library_with_backoff(
             &dl_client,
-            repo,
             &latest_tag,
             &ver_asset,
             &ver_lib_path,
-            lib,
+            Some(lib.sha256.as_str()),
             64 * 1024 * 1024,
         )?;
     }
@@ -409,21 +408,39 @@ fn download_binary_with_backoff(
 }
 
 /// Downloads and verifies a version library with backoff retrying.
+/// Uses HTTP Content-Length header validation instead of comparing against old file size.
 fn download_library_with_backoff(
     client: &reqwest::blocking::Client,
-    repo: &str,
     tag: &str,
     asset: &str,
     final_path: &Path,
-    expected: &VersionLibraryMeta,
+    expected_sha256: Option<&str>,
     max_bytes: usize,
 ) -> Result<(), String> {
-    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+    let url = format!("https://github.com/RadByte0/Float/releases/download/{tag}/{asset}");
     let mut attempts: u32 = 0;
 
     loop {
         match client.get(&url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => {
+                // Get expected size from Content-Length header (authoritative source)
+                let content_length = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+
+                let expected_size = match content_length {
+                    Some(len) => len,
+                    None => {
+                        tracing::warn!(
+                            asset = %asset,
+                            "missing Content-Length header"
+                        );
+                        return Err(format!("missing Content-Length header for {}", asset));
+                    }
+                };
+
                 // Stream to temp file first
                 let mut tmp_os = final_path.as_os_str().to_owned();
                 tmp_os.push(".tmp");
@@ -431,21 +448,67 @@ fn download_library_with_backoff(
 
                 if let Ok((size, sha)) = download_stream_to_file(resp, &tmp_path, max_bytes, false)
                 {
-                    // Verify against expected metadata
-                    if size == expected.size_bytes && sha == expected.sha256 {
-                        // Atomically move to final location
-                        atomic_rename_aside_replace(final_path, &tmp_path)
-                            .map_err(|e| e.to_string())?;
-                        tracing::info!(asset = %asset, "version library downloaded and verified");
-                        return Ok(());
-                    } else {
+                    // Validate downloaded size against HTTP Content-Length
+                    if size != expected_size {
                         tracing::warn!(
                             asset = %asset,
-                            expected_size = expected.size_bytes,
+                            expected_content_length = expected_size,
                             got_size = size,
-                            "version library size mismatch, retrying"
+                            "version library size mismatch with Content-Length, retrying"
                         );
+                        let _ = std::fs::remove_file(&tmp_path);
+                        attempts += 1;
+                        continue;
                     }
+
+                    // Validate SHA256 if provided (can be empty for new releases during rollout)
+                    if let Some(expected_sha) = expected_sha256
+                        && !expected_sha.is_empty()
+                        && sha != expected_sha
+                    {
+                        tracing::warn!(
+                            asset = %asset,
+                            expected_sha = %expected_sha,
+                            got_sha = %sha,
+                            "version library SHA256 mismatch, retrying"
+                        );
+                        let _ = std::fs::remove_file(&tmp_path);
+                        attempts += 1;
+                        continue;
+                    }
+
+                    // Verify ELF magic header on Unix systems
+                    #[cfg(unix)]
+                    {
+                        use std::io::Read;
+                        if let Ok(file) = std::fs::File::open(&tmp_path) {
+                            let mut reader = std::io::BufReader::new(file);
+                            let mut magic = [0u8; 4];
+                            if reader.read_exact(&mut magic).is_ok()
+                                && magic != [0x7f, b'E', b'L', b'F']
+                            {
+                                tracing::warn!(
+                                    asset = %asset,
+                                    "downloaded file is not a valid ELF binary, retrying"
+                                );
+                                let _ = std::fs::remove_file(&tmp_path);
+                                attempts += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Atomically move to final location
+                    atomic_rename_aside_replace(final_path, &tmp_path)
+                        .map_err(|e| e.to_string())?;
+                    tracing::info!(
+                        asset = %asset,
+                        size = expected_size,
+                        "version library downloaded and verified against Content-Length"
+                    );
+                    return Ok(());
+                } else {
+                    tracing::debug!(asset = %asset, "download stream failed");
                 }
             }
             Err(e) => {

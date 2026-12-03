@@ -1,6 +1,6 @@
 //! C ABI exports for the loadable Minecraft Java 26.3 (`protocol 777`) version library.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +20,11 @@ static ACTIVE_PKG: OnceLock<Arc<LoadedVersionPackage>> = OnceLock::new();
 static DLL_GAMEPLAY: Mutex<Option<crate::dll_gameplay::DllGameplayState>> = Mutex::new(None);
 static DLL_CONFIG: OnceLock<crate::config::ServerConfig> = OnceLock::new();
 
+/// Stored runtime configuration path (rad.properties) for manual update triggers.
+static RUNTIME_CFG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// Stored versions directory path for manual update triggers.
+static RUNTIME_VERSIONS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 fn dll_config() -> &'static crate::config::ServerConfig {
     DLL_CONFIG.get_or_init(|| {
         crate::config::ServerConfig::load_or_create(std::path::Path::new("server.toml"))
@@ -38,6 +43,22 @@ pub(crate) fn set_active_package(pkg: Arc<LoadedVersionPackage>) {
 
 fn active_pkg() -> Option<&'static LoadedVersionPackage> {
     ACTIVE_PKG.get().map(Arc::as_ref)
+}
+
+/// Stores the runtime configuration path for use by console commands.
+pub(crate) fn set_runtime_paths(cfg_path: &Path, versions_dir: &Path) {
+    let _ = RUNTIME_CFG_PATH.set(cfg_path.to_owned());
+    let _ = RUNTIME_VERSIONS_DIR.set(versions_dir.to_owned());
+}
+
+/// Returns the stored configuration path, if available.
+pub(crate) fn runtime_cfg_path() -> Option<&'static PathBuf> {
+    RUNTIME_CFG_PATH.get()
+}
+
+/// Returns the stored versions directory, if available.
+pub(crate) fn runtime_versions_dir() -> Option<&'static PathBuf> {
+    RUNTIME_VERSIONS_DIR.get()
 }
 
 fn write_fixed_cstr(dst: &mut [u8], s: &str) {

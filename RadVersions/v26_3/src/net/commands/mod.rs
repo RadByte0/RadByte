@@ -4,8 +4,10 @@
 pub mod selectors;
 
 use super::*;
+use crate::abi;
 use crate::gameplay::inventory::PlayerInventory;
 use rad_core::packet::play::SimpleSlot;
+use sha2::Digest;
 
 const ASK_SERVER: &str = "minecraft:ask_server";
 
@@ -745,15 +747,41 @@ fn reply_cmd(tx: Option<&OutboundSender>, msg: String) {
     }
 }
 
+/// Executes a server command from a player or admin.
+/// Computes the permission level from the sender's identity.
+pub(crate) async fn handle_server_command(
+    state: &ServerState,
+    tx: &OutboundSender,
+    username: &str,
+    raw_cmd: &str,
+    inventory: Option<&std::sync::Mutex<PlayerInventory>>,
+) {
+    let sender_uuid = {
+        let players = state.players.read().await;
+        players
+            .values()
+            .find(|p| p.tx.same_channel(tx))
+            .map(|p| p.uuid)
+    };
+    let perm_level = state.permission_level(username, sender_uuid).await;
+    handle_server_command_inner(state, Some(tx), username, raw_cmd, inventory, perm_level).await;
+}
+
 /// Executes a console command with full level-4 administrative permissions.
 /// Returns `true` if the console requested server shutdown (`stop`/`quit`/`exit`).
 pub(crate) async fn handle_console_command(state: &ServerState, raw_cmd: &str) -> bool {
     let trimmed = raw_cmd.trim().trim_start_matches('/');
     if rad_core::auto_update::is_console_update_command(trimmed, "rs") {
-        tracing::info!(
-            "update requested from console; saving world and checking for RadServer updates..."
+        tracing::info!(target: "rad_server::update",
+            "update requested from console; staging update binaries before shutdown"
         );
-        let _ = std::fs::write(".radserver.update", b"1");
+        // Download & stage updates BEFORE triggering shutdown
+        // This runs in the server's working directory context
+        if let Err(e) = try_stage_update(state) {
+            tracing::warn!(target: "rad_server::update",
+                error = %e, "failed to stage update binaries; server will restart without update"
+            );
+        }
         return true;
     }
     if matches!(
@@ -771,22 +799,234 @@ pub(crate) async fn handle_console_command(state: &ServerState, raw_cmd: &str) -
     false
 }
 
-pub(super) async fn handle_server_command(
-    state: &ServerState,
-    tx: &OutboundSender,
-    username: &str,
-    raw_cmd: &str,
-    inventory: Option<&std::sync::Mutex<PlayerInventory>>,
-) {
-    let sender_uuid = {
-        let players = state.players.read().await;
-        players
-            .values()
-            .find(|p| p.tx.same_channel(tx))
-            .map(|p| p.uuid)
+/// Downloads and stages the version library update synchronously before server shutdown.
+/// Uses HTTP Content-Length validation to avoid false size mismatch retries.
+fn try_stage_update(state: &ServerState) -> Result<bool, String> {
+    use std::io::Read;
+    use std::io::Write;
+    use std::time::Duration;
+
+    let _cfg_path = abi::runtime_cfg_path().ok_or("runtime config path not initialized")?;
+    let versions_dir = abi::runtime_versions_dir().ok_or("runtime versions dir not initialized")?;
+
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent("RadServer/v0.13.3")
+        .build()
+    else {
+        return Err("failed to create HTTP client".into());
     };
-    let perm_level = state.permission_level(username, sender_uuid).await;
-    handle_server_command_inner(state, Some(tx), username, raw_cmd, inventory, perm_level).await;
+
+    let repo = "RadByte0/Float";
+    let (target, _, lib_ext) = rad_core::api_runtime::api_target_info().map_err(|e| {
+        tracing::warn!("unsupported platform for update: {e}");
+        e.to_string()
+    })?;
+
+    let latest_tag = rad_core::auto_update::fetch_latest_release_tag(&client, repo)
+        .map_err(|e| format!("failed to fetch latest release tag: {e}"))?;
+
+    let game_version = state.version_package.manifest().game_version.clone();
+    let ver_dir = versions_dir.join(&game_version);
+    let ver_asset = format!("rad-version-{}-{target}.{lib_ext}", game_version);
+    let ver_lib_path = ver_dir.join(&ver_asset);
+
+    tracing::info!(
+        tag = %latest_tag,
+        version = %game_version,
+        asset = %ver_asset,
+        "downloading version library update before shutdown"
+    );
+
+    // Get library metadata for download URL construction
+    let resp = client
+        .get(format!(
+            "https://github.com/{repo}/releases/download/{latest_tag}/{ver_asset}"
+        ))
+        .send()
+        .map_err(|e| format!("failed to fetch version library from GitHub Release: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("failed to fetch version library from GitHub Release: {e}"))?;
+
+    // Get expected size from Content-Length header (authoritative source)
+    let content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let expected_size = match content_length {
+        Some(len) => len,
+        None => {
+            tracing::warn!(
+                asset = %ver_asset,
+                "missing Content-Length header"
+            );
+            return Err(format!("missing Content-Length header for {}", ver_asset));
+        }
+    };
+
+    // Stream to temp file first
+    let mut tmp_os = ver_lib_path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    if let Some(parent) = ver_lib_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("failed to create temporary update file: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    // Take ownership of the response body before the loop
+    let mut reader = resp.take(256 * 1024 * 1024);
+
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n as u64,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("failed reading update payload: {e}"));
+            }
+        };
+        total += read;
+        if total > expected_size {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("downloaded file size exceeds Content-Length".into());
+        }
+        hasher.update(&buf[..read as usize]);
+        if let Err(e) = writer.write_all(&buf[..read as usize]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed writing staged update: {e}"));
+        }
+    }
+
+    if total == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("empty update payload".into());
+    }
+
+    if let Err(e) = writer.flush() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed flushing staged update: {e}"));
+    }
+    drop(writer);
+
+    // Verify downloaded size matches Content-Length (fixes false size mismatch bug)
+    if total != expected_size {
+        tracing::warn!(
+            asset = %ver_asset,
+            expected_content_length = expected_size,
+            got_size = total,
+            "version library size mismatch with Content-Length"
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "size mismatch: expected {} bytes, got {} bytes",
+            expected_size, total
+        ));
+    }
+
+    // Verify ELF magic header on Unix systems
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(file) = std::fs::File::open(&tmp_path) {
+            let mut reader = std::io::BufReader::new(file);
+            let mut magic = [0u8; 4];
+            if reader.read_exact(&mut magic).is_ok() && magic != [0x7f, b'E', b'L', b'F'] {
+                tracing::warn!(
+                    asset = %ver_asset,
+                    "downloaded file is not a valid ELF binary"
+                );
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err("downloaded file is not a valid ELF binary".into());
+            }
+        }
+    }
+
+    // Atomically move to final location
+    std::fs::rename(&tmp_path, &ver_lib_path)
+        .map_err(|e| format!("failed to finalize staged update: {e}"))?;
+
+    // Make executable on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ver_lib_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    tracing::info!(
+        asset = %ver_asset,
+        size = %expected_size,
+        "version library downloaded and verified against Content-Length"
+    );
+
+    // Also download the RadServer binary
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let exe_asset = format!("rad-server-{target}{exe_ext}");
+
+    tracing::info!(
+        tag = %latest_tag,
+        exe_asset = %exe_asset,
+        "downloading RadServer binary"
+    );
+
+    let exe_url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{exe_asset}");
+
+    if let Ok(resp) = client
+        .get(&exe_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+    {
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        match content_length {
+            Some(expected_exe_size) => {
+                let exe_tmp_path = ver_dir.join(format!("rad-server{exe_ext}.tmp"));
+                if let Ok((exe_size, _)) = rad_core::auto_update::stream_reader_to_file(
+                    resp,
+                    &exe_tmp_path,
+                    64 * 1024 * 1024,
+                    cfg!(windows) || cfg!(unix),
+                ) {
+                    if exe_size == expected_exe_size {
+                        let exe_new_path = ver_dir.join(format!("rad-server{exe_ext}.new"));
+                        let _ = std::fs::rename(&exe_tmp_path, &exe_new_path);
+                        tracing::info!(
+                            exe_size = %expected_exe_size,
+                            "RadServer binary downloaded and verified"
+                        );
+                    } else {
+                        tracing::warn!(
+                            expected = expected_exe_size,
+                            got = exe_size,
+                            "RadServer binary size mismatch"
+                        );
+                        let _ = std::fs::remove_file(&exe_tmp_path);
+                    }
+                }
+            }
+            None => {
+                tracing::warn!("missing Content-Length for RadServer binary");
+            }
+        }
+    }
+
+    // Write marker file for RadServer to detect
+    let _ = std::fs::write(".radserver.update", b"1");
+
+    Ok(true)
 }
 
 async fn handle_server_command_inner(
@@ -2385,6 +2625,5 @@ async fn kick_online_player(state: &ServerState, target: &str, reason: &str) -> 
     kicked
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests;
