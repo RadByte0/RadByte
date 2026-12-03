@@ -1072,3 +1072,64 @@ fn survival_e2e_v12_32_multi_noise_terrain_and_desynced_mobs() {
         .collect();
     assert!(distinct_yaws.len() > 1, "mobs should diverge in heading");
 }
+
+#[test]
+fn survival_e2e_v12_33_overworld_3d_terrain_biomes_and_caves() {
+    use rad_version_26_3::world::vanilla::biome::{VanillaBiome, lookup_biome};
+    use rad_version_26_3::world::vanilla::{
+        SEA_LEVEL, VanillaBlockPalette, VanillaOverworldGenerator,
+    };
+    use std::collections::HashSet;
+
+    let palette = VanillaBlockPalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    let mut min_surface_y = i32::MAX;
+    let mut max_surface_y = i32::MIN;
+    let mut biomes_seen: HashSet<VanillaBiome> = HashSet::new();
+    let mut found_cave_air = false;
+
+    for cx in (-32..=32).step_by(8) {
+        for cz in (-32..=32).step_by(8) {
+            let chunk = generator.generate_chunk(cx, cz, &palette);
+            for lx in (0..16).step_by(8) {
+                for lz in (0..16).step_by(8) {
+                    let wx = cx * 16 + lx as i32;
+                    let wz = cz * 16 + lz as i32;
+                    biomes_seen.insert(lookup_biome(generator.sample_climate(wx, SEA_LEVEL, wz)));
+                    let surface_y = (-60..=200)
+                        .rev()
+                        .find(|&y| {
+                            let b = chunk.get_block(lx, y, lz);
+                            b != palette.air && b != palette.water
+                        })
+                        .unwrap_or(-60);
+                    min_surface_y = min_surface_y.min(surface_y);
+                    max_surface_y = max_surface_y.max(surface_y);
+                    if !found_cave_air {
+                        for y in -50..(surface_y - 5) {
+                            if chunk.get_block(lx, y, lz) == palette.air {
+                                found_cave_air = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        min_surface_y < 55,
+        "expected ocean/valley < 55, got {min_surface_y}"
+    );
+    assert!(
+        max_surface_y > 95,
+        "expected peaks > 95, got {max_surface_y}"
+    );
+    assert!(
+        biomes_seen.len() >= 2,
+        "expected multiple distinct biomes, got {}",
+        biomes_seen.len()
+    );
+    assert!(found_cave_air, "expected underground 3D cave air blocks");
+}

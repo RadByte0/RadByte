@@ -179,15 +179,37 @@ impl VanillaOverworldGenerator {
         }
     }
 
-    /// Computes the surface Y height at world `(wx, wz)` using `final_density` + `blended` detail.
+    /// Computes 3D multi-noise density offset combining continentalness, erosion,
+    /// weirdness ridges/valleys, and true 3D blended noise for cliffs and overhangs.
+    #[must_use]
+    pub fn compute_3d_density_offset(&self, wx: i32, wy: i32, wz: i32) -> f64 {
+        let fx = f64::from(wx) * 0.25;
+        let fz = f64::from(wz) * 0.25;
+        let cont = self.continentalness.sample(fx, 0.0, fz);
+        let erosion = self.erosion.sample(fx, 0.0, fz);
+        let weird = self.weirdness.sample(fx, 0.0, fz);
+
+        let peaks = 1.0 - (3.0 * weird.abs() - 2.0).abs();
+        let river_carve = if weird.abs() < 0.04 { -0.35 } else { 0.0 };
+        let ruggedness = (1.0 - erosion.clamp(-1.0, 1.0)) * 0.5;
+        let ridge_boost = (peaks - 0.35) * ruggedness * 0.50;
+        let cont_boost = cont * 0.55;
+        let noise_3d = self.blended.sample(
+            f64::from(wx) * 0.018,
+            f64::from(wy) * 0.025,
+            f64::from(wz) * 0.018,
+        ) * 0.35;
+
+        cont_boost + ridge_boost + river_carve + noise_3d - 0.15
+    }
+
+    /// Computes the surface Y height at world `(wx, wz)` using `final_density` + 3D multi-noise offset.
     #[must_use]
     pub fn surface_height_at(&self, wx: i32, wz: i32) -> i32 {
-        let detail = self
-            .blended
-            .sample(f64::from(wx) * 0.05, 0.0, f64::from(wz) * 0.05)
-            * 0.15;
         for wy in (MIN_WORLD_Y..320).rev() {
-            if self.final_density.compute(wx, wy, wz) + detail > 0.0 {
+            if self.final_density.compute(wx, wy, wz) + self.compute_3d_density_offset(wx, wy, wz)
+                > 0.0
+            {
                 return wy;
             }
         }
@@ -237,15 +259,14 @@ impl VanillaOverworldGenerator {
                 let wz = base_z + (lz as i32);
                 let surface_biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
                 biomes[lx * 16 + lz] = surface_biome;
-                let detail = self
-                    .blended
-                    .sample(f64::from(wx) * 0.05, 0.0, f64::from(wz) * 0.05)
-                    * 0.15;
 
-                // Find surface height from interpolated density.
+                // Find surface height from interpolated density + 3D multi-noise offset.
                 let mut surface_y = MIN_WORLD_Y;
                 for wy in (MIN_WORLD_Y..320).rev() {
-                    if noise_chunk.sample_local(lx, wy, lz) + detail > 0.0 {
+                    if noise_chunk.sample_local(lx, wy, lz)
+                        + self.compute_3d_density_offset(wx, wy, wz)
+                        > 0.0
+                    {
                         surface_y = wy;
                         break;
                     }
@@ -264,7 +285,8 @@ impl VanillaOverworldGenerator {
                             palette.deepslate
                         }
                     } else {
-                        let density = noise_chunk.sample_local(lx, wy, lz) + detail;
+                        let density = noise_chunk.sample_local(lx, wy, lz)
+                            + self.compute_3d_density_offset(wx, wy, wz);
                         if density <= 0.0 {
                             if wy <= SEA_LEVEL {
                                 palette.water
