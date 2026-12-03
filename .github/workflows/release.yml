@@ -192,11 +192,15 @@ jobs:
           agent="${GITHUB_REPOSITORY}/RadBridge GitHub Actions"
           games="$MODRINTH_GAME_VERSIONS"
           if [[ -z "$games" ]]; then
+            min_ver='[1,7,2]'
+            if echo "$MODRINTH_LOADERS" | jq -e 'any(.[]; . == "fabric")' >/dev/null 2>&1; then
+              min_ver='[1,14]'
+            fi
             games=$(curl --fail-with-body --silent --show-error --max-time 60 \
-              --user-agent "$agent" "$api/tag/game_version" | jq -ce '
+              --user-agent "$agent" "$api/tag/game_version" | jq -ce --argjson min "$min_ver" '
                 [.[] | select(.version_type == "release") | .version
                  | select(test("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"))
-                 | select((split(".") | map(tonumber)) >= [1,7,2])]
+                 | select((split(".") | map(tonumber)) >= $min)]
                 | if length > 0 then . else error("No stable Minecraft releases found") end')
           fi
           metadata=$(jq -cn --arg project "$MODRINTH_PROJECT_ID" \
