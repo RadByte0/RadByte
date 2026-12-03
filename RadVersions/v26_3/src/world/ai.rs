@@ -737,3 +737,29 @@ mod desync_tests {
         assert!(iz.abs() < 1e-6);
     }
 }
+
+/// Strict vanilla mob cap limits for loaded areas and per-chunk spawning.
+pub struct MobCapLimits;
+
+impl MobCapLimits {
+    pub const MAX_HOSTILE: usize = 70;
+    pub const MAX_PASSIVE: usize = 15;
+    pub const MAX_PER_CHUNK: usize = 4;
+    pub const PASSIVE_SPAWN_COOLDOWN_TICKS: u64 = 400;
+}
+
+/// Returns `true` when spawning a mob of `is_hostile` in a chunk with `chunk_count` mobs
+/// respects both the global (`70` hostile / `15` passive) and per-chunk (`4`) caps.
+#[must_use]
+pub const fn can_spawn_under_cap(
+    is_hostile: bool,
+    global_count: usize,
+    chunk_count: usize,
+) -> bool {
+    let max_global = if is_hostile {
+        MobCapLimits::MAX_HOSTILE
+    } else {
+        MobCapLimits::MAX_PASSIVE
+    };
+    global_count < max_global && chunk_count < MobCapLimits::MAX_PER_CHUNK
+}

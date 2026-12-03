@@ -1508,3 +1508,25 @@ fn survival_e2e_phase3_v12_42_profile_cache_and_player_info_textures() {
     assert!(String::from_utf8_lossy(&wire).contains("sig_phase3"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn survival_e2e_phase4_v12_43_mob_caps_and_archetype_ai() {
+    use rad_version_26_3::world::ai::{
+        CreeperFuse, DesyncTimers, MobCapLimits, MobRng, can_spawn_under_cap,
+    };
+
+    assert!(can_spawn_under_cap(true, 69, 3));
+    assert!(!can_spawn_under_cap(true, MobCapLimits::MAX_HOSTILE, 0));
+    assert!(!can_spawn_under_cap(false, MobCapLimits::MAX_PASSIVE, 0));
+    assert!(!can_spawn_under_cap(false, 5, MobCapLimits::MAX_PER_CHUNK));
+
+    let mut fuse = CreeperFuse::default();
+    for _ in 0..29 {
+        assert!(!fuse.tick(4.0));
+    }
+    assert!(fuse.tick(4.0));
+
+    let t1 = DesyncTimers::new(&mut MobRng::new(101, 999, 0));
+    let t2 = DesyncTimers::new(&mut MobRng::new(102, 999, 0));
+    assert_ne!(t1.idle_pause_ticks, t2.idle_pause_ticks);
+}
