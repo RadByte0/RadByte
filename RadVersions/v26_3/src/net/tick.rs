@@ -684,32 +684,39 @@ pub async fn step_world_tick_in_area(
                 pitch,
                 on_ground,
             } => {
-                state
-                    .broadcast_in_dimension_except(
-                        dimension,
-                        &MoveEntityPosRot {
-                            entity_id: VarInt(entity_id),
-                            steps: Vec::new(),
-                            dx,
-                            dy,
-                            dz,
-                            yaw,
-                            pitch,
-                            on_ground,
-                        },
-                        None,
-                    )
-                    .await;
-                state
-                    .broadcast_in_dimension_except(
-                        dimension,
-                        &RotateHead {
-                            entity_id: VarInt(entity_id),
-                            head_yaw: yaw,
-                        },
-                        None,
-                    )
-                    .await;
+                let entity_pos = {
+                    let entities = state.entities.read().await;
+                    entities.mob_pos(entity_id)
+                };
+                let move_pkt = MoveEntityPosRot {
+                    entity_id: VarInt(entity_id),
+                    steps: Vec::new(),
+                    dx,
+                    dy,
+                    dz,
+                    yaw,
+                    pitch,
+                    on_ground,
+                };
+                let head_pkt = RotateHead {
+                    entity_id: VarInt(entity_id),
+                    head_yaw: yaw,
+                };
+                if let Some(pos) = entity_pos {
+                    state
+                        .broadcast_in_view_distance_except(dimension, pos, &move_pkt, None)
+                        .await;
+                    state
+                        .broadcast_in_view_distance_except(dimension, pos, &head_pkt, None)
+                        .await;
+                } else {
+                    state
+                        .broadcast_in_dimension_except(dimension, &move_pkt, None)
+                        .await;
+                    state
+                        .broadcast_in_dimension_except(dimension, &head_pkt, None)
+                        .await;
+                }
             }
             MobTickEvent::AttackedPlayer {
                 dimension: _,

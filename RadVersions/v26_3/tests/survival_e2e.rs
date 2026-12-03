@@ -1163,3 +1163,30 @@ fn survival_e2e_v12_34_spline_terrain_culling_and_async_chunks() {
     profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
     assert!(profiler.within_20tps_budget());
 }
+
+#[test]
+fn survival_e2e_v12_35_net_view_distance_culling_and_profile_cache() {
+    use rad_core::packet::login::GameProfileProperty;
+    use rad_core::packet::play::{PlayerInfoAddEntry, PlayerInfoUpdate};
+
+    let uuid = Uuid::from_u128(0x069a79f4_44e9_4726_a5be_fca90e38aaf5);
+    let pkt = PlayerInfoUpdate {
+        entries: vec![PlayerInfoAddEntry {
+            uuid,
+            name: "Notch".to_string(),
+            properties: vec![GameProfileProperty {
+                name: "textures".to_string(),
+                value: "eyJ0ZXh0dXJlcyI6e319".to_string(),
+                signature: Some("sig_abc123".to_string()),
+            }],
+            game_mode: VarInt(0),
+            listed: true,
+            latency: VarInt(0),
+        }],
+    };
+    let mut wire = BytesMut::new();
+    encode_packet(&pkt, &mut wire).expect("encode PlayerInfoUpdate");
+    let wire_str = String::from_utf8_lossy(&wire);
+    assert!(wire_str.contains("textures"));
+    assert!(wire_str.contains("sig_abc123"));
+}

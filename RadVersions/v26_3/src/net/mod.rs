@@ -751,6 +751,33 @@ impl ServerState {
         }
     }
 
+    /// Broadcasts an encoded packet to players in `dim` within `view_distance` of `entity_pos`.
+    pub async fn broadcast_in_view_distance_except<P: Packet>(
+        &self,
+        dim: crate::world::worldgen::DimensionId,
+        entity_pos: (f64, f64),
+        pkt: &P,
+        exclude_entity_id: Option<i32>,
+    ) {
+        let Ok(bytes) = encode_to_bytes(pkt) else {
+            return;
+        };
+        let vd = self.config.view_distance;
+        let players = self.players.read().await;
+        for (&eid, session) in players.iter() {
+            if Some(eid) != exclude_entity_id
+                && session.dimension == dim
+                && crate::world::async_chunks::is_within_view_distance(
+                    (session.x, session.z),
+                    entity_pos,
+                    vd,
+                )
+            {
+                let _ = session.tx.try_send(bytes.clone());
+            }
+        }
+    }
+
     /// Switches `entity_id` to `target_dim`, sending `Respawn`, new chunks, and updating visibility.
     /// Lazily loads `block_entities`, `block_ticks`, and `entities` for any unvisited chunks in `coords`.
     pub async fn ensure_chunks_extras_loaded(

@@ -1208,6 +1208,13 @@ impl EntityManager {
     }
 
     /// Advances the live mob simulation with player look/held-item state and world environment.
+    /// Returns the `(x, z)` coordinates of `entity_id` if present.
+    #[must_use]
+    pub fn mob_pos(&self, entity_id: i32) -> Option<(f64, f64)> {
+        self.mobs.get(&entity_id).map(|m| (m.x, m.z))
+    }
+
+    /// Advances all entities in `area` for one 20 TPS tick.
     pub fn tick_in_area_with_context(
         &mut self,
         world: &mut WorldState,
