@@ -220,7 +220,7 @@ impl VanillaOverworldGenerator {
         let weird = self.weirdness.sample(fx, 0.0, fz);
 
         let peaks = peaks_and_valleys(weird);
-        let t = (weird.abs() / 0.08).clamp(0.0, 1.0);
+        let t = (weird.abs() / 0.09).clamp(0.0, 1.0);
         let smooth = t * t * (3.0 - 2.0 * t);
         let river_carve = -0.35 * (1.0 - smooth);
         let erosion_flat = piecewise_spline(erosion, &[(-1.0, 1.0), (0.0, 0.5), (1.0, 0.1)]);
@@ -230,10 +230,10 @@ impl VanillaOverworldGenerator {
             &[(-1.0, -0.75), (-0.2, -0.25), (0.2, 0.05), (1.0, 0.45)],
         );
         let noise_3d = self.blended.sample(
-            f64::from(wx) * 0.018,
-            f64::from(wy) * 0.025,
-            f64::from(wz) * 0.018,
-        ) * 0.35;
+            f64::from(wx) * 0.024,
+            f64::from(wy) * 0.030,
+            f64::from(wz) * 0.024,
+        ) * 0.32;
 
         cont_boost + ridge_boost + river_carve + noise_3d - 0.35
     }

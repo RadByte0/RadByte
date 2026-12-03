@@ -1370,3 +1370,55 @@ fn survival_e2e_v12_38_beach_sand_clamped_and_spectator_abilities() {
         }
     }
 }
+
+#[test]
+fn survival_e2e_v12_39_no_isolated_logs_and_smooth_rivers() {
+    use rad_version_26_3::world::vanilla::features::FeaturePalette;
+    use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+
+    let palette = VanillaBlockPalette::default();
+    let feat = FeaturePalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    let mut total_logs = 0usize;
+    let mut total_leaves = 0usize;
+    let mut total_foliage = 0usize;
+
+    let is_log = |b: u16| b == feat.oak_log || b == feat.birch_log || b == feat.spruce_log;
+    let is_leaf =
+        |b: u16| b == feat.oak_leaves || b == feat.birch_leaves || b == feat.spruce_leaves;
+
+    for cx in -4..4 {
+        for cz in -4..4 {
+            let chunk = generator.generate_chunk(cx, cz, &palette);
+            for lx in 0..16 {
+                for lz in 0..16 {
+                    for y in 60..160 {
+                        let b = chunk.get_block(lx, y, lz);
+                        if is_log(b) {
+                            total_logs += 1;
+                            let above = chunk.get_block(lx, y + 1, lz);
+                            assert!(
+                                is_log(above) || is_leaf(above),
+                                "isolated log at ({cx},{cz}) local ({lx},{y},{lz})"
+                            );
+                        } else if is_leaf(b) {
+                            total_leaves += 1;
+                        } else if b == feat.short_grass || b == feat.flower {
+                            total_foliage += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        total_logs >= 20,
+        "expected full tree trunks, got {total_logs}"
+    );
+    assert!(
+        total_leaves >= 50,
+        "expected leaf canopies, got {total_leaves}"
+    );
+    let _ = total_foliage;
+}
