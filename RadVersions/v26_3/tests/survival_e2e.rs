@@ -1133,3 +1133,33 @@ fn survival_e2e_v12_33_overworld_3d_terrain_biomes_and_caves() {
     );
     assert!(found_cave_air, "expected underground 3D cave air blocks");
 }
+
+#[test]
+fn survival_e2e_v12_34_spline_terrain_culling_and_async_chunks() {
+    use rad_version_26_3::world::async_chunks::{
+        AsyncChunkPipeline, TickProfiler, is_within_view_distance,
+    };
+    use rad_version_26_3::world::vanilla::{
+        VanillaBlockPalette, VanillaOverworldGenerator, peaks_and_valleys, piecewise_spline,
+    };
+    use std::time::Instant;
+
+    let spline_val = piecewise_spline(0.0, &[(-1.0, -0.5), (1.0, 0.5)]);
+    assert!(spline_val.abs() < 1e-6);
+    assert!((peaks_and_valleys(0.0) - 0.0).abs() < 1e-6);
+
+    let palette = VanillaBlockPalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    let _chunk = generator.generate_chunk(0, 0, &palette);
+
+    assert!(is_within_view_distance((8.0, 8.0), (24.0, 24.0), 4));
+    assert!(!is_within_view_distance((8.0, 8.0), (200.0, 200.0), 4));
+
+    let pipeline = AsyncChunkPipeline::new(2, |cx, cz| (cx, cz));
+    pipeline.enqueue(0, 0);
+    let mut profiler = TickProfiler::new(50);
+    let start = Instant::now();
+    let _ = pipeline.drain_ready();
+    profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
+    assert!(profiler.within_20tps_budget());
+}

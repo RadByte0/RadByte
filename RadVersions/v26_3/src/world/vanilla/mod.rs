@@ -21,6 +21,36 @@ use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
 /// Vanilla Overworld sea level.
 pub const SEA_LEVEL: i32 = 63;
 
+/// Evaluates a piecewise-linear spline over sorted `(x, y)` control points.
+#[must_use]
+pub fn piecewise_spline(x: f64, points: &[(f64, f64)]) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if x <= points[0].0 {
+        return points[0].1;
+    }
+    for win in points.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        if x <= x1 {
+            let t = if (x1 - x0).abs() < f64::EPSILON {
+                0.0
+            } else {
+                (x - x0) / (x1 - x0)
+            };
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    points[points.len() - 1].1
+}
+
+/// Computes vanilla/Pumpkin `peaks_and_valleys` from `weirdness`.
+#[must_use]
+pub fn peaks_and_valleys(weirdness: f64) -> f64 {
+    1.0 - (3.0 * weirdness.abs() - 1.0).abs()
+}
+
 /// Block palette used by [`VanillaOverworldGenerator`].
 #[derive(Debug, Clone, Copy)]
 pub struct VanillaBlockPalette {
@@ -189,18 +219,21 @@ impl VanillaOverworldGenerator {
         let erosion = self.erosion.sample(fx, 0.0, fz);
         let weird = self.weirdness.sample(fx, 0.0, fz);
 
-        let peaks = 1.0 - (3.0 * weird.abs() - 2.0).abs();
+        let peaks = peaks_and_valleys(weird);
         let river_carve = if weird.abs() < 0.04 { -0.35 } else { 0.0 };
-        let ruggedness = (1.0 - erosion.clamp(-1.0, 1.0)) * 0.5;
-        let ridge_boost = (peaks - 0.35) * ruggedness * 0.50;
-        let cont_boost = cont * 0.55;
+        let erosion_flat = piecewise_spline(erosion, &[(-1.0, 1.0), (0.0, 0.5), (1.0, 0.1)]);
+        let ridge_boost = (peaks - 0.35) * erosion_flat * 0.50;
+        let cont_boost = piecewise_spline(
+            cont,
+            &[(-1.0, -0.75), (-0.2, -0.25), (0.2, 0.05), (1.0, 0.45)],
+        );
         let noise_3d = self.blended.sample(
             f64::from(wx) * 0.018,
             f64::from(wy) * 0.025,
             f64::from(wz) * 0.018,
         ) * 0.35;
 
-        cont_boost + ridge_boost + river_carve + noise_3d - 0.15
+        cont_boost + ridge_boost + river_carve + noise_3d - 0.35
     }
 
     /// Computes the surface Y height at world `(wx, wz)` using `final_density` + 3D multi-noise offset.

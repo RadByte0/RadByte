@@ -340,3 +340,18 @@ mod phase15_tests {
         assert!(report.contains("players=3"));
     }
 }
+
+/// Returns `true` if `entity_pos` is within `view_distance_chunks` (Chebyshev) of `player_pos`.
+#[must_use]
+pub fn is_within_view_distance(
+    player_pos: (f64, f64),
+    entity_pos: (f64, f64),
+    view_distance_chunks: i32,
+) -> bool {
+    let pcx = (player_pos.0.floor() as i32) >> 4;
+    let pcz = (player_pos.1.floor() as i32) >> 4;
+    let ecx = (entity_pos.0.floor() as i32) >> 4;
+    let ecz = (entity_pos.1.floor() as i32) >> 4;
+    let vd = view_distance_chunks.max(0);
+    (pcx - ecx).abs() <= vd && (pcz - ecz).abs() <= vd
+}
