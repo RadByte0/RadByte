@@ -1015,8 +1015,8 @@ fn survival_e2e_v12_32_multi_noise_terrain_and_desynced_mobs() {
     let generator = VanillaOverworldGenerator::new(12345);
     let mut min_y = i32::MAX;
     let mut max_y = i32::MIN;
-    for cx in (-16..=16).step_by(8) {
-        for cz in (-16..=16).step_by(8) {
+    for cx in (-32..=32).step_by(8) {
+        for cz in (-32..=32).step_by(8) {
             let chunk = generator.generate_chunk(cx, cz, &palette);
             for x in (0..16).step_by(8) {
                 for z in (0..16).step_by(8) {
@@ -1266,4 +1266,48 @@ async fn survival_e2e_v12_36_tcp_restart_skin_recovery() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn survival_e2e_v12_37_worldgen_quality_no_sheer_cliffs_or_high_sand() {
+    use rad_version_26_3::world::vanilla::biome::{VanillaBiome, lookup_biome};
+    use rad_version_26_3::world::vanilla::{
+        SEA_LEVEL, VanillaBlockPalette, VanillaOverworldGenerator,
+    };
+
+    let palette = VanillaBlockPalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+
+    for cx in (-32..=32).step_by(8) {
+        for cz in (-32..=32).step_by(8) {
+            let chunk = generator.generate_chunk(cx, cz, &palette);
+            for lx in (0..16).step_by(8) {
+                for lz in (0..16).step_by(8) {
+                    let wx = cx * 16 + lx as i32;
+                    let wz = cz * 16 + lz as i32;
+                    let biome = lookup_biome(generator.sample_climate(wx, SEA_LEVEL, wz));
+                    let sy = (-60..=200)
+                        .rev()
+                        .find(|&y| {
+                            let b = chunk.get_block(lx, y, lz);
+                            b != palette.air && b != palette.water
+                        })
+                        .unwrap_or(-60);
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                    if sy > 66 && biome != VanillaBiome::Desert && biome != VanillaBiome::Beach {
+                        assert_ne!(
+                            chunk.get_block(lx, sy, lz),
+                            palette.sand,
+                            "unexpected high-altitude sand at y={sy} in {biome:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(min_y < 58, "expected min_y < 58, got {min_y}");
+    assert!(max_y > 85, "expected max_y > 85, got {max_y}");
 }

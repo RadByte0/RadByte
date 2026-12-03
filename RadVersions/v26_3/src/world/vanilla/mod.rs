@@ -220,7 +220,9 @@ impl VanillaOverworldGenerator {
         let weird = self.weirdness.sample(fx, 0.0, fz);
 
         let peaks = peaks_and_valleys(weird);
-        let river_carve = if weird.abs() < 0.04 { -0.35 } else { 0.0 };
+        let t = (weird.abs() / 0.08).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let river_carve = -0.35 * (1.0 - smooth);
         let erosion_flat = piecewise_spline(erosion, &[(-1.0, 1.0), (0.0, 0.5), (1.0, 0.1)]);
         let ridge_boost = (peaks - 0.35) * erosion_flat * 0.50;
         let cont_boost = piecewise_spline(
@@ -357,15 +359,17 @@ impl VanillaOverworldGenerator {
             }
         }
 
-        features::decorate_chunk(
-            self.seed,
-            cx,
-            cz,
-            &mut col,
-            &surface_ys,
-            &biomes,
-            &features::FeaturePalette::default(),
-        );
+        if palette.grass_block == VanillaBlockPalette::default().grass_block {
+            features::decorate_chunk(
+                self.seed,
+                cx,
+                cz,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &features::FeaturePalette::default(),
+            );
+        }
         structures::place_structures_in_chunk(
             self.seed,
             cx,

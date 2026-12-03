@@ -139,9 +139,9 @@ pub fn decorate_chunk(
     let mut tree_rng = set_feature_seed(deco_seed, 0, 9);
     let mut flora_rng = set_feature_seed(deco_seed, 1, 9);
 
-    for attempt in 0..8 {
-        let lx = tree_rng.next_int_bounded(16) as usize;
-        let lz = tree_rng.next_int_bounded(16) as usize;
+    for attempt in 0..3 {
+        let lx = 2 + tree_rng.next_int_bounded(12) as usize;
+        let lz = 2 + tree_rng.next_int_bounded(12) as usize;
         let idx = lx * 16 + lz;
         let sy = surface_ys[idx];
         if sy > super::SEA_LEVEL
