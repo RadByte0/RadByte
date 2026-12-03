@@ -1343,6 +1343,8 @@ fn survival_e2e_v12_38_beach_sand_clamped_and_spectator_abilities() {
     };
 
     let spec = PlayerAbilities::for_game_mode(3);
+    assert_eq!(PlayerAbilities::ID, 0x41);
+    assert_ne!(PlayerAbilities::ID, 0x3E);
     assert_eq!(spec.flags, 0x07);
     assert!((spec.flying_speed - 0.05).abs() < 1e-6);
 

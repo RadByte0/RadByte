@@ -1025,7 +1025,7 @@ impl Packet for PlayLogin {
     }
 }
 
-/// Clientbound Player Abilities packet (`0x3E`) syncing flight/invulnerability flags.
+/// Clientbound Player Abilities packet (`0x41`) syncing flight/invulnerability flags.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerAbilities {
     /// Bitmask: `0x01` Invulnerable, `0x02` Flying, `0x04` Allow Flying, `0x08` Creative Mode.
@@ -1054,7 +1054,7 @@ impl PlayerAbilities {
 }
 
 impl Packet for PlayerAbilities {
-    const ID: i32 = 0x3E;
+    const ID: i32 = 0x41;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
@@ -1085,6 +1085,11 @@ mod player_abilities_tests {
 
     #[test]
     fn player_abilities_roundtrip_and_game_mode_flags() {
+        assert_eq!(PlayerAbilities::ID, 0x41);
+        assert_ne!(PlayerAbilities::ID, 0x3E);
+        assert_ne!(PlayerAbilities::ID, PlayerInfoRemove::ID);
+        assert_ne!(PlayerAbilities::ID, PlayerInfoUpdate::ID);
+        assert_ne!(PlayerAbilities::ID, SynchronizePlayerPosition::ID);
         let spec = PlayerAbilities::for_game_mode(3);
         assert_eq!(spec.flags, 0x07);
         assert_eq!(PlayerAbilities::for_game_mode(1).flags, 0x0D);
