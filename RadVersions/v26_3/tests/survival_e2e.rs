@@ -1333,3 +1333,40 @@ fn survival_e2e_v12_37_spectator_abilities_and_deterministic_seed() {
         (0..16).any(|x| (40..100).any(|y| c1.get_block(x, y, 8) != c3.get_block(x, y, 8)));
     assert!(differs, "different seeds should produce different terrain");
 }
+
+#[test]
+fn survival_e2e_v12_38_beach_sand_clamped_and_spectator_abilities() {
+    use rad_core::packet::play::PlayerAbilities;
+    use rad_version_26_3::world::vanilla::biome::{VanillaBiome, lookup_biome};
+    use rad_version_26_3::world::vanilla::{
+        SEA_LEVEL, VanillaBlockPalette, VanillaOverworldGenerator,
+    };
+
+    let spec = PlayerAbilities::for_game_mode(3);
+    assert_eq!(spec.flags, 0x07);
+    assert!((spec.flying_speed - 0.05).abs() < 1e-6);
+
+    let palette = VanillaBlockPalette::default();
+    let generator = VanillaOverworldGenerator::new(12345);
+    for cx in (-16..=16).step_by(8) {
+        for cz in (-16..=16).step_by(8) {
+            let chunk = generator.generate_chunk(cx, cz, &palette);
+            for lx in (0..16).step_by(8) {
+                for lz in (0..16).step_by(8) {
+                    let wx = cx * 16 + lx as i32;
+                    let wz = cz * 16 + lz as i32;
+                    let biome = lookup_biome(generator.sample_climate(wx, SEA_LEVEL, wz));
+                    if biome != VanillaBiome::Desert {
+                        for y in 66..=160 {
+                            assert_ne!(
+                                chunk.get_block(lx, y, lz),
+                                palette.sand,
+                                "sand should not spawn above y=65 in {biome:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

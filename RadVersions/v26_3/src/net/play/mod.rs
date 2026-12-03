@@ -157,6 +157,10 @@ pub(super) async fn run_play(
         },
         &mut init_batch,
     );
+    let _ = encode_packet(
+        &rad_core::packet::play::PlayerAbilities::for_game_mode(init_mode),
+        &mut init_batch,
+    );
 
     let mut inventory = PlayerInventory::new_with_registries(Arc::clone(&state.registries));
     let mut open_chest_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;

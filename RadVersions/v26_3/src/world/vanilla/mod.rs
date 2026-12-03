@@ -410,8 +410,18 @@ impl VanillaOverworldGenerator {
         palette: &VanillaBlockPalette,
     ) -> u16 {
         if wy == surface_y {
+            if wy > 115 {
+                return palette.snow_block;
+            }
             return match biome {
-                VanillaBiome::Desert | VanillaBiome::Beach => palette.sand,
+                VanillaBiome::Desert => palette.sand,
+                VanillaBiome::Beach => {
+                    if wy <= 65 {
+                        palette.sand
+                    } else {
+                        palette.grass_block
+                    }
+                }
                 VanillaBiome::Badlands => palette.terracotta,
                 VanillaBiome::SnowyPeaks | VanillaBiome::SnowyPlains => palette.snow_block,
                 VanillaBiome::Ocean | VanillaBiome::DeepOcean | VanillaBiome::River => {
@@ -426,7 +436,14 @@ impl VanillaOverworldGenerator {
         }
         if wy >= surface_y - 3 && wy < surface_y {
             return match biome {
-                VanillaBiome::Desert | VanillaBiome::Beach => palette.sand,
+                VanillaBiome::Desert => palette.sand,
+                VanillaBiome::Beach => {
+                    if surface_y <= 65 {
+                        palette.sand
+                    } else {
+                        palette.dirt
+                    }
+                }
                 VanillaBiome::Badlands => palette.terracotta,
                 _ => palette.dirt,
             };
