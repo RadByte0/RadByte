@@ -1,7 +1,7 @@
 //! Deterministic multi-chunk vanilla structures (`StructureStart` / `StructurePieces`).
 
 use super::random::Xoroshiro128PlusPlus;
-use crate::world::anvil::{ChunkColumn, MIN_WORLD_Y};
+use crate::world::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 
 #[derive(Debug, Clone, Copy)]
 pub struct StructurePalette {
@@ -112,7 +112,7 @@ fn fill_clipped(
     let z0 = bounds.min_z.max(min_wz);
     let z1 = bounds.max_z.min(max_wz);
     let y0 = bounds.min_y.max(MIN_WORLD_Y);
-    let y1 = bounds.max_y.min(319);
+    let y1 = bounds.max_y.min(MAX_WORLD_Y_MINUS_1);
 
     for wx in x0..=x1 {
         for wz in z0..=z1 {

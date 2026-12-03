@@ -98,7 +98,7 @@ impl Default for LevelMetadata {
             spawn_y: 64,
             spawn_z: 0,
             game_type: 0,
-            data_version: 4790,
+            data_version: 5023,
         }
     }
 }
@@ -1054,7 +1054,7 @@ mod tests {
             spawn_y: 72,
             spawn_z: 35,
             game_type: 0,
-            data_version: 4790,
+            data_version: 5023,
         };
         meta.write_atomic(&dir).unwrap();
         let loaded = LevelMetadata::load_from_dir(&dir);

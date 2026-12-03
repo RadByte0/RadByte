@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// World Anvil `DataVersion` for Minecraft Java 26.3.
-pub const WORLD_DATA_VERSION_26_3: i32 = 4790;
+pub const WORLD_DATA_VERSION_26_3: i32 = 5023;
 
 /// Current RadByte world storage schema version (`radbyte_world_profile.json`).
 pub const WORLD_STORAGE_SCHEMA_VERSION: u32 = 1;
@@ -63,7 +63,7 @@ pub struct VersionDescriptor {
     pub game_version: &'static str,
     /// Network protocol version (e.g. `777`).
     pub protocol_version: i32,
-    /// World Anvil `DataVersion` (e.g. `4790`).
+    /// World Anvil `DataVersion` (e.g. `5023` for Minecraft 26.3).
     pub world_data_version: i32,
     /// Registry/data snapshot version identifier.
     pub registry_version: &'static str,
@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(find_by_protocol(776), None);
         assert_eq!(find_by_protocol(778), None);
         assert_eq!(find_by_game_version("26.4"), None);
-        assert_eq!(MC_26_3.world_data_version, 4790);
+        assert_eq!(MC_26_3.world_data_version, 5023);
         assert_eq!(MC_26_3.abi_version, 1);
     }
 
@@ -552,9 +552,9 @@ mod tests {
         // Must not create files during compatibility check
         assert!(!empty.join(WORLD_PROFILE_FILE).exists());
 
-        // Confirmed legacy RadByte world (level.dat with DataVersion 4790, no profile json)
+        // Confirmed legacy RadByte world (level.dat with DataVersion 5023, no profile json)
         let legacy = temp_dir("legacy");
-        write_test_level_dat(&legacy, Some(4790));
+        write_test_level_dat(&legacy, Some(5023));
         assert_eq!(
             check_world_compatibility(&legacy, &MC_26_3).unwrap(),
             WorldCompatibility::ConfirmedLegacyRadByteWorld
@@ -630,7 +630,7 @@ mod tests {
         WorldMechanicsProfile::from_descriptor(&MC_26_3)
             .write_atomic(&src)
             .unwrap();
-        write_test_level_dat(&src, Some(4790));
+        write_test_level_dat(&src, Some(5023));
 
         // Same path rejected
         assert!(matches!(

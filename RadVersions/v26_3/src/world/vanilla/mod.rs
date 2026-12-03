@@ -18,8 +18,8 @@ use random::Xoroshiro128PlusPlus;
 use crate::world::OVERWORLD_SECTIONS;
 use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
 
-/// Vanilla Overworld sea level.
-pub const SEA_LEVEL: i32 = 63;
+/// Vanilla Overworld sea level for Minecraft 26.3.
+pub const SEA_LEVEL: i32 = 64;
 
 /// Evaluates a piecewise-linear spline over sorted `(x, y)` control points.
 #[must_use]

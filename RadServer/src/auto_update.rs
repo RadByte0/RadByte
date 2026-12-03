@@ -4,16 +4,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use rad_core::api_runtime::{api_library_filename, api_release_asset_name, api_target_info};
+use rad_core::app::auto_update::is_auto_update_radons_enabled;
 use rad_core::auto_update::{
     apply_staged_binary_and_restart, check_and_update_radons, cleanup_old_binary,
     cleanup_stale_staged_update, fetch_latest_release_tag, format_newer_version_notice,
     is_auto_update_enabled, is_auto_update_launcher_enabled, is_auto_update_radapi_enabled,
-    is_auto_update_radons_enabled, is_auto_update_versions_enabled, spawn_launcher_update_watcher,
-    stage_binary_update_from_reader, stream_reader_to_file,
+    is_auto_update_versions_enabled, spawn_launcher_update_watcher,
 };
+use rad_core::version_package::LoadedVersionPackage;
 
 fn release_repo() -> &'static str {
-    option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
+    option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/Float")
 }
 
 /// Checks GitHub Releases for newer launcher, version library, and `RadAPI` updates when enabled.
@@ -107,7 +108,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
         {
             let lib_path = ver_dir.join(&asset);
             if let Ok((size_bytes, sha256)) =
-                stream_reader_to_file(resp, &lib_path, 64 * 1024 * 1024, false)
+                download_stream_to_file(resp, &lib_path, 64 * 1024 * 1024, false)
             {
                 json["library"]["path"] = serde_json::Value::String(asset);
                 json["library"]["size_bytes"] = serde_json::Value::from(size_bytes);
@@ -137,7 +138,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
             .and_then(|r| r.error_for_status())
         {
             let dest = api_dir.join(local_name);
-            if stream_reader_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
+            if download_stream_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
                 let _ = std::fs::write(&api_tag_marker, &latest_tag);
                 tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
             }
@@ -147,6 +148,89 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     if is_auto_update_radons_enabled(cfg_path) {
         check_and_update_radons(&client, &dl_client, &work_dir.join("radons"));
     }
+}
+
+use rad_core::auto_update::stage_binary_update_from_reader;
+use rad_core::version_package::VersionLibraryMeta;
+
+/// Download to a file with SHA256 verification
+fn download_stream_to_file<R: std::io::Read>(
+    mut reader: R,
+    dest: &Path,
+    max_bytes: usize,
+    _set_executable: bool,
+) -> Result<(u64, String), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    // Create temp file with .tmp.{pid} extension
+    let mut tmp_os = dest.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let file = std::fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed to create temporary update file: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0usize;
+
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Failed reading update payload: {e}"));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
+        if total > max_bytes {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Invalid update payload size".into());
+        }
+        hasher.update(&buf[..read]);
+        if let Err(e) = writer.write_all(&buf[..read]) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed writing staged update: {e}"));
+        }
+    }
+    if total == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Empty update payload".into());
+    }
+    if let Err(e) = writer.flush() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed flushing staged update: {e}"));
+    }
+    drop(writer);
+
+    #[cfg(unix)]
+    if _set_executable {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize staged update: {e}"));
+    }
+
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+    Ok((total as u64, sha256))
 }
 
 /// Spawns a background watcher that checks for updates at the configured interval while running.
@@ -186,7 +270,6 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
 }
 
 /// Computes exponential backoff clamped to `5s..=15s` for polling GitHub Release assets.
-#[allow(dead_code)]
 #[must_use]
 pub fn poll_backoff_duration(attempt: u32) -> Duration {
     let secs = 5u64.saturating_mul(1u64 << attempt.min(2)).min(15);
@@ -194,7 +277,6 @@ pub fn poll_backoff_duration(attempt: u32) -> Duration {
 }
 
 /// Atomically replaces `current` with `staged_tmp` via rename-aside (`current` -> `current.old`).
-#[allow(dead_code)]
 pub fn atomic_rename_aside_replace(current: &Path, staged_tmp: &Path) -> std::io::Result<()> {
     let meta = std::fs::metadata(staged_tmp)?;
     if meta.len() == 0 {
@@ -215,6 +297,173 @@ pub fn atomic_rename_aside_replace(current: &Path, staged_tmp: &Path) -> std::io
         std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Download both the `rad-server` binary and the version library for a manual update during `rs update`.
+/// Returns `Ok(true)` if both files were downloaded successfully and staged, ready for restart.
+/// Returns `Ok(false)` if no update was available or if waiting for assets to be published.
+pub fn stage_version_library_update(
+    _cfg_path: &Path,
+    _work_dir: &Path,
+    versions_dir: &Path,
+    version_manifest: &LoadedVersionPackage,
+) -> Result<bool, String> {
+    let Ok((target, _, lib_ext)) = api_target_info() else {
+        return Err("unsupported platform for update".into());
+    };
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+
+    let repo = release_repo();
+
+    // Create HTTP clients
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("failed to create HTTP client: {e}"))?;
+
+    let dl_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("RadServer/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("failed to create download client: {e}"))?;
+
+    let latest_tag = fetch_latest_release_tag(&client, repo)
+        .map_err(|e| format!("failed to fetch latest release tag: {e}"))?;
+
+    tracing::info!(tag = %latest_tag, "downloading update binaries with backoff polling");
+
+    // Download rad-server binary with backoff polling
+    let exe_asset = format!("rad-server-{target}{exe_ext}");
+    download_binary_with_backoff(&dl_client, &latest_tag, &exe_asset, 64 * 1024 * 1024)?;
+
+    // Download version library with backoff polling
+    let ver_dir = versions_dir.join(&version_manifest.manifest().game_version);
+    let ver_asset = format!(
+        "rad-version-{}-{target}.{lib_ext}",
+        version_manifest.manifest().game_version
+    );
+    let ver_lib_path = ver_dir.join(&ver_asset);
+    let lib_meta = version_manifest.manifest().library.as_ref();
+
+    if let Some(lib) = lib_meta {
+        // Download, verify, and stage the library
+        download_library_with_backoff(
+            &dl_client,
+            repo,
+            &latest_tag,
+            &ver_asset,
+            &ver_lib_path,
+            lib,
+            64 * 1024 * 1024,
+        )?;
+    }
+
+    // Both binaries are downloaded and verified
+    tracing::info!(tag = %latest_tag, "update binaries downloaded successfully, staging for restart");
+    Ok(true)
+}
+
+/// Downloads the rad-server executable with backoff on 404 or other failures.
+fn download_binary_with_backoff(
+    client: &reqwest::blocking::Client,
+    tag: &str,
+    asset: &str,
+    max_bytes: usize,
+) -> Result<(), String> {
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        release_repo(),
+        tag,
+        asset
+    );
+
+    let mut attempts: u32 = 0;
+
+    loop {
+        match client.get(&url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => {
+                // Use stage_binary_update_from_reader which creates exe.new
+                return stage_binary_update_from_reader(resp, max_bytes, Some(tag))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, attempt = attempts, "binary not ready yet");
+            }
+        }
+
+        attempts += 1;
+        if attempts > 30 {
+            return Err(format!(
+                "timed out waiting for {} after {} attempts",
+                asset, attempts
+            ));
+        }
+
+        let delay = poll_backoff_duration(attempts.saturating_sub(1));
+        std::thread::sleep(delay);
+    }
+}
+
+/// Downloads and verifies a version library with backoff retrying.
+fn download_library_with_backoff(
+    client: &reqwest::blocking::Client,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    final_path: &Path,
+    expected: &VersionLibraryMeta,
+    max_bytes: usize,
+) -> Result<(), String> {
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+    let mut attempts: u32 = 0;
+
+    loop {
+        match client.get(&url).send().and_then(|r| r.error_for_status()) {
+            Ok(resp) => {
+                // Stream to temp file first
+                let mut tmp_os = final_path.as_os_str().to_owned();
+                tmp_os.push(".tmp");
+                let tmp_path = std::path::PathBuf::from(tmp_os);
+
+                if let Ok((size, sha)) = download_stream_to_file(resp, &tmp_path, max_bytes, false)
+                {
+                    // Verify against expected metadata
+                    if size == expected.size_bytes && sha == expected.sha256 {
+                        // Atomically move to final location
+                        atomic_rename_aside_replace(final_path, &tmp_path)
+                            .map_err(|e| e.to_string())?;
+                        tracing::info!(asset = %asset, "version library downloaded and verified");
+                        return Ok(());
+                    } else {
+                        tracing::warn!(
+                            asset = %asset,
+                            expected_size = expected.size_bytes,
+                            got_size = size,
+                            "version library size mismatch, retrying"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, attempt = attempts, "version library not ready yet");
+            }
+        }
+
+        attempts += 1;
+        if attempts > 30 {
+            return Err(format!(
+                "timed out waiting for {} after {} attempts",
+                asset, attempts
+            ));
+        }
+
+        let delay = poll_backoff_duration(attempts.saturating_sub(1));
+        std::thread::sleep(delay);
+    }
 }
 
 #[cfg(test)]

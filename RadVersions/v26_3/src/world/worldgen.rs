@@ -681,7 +681,7 @@ fn generate_overworld(
     cz: i32,
     palette: &WorldgenPalette,
 ) {
-    const SEA_LEVEL: i32 = 62;
+    const SEA_LEVEL: i32 = 64;
     let mut center_biome = OverworldBiome::Plains;
     let mut center_surface = 64;
 

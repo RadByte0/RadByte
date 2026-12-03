@@ -23,7 +23,7 @@ RadLimbo             ──▶ RadCore (protocol, status, login/play limbo)
 |---|---|---|
 | `game_version` | `"26.3"` | Minecraft Java game version |
 | `protocol_version` | `777` | Network protocol version (`rad_core::PROTOCOL_VERSION`) |
-| `world_data_version` | `4790` | Anvil `DataVersion` in `level.dat` / chunks |
+| `world_data_version` | `5023` | Anvil `DataVersion` in `level.dat` / chunks |
 | `storage_schema_version` | `1` | Schema of additional world files (`radbyte_world_profile.json`, `sim_queue.json`, etc.) |
 | `RAD_VERSION_ABI_VERSION` | `1` | C ABI v1 between `RadServer` and `rad_version_26_3.dll` |
 | `SERVER_CONFIG_VERSION` | `1` | `rad.properties` configuration schema |

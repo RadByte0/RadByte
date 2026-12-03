@@ -1351,7 +1351,7 @@ async fn headless_production_persistence_shutdown_crash_backup_restore() {
         "profile_id": "mc_26_3",
         "game_version": "26.3",
         "protocol_version": 777,
-        "world_data_version": 4790,
+        "world_data_version": 5023,
         "storage_schema_version": 1
     });
     std::fs::write(

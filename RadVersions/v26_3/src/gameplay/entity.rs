@@ -2617,7 +2617,7 @@ pub fn write_entities_to_world_mca(
 
     for ((dim, cx, cz), nbt_entities) in by_chunk {
         let mut root = BTreeMap::new();
-        root.insert("DataVersion".to_owned(), NbtTag::Int(4790));
+        root.insert("DataVersion".to_owned(), NbtTag::Int(5023));
         root.insert("Position".to_owned(), NbtTag::IntArray(vec![cx, cz]));
         root.insert("Entities".to_owned(), NbtTag::List(nbt_entities));
 

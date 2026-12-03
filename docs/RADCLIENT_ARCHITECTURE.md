@@ -9,7 +9,7 @@ This document describes the boundaries for the future client application `RadCli
    - Supports `Handshake`, `Status`/`Ping`, `Login` (with `SetCompression` and `LoginDisconnect`), `Configuration` (`KnownPacks`, `FinishConfiguration`), and `Play` (`PlayLogin`, `KeepAlive`, `SynchronizePlayerPosition` → `ConfirmTeleportation`).
    - Has frame size limits, timeouts, and does not store or log passwords or tokens.
 2. **`rad-version`** (`RadVersions/common/src/lib.rs`, `shapes.rs`, `physics.rs`):
-   - `VersionDescriptor`, `VersionCapabilities`, `MC_26_3` (`game_version = "26.3"`, `protocol_version = 777`, `world_data_version = 4790`, `storage_schema_version = 1`, `abi_version = 1`).
+   - `VersionDescriptor`, `VersionCapabilities`, `MC_26_3` (`game_version = "26.3"`, `protocol_version = 777`, `world_data_version = 5023`, `storage_schema_version = 1`, `abi_version = 1`).
    - `WorldMechanicsProfile` and `check_world_compatibility` for explicit world compatibility verification.
 
 ## Boundaries of Future `RadClient` Subsystems (Not a Server Dependency)

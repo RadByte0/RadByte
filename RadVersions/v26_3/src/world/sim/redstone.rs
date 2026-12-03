@@ -198,7 +198,7 @@ pub(super) fn is_block_strongly_powered_at(
     if !is_solid_conductor_with(blk, regs) {
         return false;
     }
-    if by < 319
+    if by < MAX_WORLD_Y_MINUS_1
         && RedstoneWireState::from_state_id_with(world.get_block_in(dim, bx, by + 1, bz), regs)
             .is_some_and(|w| w.power > 0)
     {
@@ -213,7 +213,7 @@ pub(super) fn is_block_strongly_powered_at(
         (0, 0, -1),
     ] {
         let ny = by + oy;
-        if !(MIN_WORLD_Y..=319).contains(&ny) {
+        if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&ny) {
             continue;
         }
         let ns = world.get_block_in(dim, bx + ox, ny, bz + oz);
@@ -252,7 +252,7 @@ fn is_piston_powered_at(
                 continue;
             }
             let ny = py + oy;
-            if !(MIN_WORLD_Y..=319).contains(&ny) {
+            if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&ny) {
                 continue;
             }
             let nx = px + ox;
@@ -268,7 +268,7 @@ fn is_piston_powered_at(
         false
     };
 
-    check_pos(world, x, y, z, false) || (y < 319 && check_pos(world, x, y + 1, z, true))
+    check_pos(world, x, y, z, false) || (y < MAX_WORLD_Y_MINUS_1 && check_pos(world, x, y + 1, z, true))
 }
 
 /// Computes the oriented block state ID using `regs` when a player places `raw_state`.
@@ -768,7 +768,7 @@ impl WorldSim {
                 let cx = x + dx * step;
                 let cy = y + dy * step;
                 let cz = z + dz * step;
-                if !(MIN_WORLD_Y..=319).contains(&cy) {
+                if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&cy) {
                     return Vec::new();
                 }
                 let cs = world.get_block_in(dim, cx, cy, cz);
@@ -796,7 +796,7 @@ impl WorldSim {
             let hx = x + dx;
             let hy = y + dy;
             let hz = z + dz;
-            if (MIN_WORLD_Y..=319).contains(&hy) && world.set_block_in(dim, hx, hy, hz, head_state)
+            if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy) && world.set_block_in(dim, hx, hy, hz, head_state)
             {
                 updates.push((hx, hy, hz, head_state));
             }
@@ -808,7 +808,7 @@ impl WorldSim {
             let hx = x + dx;
             let hy = y + dy;
             let hz = z + dz;
-            if (MIN_WORLD_Y..=319).contains(&hy)
+            if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy)
                 && regs
                     .block_by_state(world.get_block_in(dim, hx, hy, hz))
                     .is_some_and(|b| b.name == "minecraft:piston_head")
@@ -824,7 +824,7 @@ impl WorldSim {
                 let px = x + dx * 2;
                 let py = y + dy * 2;
                 let pz = z + dz * 2;
-                if (MIN_WORLD_Y..=319).contains(&py) {
+                if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&py) {
                     let pull_state = world.get_block_in(dim, px, py, pz);
                     if !is_piston_replaceable_with(pull_state, &regs)
                         && !is_piston_immovable_with(pull_state, &regs)
@@ -854,7 +854,7 @@ impl WorldSim {
                     (0, 0, -1),
                 ] {
                     let ny = uy + oy;
-                    if (MIN_WORLD_Y..=319).contains(&ny) {
+                    if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&ny) {
                         let nb = world.get_block_in(dim, ux + ox, ny, uz + oz);
                         if is_redstone_wire_with(nb, &regs) {
                             extra_updates
@@ -1211,7 +1211,7 @@ impl WorldSim {
                         continue;
                     }
                     let py = y + dy;
-                    if (MIN_WORLD_Y..=319).contains(&py)
+                    if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&py)
                         && piston_info_with(world.get_block_in(dim, x + dx, py, z + dz), &regs)
                             .is_some()
                     {

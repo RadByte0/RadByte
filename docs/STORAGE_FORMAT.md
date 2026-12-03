@@ -2,7 +2,7 @@
 
 This document describes the on-disk world storage format used by `RadServer` (`RadVersions/v26_3`).
 
-> **Important:** `RadServer` uses Minecraft Java 26.3 (`DataVersion = 4790`) Anvil `.mca` region files, `level.dat`, and `playerdata/<uuid>.dat` NBT files. Foreign or corrupt `.mca` chunk entries are detected on read and protected from being overwritten.
+> **Important:** `RadServer` uses Minecraft Java 26.3 (`DataVersion = 5023`) Anvil `.mca` region files, `level.dat`, and `playerdata/<uuid>.dat` NBT files. Foreign or corrupt `.mca` chunk entries are detected on read and protected from being overwritten.
 
 ## 1. World Directory Layout
 

@@ -188,7 +188,7 @@ fn vanilla_import_preserves_properties_metadata_biomes_and_separates_rad1() {
     be.insert("z".into(), NbtTag::Int(2));
 
     let mut root = BTreeMap::new();
-    root.insert("DataVersion".into(), NbtTag::Int(4790));
+    root.insert("DataVersion".into(), NbtTag::Int(5023));
     root.insert(
         "sections".into(),
         NbtTag::List(vec![NbtTag::Compound(sec4)]),
@@ -205,7 +205,7 @@ fn vanilla_import_preserves_properties_metadata_biomes_and_separates_rad1() {
     assert_eq!(detect_storage_format(b"RAD1\x00"), StorageFormat::Rad1);
 
     let imported = ChunkColumn::decode_vanilla_nbt_chunk_with_metadata(&nbt_buf).unwrap();
-    assert_eq!(imported.data_version, Some(4790));
+    assert_eq!(imported.data_version, Some(5023));
     assert_eq!(imported.block_entities.len(), 1);
     assert_eq!(
         imported.section_biomes,
@@ -310,7 +310,7 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     custom_meta.insert("seed_hint".into(), NbtTag::Long(987_654_321));
 
     let mut root = BTreeMap::new();
-    root.insert("DataVersion".into(), NbtTag::Int(4790));
+    root.insert("DataVersion".into(), NbtTag::Int(5023));
     root.insert("xPos".into(), NbtTag::Int(1));
     root.insert("yPos".into(), NbtTag::Int(-4));
     root.insert("zPos".into(), NbtTag::Int(-1));
@@ -394,7 +394,7 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
         panic!("exported payload must be a named NBT compound");
     };
     assert_eq!(root_name, "");
-    assert_eq!(dst_root.get("DataVersion"), Some(&NbtTag::Int(4790)));
+    assert_eq!(dst_root.get("DataVersion"), Some(&NbtTag::Int(5023)));
     assert_eq!(dst_root.get("InhabitedTime"), Some(&NbtTag::Long(42_000)));
     assert_eq!(dst_root.get("LastUpdate"), Some(&NbtTag::Long(99_999)));
     assert_eq!(
@@ -440,7 +440,7 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
 
     // Re-import exported vanilla NBT and verify all mutated & untouched blocks.
     let reimported = ChunkColumn::decode_vanilla_nbt_chunk_with_metadata(&dst_raw_nbt).unwrap();
-    assert_eq!(reimported.data_version, Some(4790));
+    assert_eq!(reimported.data_version, Some(5023));
     assert_eq!(reimported.column.get_block(0, 64, 0), mc_blocks::STONE);
     assert_eq!(reimported.column.get_block(1, 65, 1), wheat_age5);
     assert_eq!(reimported.column.get_block(2, 66, 2), mc_blocks::CHEST);

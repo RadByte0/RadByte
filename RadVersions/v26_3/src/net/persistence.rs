@@ -85,7 +85,7 @@ impl SavedPlayerData {
     #[must_use]
     pub fn to_nbt(&self, registries: &crate::registries::Version26_3Registries) -> NbtTag {
         let mut root = std::collections::BTreeMap::new();
-        root.insert("DataVersion".to_owned(), NbtTag::Int(4790));
+        root.insert("DataVersion".to_owned(), NbtTag::Int(5023));
         root.insert(
             "Pos".to_owned(),
             NbtTag::List(vec![
@@ -326,7 +326,7 @@ pub(super) fn format_vanilla_player_stats(stats: &PlayerStats) -> serde_json::Re
                 "radbyte:mobs_killed": stats.mobs_killed
             }
         },
-        "DataVersion": 4790
+        "DataVersion": 5023
     }))
 }
 

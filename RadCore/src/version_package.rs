@@ -45,7 +45,7 @@ pub struct RadVersionInfo {
     pub abi_version: u32,
     /// Minecraft network protocol version (e.g. `777`).
     pub protocol_version: i32,
-    /// World Anvil data version (e.g. `4790`).
+    /// World Anvil data version (e.g. `5023` for Minecraft 26.3).
     pub world_data_version: i32,
     /// NUL-terminated UTF-8 game version string (e.g. `"26.3"`).
     pub game_version: [u8; 32],

@@ -27,7 +27,7 @@ impl GameVersion {
             game_version: MINECRAFT_VERSION.to_owned(),
             protocol_version: PROTOCOL_VERSION,
             content_version: 1,
-            world_data_version: 4790,
+            world_data_version: 5023,
         }
     }
 }

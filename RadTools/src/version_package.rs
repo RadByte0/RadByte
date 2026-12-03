@@ -124,7 +124,7 @@ pub fn create(data: &Path, library: &Path, versions: &Path) -> Result<(), String
             game_version: "26.3".into(),
             protocol_version: 777,
             package_format_version: 1,
-            world_data_version: 4790,
+            world_data_version: 5023,
             source: "local user-supplied data; provenance not verified".into(),
             generated_utc: utc_now()?,
             notes: None,

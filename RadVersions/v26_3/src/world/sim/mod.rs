@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::registries::Version26_3Registries;
 use crate::world::WorldState;
-use crate::world::anvil::MIN_WORLD_Y;
+use crate::world::anvil::{MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 use crate::world::worldgen::DimensionId;
 
 fn is_gravity_block(state: u16, regs: &Version26_3Registries) -> bool {

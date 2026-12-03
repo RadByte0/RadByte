@@ -25,6 +25,8 @@ use crate::world::OVERWORLD_SECTIONS;
 pub const MIN_WORLD_Y: i32 = -64;
 /// Maximum exclusive world Y coordinate in standard Overworld.
 pub const MAX_WORLD_Y: i32 = 320;
+/// Maximum world Y coordinate (inclusive upper bound, same as MAX_WORLD_Y - 1).
+pub const MAX_WORLD_Y_MINUS_1: i32 = MAX_WORLD_Y - 1;
 const SECTOR_BYTES: usize = 4096;
 const HEADER_BYTES: usize = 8192;
 const MAX_CHUNK_STORAGE_RAW_BYTES: usize = 1024 * 1024;
@@ -1047,7 +1049,7 @@ impl ChunkColumn {
             }
         } else {
             let mut map = BTreeMap::new();
-            map.insert("DataVersion".to_owned(), NbtTag::Int(4790));
+            map.insert("DataVersion".to_owned(), NbtTag::Int(5023));
             map.insert("xPos".to_owned(), NbtTag::Int(chunk_x));
             map.insert("yPos".to_owned(), NbtTag::Int(-4));
             map.insert("zPos".to_owned(), NbtTag::Int(chunk_z));

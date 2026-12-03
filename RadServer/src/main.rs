@@ -193,6 +193,15 @@ fn main() {
         let _ = std::fs::remove_file(update_marker);
         drop(_console_ui);
         drop(library);
+        // Stage both the RadServer binary and version library for update
+        if let Err(e) = auto_update::stage_version_library_update(
+            &rad_cfg_path,
+            work_dir,
+            &versions_dir,
+            &version_package,
+        ) {
+            tracing::warn!(error = %e, "failed to stage version library update");
+        }
         if let Err(e) = rad_core::auto_update::run_manual_launcher_update(
             "RadServer",
             env!("CARGO_PKG_VERSION"),
@@ -364,7 +373,7 @@ mod tests {
             game_version: "26.3".to_owned(),
             protocol_version: 777,
             package_format_version: 1,
-            world_data_version: 4790,
+            world_data_version: 5023,
             source: "test".to_owned(),
             generated_utc: "2026-11-15T00:00:00Z".to_owned(),
             notes: None,
@@ -378,7 +387,7 @@ mod tests {
             struct_size: std::mem::size_of::<RadVersionInfo>() as u32,
             abi_version: RAD_VERSION_ABI_VERSION,
             protocol_version: 777,
-            world_data_version: 4790,
+            world_data_version: 5023,
             game_version: fixed_cstr("26.3"),
             target_os: fixed_cstr(std::env::consts::OS),
             target_arch: fixed_cstr(std::env::consts::ARCH),
