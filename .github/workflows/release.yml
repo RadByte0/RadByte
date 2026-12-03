@@ -221,7 +221,17 @@ jobs:
             echo "Modrinth version lookup failed (HTTP $status)." >&2
             exit 1
           fi
-          curl --fail-with-body --silent --show-error --max-time 180 \
-            --user-agent "$agent" --header "Authorization: $MODRINTH_TOKEN" \
+          resp=$(mktemp)
+          trap 'rm -f "$published" "$resp"' EXIT
+          post_status=$(curl --silent --show-error --max-time 180 --output "$resp" \
+            --write-out '%{http_code}' --user-agent "$agent" \
+            --header "Authorization: $MODRINTH_TOKEN" \
             --form-string "data=$metadata" --form "jar=@$jar;type=application/java-archive" \
-            "$api/version" | jq -r '"Published Modrinth version " + .id'
+            "$api/version")
+          if [[ "$post_status" -lt 200 || "$post_status" -ge 300 ]]; then
+            echo "Modrinth publish failed (HTTP $post_status):" >&2
+            cat "$resp" >&2
+            echo >&2
+            exit 1
+          fi
+          jq -r '"Published Modrinth version " + .id' "$resp"
