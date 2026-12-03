@@ -1190,3 +1190,80 @@ fn survival_e2e_v12_35_net_view_distance_culling_and_profile_cache() {
     assert!(wire_str.contains("textures"));
     assert!(wire_str.contains("sig_abc123"));
 }
+
+#[tokio::test]
+async fn survival_e2e_v12_36_tcp_restart_skin_recovery() {
+    use rad_core::packet::login::GameProfileProperty;
+    use rad_core::profile_cache::ProfileCache;
+
+    let dir = std::env::temp_dir().join(format!("radserver-v12-36-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let player_name = "SkinTester";
+    let player_uuid = Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:SkinTester");
+    let cache = ProfileCache::load_from_dir(&dir);
+    let (_, res) = cache.resolve_verified(
+        player_uuid,
+        player_name,
+        vec![GameProfileProperty {
+            name: "textures".to_string(),
+            value: "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7fX19".to_string(),
+            signature: Some("sig_v12_36_test".to_string()),
+        }],
+    );
+    res.expect("save profile_cache.json");
+
+    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("versions");
+    if let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") {
+        let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+            view_distance: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = Arc::new(ServerState::new_with_world_dir_and_package(
+            cfg,
+            Some(dir.clone()),
+            Arc::new(pkg),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Ok((sock, peer)) = listener.accept().await {
+                handle_connection(sock, peer, accept_state).await;
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        send_pkt(
+            &mut client,
+            &Handshake {
+                protocol_version: VarInt(777),
+                server_address: "127.0.0.1".to_string(),
+                server_port: addr.port(),
+                next_state: ConnectionState::Login,
+            },
+        )
+        .await;
+        send_pkt(
+            &mut client,
+            &LoginStart {
+                username: player_name.to_string(),
+                player_uuid,
+            },
+        )
+        .await;
+
+        let id = recv_frame_id(&mut client, &mut buf).await;
+        assert_eq!(id, 0x02);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

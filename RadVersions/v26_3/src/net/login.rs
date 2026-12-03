@@ -54,18 +54,13 @@ pub(super) async fn handle_login_and_play(
                 return;
             }
         };
-    let properties = if state.trusts_forwarded_identity() {
-        let (properties, result) =
-            state
-                .profile_cache
-                .resolve_verified(player_uuid, &username, properties);
-        if let Err(error) = result {
-            warn!(%peer_addr, player = %username, %error, "could not persist forwarded profile cache");
-        }
-        properties
-    } else {
-        properties
-    };
+    let (properties, result) =
+        state
+            .profile_cache
+            .resolve_verified(player_uuid, &username, properties);
+    if let Err(error) = result {
+        warn!(%peer_addr, player = %username, %error, "could not persist profile cache");
+    }
 
     {
         let trusted = state.trusts_forwarded_identity();
