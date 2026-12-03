@@ -1024,3 +1024,75 @@ impl Packet for PlayLogin {
         Ok(())
     }
 }
+
+/// Clientbound Player Abilities packet (`0x3E`) syncing flight/invulnerability flags.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerAbilities {
+    /// Bitmask: `0x01` Invulnerable, `0x02` Flying, `0x04` Allow Flying, `0x08` Creative Mode.
+    pub flags: u8,
+    /// Flying speed (default `0.05`).
+    pub flying_speed: f32,
+    /// FOV modifier (default `0.1`).
+    pub field_of_view_modifier: f32,
+}
+
+impl PlayerAbilities {
+    /// Returns the vanilla `PlayerAbilities` for `game_mode` (`0`=Survival, `1`=Creative, `2`=Adventure, `3`=Spectator).
+    #[must_use]
+    pub const fn for_game_mode(mode: u8) -> Self {
+        let flags = match mode {
+            3 => 0x07, // Invulnerable | Flying | Allow Flying
+            1 => 0x0D, // Invulnerable | Allow Flying | Creative Mode
+            _ => 0x00,
+        };
+        Self {
+            flags,
+            flying_speed: 0.05,
+            field_of_view_modifier: 0.1,
+        }
+    }
+}
+
+impl Packet for PlayerAbilities {
+    const ID: i32 = 0x3E;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        buf.put_u8(self.flags);
+        buf.put_f32(self.flying_speed);
+        buf.put_f32(self.field_of_view_modifier);
+        Ok(())
+    }
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        if buf.remaining() < 9 {
+            return Err(crate::error::Error::InvalidPacket(
+                "truncated PlayerAbilities".to_string(),
+            ));
+        }
+        Ok(Self {
+            flags: buf.get_u8(),
+            flying_speed: buf.get_f32(),
+            field_of_view_modifier: buf.get_f32(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod player_abilities_tests {
+    use super::*;
+
+    #[test]
+    fn player_abilities_roundtrip_and_game_mode_flags() {
+        let spec = PlayerAbilities::for_game_mode(3);
+        assert_eq!(spec.flags, 0x07);
+        assert_eq!(PlayerAbilities::for_game_mode(1).flags, 0x0D);
+        assert_eq!(PlayerAbilities::for_game_mode(0).flags, 0x00);
+
+        let mut buf = bytes::BytesMut::new();
+        spec.encode_body(&mut buf).expect("encode");
+        let decoded = PlayerAbilities::decode_body(&mut buf).expect("decode");
+        assert_eq!(decoded, spec);
+    }
+}

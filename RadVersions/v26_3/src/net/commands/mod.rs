@@ -1036,6 +1036,11 @@ async fn handle_server_command_inner(
                     }) {
                         let _ = p.tx.try_send(bytes);
                     }
+                    if let Ok(bytes) = encode_to_bytes(
+                        &rad_core::packet::play::PlayerAbilities::for_game_mode(mode),
+                    ) {
+                        let _ = p.tx.try_send(bytes);
+                    }
                     if let Some(content) = gamemode_notice(mode)
                         && let Ok(bytes) = encode_to_bytes(&SystemChatMessage {
                             content,

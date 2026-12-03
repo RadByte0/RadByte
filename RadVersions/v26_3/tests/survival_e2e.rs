@@ -1311,3 +1311,25 @@ fn survival_e2e_v12_37_worldgen_quality_no_sheer_cliffs_or_high_sand() {
     assert!(min_y < 58, "expected min_y < 58, got {min_y}");
     assert!(max_y > 85, "expected max_y > 85, got {max_y}");
 }
+
+#[test]
+fn survival_e2e_v12_37_spectator_abilities_and_deterministic_seed() {
+    use rad_core::packet::play::PlayerAbilities;
+    use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+
+    assert_eq!(PlayerAbilities::for_game_mode(3).flags, 0x07);
+    assert_eq!(PlayerAbilities::for_game_mode(1).flags, 0x0D);
+    assert_eq!(PlayerAbilities::for_game_mode(0).flags, 0x00);
+
+    let palette = VanillaBlockPalette::default();
+    let g1 = VanillaOverworldGenerator::new(77777);
+    let g2 = VanillaOverworldGenerator::new(77777);
+    let g3 = VanillaOverworldGenerator::new(88888);
+    let c1 = g1.generate_chunk(0, 0, &palette);
+    let c2 = g2.generate_chunk(0, 0, &palette);
+    let c3 = g3.generate_chunk(0, 0, &palette);
+    assert_eq!(c1.get_block(8, 64, 8), c2.get_block(8, 64, 8));
+    let differs =
+        (0..16).any(|x| (40..100).any(|y| c1.get_block(x, y, 8) != c3.get_block(x, y, 8)));
+    assert!(differs, "different seeds should produce different terrain");
+}
