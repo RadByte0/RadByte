@@ -122,18 +122,9 @@ pub(super) async fn handle_login_and_play(
         return;
     }
 
-    if timeout(
-        Duration::from_secs(cfg.login_timeout_secs),
-        read_typed_packet::<LoginAcknowledged>(&mut stream, &mut read_buf, cfg.max_packet_size),
-    )
-    .await
-    .ok()
-    .flatten()
-    .is_none()
-    {
-        return;
-    }
-
+    // Instant join: proceed immediately after LoginSuccess without waiting for
+    // LoginAcknowledged. The client may send it alongside configuration packets;
+    // we drain it non-blockingly in the configuration read loop if present.
     let Some(client_view_distance) = run_configuration(
         &mut stream,
         &mut read_buf,
@@ -439,6 +430,9 @@ pub(super) async fn run_configuration(
             client_view_distance = Some(vd);
         } else if frame.id == AcknowledgeFinishConfiguration::ID {
             return Some(client_view_distance);
+        } else if frame.id == rad_core::packet::login::LoginAcknowledged::ID {
+            // Client sent LoginAcknowledged early (instant join); consume it
+            // and keep waiting for AcknowledgeFinishConfiguration.
         }
     }
 }

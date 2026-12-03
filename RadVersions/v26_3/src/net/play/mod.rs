@@ -270,15 +270,24 @@ pub(super) async fn run_play(
                 }
             }
             drop(world);
-            if !chunk_batch.is_empty() && !tx.send_wait(chunk_batch.freeze()).await {
-                info!(
-                    %peer_addr,
-                    %username,
-                    reason = "outbound_closed_during_initial_chunks",
-                    "player disconnected before completing join"
+            if !chunk_batch.is_empty() {
+                // ChunkBatch framing: wrap chunks with start/finish markers for client flow control.
+                // The client can now batch-apply chunks for instant join experience.
+                let _ = encode_packet(&rad_core::packet::play::ChunkBatchStart, &mut chunk_batch);
+                let _ = encode_packet(
+                    &rad_core::packet::play::ChunkBatchFinished,
+                    &mut chunk_batch,
                 );
-                writer_task.abort();
-                return;
+                if !tx.send_wait(chunk_batch.freeze()).await {
+                    info!(
+                        %peer_addr,
+                        %username,
+                        reason = "outbound_closed_during_initial_chunks",
+                        "player disconnected before completing join"
+                    );
+                    writer_task.abort();
+                    return;
+                }
             }
         }
     }

@@ -20,6 +20,9 @@ pub struct FeaturePalette {
     pub moss_block: u16,
     pub pointed_dripstone: u16,
     pub sculk: u16,
+    pub dirt: u16,
+    pub grass_block: u16,
+    pub water: u16,
 }
 
 impl Default for FeaturePalette {
@@ -39,6 +42,9 @@ impl Default for FeaturePalette {
             moss_block: 30,
             pointed_dripstone: 31,
             sculk: 32,
+            dirt: 5,
+            grass_block: 2,
+            water: 10,
         }
     }
 }
@@ -103,6 +109,21 @@ fn place_tree(
     kind: TreeKind,
     palette: &FeaturePalette,
 ) {
+    let below_block = col.get_block(lx, base_y.saturating_sub(1), lz);
+    // Underwater sapling validation: saplings only grow on dirt/grass at or below sea level
+    // (OCEAN_FLOOR_WG == WORLD_SURFACE_WG). If placed underwater (base_y < SEA_LEVEL),
+    // require dirt beneath; if placed above sea level, require dirt beneath as well.
+    let surface_y = base_y.saturating_sub(1);
+    let below_is_soil = below_block == palette.dirt || below_block == palette.grass_block;
+    let is_underwater = surface_y < super::SEA_LEVEL;
+    if !below_is_soil && is_underwater {
+        // Don't place saplings on stone underwater - they'd float.
+        return;
+    }
+    if !below_is_soil && surface_y >= super::SEA_LEVEL {
+        // Don't place saplings on non-soil above sea level.
+        return;
+    }
     let (log, leaves, height) = match kind {
         TreeKind::Birch => (palette.birch_log, palette.birch_leaves, 5),
         TreeKind::Spruce => (palette.spruce_log, palette.spruce_leaves, 6),

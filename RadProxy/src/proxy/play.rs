@@ -30,10 +30,10 @@ pub(super) async fn proxy_with_server_switch(
 ) -> ProxyExit {
     let is_admin = cfg.admins.contains(&username.to_ascii_lowercase());
     let mut commands_sent = false;
-    client_buf.reserve(64 * 1024);
-    backend_buf.reserve(64 * 1024);
-    let mut to_backend_out = BytesMut::with_capacity(64 * 1024);
-    let mut to_client_out = BytesMut::with_capacity(64 * 1024);
+    client_buf.reserve(256 * 1024);
+    backend_buf.reserve(256 * 1024);
+    let mut to_backend_out = BytesMut::with_capacity(512 * 1024);
+    let mut to_client_out = BytesMut::with_capacity(512 * 1024);
 
     if !client_buf.is_empty()
         && let Err(exit) = process_client_buf(

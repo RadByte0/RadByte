@@ -52,7 +52,7 @@ use rad_core::packet::configuration::{
 };
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::{
-    GameProfileProperty, LoginAcknowledged, LoginDisconnect, LoginPluginRequest,
+    GameProfileProperty, LoginDisconnect, LoginPluginRequest,
     LoginPluginResponse, LoginStart, LoginSuccess,
 };
 use rad_core::packet::play::{
