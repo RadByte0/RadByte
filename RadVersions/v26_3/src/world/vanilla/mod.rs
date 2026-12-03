@@ -128,7 +128,7 @@ impl VanillaBlockPalette {
     }
 }
 
-/// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `63`).
+/// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `64`).
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {
     seed: i64,
@@ -141,6 +141,12 @@ pub struct VanillaOverworldGenerator {
     cave_spaghetti: NormalNoise,
     cave_noodle: NormalNoise,
     aquifer_barrier: NormalNoise,
+    #[allow(dead_code)]
+    aquifer_fluid_level_floodedness: NormalNoise,
+    #[allow(dead_code)]
+    aquifer_fluid_level_spread: NormalNoise,
+    #[allow(dead_code)]
+    aquifer_lava: NormalNoise,
     ore_noise: NormalNoise,
     blended: BlendedNoise,
     final_density: DensityFunction,
@@ -151,16 +157,36 @@ impl VanillaOverworldGenerator {
     #[must_use]
     pub fn new(seed: i64) -> Self {
         let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
-        let temperature = NormalNoise::new(&mut rng, -9, &[1.5, 0.0, 1.0, 0.0, 0.0]);
-        let humidity = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 0.0, 0.0, 0.0]);
-        let continentalness = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 2.0, 2.0, 2.0]);
+        // Noise parameters from worldgen.json (Minecraft 1.20.3 / 26.3)
+        // Temperature: firstOctave=-10, 6 amplitudes
+        let temperature = NormalNoise::new(&mut rng, -10, &[1.5, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // Humidity derived from vegetation: firstOctave=-8, 6 amplitudes
+        let humidity = NormalNoise::new(&mut rng, -8, &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        // Continentalness: firstOctave=-9, 9 amplitudes
+        let continentalness =
+            NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]);
+        // Erosion: firstOctave=-9, 5 amplitudes
         let erosion = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 0.0, 1.0, 1.0]);
-        let weirdness = NormalNoise::new(&mut rng, -7, &[1.0, 2.0, 1.0, 0.0, 0.0]);
-        let cave_cheese = NormalNoise::new(&mut rng, -7, &[1.0, 1.0, 0.5]);
+        // Weirdness: firstOctave=-9, 6 amplitudes (used for biome climate and terrain peaks/valleys)
+        let weirdness = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        // Cave cheese: firstOctave=-8, 9 amplitudes
+        let cave_cheese =
+            NormalNoise::new(&mut rng, -8, &[0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0]);
+        // Cave spaghetti: firstOctave=-6, 2 amplitudes
         let cave_spaghetti = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        // Cave noodle: firstOctave=-5, 2 amplitudes
         let cave_noodle = NormalNoise::new(&mut rng, -5, &[1.0, 1.0]);
+        // Aquifer barrier: firstOctave=-6, 2 amplitudes
         let aquifer_barrier = NormalNoise::new(&mut rng, -6, &[1.0, 0.5]);
+        // Aquifer fluid level floodedness: firstOctave=-6, 2 amplitudes
+        let aquifer_fluid_level_floodedness = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        // Aquifer fluid level spread: firstOctave=-6, 2 amplitudes
+        let aquifer_fluid_level_spread = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        // Aquifer lava: firstOctave=-4, 1 amplitude
+        let aquifer_lava = NormalNoise::new(&mut rng, -4, &[1.0]);
+        // Ore noise: firstOctave=-4, 2 amplitudes
         let ore_noise = NormalNoise::new(&mut rng, -4, &[1.0, 1.0]);
+        // Blended noise for 3D terrain features
         let blended = BlendedNoise::new(&mut rng);
 
         let cont_df = DensityFunction::Noise(continentalness.clone(), 0.25, 0.0);
@@ -187,6 +213,9 @@ impl VanillaOverworldGenerator {
             cave_spaghetti,
             cave_noodle,
             aquifer_barrier,
+            aquifer_fluid_level_floodedness,
+            aquifer_fluid_level_spread,
+            aquifer_lava,
             ore_noise,
             blended,
             final_density,
@@ -340,6 +369,7 @@ impl VanillaOverworldGenerator {
                                 palette.air
                             }
                         } else if self.is_cave(wx, wy, wz) {
+                            // Use aquifer barrier for water placement in caves (v12.39 baseline)
                             if wy < -54 {
                                 palette.lava
                             } else if self.aquifer_barrier.sample(

@@ -1,0 +1,93 @@
+{
+  "sea_level": 64,
+  "min_y": -64,
+  "height": 384,
+  "noise": {
+    "temperature": {
+      "firstOctave": -10,
+      "amplitudes": [1.5, 0.0, 1.0, 0.0, 0.0, 0.0]
+    },
+    "humidity": {
+      "firstOctave": -8,
+      "amplitudes": [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+      "derived_from": "vegetation"
+    },
+    "continentalness": {
+      "firstOctave": -9,
+      "amplitudes": [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+    },
+    "erosion": {
+      "firstOctave": -9,
+      "amplitudes": [1.0, 1.0, 0.0, 1.0, 1.0]
+    },
+    "ridge": {
+      "firstOctave": -7,
+      "amplitudes": [1.0, 2.0, 1.0, 0.0, 0.0, 0.0]
+    },
+    "weirdness": {
+      "firstOctave": -9,
+      "amplitudes": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    },
+    "jaggedness": {
+      "firstOctave": -9,
+      "amplitudes": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    },
+    "cave_cheese": {
+      "firstOctave": -8,
+      "amplitudes": [0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0]
+    },
+    "cave_spaghetti": {
+      "firstOctave": -6,
+      "amplitudes": [1.0, 1.0]
+    },
+    "cave_noodle": {
+      "firstOctave": -5,
+      "amplitudes": [1.0, 1.0]
+    },
+    "aquifer_barrier": {
+      "firstOctave": -6,
+      "amplitudes": [1.0, 0.5]
+    },
+    "aquifer_fluid_level_floodedness": {
+      "firstOctave": -6,
+      "amplitudes": [1.0, 1.0]
+    },
+    "aquifer_fluid_level_spread": {
+      "firstOctave": -6,
+      "amplitudes": [1.0, 1.0]
+    },
+    "aquifer_lava": {
+      "firstOctave": -4,
+      "amplitudes": [1.0]
+    },
+    "ore_noise": {
+      "firstOctave": -4,
+      "amplitudes": [1.0, 1.0]
+    }
+  },
+  "depth_points": [
+    [-1.0, 1.5],
+    [1.0, -1.5]
+  ],
+  "continentalness_scale": 0.25,
+  "continentalness_offset": 0.0,
+  "offset_spline": [
+    [-1.0, -0.75],
+    [-0.2, -0.25],
+    [0.2, 0.05],
+    [1.0, 0.45]
+  ],
+  "erosion_flat_spline": [
+    [-1.0, 1.0],
+    [0.0, 0.5],
+    [1.0, 0.1]
+  ],
+  "river_carve_scale": 0.35,
+  "ridge_boost_scale": 0.50,
+  "ridge_peak_threshold": 0.35,
+  "noise_3d_scale": 0.32,
+  "noise_3d_xz_scale": 0.024,
+  "noise_3d_y_scale": 0.030,
+  "surface_scan_y_min": -64,
+  "surface_scan_y_max": 320
+}

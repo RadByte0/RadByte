@@ -207,7 +207,7 @@ fn main() {
             env!("CARGO_PKG_VERSION"),
             concat!("RadServer/", env!("CARGO_PKG_VERSION")),
             "rad-server",
-            "RadByte0/RadByte",
+            "RadByte0/Float",
         ) {
             tracing::warn!(error = %e, "failed to check or download RadServer update");
         }

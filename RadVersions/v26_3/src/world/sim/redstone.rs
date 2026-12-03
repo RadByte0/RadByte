@@ -268,7 +268,8 @@ fn is_piston_powered_at(
         false
     };
 
-    check_pos(world, x, y, z, false) || (y < MAX_WORLD_Y_MINUS_1 && check_pos(world, x, y + 1, z, true))
+    check_pos(world, x, y, z, false)
+        || (y < MAX_WORLD_Y_MINUS_1 && check_pos(world, x, y + 1, z, true))
 }
 
 /// Computes the oriented block state ID using `regs` when a player places `raw_state`.
@@ -796,7 +797,8 @@ impl WorldSim {
             let hx = x + dx;
             let hy = y + dy;
             let hz = z + dz;
-            if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy) && world.set_block_in(dim, hx, hy, hz, head_state)
+            if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy)
+                && world.set_block_in(dim, hx, hy, hz, head_state)
             {
                 updates.push((hx, hy, hz, head_state));
             }
