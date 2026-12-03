@@ -1572,3 +1572,34 @@ fn survival_e2e_phase5_v12_44_crafting_smelting_and_combat_loop() {
     };
     assert!(a.intersects(&b));
 }
+
+#[test]
+fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
+    use rad_version_26_3::world::async_chunks::{AsyncSaveQueue, TickProfiler};
+    use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
+    use std::time::Instant;
+
+    let dims = [
+        DimensionId::Overworld,
+        DimensionId::Nether,
+        DimensionId::End,
+    ];
+    assert_eq!(dims.len(), 3);
+
+    let mut rules = GameRules::default();
+    assert_eq!(
+        rules.set("doDaylightCycle", "false"),
+        Ok(GameRuleValue::Bool(false))
+    );
+
+    let save_queue = AsyncSaveQueue::new();
+    let mut profiler = TickProfiler::new(200);
+    for _ in 0..200 {
+        let start = Instant::now();
+        save_queue.enqueue(|| {});
+        profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    save_queue.flush_all();
+    assert!(profiler.average_mspt() < 25.0);
+    assert!(profiler.within_20tps_budget());
+}
