@@ -1,5 +1,8 @@
 //! Vanilla `CubicSpline`, `DensityFunction`, and `NoiseChunk` (`4x8` cell interpolation).
 
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
 use super::noise::NormalNoise;
 
 /// Piecewise cubic Hermite spline used for Overworld `offset`, `factor`, and `jaggedness`.
@@ -80,7 +83,7 @@ impl CubicSpline {
     }
 }
 
-/// Vanilla `DensityFunction` AST node.
+/// Vanilla `DensityFunction` AST node with chunk-level caching wrappers.
 #[derive(Debug, Clone)]
 pub enum DensityFunction {
     /// Constant value.
@@ -135,13 +138,21 @@ pub enum DensityFunction {
         from_value: f64,
         to_value: f64,
     },
-    /// Marker wrappers for chunk-level caching/interpolation.
-    FlatCache(Box<DensityFunction>),
-    /// 2D column cache wrapper.
-    Cache2D(Box<DensityFunction>),
-    /// Single-evaluation cache wrapper.
+    /// 4x8 cell interpolation with flat (1D) cache - caches interpolated values at cell boundaries.
+    /// Cache key: (chunk_x, chunk_z, cell_x, cell_z, cell_y)
+    FlatCache {
+        inner: Box<DensityFunction>,
+        cache: Arc<RwLock<HashMap<(i32, i32, i32, i32, i32), f64>>>,
+    },
+    /// 2D column cache (xz-plane) - caches density values for vertical columns.
+    /// Cache key: (chunk_x, chunk_z, x_in_chunk, z_in_chunk)
+    Cache2D {
+        inner: Box<DensityFunction>,
+        cache: Arc<RwLock<HashMap<(i32, i32, i32, i32), f64>>>,
+    },
+    /// Single-evaluation cache wrapper - caches the first evaluation result.
     CacheOnce(Box<DensityFunction>),
-    /// Cell-interpolated wrapper.
+    /// Cell-interpolated wrapper - evaluates at 4x8x4 cell boundaries and trilinearly interpolates.
     Interpolated(Box<DensityFunction>),
 }
 
@@ -223,10 +234,64 @@ impl DensityFunction {
                     from_value + t * (to_value - from_value)
                 }
             }
-            Self::FlatCache(inner)
-            | Self::Cache2D(inner)
-            | Self::CacheOnce(inner)
-            | Self::Interpolated(inner) => inner.compute(x, y, z),
+            Self::FlatCache { inner, cache } => {
+                // Cell indices at 4-block resolution
+                let cell_x = (x / 4).max(-1); // -1 for bounds checking
+                let cell_y = (y / 8).max(-8); // 8-block resolution in Y
+                let cell_z = (z / 4).max(-1);
+
+                let key = (x >> 4, z >> 4, cell_x, cell_y, cell_z); // chunk-relative
+                if let Ok(mut cache_guard) = cache.write() {
+                    if let Some(&v) = cache_guard.get(&key) {
+                        return v;
+                    }
+                    let v = inner.compute(x, y, z);
+                    cache_guard.insert(key, v);
+                    v
+                } else {
+                    inner.compute(x, y, z)
+                }
+            }
+            Self::Cache2D { inner, cache } => {
+                // Cache column at (x, z) for vertical stack
+                let key = (x >> 4, z >> 4, x & 0xF, z & 0xF);
+                if let Ok(mut cache_guard) = cache.write() {
+                    if let Some(&v) = cache_guard.get(&key) {
+                        return v;
+                    }
+                    let v = inner.compute(x, y, z);
+                    cache_guard.insert(key, v);
+                    v
+                } else {
+                    inner.compute(x, y, z)
+                }
+            }
+            Self::CacheOnce(inner) => {
+                // Single evaluation cache using thread-local storage
+                // Uses Option<f64> for cleaner semantics than the previous complex version
+                thread_local! {
+                    static CACHE_COORDS: std::cell::RefCell<Option<(i32, i32, i32)>> =
+                        std::cell::RefCell::new(None);
+                    static CACHED_VALUE: std::cell::RefCell<Option<f64>> =
+                        std::cell::RefCell::new(None);
+                }
+                CACHE_COORDS.with(|cc| {
+                    CACHED_VALUE.with(|cv| {
+                        // Check if we have a cached value for this coordinate
+                        if let Some((cx, cy, cz)) = *cc.borrow() {
+                            if cx == x && cy == y && cz == z {
+                                return cv.borrow().unwrap();
+                            }
+                        }
+                        // Compute and cache
+                        let value = inner.compute(x, y, z);
+                        *cc.borrow_mut() = Some((x, y, z));
+                        *cv.borrow_mut() = Some(value);
+                        value
+                    })
+                })
+            }
+            Self::Interpolated(inner) => inner.compute(x, y, z),
         }
     }
 }

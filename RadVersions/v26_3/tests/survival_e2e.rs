@@ -1605,3 +1605,63 @@ fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
     assert!(profiler.average_mspt() < 25.0);
     assert!(profiler.within_20tps_budget());
 }
+
+/// Benchmark test: 256 chunks generation must complete in < 1500ms with MSPT < 15ms.
+/// This verifies parallel chunk generation performance improvement in v0.13.2.
+#[test]
+fn survival_e2e_parallel_chunk_benchmark_256_chunks_v0_13_2() {
+    use rad_version_26_3::world::WorldState;
+    use std::time::Instant;
+
+    let provider = rad_version_26_3::registries::synthetic_26_3_test_provider();
+    let registries = Arc::new(
+        rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(provider),
+            true,
+        )
+        .unwrap(),
+    );
+
+    let mut world = WorldState::new_with_registries(None, Arc::clone(&registries));
+
+    // Generate 256 chunks (16x16 square centered at origin)
+    let coords: Vec<(i32, i32)> = (
+        -8..=7
+        // 16 chunks in x
+    )
+        .flat_map(|cx| {
+            (-8..=7).map(move |cz| (cx, cz)) // 16 chunks in z
+        })
+        .collect();
+
+    assert_eq!(coords.len(), 256);
+
+    // Measure time for parallel chunk generation
+    let start = Instant::now();
+    let chunks = world.generate_chunks_parallel(
+        rad_version_26_3::world::worldgen::DimensionId::Overworld,
+        coords,
+    );
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    // Verify all 256 chunks were generated
+    assert_eq!(chunks.len(), 256);
+
+    // Benchmark assertion: 256 chunks must complete in < 1500ms
+    assert!(
+        elapsed_ms < 1500.0,
+        "256 chunk generation took {:.2}ms, expected < 1500ms",
+        elapsed_ms
+    );
+
+    // MSPT (milliseconds per tick) assertion: average chunk generation should be < 15ms
+    let mspt = elapsed_ms / 256.0;
+    assert!(
+        mspt < 15.0,
+        "Average MSPT is {:.2}ms, expected < 15ms",
+        mspt
+    );
+
+    // Verify chunks are loaded into world state
+    assert!(world.cached_chunk_count() >= 256);
+}

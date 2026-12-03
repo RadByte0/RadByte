@@ -23,6 +23,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_chunks::generate_chunk_batch_parallel;
 use bytes::BytesMut;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -469,6 +470,21 @@ impl WorldState {
         col.to_packet_with_tables_and_neighbors(cx, cz, &light_tables, neighbors)
     }
 
+    /// Builds a chunk packet for `(cx, cz)` in `dim` from an already-loaded ChunkColumn.
+    /// This is a read-only operation that doesn't modify world state or trigger generation.
+    #[must_use]
+    pub fn chunk_packet_from_column(
+        &self,
+        col: &ChunkColumn,
+        _dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+        neighbors: &[Option<&ChunkColumn>; 4],
+    ) -> LevelChunkWithLight {
+        let light_tables = Arc::clone(&self.light_tables);
+        col.to_packet_with_tables_and_neighbors(cx, cz, &light_tables, *neighbors)
+    }
+
     /// Configures the maximum in-memory chunk cache capacity (clamped to >= 1).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_max_cached_chunks(&mut self, max: usize) {
@@ -802,6 +818,104 @@ impl WorldState {
         Ok(saved)
     }
 
+    /// Generates multiple chunks in parallel using rayon's thread pool.
+    /// This is the key parallelism primitive for multi-core chunk generation.
+    /// The density computation is parallelized, but world state updates are sequential.
+    #[must_use]
+    pub fn generate_chunks_parallel(
+        &mut self,
+        dim: worldgen::DimensionId,
+        coords: Vec<(i32, i32)>,
+    ) -> Vec<(i32, i32, ChunkColumn)> {
+        let world_dir = self.world_dir.clone();
+        let generator = self.generator;
+        let provider = self.registries.provider().clone();
+        let palette = self.worldgen_palette;
+
+        // Parallel chunk generation using rayon
+        let generated: Vec<(i32, i32, ChunkColumn, bool)> =
+            generate_chunk_batch_parallel(coords.clone(), move |cx, cz| {
+                let (col, protected) = load_or_generate(
+                    world_dir.clone(),
+                    generator,
+                    palette,
+                    provider.clone(),
+                    dim,
+                    cx,
+                    cz,
+                );
+                (cx, cz, col, protected)
+            });
+
+        // Sequential world state update (fast, O(n) with eviction checks)
+        let mut results = Vec::with_capacity(coords.len());
+        for (cx, cz, col, protected) in generated {
+            if !self.chunks.contains_key(&(dim, cx, cz)) {
+                self.evict_if_full();
+            }
+            if protected {
+                self.protected_chunks.insert((dim, cx, cz));
+            }
+            self.chunks.insert((dim, cx, cz), col.clone());
+            self.access_counter = self.access_counter.wrapping_add(1);
+            self.access_order.insert((dim, cx, cz), self.access_counter);
+            results.push((cx, cz, col));
+        }
+        results
+    }
+
+    /// Generates chunks in parallel with configurable batch size for optimal work-stealing.
+    #[must_use]
+    pub fn generate_chunks_parallel_sized(
+        &mut self,
+        dim: worldgen::DimensionId,
+        coords: Vec<(i32, i32)>,
+        batch_size: usize,
+    ) -> Vec<(i32, i32, ChunkColumn)> {
+        if batch_size == 0 || batch_size >= coords.len() {
+            return self.generate_chunks_parallel(dim, coords);
+        }
+        use async_chunks::generate_chunk_batch_parallel_sized;
+
+        let world_dir = self.world_dir.clone();
+        let generator = self.generator;
+        let provider = self.registries.provider().clone();
+        let palette = self.worldgen_palette;
+
+        // Parallel chunk generation with sized batches
+        let generated: Vec<(i32, i32, ChunkColumn, bool)> = generate_chunk_batch_parallel_sized(
+            coords.clone(),
+            move |cx, cz| {
+                let (col, protected) = load_or_generate(
+                    world_dir.clone(),
+                    generator,
+                    palette,
+                    provider.clone(),
+                    dim,
+                    cx,
+                    cz,
+                );
+                (cx, cz, col, protected)
+            },
+            batch_size,
+        );
+
+        let mut results = Vec::with_capacity(coords.len());
+        for (cx, cz, col, protected) in generated {
+            if !self.chunks.contains_key(&(dim, cx, cz)) {
+                self.evict_if_full();
+            }
+            if protected {
+                self.protected_chunks.insert((dim, cx, cz));
+            }
+            self.chunks.insert((dim, cx, cz), col.clone());
+            self.access_counter = self.access_counter.wrapping_add(1);
+            self.access_order.insert((dim, cx, cz), self.access_counter);
+            results.push((cx, cz, col));
+        }
+        results
+    }
+
     fn get_or_load_mut(
         &mut self,
         dim: worldgen::DimensionId,
@@ -814,10 +928,10 @@ impl WorldState {
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
             let (col, protected) = load_or_generate(
-                self.world_dir.as_deref(),
+                self.world_dir.clone(),
                 self.generator,
-                self.worldgen_palette.as_ref(),
-                self.registries.provider().as_ref(),
+                self.worldgen_palette,
+                self.registries.provider().clone(),
                 dim,
                 cx,
                 cz,
@@ -868,12 +982,12 @@ impl WorldState {
 
 fn default_chunk(
     generator: worldgen::WorldGenerator,
-    palette: Option<&worldgen::WorldgenPalette>,
+    palette: Option<worldgen::WorldgenPalette>,
     dim: worldgen::DimensionId,
     cx: i32,
     cz: i32,
 ) -> ChunkColumn {
-    match (generator, dim, palette) {
+    match (generator, dim, palette.as_ref()) {
         (worldgen::WorldGenerator::Flat, worldgen::DimensionId::Overworld, _) => {
             ChunkColumn::flat()
         }
@@ -897,10 +1011,10 @@ fn default_chunk(
 }
 
 fn load_or_generate(
-    world_dir: Option<&Path>,
+    world_dir: Option<PathBuf>,
     generator: worldgen::WorldGenerator,
-    palette: Option<&worldgen::WorldgenPalette>,
-    provider: &dyn rad_core::registry_provider::RegistryProvider,
+    palette: Option<worldgen::WorldgenPalette>,
+    provider: Arc<dyn rad_core::registry_provider::RegistryProvider>,
     dim: worldgen::DimensionId,
     cx: i32,
     cz: i32,
@@ -908,10 +1022,11 @@ fn load_or_generate(
     let Some(base_dir) = world_dir else {
         return (default_chunk(generator, palette, dim, cx, cz), false);
     };
-    let dir = dimension_dir_for(base_dir, dim);
+    let dir = dimension_dir_for(&base_dir, dim);
+    let provider_ref = provider.as_ref();
     match AnvilRegion::read_chunk_payload_checked(&dir, cx, cz) {
         Ok(Some(payload)) => {
-            match ChunkColumn::decode_storage_bytes_checked_with(&payload, provider) {
+            match ChunkColumn::decode_storage_bytes_checked_with(&payload, provider_ref) {
                 Ok(col) => (col, false),
                 Err(_) => {
                     warn!(

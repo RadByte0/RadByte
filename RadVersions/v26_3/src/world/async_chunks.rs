@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 
+use rayon::prelude::*;
+
 /// Returns all chunk coordinates within `view_distance` of `center`, sorted nearest-first.
 #[must_use]
 pub fn prioritized_chunk_queue(center: (i32, i32), view_distance: i32) -> Vec<(i32, i32)> {
@@ -132,6 +134,55 @@ impl<T: Send + 'static> Drop for AsyncChunkPipeline<T> {
             let _ = handle.join();
         }
     }
+}
+
+/// Generates multiple chunks in parallel using rayon's thread pool.
+/// Returns results in the same order as the input coordinates.
+#[must_use]
+pub fn generate_chunk_batch_parallel<T>(
+    chunk_coords: Vec<(i32, i32)>,
+    generator: impl Fn(i32, i32) -> T + Send + Sync + 'static,
+) -> Vec<T>
+where
+    T: Send,
+{
+    let gen_fn = Arc::new(generator);
+    chunk_coords
+        .into_par_iter()
+        .map(|(cx, cz)| {
+            let g = Arc::clone(&gen_fn);
+            g(cx, cz)
+        })
+        .collect()
+}
+
+/// Parallel chunk batch generation with progress tracking.
+/// Splits a large chunk generation task into sized batches for better work-stealing.
+#[must_use]
+pub fn generate_chunk_batch_parallel_sized<T>(
+    chunk_coords: Vec<(i32, i32)>,
+    generator: impl Fn(i32, i32) -> T + Send + Sync + 'static,
+    batch_size: usize,
+) -> Vec<T>
+where
+    T: Send,
+{
+    if batch_size == 0 || batch_size >= chunk_coords.len() {
+        return generate_chunk_batch_parallel(chunk_coords, generator);
+    }
+
+    let gen_fn = Arc::new(generator);
+    chunk_coords
+        .into_par_iter()
+        .chunks(batch_size)
+        .flat_map(|chunk| {
+            let g = Arc::clone(&gen_fn);
+            chunk
+                .into_par_iter()
+                .map(move |(cx, cz)| g(cx, cz))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 #[cfg(test)]

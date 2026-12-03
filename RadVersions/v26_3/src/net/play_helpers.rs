@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::world::anvil::ChunkColumn;
+
 pub(super) async fn sync_player_inventory(
     state: &ServerState,
     entity_id: i32,
@@ -322,13 +324,43 @@ pub(super) async fn sync_player_chunks(
             .filter(|pos| !loaded_chunks.contains(pos))
             .collect();
         state.ensure_chunks_extras_loaded(dim, &to_load).await;
+
+        // Use parallel chunk generation instead of sequential groups of 16
+        let chunk_data = state
+            .world
+            .write()
+            .await
+            .generate_chunks_parallel(dim, to_load.clone());
+
+        // Build a lookup map for neighbors
+        let chunk_lookup: std::collections::HashMap<(i32, i32), &ChunkColumn> = chunk_data
+            .iter()
+            .map(|(cx, cz, col)| ((*cx, *cz), col))
+            .collect();
+
+        // Build and send chunk packets in batches using non-blocking flush
         for group in to_load.chunks(16) {
             let mut batch = BytesMut::with_capacity(16 * 4096);
-            let mut world = state.world.write().await;
-            for &(cx, cz) in group {
-                let _ = encode_packet(&world.chunk_packet_in(dim, cx, cz), &mut batch);
+            {
+                for (cx, cz, col) in chunk_data
+                    .iter()
+                    .filter(|(x, z, _)| group.contains(&(*x, *z)))
+                {
+                    let cx_val = *cx;
+                    let cz_val = *cz;
+                    let neighbors: [Option<&ChunkColumn>; 4] = [
+                        chunk_lookup.get(&(cx_val - 1, cz_val)).copied(),
+                        chunk_lookup.get(&(cx_val + 1, cz_val)).copied(),
+                        chunk_lookup.get(&(cx_val, cz_val - 1)).copied(),
+                        chunk_lookup.get(&(cx_val, cz_val + 1)).copied(),
+                    ];
+                    let pkt = {
+                        let world = state.world.read().await;
+                        world.chunk_packet_from_column(col, dim, cx_val, cz_val, &neighbors)
+                    };
+                    let _ = encode_packet(&pkt, &mut batch);
+                }
             }
-            drop(world);
             if !tx.send_wait(batch.freeze()).await {
                 return;
             }
