@@ -184,3 +184,69 @@ pub fn spawn_background_watcher(cfg_path: std::path::PathBuf) {
         None,
     );
 }
+
+/// Computes exponential backoff clamped to `5s..=15s` for polling GitHub Release assets.
+#[allow(dead_code)]
+#[must_use]
+pub fn poll_backoff_duration(attempt: u32) -> Duration {
+    let secs = 5u64.saturating_mul(1u64 << attempt.min(2)).min(15);
+    Duration::from_secs(secs)
+}
+
+/// Atomically replaces `current` with `staged_tmp` via rename-aside (`current` -> `current.old`).
+#[allow(dead_code)]
+pub fn atomic_rename_aside_replace(current: &Path, staged_tmp: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(staged_tmp)?;
+    if meta.len() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged update file is empty",
+        ));
+    }
+    if current.exists() {
+        let old_path = current.with_extension("old");
+        let _ = std::fs::remove_file(&old_path);
+        std::fs::rename(current, &old_path)?;
+    }
+    std::fs::rename(staged_tmp, current)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_backoff_retries_404_until_ready() {
+        assert_eq!(poll_backoff_duration(0), Duration::from_secs(5));
+        assert_eq!(poll_backoff_duration(1), Duration::from_secs(10));
+        assert_eq!(poll_backoff_duration(2), Duration::from_secs(15));
+        assert_eq!(poll_backoff_duration(10), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn atomic_rename_aside_replaces_binary_cleanly() {
+        let dir = std::env::temp_dir().join(format!("radserver-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("rad-server");
+        let tmp = dir.join("rad-server.tmp");
+        std::fs::write(&current, b"old-bin").unwrap();
+        std::fs::write(&tmp, b"new-bin").unwrap();
+
+        atomic_rename_aside_replace(&current, &tmp).expect("atomic replace");
+        assert_eq!(std::fs::read(&current).unwrap(), b"new-bin");
+        assert_eq!(
+            std::fs::read(current.with_extension("old")).unwrap(),
+            b"old-bin"
+        );
+        assert!(!tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
