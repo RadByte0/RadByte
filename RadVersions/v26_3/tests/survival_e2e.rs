@@ -1445,3 +1445,21 @@ fn survival_e2e_phase1_v12_40_seed_determinism_and_structures() {
     let c2 = g2.generate_chunk(0, 0, &palette);
     assert_eq!(c1.get_block(4, 64, 4), c2.get_block(4, 64, 4));
 }
+
+#[test]
+fn survival_e2e_phase2_v12_41_spectator_noclip_and_radial_streaming() {
+    use rad_core::packet::play::PlayerAbilities;
+    use rad_version_26_3::world::async_chunks::{TickProfiler, prioritized_chunk_queue};
+    use std::time::Instant;
+
+    assert_eq!(PlayerAbilities::for_game_mode(3).flags, 0x07);
+    let queue = prioritized_chunk_queue((10, -5), 3);
+    assert_eq!(queue[0], (10, -5));
+    assert_eq!(queue.len(), 49);
+
+    let mut profiler = TickProfiler::new(20);
+    let start = Instant::now();
+    let _ = prioritized_chunk_queue((11, -5), 4);
+    profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
+    assert!(profiler.average_mspt() < 20.0);
+}
