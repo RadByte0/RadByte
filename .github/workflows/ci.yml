@@ -17,13 +17,16 @@ jobs:
         include:
           - os: ubuntu-latest
             rust_targets: 'wasm32-unknown-unknown'
+            rust_toolchain: 'stable'
           - os: windows-latest
             rust_targets: 'x86_64-pc-windows-gnu,wasm32-unknown-unknown'
+            rust_toolchain: 'stable-gnu'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ matrix.rust_toolchain }}
           components: rustfmt, clippy
           targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
