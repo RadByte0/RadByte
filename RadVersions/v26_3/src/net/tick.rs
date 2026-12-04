@@ -276,12 +276,19 @@ pub(crate) fn spawn_tick_loop_with_hook(
                         .await;
                 }
                 let (game_time, day_time) = state.sync_level_time().await;
-                state
-                    .broadcast_except(
-                        &rad_core::packet::play::SetTime::overworld(game_time, day_time, 1.0),
-                        None,
-                    )
-                    .await;
+                {
+                    let bytes = encode_to_bytes(&rad_core::packet::play::SetTime::overworld(
+                        game_time, day_time, 1.0,
+                    ))
+                    .unwrap();
+                    state
+                        .broadcast_bytes_in_dimension_except(
+                            crate::world::worldgen::DimensionId::Overworld,
+                            bytes,
+                            None,
+                        )
+                        .await;
+                }
                 if tick_num.is_multiple_of(tps * 5) && state.config.max_mobs > 0 {
                     let first_overworld = {
                         let players = state.players.read();
@@ -317,27 +324,27 @@ pub(crate) fn spawn_tick_loop_with_hook(
                             )
                         };
                         if let Some((sdim, eid, uuid, kind, x, y, z)) = spawned {
-                            state
-                                .broadcast_in_dimension_except(
-                                    sdim,
-                                    &rad_core::packet::play::SpawnEntity {
-                                        entity_id: VarInt(eid),
-                                        uuid,
-                                        entity_type: VarInt(
-                                            kind.entity_type_id_with(&state.registries.entities),
-                                        ),
-                                        x,
-                                        y,
-                                        z,
-                                        pitch: 0,
-                                        yaw: 0,
-                                        head_yaw: 0,
-                                        data: VarInt(0),
-                                        velocity: rad_core::types::LpVec3::ZERO,
-                                    },
-                                    None,
-                                )
-                                .await;
+                            {
+                                let bytes = encode_to_bytes(&rad_core::packet::play::SpawnEntity {
+                                    entity_id: VarInt(eid),
+                                    uuid,
+                                    entity_type: VarInt(
+                                        kind.entity_type_id_with(&state.registries.entities),
+                                    ),
+                                    x,
+                                    y,
+                                    z,
+                                    pitch: 0,
+                                    yaw: 0,
+                                    head_yaw: 0,
+                                    data: VarInt(0),
+                                    velocity: rad_core::types::LpVec3::ZERO,
+                                })
+                                .unwrap();
+                                state
+                                    .broadcast_bytes_in_dimension_except(sdim, bytes, None)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -391,65 +398,64 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 (updates, fb_spawns, fb_moves, fb_removed, support_drops)
             };
             for (dim, entity_id, uuid, x, y, z, block_state) in fb_spawns {
-                state
-                    .broadcast_in_dimension_except(
-                        dim,
-                        &rad_core::packet::play::SpawnEntity {
-                            entity_id: VarInt(entity_id),
-                            uuid,
-                            entity_type: VarInt(52),
-                            x,
-                            y,
-                            z,
-                            pitch: 0,
-                            yaw: 0,
-                            head_yaw: 0,
-                            data: VarInt(i32::from(block_state)),
-                            velocity: rad_core::types::LpVec3::ZERO,
-                        },
-                        None,
-                    )
-                    .await;
+                {
+                    let bytes = encode_to_bytes(&rad_core::packet::play::SpawnEntity {
+                        entity_id: VarInt(entity_id),
+                        uuid,
+                        entity_type: VarInt(52),
+                        x,
+                        y,
+                        z,
+                        pitch: 0,
+                        yaw: 0,
+                        head_yaw: 0,
+                        data: VarInt(i32::from(block_state)),
+                        velocity: rad_core::types::LpVec3::ZERO,
+                    })
+                    .unwrap();
+                    state
+                        .broadcast_bytes_in_dimension_except(dim, bytes, None)
+                        .await;
+                }
             }
             for (dim, entity_id, dy) in fb_moves {
-                state
-                    .broadcast_in_dimension_except(
-                        dim,
-                        &MoveEntityPosRot {
-                            entity_id: VarInt(entity_id),
-                            steps: Vec::new(),
-                            dx: 0,
-                            dy,
-                            dz: 0,
-                            yaw: 0,
-                            pitch: 0,
-                            on_ground: false,
-                        },
-                        None,
-                    )
-                    .await;
+                {
+                    let bytes = encode_to_bytes(&MoveEntityPosRot {
+                        entity_id: VarInt(entity_id),
+                        steps: Vec::new(),
+                        dx: 0,
+                        dy,
+                        dz: 0,
+                        yaw: 0,
+                        pitch: 0,
+                        on_ground: false,
+                    })
+                    .unwrap();
+                    state
+                        .broadcast_bytes_in_dimension_except(dim, bytes, None)
+                        .await;
+                }
             }
             if !fb_removed.is_empty() {
-                state
-                    .broadcast_except(
-                        &RemoveEntities {
-                            entity_ids: fb_removed.into_iter().map(VarInt).collect(),
-                        },
-                        None,
-                    )
-                    .await;
+                {
+                    let bytes = encode_to_bytes(&RemoveEntities {
+                        entity_ids: fb_removed.into_iter().map(VarInt).collect(),
+                    })
+                    .unwrap();
+                    state.broadcast_bytes_except(bytes, None).await;
+                }
             }
             for (dim, bx, by, bz, bstate) in sim_updates {
-                state
-                    .broadcast_in_dimension_except(
-                        dim,
-                        &BlockUpdate {
-                            pos: BlockPos::new(bx, by, bz),
-                            block_state: VarInt(i32::from(bstate)),
-                        },
-                        None,
-                    )
-                    .await;
+                {
+                    let bytes = encode_to_bytes(&BlockUpdate {
+                        pos: BlockPos::new(bx, by, bz),
+                        block_state: VarInt(i32::from(bstate)),
+                    })
+                    .unwrap();
+                    state
+                        .broadcast_bytes_in_dimension_except(dim, bytes, None)
+                        .await;
+                }
             }
             for (dim, x, y, z, item_id) in support_drops {
                 let _ = spawn_and_broadcast_dropped_item(

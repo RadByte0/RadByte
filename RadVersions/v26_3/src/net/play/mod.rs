@@ -659,10 +659,8 @@ pub(super) async fn run_play(
                         false,
                     )
                     .await;
-                    state
-                        .broadcast_in_dimension_except(
-                            cur_dim,
-                            &rad_core::packet::play::TeleportEntity {
+                    {
+                            let bytes = encode_to_bytes(&rad_core::packet::play::TeleportEntity {
                                 entity_id: VarInt(entity_id),
                                 x: px,
                                 y: py,
@@ -674,10 +672,12 @@ pub(super) async fn run_play(
                                 pitch: ppitch,
                                 flags: 0,
                                 on_ground,
-                            },
-                            Some(entity_id),
-                        )
-                        .await;
+                            })
+                            .unwrap();
+                            state
+                                .broadcast_bytes_in_dimension_except(cur_dim, bytes, Some(entity_id))
+                                .await;
+                        }
                 }
             }
         } else if frame.id == MovePlayerPos::ID {

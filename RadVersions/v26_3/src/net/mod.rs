@@ -777,6 +777,20 @@ impl ServerState {
         }
     }
 
+    /// Broadcasts a pre-encoded packet (zero-copy) to all players except `exclude_entity_id`.
+    pub async fn broadcast_bytes_except(
+        &self,
+        bytes: bytes::Bytes,
+        exclude_entity_id: Option<i32>,
+    ) {
+        let players = self.players.read();
+        for (&eid, session) in players.iter() {
+            if Some(eid) != exclude_entity_id {
+                let _ = session.tx.try_send(bytes.clone());
+            }
+        }
+    }
+
     /// Broadcasts an encoded packet to all players in `dim` except `exclude_entity_id`.
     pub async fn broadcast_in_dimension_except<P: Packet>(
         &self,
