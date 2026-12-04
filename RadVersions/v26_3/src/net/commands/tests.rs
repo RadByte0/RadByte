@@ -270,6 +270,7 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
                 dead: false,
                 fall_start_y: None,
                 pending_teleport_id: None,
+                pending_chunks: std::collections::VecDeque::new(),
                 inventory: vec![SavedSlot {
                     count: 16,
                     item_id: 1,
@@ -279,6 +280,7 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
                 open_chest: None,
                 chest_sync_tx: None,
                 pending_keep_alive: None,
+                chunk_batch_state: Default::default(),
                 last_activity: Instant::now(),
                 tx: tx.clone(),
             },

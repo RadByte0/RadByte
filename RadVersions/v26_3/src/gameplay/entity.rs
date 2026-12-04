@@ -39,6 +39,8 @@ pub enum MobKind {
     Spider,
     /// Neutral enderman mob.
     Enderman,
+    /// Hostile flying undead mob that burns in sunlight.
+    Phantom,
     /// Passive cow mob.
     Cow,
     /// Passive sheep mob.
@@ -65,6 +67,7 @@ impl MobKind {
             Self::Creeper => MobArchetype::Creeper,
             Self::Spider => MobArchetype::Spider,
             Self::Enderman => MobArchetype::Enderman,
+            Self::Phantom => MobArchetype::Phantom,
             _ => MobArchetype::Passive,
         }
     }
@@ -94,6 +97,7 @@ impl MobKind {
             Self::Cat => entities.cat,
             Self::Villager => entities.villager,
             Self::IronGolem => entities.iron_golem,
+            Self::Phantom => entities.phantom,
         }
     }
 
@@ -101,9 +105,12 @@ impl MobKind {
     #[must_use]
     pub const fn dimensions(self) -> (f64, f64) {
         match self {
-            Self::Zombie | Self::Husk | Self::Drowned | Self::Skeleton | Self::Villager => {
-                (0.3, 1.95)
-            }
+            Self::Zombie
+            | Self::Husk
+            | Self::Drowned
+            | Self::Skeleton
+            | Self::Villager
+            | Self::Phantom => (0.3, 1.95),
             Self::Creeper => (0.3, 1.7),
             Self::Spider => (0.7, 0.9),
             Self::Enderman => (0.3, 2.9),
@@ -126,7 +133,8 @@ impl MobKind {
             | Self::Drowned
             | Self::Skeleton
             | Self::Creeper
-            | Self::Villager => 20.0,
+            | Self::Villager
+            | Self::Phantom => 20.0,
             Self::Spider => 16.0,
             Self::Enderman => 40.0,
             Self::Pig | Self::Cow => 10.0,
@@ -142,7 +150,7 @@ impl MobKind {
     #[must_use]
     pub const fn speed_per_tick(self) -> f64 {
         match self {
-            Self::Zombie | Self::Husk | Self::Drowned | Self::Creeper => 0.11,
+            Self::Zombie | Self::Husk | Self::Drowned | Self::Creeper | Self::Phantom => 0.11,
             Self::Skeleton => 0.12,
             Self::Spider => 0.13,
             Self::Enderman => 0.14,
@@ -168,6 +176,7 @@ impl MobKind {
                 | Self::Skeleton
                 | Self::Creeper
                 | Self::Spider
+                | Self::Phantom
         )
     }
 
@@ -191,6 +200,7 @@ impl MobKind {
             Self::Cat => "minecraft:cat",
             Self::Villager => "minecraft:villager",
             Self::IronGolem => "minecraft:iron_golem",
+            Self::Phantom => "minecraft:phantom",
         }
     }
 
@@ -215,6 +225,7 @@ impl MobKind {
             "cat" => Some(Self::Cat),
             "villager" => Some(Self::Villager),
             "iron_golem" => Some(Self::IronGolem),
+            "phantom" => Some(Self::Phantom),
             _ => None,
         }
     }
@@ -313,6 +324,8 @@ pub struct MobEntity {
     pub idle_pause_ticks: u16,
     /// Deferred Enderman escape teleport (for projectile hits).
     pub teleport_pending: bool,
+    /// Remaining fire ticks.
+    pub fire_ticks: u16,
 }
 
 /// Player information used by live mob targeting and temptation goals.
@@ -581,6 +594,12 @@ pub enum MobTickEvent {
         y: f64,
         z: f64,
     },
+    /// Updates entity metadata (e.g. fire state).
+    SetEntityMetadata {
+        dimension: DimensionId,
+        entity_id: i32,
+        entries: Vec<MetadataEntry>,
+    },
     /// Dropped item moved during physics simulation.
     ItemMoved {
         /// Dimension of the dropped item.
@@ -771,6 +790,7 @@ impl EntityManager {
                 crate::world::ai::DesyncTimers::new(&mut rng).idle_pause_ticks
             },
             teleport_pending: false,
+            fire_ticks: 0,
         };
         let chunk = mob.chunk_coords();
         self.chunk_buckets.entry(chunk).or_default().push(entity_id);
@@ -1264,6 +1284,19 @@ impl EntityManager {
             if mob.anger_ticks > 0 {
                 mob.anger_ticks -= 1;
             }
+            if mob.fire_ticks > 0 {
+                mob.fire_ticks -= 1;
+                if mob.fire_ticks == 0 {
+                    events.push(MobTickEvent::SetEntityMetadata {
+                        dimension: mob.dimension,
+                        entity_id: mob.entity_id,
+                        entries: vec![MetadataEntry {
+                            index: 0,
+                            value: MetadataValue::Byte(0x00),
+                        }],
+                    });
+                }
+            }
             if mob.idle_pause_ticks > 0 {
                 mob.idle_pause_ticks -= 1;
             }
@@ -1366,8 +1399,14 @@ impl EntityManager {
                 }
             }
 
-            if matches!(mob.kind, MobKind::Zombie | MobKind::Husk | MobKind::Drowned)
-                && (0..12_000).contains(&day_time.rem_euclid(24_000))
+            if matches!(
+                mob.kind,
+                MobKind::Zombie
+                    | MobKind::Husk
+                    | MobKind::Drowned
+                    | MobKind::Skeleton
+                    | MobKind::Phantom
+            ) && (0..12_000).contains(&day_time.rem_euclid(24_000))
                 && !mob.in_water
                 && self.tick_number.is_multiple_of(20)
                 && is_sky_exposed(
@@ -1380,6 +1419,17 @@ impl EntityManager {
                 )
             {
                 mob.hp = (mob.hp - 1.0).max(0.0);
+                if mob.fire_ticks == 0 {
+                    events.push(MobTickEvent::SetEntityMetadata {
+                        dimension: mob.dimension,
+                        entity_id: mob.entity_id,
+                        entries: vec![MetadataEntry {
+                            index: 0,
+                            value: MetadataValue::Byte(0x01),
+                        }],
+                    });
+                }
+                mob.fire_ticks = 160;
                 sunburned_mobs.push((mob.dimension, mob.entity_id, mob.hp <= 0.0));
                 events.push(MobTickEvent::MobDamaged {
                     dimension: mob.dimension,
@@ -1469,20 +1519,40 @@ impl EntityManager {
                         path_budget -= 1;
                         entry.goal = goal;
                         let regs = std::sync::Arc::clone(world.registries());
-                        entry.points = find_mob_path(start, goal, 128, |x, y, z| {
-                            if !area.contains_block(mob.dimension, x, z) {
-                                return true;
-                            }
-                            world
-                                .cached_block_in(mob.dimension, x, y, z)
-                                .and_then(|state| {
-                                    crate::world::physics::is_solid_block_with(
-                                        state,
-                                        regs.provider().as_ref(),
-                                    )
-                                })
-                                .unwrap_or(true)
-                        })
+                        entry.points = find_mob_path(
+                            start,
+                            goal,
+                            128,
+                            8.0,
+                            |x, y, z| {
+                                if !area.contains_block(mob.dimension, x, z) {
+                                    return true;
+                                }
+                                world
+                                    .cached_block_in(mob.dimension, x, y, z)
+                                    .and_then(|state| {
+                                        if crate::registries::state_in_entry(
+                                            &regs.blocks.water,
+                                            state,
+                                        ) {
+                                            Some(true)
+                                        } else {
+                                            crate::world::physics::is_solid_block_with(
+                                                state,
+                                                regs.provider().as_ref(),
+                                            )
+                                        }
+                                    })
+                                    .unwrap_or(true)
+                            },
+                            |x, y, z| {
+                                world
+                                    .cached_block_in(mob.dimension, x, y, z)
+                                    .is_some_and(|state| {
+                                        crate::registries::state_in_entry(&regs.blocks.water, state)
+                                    })
+                            },
+                        )
                         .unwrap_or_default();
                     }
                     while entry.points.first().is_some_and(|point| {
@@ -1607,6 +1677,7 @@ impl EntityManager {
                     z,
                 });
             }
+            // Buoyancy for submerged mobs
             mob.vy = if in_water {
                 (mob.vy * 0.8 + 0.04).min(0.3)
             } else {
@@ -2485,6 +2556,7 @@ fn decode_entities_chunk_payload(
                 stuck_ticks: 0,
                 idle_pause_ticks: 0,
                 teleport_pending: false,
+                fire_ticks: 0,
             });
         }
     }
@@ -2954,6 +3026,7 @@ mod tests {
             stuck_ticks: 0,
             idle_pause_ticks: 0,
             teleport_pending: false,
+            fire_ticks: 0,
         }];
 
         write_entities_to_world_mca(&dir, &[], &mobs, &regs).unwrap();

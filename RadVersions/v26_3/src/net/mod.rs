@@ -52,8 +52,8 @@ use rad_core::packet::configuration::{
 };
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::{
-    GameProfileProperty, LoginDisconnect, LoginPluginRequest,
-    LoginPluginResponse, LoginStart, LoginSuccess,
+    GameProfileProperty, LoginDisconnect, LoginPluginRequest, LoginPluginResponse, LoginStart,
+    LoginSuccess,
 };
 use rad_core::packet::play::{
     AcknowledgeBlockChange, Attack, BlockUpdate, ChatCommand, ClientCommand, CommandNode,
@@ -191,6 +191,46 @@ pub struct PlayerSession {
     pub last_activity: Instant,
     /// Byte-budgeted outbound queue + unified session cancellation handle.
     pub tx: OutboundSender,
+    /// ChunkBatch per-player flow-control state.
+    pub chunk_batch_state: ChunkBatchState,
+    /// Pending chunks to be streamed to the client.
+    pub pending_chunks: std::collections::VecDeque<(i32, i32)>,
+}
+
+/// Per-player ChunkBatch sliding-window flow-control state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChunkBatchState {
+    /// Target chunks to stream per server tick (clamped to 4..=64).
+    pub desired_chunks_per_tick: f32,
+    /// In-flight unacknowledged batch window (max 3 before pausing new sends).
+    pub unacknowledged_batches: u8,
+    /// Server-tick credit accumulated for chunk streaming.
+    pub chunk_credit: f32,
+}
+
+impl ChunkBatchState {
+    /// Applies a batch acknowledgment, updating flow control state.
+    pub fn on_batch_received(&mut self, chunks_received: i32) {
+        if self.unacknowledged_batches > 0 {
+            self.unacknowledged_batches -= 1;
+        }
+        // Increase credit for acknowledged chunks
+        self.chunk_credit += chunks_received as f32;
+        // Clamp credit to a reasonable max to prevent runaway
+        self.chunk_credit = self.chunk_credit.min(128.0);
+    }
+
+    /// Attempts to consume credit for a batch of the given size.
+    pub fn try_consume_credit(&mut self, batch_size: usize) -> bool {
+        // Can only send if credit is available AND we are within the unacknowledged batch limit
+        if self.chunk_credit >= batch_size as f32 && self.unacknowledged_batches < 3 {
+            self.chunk_credit -= batch_size as f32;
+            self.unacknowledged_batches += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Serializable Play state, independent of the host's transport and channels.

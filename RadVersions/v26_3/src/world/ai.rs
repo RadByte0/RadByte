@@ -391,6 +391,7 @@ pub enum MobArchetype {
     Creeper,
     Spider,
     Enderman,
+    Phantom,
     Passive,
 }
 
@@ -409,6 +410,8 @@ impl MobArchetype {
             Self::Spider
         } else if lower.contains("enderman") {
             Self::Enderman
+        } else if lower.contains("phantom") {
+            Self::Phantom
         } else {
             Self::Passive
         }
@@ -421,6 +424,7 @@ impl MobArchetype {
             Self::Zombie => 0.23,
             Self::Skeleton | Self::Creeper => 0.25,
             Self::Spider | Self::Enderman => 0.30,
+            Self::Phantom => 0.40,
             Self::Passive => 0.20,
         }
     }
@@ -433,7 +437,7 @@ impl GoalSelector {
         let mut selector = Self::default();
         selector.add_goal(AiGoal::Float);
         match archetype {
-            MobArchetype::Zombie | MobArchetype::Enderman => {
+            MobArchetype::Zombie | MobArchetype::Enderman | MobArchetype::Phantom => {
                 selector.add_goal(AiGoal::MeleeAttack);
             }
             MobArchetype::Skeleton => {

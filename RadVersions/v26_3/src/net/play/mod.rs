@@ -275,7 +275,9 @@ pub(super) async fn run_play(
                 // The client can now batch-apply chunks for instant join experience.
                 let _ = encode_packet(&rad_core::packet::play::ChunkBatchStart, &mut chunk_batch);
                 let _ = encode_packet(
-                    &rad_core::packet::play::ChunkBatchFinished,
+                    &rad_core::packet::play::ChunkBatchFinished {
+                        batch_size: VarInt(chunk_group.len() as i32),
+                    },
                     &mut chunk_batch,
                 );
                 if !tx.send_wait(chunk_batch.freeze()).await {
@@ -345,8 +347,10 @@ pub(super) async fn run_play(
         chest_sync_tx: Some(chest_sync_tx),
         pending_teleport_id: Some(1),
         pending_keep_alive: None,
+        pending_chunks: std::collections::VecDeque::new(),
         last_activity: Instant::now(),
         tx: tx.clone(),
+        chunk_batch_state: ChunkBatchState::default(),
     };
 
     {
@@ -1097,6 +1101,12 @@ pub(super) async fn run_play(
                     );
                     let _ = tx.try_send(batch.freeze());
                 }
+            }
+        } else if frame.id == rad_core::packet::play::ChunkBatchReceived::ID {
+            if let Ok(batch) = frame.decode_as::<rad_core::packet::play::ChunkBatchReceived>() {
+                // TODO: Implement dynamic ChunkBatchReceived flow control.
+                // Currently just acknowledging the receipt.
+                tracing::debug!(%username, received = batch.chunks_received.0, "client acknowledged chunk batch");
             }
         } else if frame.id == SetCarriedItem::ID {
             if let Ok(carried) = frame.decode_as::<SetCarriedItem>() {

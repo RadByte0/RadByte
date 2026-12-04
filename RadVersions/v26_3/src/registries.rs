@@ -161,6 +161,8 @@ pub struct EntityIds {
     pub iron_golem: i32,
     /// `minecraft:item`
     pub item: i32,
+    /// `minecraft:phantom`
+    pub phantom: i32,
     /// `minecraft:pig`
     pub pig: i32,
     /// `minecraft:player`
@@ -327,6 +329,9 @@ impl Version26_3Registries {
             iron_golem: provider
                 .entity_by_name("minecraft:iron_golem")
                 .unwrap_or(pig),
+            phantom: provider
+                .entity_by_name("minecraft:phantom")
+                .unwrap_or(zombie),
             item: require_entity(provider.as_ref(), "minecraft:item")?,
             pig,
             player: require_entity(provider.as_ref(), "minecraft:player")?,

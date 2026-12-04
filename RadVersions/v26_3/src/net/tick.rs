@@ -3,6 +3,7 @@
 use super::*;
 use crate::gameplay::entity::MobPlayerTarget;
 use rad_core::logic_abi::{ByteView, HostContext};
+use rad_core::types::Decode;
 use std::ffi::c_void;
 
 /// Synchronous Play-state input events produced by pure byte-stream I/O tasks.
@@ -184,15 +185,31 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 if let Ok(input) = play_inputs.try_recv() {
                     match input {
                         PlayTickInput::SessionJoined {
-                            session_id: _,
+                            session_id,
                             uuid: _,
                             username: _,
-                        } => {}
+                        } => {
+                            let mut players = state.players.write().await;
+                            if let Some(player) = players.get_mut(&(session_id as i32)) {
+                                player.chunk_batch_state.chunk_credit += 64.0;
+                            }
+                        }
                         PlayTickInput::InboundFrame {
-                            session_id: _,
+                            session_id,
                             seq: _,
-                            payload: _,
-                        } => {}
+                            payload,
+                        } => {
+                            let mut cursor = std::io::Cursor::new(payload);
+                            if let Ok(packet_id) = rad_core::types::VarInt::decode(&mut cursor)
+                                && packet_id.0 == rad_core::packet::play::ChunkBatchReceived::ID
+                                && let Ok(batch) = rad_core::packet::play::ChunkBatchReceived::decode_body(&mut cursor)
+                            {
+                                let mut players = state.players.write().await;
+                                if let Some(player) = players.get_mut(&(session_id as i32)) {
+                                    player.chunk_batch_state.on_batch_received(batch.chunks_received.0);
+                                }
+                            }
+                        }
                         PlayTickInput::SessionLeft { session_id: _ } => {}
                     }
                 }
@@ -217,6 +234,34 @@ pub(crate) fn spawn_tick_loop_with_hook(
             if tick_num.is_multiple_of(keepalive_every_ticks) {
                 ka_seq = ka_seq.wrapping_add(1);
                 step_keep_alive(&state, ka_seq, Duration::from_secs(30)).await;
+            }
+            // Stream chunks based on available credit.
+            {
+                let mut players = state.players.write().await;
+                for player in players.values_mut() {
+                    // Accumulate credit
+                    player.chunk_batch_state.chunk_credit +=
+                        player.chunk_batch_state.desired_chunks_per_tick / 20.0;
+
+                    if let Some((cx, cz)) = player.pending_chunks.pop_front() {
+                        let batch_size = 1;
+                        if player.chunk_batch_state.try_consume_credit(batch_size) {
+                            let mut chunk_batch = BytesMut::with_capacity(4096);
+                            let mut world = state.world.write().await;
+                            let chunk_pkt = world.chunk_packet_in(player.dimension, cx, cz);
+                            let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
+                            let _ = encode_packet(
+                                &rad_core::packet::play::ChunkBatchFinished {
+                                    batch_size: VarInt(batch_size as i32),
+                                },
+                                &mut chunk_batch,
+                            );
+                            let _ = player.tx.try_send(chunk_batch.freeze());
+                        } else {
+                            player.pending_chunks.push_front((cx, cz));
+                        }
+                    }
+                }
             }
             if tick_num.is_multiple_of(tps) {
                 if state.config.player_idle_timeout > 0 {
@@ -999,6 +1044,22 @@ pub async fn step_world_tick_in_area(
                         dimension,
                         &RemoveEntities {
                             entity_ids: vec![VarInt(entity_id)],
+                        },
+                        None,
+                    )
+                    .await;
+            }
+            MobTickEvent::SetEntityMetadata {
+                dimension,
+                entity_id,
+                entries,
+            } => {
+                state
+                    .broadcast_in_dimension_except(
+                        dimension,
+                        &rad_core::packet::play::SetEntityData {
+                            entity_id: VarInt(entity_id),
+                            entries,
                         },
                         None,
                     )

@@ -591,3 +591,66 @@ impl Packet for PickItemFromBlock {
         Ok(())
     }
 }
+
+/// Clientbound `Chunk Batch Start` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChunkBatchStart;
+
+impl Packet for ChunkBatchStart {
+    const ID: i32 = 0x62;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(_buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn encode_body(&self, _buf: &mut impl BufMut) -> Result<()> {
+        Ok(())
+    }
+}
+/// Clientbound `Chunk Batch Finished` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkBatchFinished {
+    /// Number of chunks in this batch.
+    pub batch_size: VarInt,
+}
+
+impl Packet for ChunkBatchFinished {
+    const ID: i32 = 0x63;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            batch_size: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.batch_size.encode(buf)
+    }
+}
+
+/// Serverbound `Chunk Batch Received` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChunkBatchReceived {
+    /// Total chunks received since last `ChunkBatchStart`.
+    pub chunks_received: VarInt,
+}
+
+impl Packet for ChunkBatchReceived {
+    const ID: i32 = 0x01;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Serverbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            chunks_received: VarInt::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.chunks_received.encode(buf)
+    }
+}

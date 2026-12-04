@@ -55,17 +55,22 @@ impl PartialOrd for Node {
 /// Finds a walkable 3D path from `start` to `goal` using bounded A* search.
 ///
 /// `is_solid(x, y, z)` returns `true` for solid blocking terrain and `false` for passable air.
+/// `is_water(x, y, z)` returns `true` for fluid blocks that terrestrial mobs should avoid.
 /// Mobs require 2 blocks of vertical clearance (`y`, `y + 1`) and solid ground at `y - 1`.
 /// Supports stepping up 1 block and dropping down up to 3 blocks.
+/// `water_penalty` adds extra cost to water blocks (8.0 for terrestrial mobs to avoid water).
 #[must_use]
-pub fn find_mob_path<F>(
+pub fn find_mob_path<F, W>(
     start: GridPos,
     goal: GridPos,
     max_expansions: usize,
+    water_penalty: f32,
     mut is_solid: F,
+    mut is_water: W,
 ) -> Option<Vec<GridPos>>
 where
     F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
 {
     if start == goal {
         return Some(vec![start]);
@@ -114,17 +119,24 @@ where
 
             // Candidate Y transitions: flat (0), step-up (+1), or drop (-1..-3).
             let mut candidate_y = None;
+            let mut penalty = 0.0;
             if !is_solid(nx, current.pos.y, nz)
                 && !is_solid(nx, current.pos.y + 1, nz)
                 && is_solid(nx, current.pos.y - 1, nz)
             {
                 candidate_y = Some(current.pos.y);
+                if is_water(nx, current.pos.y, nz) {
+                    penalty += water_penalty;
+                }
             } else if !is_solid(current.pos.x, current.pos.y + 2, current.pos.z)
                 && !is_solid(nx, current.pos.y + 1, nz)
                 && !is_solid(nx, current.pos.y + 2, nz)
                 && is_solid(nx, current.pos.y, nz)
             {
                 candidate_y = Some(current.pos.y + 1);
+                if is_water(nx, current.pos.y + 1, nz) {
+                    penalty += water_penalty;
+                }
             } else if !is_solid(nx, current.pos.y, nz) && !is_solid(nx, current.pos.y + 1, nz) {
                 for drop in 1..=3 {
                     let ty = current.pos.y - drop;
@@ -133,6 +145,9 @@ where
                     }
                     if is_solid(nx, ty - 1, nz) {
                         candidate_y = Some(ty);
+                        if is_water(nx, ty, nz) {
+                            penalty += water_penalty;
+                        }
                         break;
                     }
                 }
@@ -142,7 +157,7 @@ where
                 continue;
             };
             let next = GridPos::new(nx, ny, nz);
-            let tentative_g = current.g_score + 1;
+            let tentative_g = current.g_score + 1 + penalty as i32;
             if tentative_g < *g_scores.get(&next).unwrap_or(&i32::MAX) {
                 came_from.insert(next, current.pos);
                 g_scores.insert(next, tentative_g);
@@ -178,8 +193,16 @@ mod tests {
             false
         };
 
-        let path = find_mob_path(GridPos::new(0, 0, 0), GridPos::new(5, 1, 0), 500, is_solid)
-            .expect("should find path around wall and onto ledge");
+        let is_water = |_x, _y, _z| false;
+        let path = find_mob_path(
+            GridPos::new(0, 0, 0),
+            GridPos::new(5, 1, 0),
+            500,
+            8.0,
+            is_solid,
+            is_water,
+        )
+        .expect("should find path around wall and onto ledge");
 
         assert_eq!(*path.first().unwrap(), GridPos::new(0, 0, 0));
         assert_eq!(*path.last().unwrap(), GridPos::new(5, 1, 0));
@@ -200,6 +223,17 @@ mod tests {
             }
             true
         };
-        assert!(find_mob_path(GridPos::new(0, 0, 0), GridPos::new(1, -2, 0), 20, solid).is_none());
+        let is_water = |_x, _y, _z| false;
+        assert!(
+            find_mob_path(
+                GridPos::new(0, 0, 0),
+                GridPos::new(1, -2, 0),
+                20,
+                8.0,
+                solid,
+                is_water
+            )
+            .is_none()
+        );
     }
 }
