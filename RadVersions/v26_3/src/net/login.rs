@@ -64,32 +64,35 @@ pub(super) async fn handle_login_and_play(
 
     {
         let trusted = state.trusts_forwarded_identity();
-        let online_count = state.players.read().await.len();
+        let online_count = state.players.read().len();
         let max_players = usize::try_from(cfg.max_players).unwrap_or(usize::MAX);
-        let mut access = state.access.write().await;
-        let key = username.to_ascii_lowercase();
-        let perm_level = if state.config.admins.contains(&key) {
-            4
-        } else {
-            access.op_level_for_identity(&username, Some(player_uuid), trusted)
-        };
-        let is_op = perm_level > 0;
-        let deny_reason = if access.is_banned(&username) {
-            Some("You are banned from this server.")
-        } else if !access.is_allowed_by_whitelist_identity(
-            &username,
-            Some(player_uuid),
-            is_op,
-            trusted,
-        ) {
-            Some("You are not white-listed on this server!")
-        } else if online_count >= max_players && !is_op {
-            Some("The server is full!")
-        } else {
-            if trusted {
-                access.record_verified_identity(player_uuid, &username);
-            }
-            None
+        let (deny_reason, _is_op) = {
+            let mut access = state.access.write();
+            let key = username.to_ascii_lowercase();
+            let perm_level = if state.config.admins.contains(&key) {
+                4
+            } else {
+                access.op_level_for_identity(&username, Some(player_uuid), trusted)
+            };
+            let is_op = perm_level > 0;
+            let deny_reason = if access.is_banned(&username) {
+                Some("You are banned from this server.")
+            } else if !access.is_allowed_by_whitelist_identity(
+                &username,
+                Some(player_uuid),
+                is_op,
+                trusted,
+            ) {
+                Some("You are not white-listed on this server!")
+            } else if online_count >= max_players && !is_op {
+                Some("The server is full!")
+            } else {
+                if trusted {
+                    access.record_verified_identity(player_uuid, &username);
+                }
+                None
+            };
+            (deny_reason, is_op)
         };
         if let Some(reason) = deny_reason {
             warn!(%peer_addr, player = %username, %reason, "rejected server login by access control");

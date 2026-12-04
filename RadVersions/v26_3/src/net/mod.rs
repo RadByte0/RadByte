@@ -30,7 +30,7 @@ pub use tick::{
     step_player_survival_tick, step_world_tick, step_world_tick_in_area,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -71,6 +71,8 @@ use rad_core::packet::status::{PingRequest, PongResponse, StatusRequest, StatusR
 use rad_core::state::ConnectionState;
 use rad_core::text::TextComponent;
 use rad_core::types::{BlockPos, LpVec3, VarInt, write_string};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use serde_json::json;
 
 /// Entity event 24..28 updates the local client's operator permission level.
@@ -122,10 +124,12 @@ impl Packet for ChangeGameMode {
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+use parking_lot::RwLock;
 
 use crate::config::{ServerConfig, ServerForwardingMode};
 use crate::gameplay::entity::{EntityManager, MobKind, MobTickEvent};
@@ -401,14 +405,14 @@ pub struct ServerState {
     /// Server boot timestamp for uptime/TPS calculation.
     pub boot_instant: std::time::Instant,
     /// Active players keyed by `entity_id`.
-    pub players: RwLock<HashMap<i32, PlayerSession>>,
+    pub players: RwLock<FxHashMap<i32, PlayerSession>>,
     /// Per-player `(portal_ticks, portal_cooldown_ticks)` for Nether/End portal transitions.
-    pub portal_state: RwLock<HashMap<i32, (u16, u16)>>,
+    pub portal_state: RwLock<FxHashMap<i32, (u16, u16)>>,
     /// Chunks whose `block_entities`, `block_ticks`, and `entities` have already been lazily loaded from `.mca`.
-    pub loaded_extra_chunks: RwLock<HashSet<(crate::world::worldgen::DimensionId, i32, i32)>>,
-    /// Live player inventories keyed by `entity_id` for atomic item pickups.
+    pub loaded_extra_chunks: RwLock<FxHashSet<(crate::world::worldgen::DimensionId, i32, i32)>>,
+    /// Per-player live inventory handles for hot-reload / save-all.
     pub live_inventories:
-        RwLock<HashMap<i32, Arc<std::sync::Mutex<crate::gameplay::inventory::PlayerInventory>>>>,
+        RwLock<FxHashMap<i32, Arc<std::sync::Mutex<crate::gameplay::inventory::PlayerInventory>>>>,
     /// Mutable world chunk store.
     pub world: RwLock<WorldState>,
     /// Persisted 27-slot chest container block entities.
@@ -426,25 +430,25 @@ pub struct ServerState {
     /// Active world entities and mobs.
     pub entities: RwLock<EntityManager>,
     /// Active player dimension overrides keyed by player UUID.
-    pub player_dimensions: RwLock<HashMap<Uuid, crate::world::worldgen::DimensionId>>,
+    pub player_dimensions: RwLock<FxHashMap<Uuid, crate::world::worldgen::DimensionId>>,
     /// Per-player bed respawn coordinates `(x, y, z)` in Overworld.
-    pub bed_spawns: RwLock<HashMap<Uuid, (f64, f64, f64)>>,
+    pub bed_spawns: RwLock<FxHashMap<Uuid, (f64, f64, f64)>>,
     /// Per-player gameplay statistics keyed by player UUID.
-    pub player_stats: RwLock<HashMap<Uuid, PlayerStats>>,
+    pub player_stats: RwLock<FxHashMap<Uuid, PlayerStats>>,
     /// Server-wide scoreboard objectives and scores.
     pub scoreboard: RwLock<crate::gameplay::scoreboard::ScoreboardState>,
     /// Persistent profiles from trusted proxy forwarding, used to recover skin properties.
     pub profile_cache: rad_core::profile_cache::ProfileCache,
     /// Per-player advancement progress keyed by player UUID.
-    pub advancements: RwLock<HashMap<Uuid, crate::gameplay::advancements::AdvancementTracker>>,
+    pub advancements: RwLock<FxHashMap<Uuid, crate::gameplay::advancements::AdvancementTracker>>,
     /// Dimension-keyed Brewing Stand states.
     pub brewing_stands: RwLock<crate::gameplay::inventory::brewing::BrewingStandStore>,
     /// Live villager merchant states keyed by entity ID.
-    pub villagers: RwLock<HashMap<i32, crate::gameplay::villager::VillagerMerchant>>,
+    pub villagers: RwLock<FxHashMap<i32, crate::gameplay::villager::VillagerMerchant>>,
     /// Live vehicle states keyed by entity ID.
-    pub vehicles: RwLock<HashMap<i32, crate::gameplay::vehicles_bosses::VehicleState>>,
+    pub vehicles: RwLock<FxHashMap<i32, crate::gameplay::vehicles_bosses::VehicleState>>,
     /// Live boss states keyed by entity ID.
-    pub bosses: RwLock<HashMap<i32, crate::gameplay::vehicles_bosses::BossState>>,
+    pub bosses: RwLock<FxHashMap<i32, crate::gameplay::vehicles_bosses::BossState>>,
     /// Registered native and WASM server radons (`RadAPI v3`).
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
@@ -546,7 +550,7 @@ impl ServerState {
             .map(crate::world::sim::WorldSim::load_from_dir)
             .unwrap_or_default();
         let mut entity_mgr = EntityManager::new();
-        let mut loaded_extra_chunks = HashSet::new();
+        let mut loaded_extra_chunks = FxHashSet::default();
         let mut next_eid = 10_000_i32;
         if let Some(dir) = world_dir.as_deref() {
             let spawn_cx = level_meta.spawn_x.div_euclid(16);
@@ -625,10 +629,10 @@ impl ServerState {
             save_errors_total: AtomicU64::new(0),
             last_save_ms: AtomicU64::new(0),
             boot_instant: std::time::Instant::now(),
-            players: RwLock::new(HashMap::new()),
-            portal_state: RwLock::new(HashMap::new()),
+            players: RwLock::new(FxHashMap::default()),
+            portal_state: RwLock::new(FxHashMap::default()),
             loaded_extra_chunks: RwLock::new(loaded_extra_chunks),
-            live_inventories: RwLock::new(HashMap::new()),
+            live_inventories: RwLock::new(FxHashMap::default()),
             world: RwLock::new(
                 WorldState::new_with_registries(world_dir, Arc::clone(&registries))
                     .with_generator(generator),
@@ -640,18 +644,18 @@ impl ServerState {
             world_sim: RwLock::new(world_sim),
             furnaces: RwLock::new(furnaces),
             entities: RwLock::new(entity_mgr),
-            player_dimensions: RwLock::new(HashMap::new()),
-            bed_spawns: RwLock::new(HashMap::new()),
-            player_stats: RwLock::new(HashMap::new()),
+            player_dimensions: RwLock::new(FxHashMap::default()),
+            bed_spawns: RwLock::new(FxHashMap::default()),
+            player_stats: RwLock::new(FxHashMap::default()),
             scoreboard: RwLock::new(crate::gameplay::scoreboard::ScoreboardState::default()),
             profile_cache,
-            advancements: RwLock::new(HashMap::new()),
+            advancements: RwLock::new(FxHashMap::default()),
             brewing_stands: RwLock::new(
                 crate::gameplay::inventory::brewing::BrewingStandStore::default(),
             ),
-            villagers: RwLock::new(HashMap::new()),
-            vehicles: RwLock::new(HashMap::new()),
-            bosses: RwLock::new(HashMap::new()),
+            villagers: RwLock::new(FxHashMap::default()),
+            vehicles: RwLock::new(FxHashMap::default()),
+            bosses: RwLock::new(FxHashMap::default()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
             recipes: RwLock::new(recipes),
             total_connections: std::sync::atomic::AtomicU64::new(0),
@@ -669,12 +673,12 @@ impl ServerState {
                     self.broadcast_chat(msg).await;
                 }
                 ServerCommandAction::SendMessage { entity_id, message } => {
-                    if let Some(p) = self.players.read().await.get(&entity_id) {
+                    if let Some(p) = self.players.read().get(&entity_id) {
                         send_chat_to(&p.tx, message);
                     }
                 }
                 ServerCommandAction::TeleportPlayer { entity_id, x, y, z } => {
-                    if let Some(p) = self.players.write().await.get_mut(&entity_id) {
+                    if let Some(p) = self.players.write().get_mut(&entity_id) {
                         p.x = x;
                         p.y = y;
                         p.z = z;
@@ -696,7 +700,7 @@ impl ServerState {
                     }
                 }
                 ServerCommandAction::SetBlock { x, y, z, state_id } => {
-                    if self.world.write().await.set_block(x, y, z, state_id) {
+                    if self.world.write().set_block(x, y, z, state_id) {
                         self.broadcast_in_dimension_except(
                             crate::world::worldgen::DimensionId::Overworld,
                             &BlockUpdate {
@@ -709,7 +713,7 @@ impl ServerState {
                     }
                 }
                 ServerCommandAction::KickPlayer { entity_id, reason } => {
-                    if let Some(p) = self.players.read().await.get(&entity_id) {
+                    if let Some(p) = self.players.read().get(&entity_id) {
                         if let Ok(bytes) = encode_to_bytes(&PlayDisconnect {
                             reason: NbtTag::String(reason),
                         }) {
@@ -725,7 +729,7 @@ impl ServerState {
     /// Advances `level_meta` world age and day time by elapsed server ticks since last sync,
     /// returning `(game_time, day_time)`.
     pub async fn sync_level_time(&self) -> (i64, i64) {
-        let mut meta = self.level_meta.write().await;
+        let mut meta = self.level_meta.write();
         let cur_tick = self.tick_count.load(Ordering::Relaxed);
         let prev_tick = self.last_saved_tick.swap(cur_tick, Ordering::Relaxed);
         let delta = cur_tick.saturating_sub(prev_tick) as i64;
@@ -736,7 +740,7 @@ impl ServerState {
 
     /// Sets `day_time` (clamped `>= 0`) after syncing elapsed ticks, returning `(game_time, day_time)`.
     pub async fn set_day_time(&self, day_time: i64) -> (i64, i64) {
-        let mut meta = self.level_meta.write().await;
+        let mut meta = self.level_meta.write();
         let cur_tick = self.tick_count.load(Ordering::Relaxed);
         let prev_tick = self.last_saved_tick.swap(cur_tick, Ordering::Relaxed);
         let delta = cur_tick.saturating_sub(prev_tick) as i64;
@@ -747,7 +751,7 @@ impl ServerState {
 
     /// Adds `delta_day_time` to `day_time` after syncing elapsed ticks, returning `(game_time, day_time)`.
     pub async fn add_day_time(&self, delta_day_time: i64) -> (i64, i64) {
-        let mut meta = self.level_meta.write().await;
+        let mut meta = self.level_meta.write();
         let cur_tick = self.tick_count.load(Ordering::Relaxed);
         let prev_tick = self.last_saved_tick.swap(cur_tick, Ordering::Relaxed);
         let delta = cur_tick.saturating_sub(prev_tick) as i64;
@@ -765,7 +769,7 @@ impl ServerState {
         let Ok(bytes) = encode_to_bytes(pkt) else {
             return;
         };
-        let players = self.players.read().await;
+        let players = self.players.read();
         for (&eid, session) in players.iter() {
             if Some(eid) != exclude_entity_id {
                 let _ = session.tx.try_send(bytes.clone());
@@ -783,7 +787,7 @@ impl ServerState {
         let Ok(bytes) = encode_to_bytes(pkt) else {
             return;
         };
-        let players = self.players.read().await;
+        let players = self.players.read();
         for (&eid, session) in players.iter() {
             if Some(eid) != exclude_entity_id && session.dimension == dim {
                 let _ = session.tx.try_send(bytes.clone());
@@ -803,7 +807,7 @@ impl ServerState {
             return;
         };
         let vd = self.config.view_distance;
-        let players = self.players.read().await;
+        let players = self.players.read();
         for (&eid, session) in players.iter() {
             if Some(eid) != exclude_entity_id
                 && session.dimension == dim
@@ -825,11 +829,11 @@ impl ServerState {
         dim: crate::world::worldgen::DimensionId,
         coords: &[(i32, i32)],
     ) {
-        let Some(world_dir) = self.world.read().await.world_dir().map(PathBuf::from) else {
+        let Some(world_dir) = self.world.read().world_dir().map(PathBuf::from) else {
             return;
         };
         let to_load: Vec<(i32, i32)> = {
-            let mut loaded = self.loaded_extra_chunks.write().await;
+            let mut loaded = self.loaded_extra_chunks.write();
             coords
                 .iter()
                 .copied()
@@ -863,8 +867,8 @@ impl ServerState {
             all_mobs.extend(mobs);
         }
         if !all_bes.is_empty() {
-            let mut containers = self.containers.write().await;
-            let mut furnaces = self.furnaces.write().await;
+            let mut containers = self.containers.write();
+            let mut furnaces = self.furnaces.write();
             apply_block_entities_to_stores(
                 all_bes,
                 &self.registries,
@@ -873,11 +877,11 @@ impl ServerState {
             );
         }
         if !all_ticks.is_empty() {
-            let mut sim = self.world_sim.write().await;
+            let mut sim = self.world_sim.write();
             apply_block_ticks_to_sim(all_ticks, &mut sim);
         }
         if !all_items.is_empty() || !all_mobs.is_empty() {
-            let mut entities = self.entities.write().await;
+            let mut entities = self.entities.write();
             for mut item in all_items {
                 item.entity_id = self.next_entity_id.fetch_add(1, Ordering::Relaxed);
                 entities.insert_dropped_item(item);
@@ -907,7 +911,7 @@ impl ServerState {
         target_pos: Option<(f64, f64, f64)>,
     ) {
         let info = {
-            let mut players = self.players.write().await;
+            let mut players = self.players.write();
             let Some(p) = players.get_mut(&entity_id) else {
                 return;
             };
@@ -938,15 +942,11 @@ impl ServerState {
             )
         };
         let (uuid, username, properties, old_dim, px, py, pz, yaw, pitch, game_mode, tx) = info;
-        self.player_dimensions
-            .write()
-            .await
-            .insert(uuid, target_dim);
+        self.player_dimensions.write().insert(uuid, target_dim);
         match target_dim {
             crate::world::worldgen::DimensionId::Nether => {
                 self.advancements
                     .write()
-                    .await
                     .entry(uuid)
                     .or_default()
                     .grant("minecraft:story/enter_the_nether");
@@ -954,7 +954,6 @@ impl ServerState {
             crate::world::worldgen::DimensionId::End => {
                 self.advancements
                     .write()
-                    .await
                     .entry(uuid)
                     .or_default()
                     .grant("minecraft:story/enter_the_end");
@@ -1001,7 +1000,7 @@ impl ServerState {
         let radius = self.config.view_distance.clamp(1, 3);
         let coords = crate::world::chunks_in_radius(center_cx, center_cz, radius);
         {
-            let mut world = self.world.write().await;
+            let mut world = self.world.write();
             for (cx, cz) in coords {
                 let pkt = world.chunk_packet_in(target_dim, cx, cz);
                 let _ = encode_packet(&pkt, &mut batch);
@@ -1026,7 +1025,7 @@ impl ServerState {
 
         // Update player visibility across old_dim and target_dim
         let mut old_dim_eids = Vec::new();
-        let players = self.players.read().await;
+        let players = self.players.read();
         if let Ok(remove_switcher) = encode_to_bytes(&RemoveEntities {
             entity_ids: vec![VarInt(entity_id)],
         }) && let Ok(spawn_switcher) = encode_to_bytes(&rad_core::packet::play::SpawnEntity {
@@ -1072,7 +1071,7 @@ impl ServerState {
             }
         }
         {
-            let entities = self.entities.read().await;
+            let entities = self.entities.read();
             for mob in entities.mobs_in_dimension(old_dim) {
                 old_dim_eids.push(VarInt(mob.entity_id));
             }
@@ -1122,7 +1121,7 @@ impl ServerState {
     /// falling back to legacy `playerdata/<uuid>.dat` or `playerdata/<uuid>.json` if present,
     /// and merges `players/stats/<uuid>.json` when available.
     pub async fn load_player_data(&self, uuid: Uuid) -> Option<SavedPlayerData> {
-        let dir = self.world.read().await.world_dir()?.to_path_buf();
+        let dir = self.world.read().world_dir()?.to_path_buf();
         let registries = Arc::clone(&self.registries);
         let players_data_dat = dir.join("players").join("data").join(format!("{uuid}.dat"));
         let players_dat = dir.join("players").join(format!("{uuid}.dat"));
@@ -1176,7 +1175,7 @@ impl ServerState {
         uuid: Uuid,
         data: &SavedPlayerData,
     ) -> std::io::Result<()> {
-        let _save_guard = self.save_mutex.lock().await;
+        let _save_guard = self.save_mutex.lock();
         self.save_player_data_unlocked(uuid, data).await
     }
 
@@ -1188,7 +1187,6 @@ impl ServerState {
         let Some(dir) = self
             .world
             .read()
-            .await
             .world_dir()
             .map(std::path::Path::to_path_buf)
         else {
@@ -1263,7 +1261,7 @@ impl ServerState {
             reason: NbtTag::String(reason.to_owned()),
         })
         .ok();
-        let players = self.players.read().await;
+        let players = self.players.read();
         for p in players.values() {
             if let Some(ref bytes) = disconnect_bytes {
                 let _ = p.tx.try_send(bytes.clone());
@@ -1274,11 +1272,11 @@ impl ServerState {
 
     /// Persists all dirty chunks (async I/O with revision guard) and all online players' state.
     pub async fn save_all(&self) -> std::io::Result<usize> {
-        let _save_guard = self.save_mutex.lock().await;
+        let _save_guard = self.save_mutex.lock();
         let snapshots: Vec<(Uuid, SavedPlayerData)> = {
-            let dims = self.player_dimensions.read().await;
-            let stats_map = self.player_stats.read().await;
-            let players = self.players.read().await;
+            let dims = self.player_dimensions.read();
+            let stats_map = self.player_stats.read();
+            let players = self.players.read();
             players
                 .values()
                 .map(|p| {
@@ -1311,23 +1309,23 @@ impl ServerState {
         }
 
         let c_rev = {
-            let containers = self.containers.read().await;
+            let containers = self.containers.read();
             containers.snapshot_if_dirty()?.map(|(rev, _)| rev)
         };
         let f_rev = {
-            let furnaces = self.furnaces.read().await;
+            let furnaces = self.furnaces.read();
             furnaces.snapshot_if_dirty().map(|(rev, _)| rev)
         };
         let cur_tick = self.tick_count.load(Ordering::Relaxed);
         let s_rev = {
-            let sim = self.world_sim.read().await;
+            let sim = self.world_sim.read();
             sim.snapshot_if_dirty(cur_tick).map(|(rev, _)| rev)
         };
         if c_rev.is_some() || f_rev.is_some() || s_rev.is_some() {
-            let containers = self.containers.read().await;
-            let furnaces = self.furnaces.read().await;
-            let sim = self.world_sim.read().await;
-            let mut world = self.world.write().await;
+            let containers = self.containers.read();
+            let furnaces = self.furnaces.read();
+            let sim = self.world_sim.read();
+            let mut world = self.world.write();
             if c_rev.is_some() || f_rev.is_some() {
                 sync_block_entities_to_world(&mut world, &containers, &furnaces, &self.registries);
             }
@@ -1337,7 +1335,7 @@ impl ServerState {
         }
 
         let (world_dir, dirty) = {
-            let world = self.world.read().await;
+            let world = self.world.read();
             let Some(dir) = world.world_dir().map(std::path::Path::to_path_buf) else {
                 return Ok(0);
             };
@@ -1345,7 +1343,7 @@ impl ServerState {
         };
 
         if let Some(rev) = c_rev {
-            self.containers.write().await.mark_saved(rev);
+            self.containers.write().mark_saved(rev);
             let legacy_containers = world_dir.join("containers.json");
             if legacy_containers.exists() {
                 let _ = std::fs::remove_file(legacy_containers);
@@ -1353,7 +1351,7 @@ impl ServerState {
         }
 
         let access_snap = {
-            let access = self.access.read().await;
+            let access = self.access.read();
             access.snapshot_if_dirty()
         };
         if let Some((a_rev, access_snap)) = access_snap {
@@ -1363,18 +1361,18 @@ impl ServerState {
             })
             .await
             .map_err(|e| std::io::Error::other(format!("access save task failed: {e}")))??;
-            self.access.write().await.mark_saved(a_rev);
+            self.access.write().mark_saved(a_rev);
         }
 
         let _ = self.sync_level_time().await;
-        let level_snap = self.level_meta.read().await.clone();
+        let level_snap = self.level_meta.read().clone();
         let ldir = world_dir.clone();
         tokio::task::spawn_blocking(move || level_snap.write_atomic(&ldir))
             .await
             .map_err(|e| std::io::Error::other(format!("level.dat save task failed: {e}")))??;
 
         if let Some(rev) = f_rev {
-            self.furnaces.write().await.mark_saved(rev);
+            self.furnaces.write().mark_saved(rev);
             let legacy_furnaces = world_dir.join("furnaces.json");
             if legacy_furnaces.exists() {
                 let _ = std::fs::remove_file(legacy_furnaces);
@@ -1382,7 +1380,7 @@ impl ServerState {
         }
 
         if let Some(rev) = s_rev {
-            self.world_sim.write().await.mark_saved(rev);
+            self.world_sim.write().mark_saved(rev);
             let legacy_sim = world_dir.join("sim_queue.json");
             if legacy_sim.exists() {
                 let _ = std::fs::remove_file(legacy_sim);
@@ -1393,7 +1391,7 @@ impl ServerState {
             Vec<crate::gameplay::entity::DroppedItemEntity>,
             Vec<crate::gameplay::entity::MobEntity>,
         ) = {
-            let entities = self.entities.read().await;
+            let entities = self.entities.read();
             (
                 entities.all_dropped_items().cloned().collect(),
                 entities.all_mobs().cloned().collect(),
@@ -1431,7 +1429,7 @@ impl ServerState {
             .map_err(|e| std::io::Error::other(format!("chunk save task failed: {e}")))??;
 
         let count = saved_revs.len();
-        self.world.write().await.mark_chunks_saved(&saved_revs);
+        self.world.write().mark_chunks_saved(&saved_revs);
         Ok(count)
     }
 
@@ -1447,7 +1445,7 @@ impl ServerState {
         if self.config.admins.contains(&key) {
             return 4;
         }
-        let access = self.access.read().await;
+        let access = self.access.read();
         access.op_level_for_identity(username, uuid, self.trusts_forwarded_identity())
     }
 
@@ -1464,11 +1462,11 @@ impl ServerState {
         }
         let trusted = self.trusts_forwarded_identity();
         let to_kick: Vec<(i32, OutboundSender)> = {
-            let access = self.access.read().await;
+            let access = self.access.read();
             if !access.whitelist_enabled {
                 return 0;
             }
-            let players = self.players.read().await;
+            let players = self.players.read();
             players
                 .iter()
                 .filter_map(|(&eid, p)| {
@@ -1499,7 +1497,7 @@ impl ServerState {
                 reason: NbtTag::String(json_reason),
             })
             .ok();
-            let mut players = self.players.write().await;
+            let mut players = self.players.write();
             for (eid, tx) in to_kick {
                 players.remove(&eid);
                 if let Some(ref pkt) = disconnect_bytes {
@@ -1561,7 +1559,7 @@ async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &
     let online = if state.config.hide_online_players {
         0
     } else {
-        state.players.read().await.len()
+        state.players.read().len()
     };
     let mut payload_obj = json!({
         "version": {
@@ -1637,7 +1635,7 @@ pub(super) async fn step_keep_alive(state: &ServerState, ka_seq: i64, timeout: D
     let Ok(bytes) = encode_to_bytes(&KeepAliveClientbound { id: ka_seq }) else {
         return;
     };
-    let mut players = state.players.write().await;
+    let mut players = state.players.write();
     let mut timed_out = Vec::new();
     for (&eid, p) in players.iter_mut() {
         if let Some((_, sent_at)) = p.pending_keep_alive {
@@ -1665,7 +1663,7 @@ pub(super) async fn step_keep_alive(state: &ServerState, ka_seq: i64, timeout: D
 /// Disconnects players whose `last_activity` exceeds `timeout`.
 pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
     let now = Instant::now();
-    let mut players = state.players.write().await;
+    let mut players = state.players.write();
     let timed_out: Vec<i32> = players
         .iter()
         .filter(|(_, p)| now.duration_since(p.last_activity) >= timeout)
@@ -1997,10 +1995,10 @@ fn sync_block_entities_to_world(
     furnaces: &crate::world::sim::FurnaceStore,
     regs: &Version26_3Registries,
 ) {
-    let mut by_chunk: HashMap<
+    let mut by_chunk: FxHashMap<
         (crate::world::worldgen::DimensionId, i32, i32),
         Vec<std::collections::BTreeMap<String, NbtTag>>,
-    > = HashMap::new();
+    > = FxHashMap::default();
 
     for (dim, x, y, z, slots, comps) in containers.all_chests() {
         let mut be = std::collections::BTreeMap::new();
@@ -2130,10 +2128,10 @@ fn sync_block_ticks_to_world(
     regs: &Version26_3Registries,
     cur_tick: u64,
 ) {
-    let mut by_chunk: HashMap<
+    let mut by_chunk: FxHashMap<
         (crate::world::worldgen::DimensionId, i32, i32),
         Vec<std::collections::BTreeMap<String, NbtTag>>,
-    > = HashMap::new();
+    > = FxHashMap::default();
     for (dim, x, y, z, delay, action) in sim.all_pending_ticks(cur_tick) {
         let state_id = world.get_block_in(dim, x, y, z);
         let block_name = regs

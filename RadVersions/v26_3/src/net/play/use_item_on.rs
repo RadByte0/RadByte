@@ -22,7 +22,7 @@ pub(super) async fn handle_use_item_on(
 ) {
     let cfg = &state.config;
     let (dead, mode, hp) = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players
             .get(&entity_id)
             .map_or((true, cfg.game_mode, 0.0), |p| (p.dead, p.game_mode, p.hp))
@@ -40,13 +40,12 @@ pub(super) async fn handle_use_item_on(
     let cur_dim = state
         .players
         .read()
-        .await
         .get(&entity_id)
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
         });
     let clicked_state = {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         world.get_block_in(
             cur_dim,
             use_on.location.x,
@@ -91,11 +90,11 @@ pub(super) async fn handle_use_item_on(
     if !dead && mode != 3 && clicked_within_reach && clicked_name == "minecraft:crafting_table" {
         *open_chest_pos = None;
         *open_furnace_pos = None;
-        let loaded_recipes = state.recipes.read().await.clone();
+        let loaded_recipes = state.recipes.read().clone();
         {
             inventory.lock().unwrap().custom_recipes = loaded_recipes;
         }
-        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+        if let Some(p) = state.players.write().get_mut(&entity_id) {
             p.open_chest = None;
         }
         if let Ok(open_bytes) = encode_to_bytes(&OpenScreen {
@@ -131,11 +130,11 @@ pub(super) async fn handle_use_item_on(
     {
         *open_chest_pos = None;
         *open_furnace_pos = None;
-        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+        if let Some(p) = state.players.write().get_mut(&entity_id) {
             p.open_chest = None;
         }
         if clicked_name == "minecraft:brewing_stand" {
-            state.brewing_stands.write().await.ensure_stand(
+            state.brewing_stands.write().ensure_stand(
                 cur_dim,
                 use_on.location.x,
                 use_on.location.y,
@@ -156,8 +155,8 @@ pub(super) async fn handle_use_item_on(
             .contains(&clicked_state)
     {
         let updates = {
-            let mut world = state.world.write().await;
-            state.world_sim.write().await.toggle_lever_in(
+            let mut world = state.world.write();
+            state.world_sim.write().toggle_lever_in(
                 &mut world,
                 cur_dim,
                 use_on.location.x,
@@ -182,18 +181,14 @@ pub(super) async fn handle_use_item_on(
         && crate::world::sim::is_redstone_wire_with(clicked_state, &state.registries)
     {
         let toggled = {
-            let mut world = state.world.write().await;
-            state
-                .world_sim
-                .write()
-                .await
-                .toggle_redstone_wire_dot_cross_in(
-                    &mut world,
-                    cur_dim,
-                    use_on.location.x,
-                    use_on.location.y,
-                    use_on.location.z,
-                )
+            let mut world = state.world.write();
+            state.world_sim.write().toggle_redstone_wire_dot_cross_in(
+                &mut world,
+                cur_dim,
+                use_on.location.x,
+                use_on.location.y,
+                use_on.location.z,
+            )
         };
         if let Some(new_state) = toggled {
             state
@@ -216,8 +211,8 @@ pub(super) async fn handle_use_item_on(
             .is_some_and(|b| b.name == "minecraft:comparator")
     {
         let updated = {
-            let mut world = state.world.write().await;
-            state.world_sim.write().await.comparator_toggle_mode_in(
+            let mut world = state.world.write();
+            state.world_sim.write().comparator_toggle_mode_in(
                 &mut world,
                 cur_dim,
                 use_on.location.x,
@@ -246,8 +241,8 @@ pub(super) async fn handle_use_item_on(
             .is_some_and(|b| b.name == "minecraft:repeater")
     {
         let updated = {
-            let mut world = state.world.write().await;
-            state.world_sim.write().await.repeater_cycle_delay_in(
+            let mut world = state.world.write();
+            state.world_sim.write().repeater_cycle_delay_in(
                 &mut world,
                 cur_dim,
                 use_on.location.x,
@@ -275,8 +270,8 @@ pub(super) async fn handle_use_item_on(
     {
         let cur_tick = state.tick_count.load(std::sync::atomic::Ordering::Relaxed);
         let updates = {
-            let mut world = state.world.write().await;
-            state.world_sim.write().await.press_button_in(
+            let mut world = state.world.write();
+            state.world_sim.write().press_button_in(
                 &mut world,
                 cur_dim,
                 use_on.location.x,
@@ -310,8 +305,8 @@ pub(super) async fn handle_use_item_on(
             })
     {
         let updates = {
-            let mut world = state.world.write().await;
-            state.world_sim.write().await.toggle_openable_in(
+            let mut world = state.world.write();
+            state.world_sim.write().toggle_openable_in(
                 &mut world,
                 cur_dim,
                 use_on.location.x,
@@ -333,7 +328,7 @@ pub(super) async fn handle_use_item_on(
         }
     } else if !dead && mode != 3 && clicked_within_reach && clicked_name == "minecraft:tnt" {
         let updates = {
-            let mut world = state.world.write().await;
+            let mut world = state.world.write();
             crate::world::sim::WorldSim::detonate_tnt_in(
                 &mut world,
                 cur_dim,
@@ -364,11 +359,7 @@ pub(super) async fn handle_use_item_on(
         let sx = f64::from(use_on.location.x) + 0.5;
         let sy = f64::from(use_on.location.y) + 0.5625;
         let sz = f64::from(use_on.location.z) + 0.5;
-        state
-            .bed_spawns
-            .write()
-            .await
-            .insert(player_uuid, (sx, sy, sz));
+        state.bed_spawns.write().insert(player_uuid, (sx, sy, sz));
         send_chat_to(tx, "Respawn point set".into());
     } else if !dead
         && mode != 3
@@ -384,7 +375,7 @@ pub(super) async fn handle_use_item_on(
         );
         *open_furnace_pos = Some(fpos);
         let fsnap = {
-            let mut furnaces = state.furnaces.write().await;
+            let mut furnaces = state.furnaces.write();
             let ent = furnaces.ensure_get_mut_in(fpos.0, fpos.1, fpos.2, fpos.3);
             ent.kind = clicked_kind;
             ent.clone()
@@ -461,7 +452,7 @@ pub(super) async fn handle_use_item_on(
             use_on.location.z,
         );
         let chest_data = {
-            let mut containers = state.containers.write().await;
+            let mut containers = state.containers.write();
             let is_new_chest = containers
                 .get_chest_mut_in(cpos.0, cpos.1, cpos.2, cpos.3)
                 .is_none();
@@ -489,7 +480,7 @@ pub(super) async fn handle_use_item_on(
         };
         if let Some((slots, comps)) = chest_data {
             *open_chest_pos = Some(cpos);
-            if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+            if let Some(p) = state.players.write().get_mut(&entity_id) {
                 p.open_chest = Some(cpos);
             }
             if let Ok(open_bytes) = encode_to_bytes(&OpenScreen {
@@ -520,7 +511,7 @@ pub(super) async fn handle_use_item_on(
             let eyed_state = clicked_state - 4;
             let mut updates = Vec::new();
             {
-                let mut world = state.world.write().await;
+                let mut world = state.world.write();
                 if world.set_block_in(
                     cur_dim,
                     use_on.location.x,
@@ -575,7 +566,7 @@ pub(super) async fn handle_use_item_on(
         && let Some(next_state) =
             bonemeal_crop_next_state(clicked_state, block_entry.min_state, block_entry.max_state)
     {
-        let set_ok = state.world.write().await.set_block_in(
+        let set_ok = state.world.write().set_block_in(
             cur_dim,
             use_on.location.x,
             use_on.location.y,
@@ -610,7 +601,7 @@ pub(super) async fn handle_use_item_on(
         let is_fire_charge =
             state.registries.item_name_by_id(held.item_id) == Some("minecraft:fire_charge");
         let mut updates = {
-            let mut world = state.world.write().await;
+            let mut world = state.world.write();
             let portal_updates = crate::world::portals::try_light_nether_portal(
                 &mut world,
                 cur_dim,
@@ -633,7 +624,7 @@ pub(super) async fn handle_use_item_on(
                     )
                 {
                     let cur_tick = state.tick_count.load(Ordering::Relaxed);
-                    state.world_sim.write().await.on_block_changed_in(
+                    state.world_sim.write().on_block_changed_in(
                         &mut world,
                         cur_dim,
                         place_pos.x,
@@ -726,7 +717,6 @@ pub(super) async fn handle_use_item_on(
             state
                 .world
                 .write()
-                .await
                 .get_block_in(cur_dim, place_pos.x, place_pos.y, place_pos.z);
         let merging_double_slab = state
             .registries
@@ -738,7 +728,7 @@ pub(super) async fn handle_use_item_on(
             .block_by_state(block_state)
             .is_some_and(|b| b.name.ends_with("_door"));
         let door_space_ok = if is_door_place {
-            let up_state = state.world.write().await.get_block_in(
+            let up_state = state.world.write().get_block_in(
                 cur_dim,
                 place_pos.x,
                 place_pos.y + 1,
@@ -755,7 +745,7 @@ pub(super) async fn handle_use_item_on(
             {
                 place_pos.y > crate::world::anvil::MIN_WORLD_Y
                     && crate::world::sim::supports_redstone_with(
-                        state.world.write().await.get_block_in(
+                        state.world.write().get_block_in(
                             cur_dim,
                             place_pos.x,
                             place_pos.y - 1,
@@ -786,7 +776,7 @@ pub(super) async fn handle_use_item_on(
                 z: cur_z,
                 hp,
             };
-            let (res, actions) = state.radons.read().await.dispatch_block_place(
+            let (res, actions) = state.radons.read().dispatch_block_place(
                 &p_ctx,
                 place_pos.x,
                 place_pos.y,
@@ -799,7 +789,6 @@ pub(super) async fn handle_use_item_on(
                 let cur_dim = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                         p.dimension
@@ -807,7 +796,7 @@ pub(super) async fn handle_use_item_on(
                 if is_spawn_protected(cfg, cur_dim, place_pos)
                     && state.permission_level(username, Some(player_uuid)).await < 1
                 {
-                    let prev = state.world.write().await.get_block_in(
+                    let prev = state.world.write().get_block_in(
                         cur_dim,
                         place_pos.x,
                         place_pos.y,
@@ -828,7 +817,7 @@ pub(super) async fn handle_use_item_on(
                     return;
                 }
                 let changed = {
-                    let mut world = state.world.write().await;
+                    let mut world = state.world.write();
                     let ok = world.set_block_in(
                         cur_dim,
                         place_pos.x,
@@ -838,7 +827,7 @@ pub(super) async fn handle_use_item_on(
                     );
                     if ok {
                         let cur_tick = state.tick_count.load(Ordering::Relaxed);
-                        state.world_sim.write().await.on_block_changed_in(
+                        state.world_sim.write().on_block_changed_in(
                             &mut world,
                             cur_dim,
                             place_pos.x,
@@ -858,7 +847,7 @@ pub(super) async fn handle_use_item_on(
                         let upper_state = block_state.saturating_sub(8);
                         let upper_y = place_pos.y + 1;
                         let upper_placed = {
-                            let mut world = state.world.write().await;
+                            let mut world = state.world.write();
                             let cur_up =
                                 world.get_block_in(cur_dim, place_pos.x, upper_y, place_pos.z);
                             if is_replaceable(cur_up) {
@@ -871,7 +860,7 @@ pub(super) async fn handle_use_item_on(
                                 );
                                 if ok {
                                     let cur_tick = state.tick_count.load(Ordering::Relaxed);
-                                    state.world_sim.write().await.on_block_changed_in(
+                                    state.world_sim.write().on_block_changed_in(
                                         &mut world,
                                         cur_dim,
                                         place_pos.x,
@@ -901,7 +890,6 @@ pub(super) async fn handle_use_item_on(
                     state
                         .player_stats
                         .write()
-                        .await
                         .entry(player_uuid)
                         .or_default()
                         .blocks_placed += 1;
@@ -910,7 +898,7 @@ pub(super) async fn handle_use_item_on(
                         .as_deref()
                         .and_then(crate::world::sim::FurnaceKind::from_block_name)
                     {
-                        state.furnaces.write().await.insert_in(
+                        state.furnaces.write().insert_in(
                             cur_dim,
                             place_pos.x,
                             place_pos.y,
@@ -922,7 +910,7 @@ pub(super) async fn handle_use_item_on(
                         );
                     }
                     if placed_name.as_deref() == Some("minecraft:chest") {
-                        state.containers.write().await.ensure_chest_in(
+                        state.containers.write().ensure_chest_in(
                             cur_dim,
                             place_pos.x,
                             place_pos.y,
@@ -943,8 +931,8 @@ pub(super) async fn handle_use_item_on(
                         )
                         .await;
                     let rs_updates = {
-                        let mut world = state.world.write().await;
-                        state.world_sim.write().await.update_redstone_around_in(
+                        let mut world = state.world.write();
+                        state.world_sim.write().update_redstone_around_in(
                             &mut world,
                             cur_dim,
                             place_pos.x,

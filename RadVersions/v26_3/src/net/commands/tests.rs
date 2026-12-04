@@ -199,7 +199,6 @@ async fn command_suggestions_are_filtered_by_permissions_and_suggest_arguments()
     state
         .access
         .write()
-        .await
         .add_op(None, "Builder".to_owned(), 2);
 
     let gm_sug = build_command_suggestions(
@@ -247,7 +246,7 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
     )));
     let uuid = Uuid::from_u128(0xABCD);
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         players.insert(
             10,
             PlayerSession {
@@ -292,18 +291,18 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
     assert!(rx.recv().await.is_some());
 
     // Grant level 2 op and verify /seed, /say, /clear, /kill
-    state.access.write().await.add_op(None, "Tester".into(), 2);
+    state.access.write().add_op(None, "Tester".into(), 2);
     handle_server_command(&state, &tx, "Tester", "seed", Some(&inv)).await;
     handle_server_command(&state, &tx, "Tester", "say hello world", Some(&inv)).await;
     handle_server_command(&state, &tx, "Tester", "clear Tester", Some(&inv)).await;
     {
-        let p = state.players.read().await;
+        let p = state.players.read();
         assert!(p.get(&10).unwrap().inventory.iter().all(|s| s.count == 0));
         assert!(inv.lock().unwrap().slots.iter().all(|s| s.count == 0));
     }
     handle_server_command(&state, &tx, "Tester", "kill Tester", Some(&inv)).await;
     {
-        let p = state.players.read().await;
+        let p = state.players.read();
         assert!(p.get(&10).unwrap().dead);
         assert_eq!(p.get(&10).unwrap().hp, 0.0);
     }
@@ -322,13 +321,13 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
     )
     .await;
     {
-        let p = state.players.read().await;
+        let p = state.players.read();
         assert_eq!(p.get(&10).unwrap().xp.level, 16);
         assert_eq!(p.get(&10).unwrap().xp.total_xp, 352);
     }
     handle_server_command(&state, &tx, "Tester", "xp set Tester 5 levels", Some(&inv)).await;
     {
-        let p = state.players.read().await;
+        let p = state.players.read();
         assert_eq!(p.get(&10).unwrap().xp.level, 5);
     }
 
@@ -349,7 +348,7 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
     )
     .await;
     assert_eq!(
-        state.scoreboard.read().await.get_score("points", "Tester"),
+        state.scoreboard.read().get_score("points", "Tester"),
         Some(12)
     );
 
@@ -365,7 +364,6 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
         state
             .advancements
             .read()
-            .await
             .get(&uuid)
             .unwrap()
             .is_granted("minecraft:story/root")
@@ -392,7 +390,7 @@ async fn function_command_executes_mcfunction_and_blocks_traversal() {
         Arc::clone(&base.registries),
     );
     let (tx, _rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
-    state.access.write().await.add_op(None, "Tester".into(), 2);
+    state.access.write().add_op(None, "Tester".into(), 2);
 
     handle_server_command(&state, &tx, "Tester", "function ../secret", None).await;
     handle_server_command(
@@ -407,7 +405,6 @@ async fn function_command_executes_mcfunction_and_blocks_traversal() {
         state
             .scoreboard
             .read()
-            .await
             .get_score("fn_score", "Tester"),
         Some(77)
     );
@@ -415,9 +412,9 @@ async fn function_command_executes_mcfunction_and_blocks_traversal() {
     handle_server_command(&state, &tx, "Tester", "summon villager", None).await;
     handle_server_command(&state, &tx, "Tester", "summon wither", None).await;
     handle_server_command(&state, &tx, "Tester", "summon boat", None).await;
-    assert_eq!(state.villagers.read().await.len(), 1);
-    assert_eq!(state.bosses.read().await.len(), 1);
-    assert_eq!(state.vehicles.read().await.len(), 1);
+    assert_eq!(state.villagers.read().len(), 1);
+    assert_eq!(state.bosses.read().len(), 1);
+    assert_eq!(state.vehicles.read().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -480,7 +480,7 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
 
         let (x, y, z) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if let Some(player) = state.players.read().await.values().next() {
+                if let Some(player) = state.players.read().values().next() {
                     break (player.x, player.y, player.z);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -491,7 +491,7 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
         let mob_id = state
             .next_entity_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state.entities.write().await.spawn_mob_in(
+        state.entities.write().spawn_mob_in(
             DimensionId::Overworld,
             mob_id,
             rad_version_26_3::gameplay::entity::MobKind::Skeleton,
@@ -531,7 +531,7 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
         tick.await.unwrap();
 
         {
-            let mut world = state.world.write().await;
+            let mut world = state.world.write();
             world.set_block_in(DimensionId::Overworld, 2, 60, 2, 0);
             world.save_dirty_chunks().unwrap();
         }
@@ -717,7 +717,7 @@ async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence
 
     // 1. Live block break via PlayerAction (status 2 = finish dig) + BlockUpdate + Anvil .mca persistence
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         world.set_block_in(DimensionId::Overworld, 2, 60, 2, 1);
     }
     send_pkt(
@@ -741,7 +741,7 @@ async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence
     assert!(saw_block_update, "expected BlockUpdate after PlayerAction");
 
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         assert_eq!(world.get_block_in(DimensionId::Overworld, 2, 60, 2), 0);
         world.save_dirty_chunks().unwrap();
     }
@@ -751,7 +751,7 @@ async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence
 
     // 2. Live death -> ClientCommand respawn -> Respawn + SynchronizePlayerPosition + SetHealth + SetExperience
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         let player = players.values_mut().next().expect("connected player");
         player.hp = 0.0;
         player.dead = true;
@@ -877,7 +877,7 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
 
     // 1. Live mob combat via Attack packet
     {
-        let mut entities = state.entities.write().await;
+        let mut entities = state.entities.write();
         entities.spawn_mob(9001, MobKind::Zombie, 0.5, 64.0, 0.5);
     }
     send_pkt(
@@ -889,7 +889,7 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     {
-        let entities = state.entities.read().await;
+        let entities = state.entities.read();
         let damaged = entities.get(9001).is_none_or(|m| m.hp < 20.0);
         assert!(damaged, "expected mob 9001 to take damage from Attack");
     }
@@ -901,7 +901,7 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
         .unwrap_or(1);
     let coal_id = state.registries.item_by_name("minecraft:coal").unwrap_or(1);
     {
-        let mut furnaces = state.furnaces.write().await;
+        let mut furnaces = state.furnaces.write();
         let f = furnaces.ensure_get_mut_in(DimensionId::Overworld, 4, 60, 4);
         f.input_item = iron_ore_id;
         f.input_count = 1;

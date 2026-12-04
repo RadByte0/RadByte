@@ -1,7 +1,8 @@
 //! Bounded 3D A* grid pathfinding for mobs (stepping up 1 block and dropping up to 3 blocks).
 
+use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 /// Integer block coordinate `(x, y, z)` used by the pathfinder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,8 +78,8 @@ where
     }
 
     let mut open = BinaryHeap::new();
-    let mut came_from: HashMap<GridPos, GridPos> = HashMap::new();
-    let mut g_scores: HashMap<GridPos, i32> = HashMap::new();
+    let mut came_from: FxHashMap<GridPos, GridPos> = FxHashMap::default();
+    let mut g_scores: FxHashMap<GridPos, i32> = FxHashMap::default();
 
     g_scores.insert(start, 0);
     open.push(Node {

@@ -55,13 +55,8 @@ pub(super) async fn run_play(
         state
             .player_dimensions
             .write()
-            .await
             .insert(player_uuid, s.dimension);
-        state
-            .player_stats
-            .write()
-            .await
-            .insert(player_uuid, s.stats);
+        state.player_stats.write().insert(player_uuid, s.stats);
     }
     let init_x = saved.as_ref().map_or(cfg.spawn_x, |s| s.x);
     let init_y = saved.as_ref().map_or(cfg.spawn_y, |s| s.y);
@@ -111,7 +106,6 @@ pub(super) async fn run_play(
             && !state
                 .world
                 .read()
-                .await
                 .world_dir()
                 .is_some_and(|d| d.join("dimensions").is_dir()),
         portal_cooldown: VarInt(0),
@@ -167,7 +161,7 @@ pub(super) async fn run_play(
     let mut open_furnace_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
     let mut _anvil_rename: Option<String> = None;
     let mut last_projectile_tick: Option<u64> = None;
-    inventory.custom_recipes = state.recipes.read().await.clone();
+    inventory.custom_recipes = state.recipes.read().clone();
     if let Some(ref s) = saved {
         if !s.inventory.is_empty() {
             for (idx, saved_slot) in s.inventory.iter().enumerate().take(inventory.slots.len()) {
@@ -184,7 +178,6 @@ pub(super) async fn run_play(
     state
         .live_inventories
         .write()
-        .await
         .insert(entity_id, Arc::clone(&inventory));
     let perm_level = state.permission_level(&username, Some(player_uuid)).await;
     let _ = encode_packet(
@@ -262,14 +255,15 @@ pub(super) async fn run_play(
             .await;
         for chunk_group in immediate_coords.chunks(16) {
             let mut chunk_batch = BytesMut::with_capacity(16 * 4096);
-            let mut world = state.world.write().await;
-            for &(cx, cz) in chunk_group {
-                let chunk_pkt = world.chunk_packet_in(init_dim, cx, cz);
-                if encode_packet(&chunk_pkt, &mut chunk_batch).is_ok() {
-                    loaded_chunks.insert((cx, cz));
+            {
+                let mut world = state.world.write();
+                for &(cx, cz) in chunk_group {
+                    let chunk_pkt = world.chunk_packet_in(init_dim, cx, cz);
+                    if encode_packet(&chunk_pkt, &mut chunk_batch).is_ok() {
+                        loaded_chunks.insert((cx, cz));
+                    }
                 }
-            }
-            drop(world);
+            } // world guard dropped here
             if !chunk_batch.is_empty() {
                 // ChunkBatch framing: wrap chunks with start/finish markers for client flow control.
                 // The client can now batch-apply chunks for instant join experience.
@@ -356,31 +350,34 @@ pub(super) async fn run_play(
     {
         let mut ent_batch = BytesMut::with_capacity(4096);
         let max_chunk_dist = cfg.view_distance.max(1);
-        let entities = state.entities.read().await;
-        for mob in entities.mobs_in_dimension(init_dim) {
-            let mcx = (mob.x.floor() as i32).div_euclid(16);
-            let mcz = (mob.z.floor() as i32).div_euclid(16);
-            if (mcx - spawn_cx).abs() <= max_chunk_dist && (mcz - spawn_cz).abs() <= max_chunk_dist
-            {
-                let _ = encode_packet(
-                    &mob.to_spawn_packet_with(&state.registries.entities),
-                    &mut ent_batch,
-                );
+        {
+            let entities = state.entities.read();
+            for mob in entities.mobs_in_dimension(init_dim) {
+                let mcx = (mob.x.floor() as i32).div_euclid(16);
+                let mcz = (mob.z.floor() as i32).div_euclid(16);
+                if (mcx - spawn_cx).abs() <= max_chunk_dist
+                    && (mcz - spawn_cz).abs() <= max_chunk_dist
+                {
+                    let _ = encode_packet(
+                        &mob.to_spawn_packet_with(&state.registries.entities),
+                        &mut ent_batch,
+                    );
+                }
             }
-        }
-        for item in entities.dropped_items_in_dimension(init_dim) {
-            let icx = (item.x.floor() as i32).div_euclid(16);
-            let icz = (item.z.floor() as i32).div_euclid(16);
-            if (icx - spawn_cx).abs() <= max_chunk_dist && (icz - spawn_cz).abs() <= max_chunk_dist
-            {
-                let _ = encode_packet(
-                    &item.to_spawn_packet_with(&state.registries.entities),
-                    &mut ent_batch,
-                );
-                let _ = encode_packet(&item.to_metadata_packet(), &mut ent_batch);
+            for item in entities.dropped_items_in_dimension(init_dim) {
+                let icx = (item.x.floor() as i32).div_euclid(16);
+                let icz = (item.z.floor() as i32).div_euclid(16);
+                if (icx - spawn_cx).abs() <= max_chunk_dist
+                    && (icz - spawn_cz).abs() <= max_chunk_dist
+                {
+                    let _ = encode_packet(
+                        &item.to_spawn_packet_with(&state.registries.entities),
+                        &mut ent_batch,
+                    );
+                    let _ = encode_packet(&item.to_metadata_packet(), &mut ent_batch);
+                }
             }
-        }
-        drop(entities);
+        } // entities guard dropped here
         if !ent_batch.is_empty() && !tx.send_wait(ent_batch.freeze()).await {
             writer_task.abort();
             return;
@@ -388,7 +385,7 @@ pub(super) async fn run_play(
     }
 
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         // Send existing players to the newcomer + newcomer to existing players
         let mut all_entries = Vec::with_capacity(players.len() + 1);
         for other in players.values() {
@@ -478,7 +475,7 @@ pub(super) async fn run_play(
             z: init_z,
             hp: init_hp,
         };
-        let join_actions = state.radons.read().await.dispatch_join(&join_ctx);
+        let join_actions = state.radons.read().dispatch_join(&join_ctx);
         state.execute_radon_actions(join_actions).await;
     }
 
@@ -521,7 +518,6 @@ pub(super) async fn run_play(
                 let active_dim = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .map_or(init_dim, |p| p.dimension);
                 state
@@ -529,7 +525,7 @@ pub(super) async fn run_play(
                     .await;
                 let mut chunk_batch = BytesMut::with_capacity(batch_coords.len() * 4096);
                 {
-                    let mut world = state.world.write().await;
+                    let mut world = state.world.write();
                     for &(cx, cz) in &batch_coords {
                         let chunk_pkt = world.chunk_packet_in(active_dim, cx, cz);
                         if encode_packet(&chunk_pkt, &mut chunk_batch).is_ok() {
@@ -591,7 +587,7 @@ pub(super) async fn run_play(
             let outcome = async {
                 if let Some(sync_pos) = sync_pos_opt {
                     if open_chest_pos == Some(sync_pos) {
-                        let mut containers = state.containers.write().await;
+                        let mut containers = state.containers.write();
                         if let Some((cslots, ccomps)) = containers
                             .get_chest_and_components_mut_in(sync_pos.0, sync_pos.1, sync_pos.2, sync_pos.3)
                             && let Ok(bytes) = {
@@ -611,13 +607,13 @@ pub(super) async fn run_play(
         if frame.id != KeepAliveServerbound::ID
             && frame.id != ConfirmTeleportation::ID
             && frame.id != MovePlayerStatusOnly::ID
-            && let Some(p) = state.players.write().await.get_mut(&entity_id)
+            && let Some(p) = state.players.write().get_mut(&entity_id)
         {
             p.last_activity = Instant::now();
         }
         if frame.id == KeepAliveServerbound::ID {
             if let Ok(ka) = frame.decode_as::<KeepAliveServerbound>() {
-                let mut players = state.players.write().await;
+                let mut players = state.players.write();
                 if let Some(p) = players.get_mut(&entity_id) {
                     if let Some((expected, _)) = p.pending_keep_alive
                         && ka.id != expected
@@ -632,7 +628,7 @@ pub(super) async fn run_play(
         } else if frame.id == ConfirmTeleportation::ID {
             if let Ok(tp) = frame.decode_as::<ConfirmTeleportation>() {
                 let confirmed_pos = {
-                    let mut players = state.players.write().await;
+                    let mut players = state.players.write();
                     if let Some(p) = players.get_mut(&entity_id)
                         && p.pending_teleport_id == Some(tp.teleport_id.0)
                     {
@@ -795,7 +791,6 @@ pub(super) async fn run_play(
                 let cur_dim = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .map_or(init_dim, |p| p.dimension);
                 let (target_cx, target_cz) = (cur_cx, cur_cz);
@@ -816,7 +811,7 @@ pub(super) async fn run_play(
         } else if frame.id == rad_core::packet::play::Interact::ID {
             if let Ok(interact) = frame.decode_as::<rad_core::packet::play::Interact>() {
                 let (cur_dim, game_mode) = {
-                    let players = state.players.read().await;
+                    let players = state.players.read();
                     players
                         .get(&entity_id)
                         .map_or((crate::world::worldgen::DimensionId::Overworld, 0), |p| {
@@ -833,7 +828,7 @@ pub(super) async fn run_play(
                     && let Some(item_name) = state.registries.item_name_by_id(held_id)
                 {
                     let fed = {
-                        let mut entities = state.entities.write().await;
+                        let mut entities = state.entities.write();
                         if let Some(mob) = entities.get(interact.entity_id.0)
                             && mob.dimension == cur_dim
                         {
@@ -879,7 +874,6 @@ pub(super) async fn run_play(
                 let cur_dim = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                         p.dimension
@@ -890,7 +884,7 @@ pub(super) async fn run_play(
                 );
                 // Check mob attack first (must be in same dimension)
                 let (mob_kind, mob_hit) = {
-                    let mut entities = state.entities.write().await;
+                    let mut entities = state.entities.write();
                     if let Some(mob) = entities.get(target_id)
                         && mob.dimension == cur_dim
                     {
@@ -912,7 +906,6 @@ pub(super) async fn run_play(
                     let attacker_gm = state
                         .players
                         .read()
-                        .await
                         .get(&entity_id)
                         .map_or(0, |p| p.game_mode);
                     if attacker_gm != 1
@@ -932,7 +925,6 @@ pub(super) async fn run_play(
                         state
                             .player_stats
                             .write()
-                            .await
                             .entry(player_uuid)
                             .or_default()
                             .mobs_killed += 1;
@@ -944,13 +936,13 @@ pub(super) async fn run_play(
                         {
                             sync_player_inventory(&state, entity_id, &inventory, &tx).await;
                         }
-                        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+                        if let Some(p) = state.players.write().get_mut(&entity_id) {
                             p.xp.add_points(5);
                             if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {
                                 let _ = tx.try_send(bytes);
                             }
                         }
-                        state.scoreboard.write().await.increment_criteria(
+                        state.scoreboard.write().increment_criteria(
                             "totalKillCount",
                             &username,
                             1,
@@ -993,7 +985,7 @@ pub(super) async fn run_play(
                 } else if target_id != entity_id && state.config.pvp {
                     // PvP attack (must be in same dimension)
                     let kb = {
-                        let players = state.players.read().await;
+                        let players = state.players.read();
                         players.get(&target_id).and_then(|t| {
                             if t.dimension != cur_dim {
                                 return None;
@@ -1021,12 +1013,11 @@ pub(super) async fn run_play(
                 let (respawn_x, respawn_y, respawn_z) = state
                     .bed_spawns
                     .read()
-                    .await
                     .get(&player_uuid)
                     .copied()
                     .unwrap_or((cfg.spawn_x, cfg.spawn_y, cfg.spawn_z));
                 let mut should_respawn = false;
-                if let Some(p) = state.players.write().await.get_mut(&entity_id)
+                if let Some(p) = state.players.write().get_mut(&entity_id)
                     && p.dead
                 {
                     p.hp = 20.0;
@@ -1050,7 +1041,6 @@ pub(super) async fn run_play(
                     state
                         .player_dimensions
                         .write()
-                        .await
                         .insert(player_uuid, crate::world::worldgen::DimensionId::Overworld);
                     cur_x = respawn_x;
                     cur_y = respawn_y;
@@ -1115,7 +1105,7 @@ pub(super) async fn run_play(
                     inv_guard.set_selected_hotbar(carried.slot);
                     inv_guard.selected_hotbar
                 };
-                if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+                if let Some(p) = state.players.write().get_mut(&entity_id) {
                     p.selected_hotbar = selected;
                 }
             }
@@ -1124,7 +1114,6 @@ pub(super) async fn run_play(
                 let creative_dim = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .filter(|p| !p.dead && p.game_mode == 1)
                     .map(|p| p.dimension);
@@ -1176,7 +1165,7 @@ pub(super) async fn run_play(
                         .peek_drop_selected_hotbar(full_stack);
                     if let Some(drop_stack) = maybe_drop {
                         let (pdim, px, py, pz, pyaw, ppitch) = {
-                            let players = state.players.read().await;
+                            let players = state.players.read();
                             players.get(&entity_id).map_or(
                                 (
                                     crate::world::worldgen::DimensionId::Overworld,
@@ -1217,7 +1206,7 @@ pub(super) async fn run_play(
                 } else if action.status.0 == 0 || action.status.0 == 1 || action.status.0 == 2 {
                     let pos = action.location;
                     let (dead, mode, hp) = {
-                        let players = state.players.read().await;
+                        let players = state.players.read();
                         players
                             .get(&entity_id)
                             .map_or((true, cfg.game_mode, 0.0), |p| (p.dead, p.game_mode, p.hp))
@@ -1236,7 +1225,6 @@ pub(super) async fn run_play(
                         let dim = state
                             .players
                             .read()
-                            .await
                             .get(&entity_id)
                             .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                                 p.dimension
@@ -1244,7 +1232,6 @@ pub(super) async fn run_play(
                         let current = state
                             .world
                             .write()
-                            .await
                             .get_block_in(dim, pos.x, pos.y, pos.z);
                         let packaged_block = state
                             .version_package
@@ -1305,7 +1292,6 @@ pub(super) async fn run_play(
                             let dim = state
                                 .players
                                 .read()
-                                .await
                                 .get(&entity_id)
                                 .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                                     p.dimension
@@ -1313,7 +1299,6 @@ pub(super) async fn run_play(
                             let current = state
                                 .world
                                 .write()
-                                .await
                                 .get_block_in(dim, pos.x, pos.y, pos.z);
                             if let Ok(bytes) = encode_to_bytes(&BlockUpdate {
                                 pos,
@@ -1327,7 +1312,6 @@ pub(super) async fn run_play(
                             let cur_dim = state
                                 .players
                                 .read()
-                                .await
                                 .get(&entity_id)
                                 .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                                     p.dimension
@@ -1338,7 +1322,6 @@ pub(super) async fn run_play(
                                 let prev = state
                                     .world
                                     .write()
-                                    .await
                                     .get_block_in(cur_dim, pos.x, pos.y, pos.z);
                                 if let Ok(bytes) = encode_to_bytes(&BlockUpdate {
                                     pos,
@@ -1357,7 +1340,6 @@ pub(super) async fn run_play(
                             let prev_state = state
                                 .world
                                 .write()
-                                .await
                                 .get_block_in(cur_dim, pos.x, pos.y, pos.z);
                             if prev_state != 0 {
                                 let p_ctx = ServerPlayerContext {
@@ -1369,19 +1351,19 @@ pub(super) async fn run_play(
                                     hp,
                                 };
                                 let (res, actions) =
-                                    state.radons.read().await.dispatch_block_break(
+                                    state.radons.read().dispatch_block_break(
                                         &p_ctx, pos.x, pos.y, pos.z, prev_state,
                                     );
                                 state.execute_radon_actions(actions).await;
 
                                 if res == ServerEventResult::Allow {
                                     let changed = {
-                                        let mut world = state.world.write().await;
+                                        let mut world = state.world.write();
                                         let ok =
                                             world.set_block_in(cur_dim, pos.x, pos.y, pos.z, 0);
                                         if ok {
                                             let cur_tick = state.tick_count.load(Ordering::Relaxed);
-                                            state.world_sim.write().await.on_block_changed_in(
+                                            state.world_sim.write().on_block_changed_in(
                                                 &mut world, cur_dim, pos.x, pos.y, pos.z, cur_tick,
                                             );
                                         }
@@ -1391,14 +1373,12 @@ pub(super) async fn run_play(
                                         state
                                             .player_stats
                                             .write()
-                                            .await
                                             .entry(player_uuid)
                                             .or_default()
                                             .blocks_broken += 1;
                                         let miner_gm = state
                                             .players
                                             .read()
-                                            .await
                                             .get(&entity_id)
                                             .map_or(0, |p| p.game_mode);
                                         if miner_gm != 1
@@ -1424,7 +1404,7 @@ pub(super) async fn run_play(
                                             Some("minecraft:obsidian" | "minecraft:nether_portal")
                                         ) {
                                             let portal_clears = {
-                                                let mut world = state.world.write().await;
+                                                let mut world = state.world.write();
                                                 crate::world::portals::invalidate_broken_nether_portal(
                                                     &mut world, cur_dim, pos.x, pos.y, pos.z,
                                                 )
@@ -1449,7 +1429,6 @@ pub(super) async fn run_play(
                                             let removed = state
                                                 .furnaces
                                                 .write()
-                                                .await
                                                 .remove_in(cur_dim, pos.x, pos.y, pos.z);
                                             if open_furnace_pos
                                                 == Some((cur_dim, pos.x, pos.y, pos.z))
@@ -1491,14 +1470,12 @@ pub(super) async fn run_play(
                                             state
                                                 .brewing_stands
                                                 .write()
-                                                .await
                                                 .remove_stand(cur_dim, pos.x, pos.y, pos.z);
                                         }
                                         if broken_name.as_deref() == Some("minecraft:chest") {
                                             let removed = state
                                                 .containers
                                                 .write()
-                                                .await
                                                 .remove_chest_in(cur_dim, pos.x, pos.y, pos.z);
                                             if open_chest_pos
                                                 == Some((cur_dim, pos.x, pos.y, pos.z))
@@ -1597,7 +1574,7 @@ pub(super) async fn run_play(
                                         {
                                             for other_y in [pos.y + 1, pos.y - 1] {
                                                 let other_state =
-                                                    state.world.write().await.get_block_in(
+                                                    state.world.write().get_block_in(
                                                         cur_dim, pos.x, other_y, pos.z,
                                                     );
                                                 if state
@@ -1609,7 +1586,7 @@ pub(super) async fn run_play(
                                                         .tick_count
                                                         .load(std::sync::atomic::Ordering::Relaxed);
                                                     let cleared = {
-                                                        let mut world = state.world.write().await;
+                                                        let mut world = state.world.write();
                                                         let ok = world.set_block_in(
                                                             cur_dim, pos.x, other_y, pos.z, 0,
                                                         );
@@ -1617,7 +1594,6 @@ pub(super) async fn run_play(
                                                             state
                                                                 .world_sim
                                                                 .write()
-                                                                .await
                                                                 .on_block_changed_in(
                                                                     &mut world, cur_dim, pos.x,
                                                                     other_y, pos.z, cur_tick,
@@ -1652,7 +1628,7 @@ pub(super) async fn run_play(
                                             )
                                         {
                                             let cleared = {
-                                                let mut world = state.world.write().await;
+                                                let mut world = state.world.write();
                                                 let partner_state =
                                                     world.get_block_in(cur_dim, px, py, pz);
                                                 let is_piston_part = state
@@ -1683,8 +1659,8 @@ pub(super) async fn run_play(
                                             }
                                         }
                                         let rs_updates = {
-                                            let mut world = state.world.write().await;
-                                            state.world_sim.write().await.update_redstone_around_in(
+                                            let mut world = state.world.write();
+                                            state.world_sim.write().update_redstone_around_in(
                                                 &mut world, cur_dim, pos.x, pos.y, pos.z,
                                             )
                                         };
@@ -1713,7 +1689,6 @@ pub(super) async fn run_play(
                         let dim = state
                             .players
                             .read()
-                            .await
                             .get(&entity_id)
                             .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
                                 p.dimension
@@ -1721,7 +1696,6 @@ pub(super) async fn run_play(
                         let current = state
                             .world
                             .write()
-                            .await
                             .get_block_in(dim, pos.x, pos.y, pos.z);
                         if let Ok(bytes) = encode_to_bytes(&BlockUpdate {
                             pos,
@@ -1743,7 +1717,6 @@ pub(super) async fn run_play(
                 let player = state
                     .players
                     .read()
-                    .await
                     .get(&entity_id)
                     .map(|p| (p.dimension, p.game_mode, p.dead));
                 if let Some((dim, mode, false)) = player {
@@ -1751,7 +1724,7 @@ pub(super) async fn run_play(
                     let dy = f64::from(pick.location.y) + 0.5 - (cur_y + 1.62);
                     let dz = f64::from(pick.location.z) + 0.5 - cur_z;
                     if dx * dx + dy * dy + dz * dz <= 36.0 {
-                        let block = state.world.write().await.get_block_in(
+                        let block = state.world.write().get_block_in(
                             dim,
                             pick.location.x,
                             pick.location.y,
@@ -1803,7 +1776,7 @@ pub(super) async fn run_play(
                     &state.registries.items,
                 ) {
                     let updated_health = {
-                        let mut players = state.players.write().await;
+                        let mut players = state.players.write();
                         if let Some(p) = players.get_mut(&entity_id)
                             && !p.dead
                             && p.food < 20
@@ -1832,7 +1805,7 @@ pub(super) async fn run_play(
                         || held.item_id == state.registries.items.bow)
                 {
                     let cur_tick = state.tick_count.load(Ordering::Relaxed);
-                    let (dead, cur_dim, pmode) = state.players.read().await.get(&entity_id).map_or(
+                    let (dead, cur_dim, pmode) = state.players.read().get(&entity_id).map_or(
                         (
                             true,
                             crate::world::worldgen::DimensionId::Overworld,
@@ -1881,7 +1854,7 @@ pub(super) async fn run_play(
                                 crate::gameplay::entity::ProjectileKind::Snowball
                             };
                             let spawn_pkt = {
-                                let mut entities = state.entities.write().await;
+                                let mut entities = state.entities.write();
                                 entities
                                     .spawn_projectile_in(
                                         cur_dim,
@@ -1949,7 +1922,7 @@ pub(super) async fn run_play(
                 let offers =
                     crate::gameplay::inventory::enchanting::compute_enchant_offers(15, seed);
                 let offer = offers[btn.button_id.0 as usize];
-                let mut players = state.players.write().await;
+                let mut players = state.players.write();
                 if let Some(p) = players.get_mut(&entity_id) {
                     let is_creative = p.game_mode == 1;
                     let mut lapis = 64;
@@ -1978,7 +1951,7 @@ pub(super) async fn run_play(
                         z: cur_z,
                         hp: 20.0,
                     };
-                    let (res, actions) = state.radons.read().await.dispatch_chat(&p_ctx, text);
+                    let (res, actions) = state.radons.read().dispatch_chat(&p_ctx, text);
                     state.execute_radon_actions(actions).await;
                     if res == ServerEventResult::Allow {
                         state.broadcast_chat(format!("<{username}> {text}")).await;
@@ -2093,19 +2066,17 @@ pub(super) async fn run_play(
 
     tx.disconnect();
     // Cleanup on disconnect
-    state.live_inventories.write().await.remove(&entity_id);
-    let removed = state.players.write().await.remove(&entity_id);
+    state.live_inventories.write().remove(&entity_id);
+    let removed = state.players.write().remove(&entity_id);
     if let Some(p) = removed {
         let dim = state
             .player_dimensions
             .write()
-            .await
             .remove(&player_uuid)
             .unwrap_or_default();
         let stats = state
             .player_stats
             .write()
-            .await
             .remove(&player_uuid)
             .unwrap_or_default();
         if let Err(e) = state
@@ -2142,7 +2113,7 @@ pub(super) async fn run_play(
             z: p.z,
             hp: p.hp,
         };
-        let quit_actions = state.radons.read().await.dispatch_quit(&quit_ctx);
+        let quit_actions = state.radons.read().dispatch_quit(&quit_ctx);
         state.execute_radon_actions(quit_actions).await;
     }
     state

@@ -220,7 +220,7 @@ pub fn run_server_with_tick_hook(
                     if poll_ticks.is_multiple_of(2)
                         && rad_core::auto_update::has_staged_binary_update()
                     {
-                        let online = state.players.read().await.len();
+                        let online = state.players.read().len();
                         if rad_core::auto_update::should_auto_restart_now(&rad_cfg_path, online) {
                             info!(online_players = online, "auto-update threshold met; saving world and restarting to apply update...");
                             let _ = std::fs::write(".radserver.update", b"1");
@@ -329,9 +329,9 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
                 let (status, content_type, body) = match path {
                     "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
                     "/metrics" => {
-                        let online = state.players.read().await.len();
+                        let online = state.players.read().len();
                         let total = state.total_connections.load(Ordering::Relaxed);
-                        let radons = state.radons.read().await.list().len();
+                        let radons = state.radons.read().list().len();
                         let tps_target = state.config.tps;
                         let ticks = state.tick_count.load(Ordering::Relaxed);
                         let last_tick_us = state.last_tick_us.load(Ordering::Relaxed);
@@ -344,7 +344,7 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
                         } else {
                             f64::from(tps_target)
                         };
-                        let loaded_chunks = state.world.read().await.cached_chunk_count();
+                        let loaded_chunks = state.world.read().cached_chunk_count();
                         let saves_total = state.saves_total.load(Ordering::Relaxed);
                         let save_errors_total = state.save_errors_total.load(Ordering::Relaxed);
                         let last_save_ms = state.last_save_ms.load(Ordering::Relaxed);

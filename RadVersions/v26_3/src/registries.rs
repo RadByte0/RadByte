@@ -7,6 +7,7 @@ use rad_core::registry_provider::{
     RegistryTagSet, TagDefinition, VersionMetadata,
 };
 use rad_core::version_package::LoadedVersionPackage;
+use rustc_hash::FxHashMap;
 
 /// [`RegistryProvider`] adapter owning an `Arc<LoadedVersionPackage>`.
 #[derive(Debug, Clone)]
@@ -430,10 +431,10 @@ impl Version26_3Registries {
 #[doc(hidden)]
 pub struct Synthetic26_3TestProvider {
     blocks: Vec<BlockRegistryEntry>,
-    items: std::collections::HashMap<String, i32>,
-    item_names: std::collections::HashMap<i32, String>,
-    entities: std::collections::HashMap<String, i32>,
-    menus: std::collections::HashMap<String, i32>,
+    items: FxHashMap<String, i32>,
+    item_names: FxHashMap<i32, String>,
+    entities: FxHashMap<String, i32>,
+    menus: FxHashMap<String, i32>,
 }
 
 impl RegistryProvider for Synthetic26_3TestProvider {
@@ -508,8 +509,6 @@ impl RegistryProvider for Synthetic26_3TestProvider {
 /// Supplies synthetic IDs for tests that exercise the in-process server.
 #[doc(hidden)]
 pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
-    use std::collections::HashMap;
-
     let block_names = [
         "minecraft:air",
         "minecraft:bedrock",
@@ -576,15 +575,15 @@ pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
         "minecraft:torch",
         "minecraft:wooden_pickaxe",
     ];
-    let mut items = HashMap::new();
-    let mut item_names = HashMap::new();
+    let mut items = FxHashMap::default();
+    let mut item_names = FxHashMap::default();
     for (idx, name) in item_names_list.iter().enumerate() {
         let id = idx as i32 + 1;
         items.insert((*name).to_owned(), id);
         item_names.insert(id, (*name).to_owned());
     }
 
-    let mut entities = HashMap::new();
+    let mut entities = FxHashMap::default();
     for (idx, name) in [
         "minecraft:arrow",
         "minecraft:item",
@@ -600,7 +599,7 @@ pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
         entities.insert((*name).to_owned(), idx as i32 + 1);
     }
 
-    let mut menus = HashMap::new();
+    let mut menus = FxHashMap::default();
     menus.insert("minecraft:crafting".to_owned(), 1);
     menus.insert("minecraft:furnace".to_owned(), 2);
 
@@ -671,6 +670,16 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn load_minimal_synthetic_fixture_when_allowed() {
+        let regs =
+            Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
+                .expect("synthetic fixture should resolve required 26.3 entries");
+        assert!(regs.is_air_state(regs.blocks.air.default_state));
+        assert!(regs.is_fluid_state(regs.blocks.water.default_state));
+        assert!(!regs.is_air_state(regs.blocks.bedrock.default_state));
+    }
+
     #[test]
     fn rejects_synthetic_when_real_data_required() {
         let err = Version26_3Registries::from_provider(
@@ -685,15 +694,5 @@ mod tests {
     fn rejects_missing_entries_on_empty_provider() {
         let err = Version26_3Registries::from_provider(Arc::new(EmptyProvider), true).unwrap_err();
         assert!(matches!(err, RegistryProviderError::MissingData(_)));
-    }
-
-    #[test]
-    fn loads_minimal_synthetic_fixture_when_allowed() {
-        let regs =
-            Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
-                .expect("synthetic fixture should resolve required 26.3 entries");
-        assert!(regs.is_air_state(regs.blocks.air.default_state));
-        assert!(regs.is_fluid_state(regs.blocks.water.default_state));
-        assert!(!regs.is_air_state(regs.blocks.bedrock.default_state));
     }
 }

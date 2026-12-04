@@ -18,7 +18,7 @@ pub mod vanilla;
 pub mod villagers;
 pub mod worldgen;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,8 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
 use rad_core::packet::play::LevelChunkWithLight;
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use self::anvil::{AnvilRegion, ChunkColumn};
@@ -288,9 +290,9 @@ pub struct WorldState {
     registries: Arc<Version26_3Registries>,
     light_tables: Arc<anvil::LightTables>,
     worldgen_palette: Option<worldgen::WorldgenPalette>,
-    chunks: HashMap<(worldgen::DimensionId, i32, i32), ChunkColumn>,
-    protected_chunks: HashSet<(worldgen::DimensionId, i32, i32)>,
-    access_order: HashMap<(worldgen::DimensionId, i32, i32), u64>,
+    chunks: FxHashMap<(worldgen::DimensionId, i32, i32), ChunkColumn>,
+    protected_chunks: FxHashSet<(worldgen::DimensionId, i32, i32)>,
+    access_order: FxHashMap<(worldgen::DimensionId, i32, i32), u64>,
     access_counter: u64,
     max_cached_chunks: usize,
     generator: worldgen::WorldGenerator,
@@ -358,9 +360,9 @@ impl WorldState {
         if count > bytes.len() / 30 {
             return Err(invalid());
         }
-        let mut chunks = HashMap::new();
-        let mut access_order = HashMap::new();
-        let mut protected_chunks = HashSet::new();
+        let mut chunks = FxHashMap::default();
+        let mut access_order = FxHashMap::default();
+        let mut protected_chunks = FxHashSet::default();
         for _ in 0..count {
             let dim = match take::<1>(&mut bytes)?[0] {
                 0 => worldgen::DimensionId::Overworld,
@@ -417,9 +419,9 @@ impl WorldState {
             registries,
             light_tables,
             worldgen_palette,
-            chunks: HashMap::new(),
-            protected_chunks: HashSet::new(),
-            access_order: HashMap::new(),
+            chunks: FxHashMap::default(),
+            protected_chunks: FxHashSet::default(),
+            access_order: FxHashMap::default(),
             access_counter: 0,
             max_cached_chunks: DEFAULT_MAX_CACHED_CHUNKS,
             generator: worldgen::WorldGenerator::Flat,
@@ -790,8 +792,8 @@ impl WorldState {
             return Ok(0);
         }
 
-        let mut encoded_by_dim: HashMap<worldgen::DimensionId, Vec<(i32, i32, Vec<u8>)>> =
-            HashMap::new();
+        let mut encoded_by_dim: FxHashMap<worldgen::DimensionId, Vec<(i32, i32, Vec<u8>)>> =
+            FxHashMap::default();
         for &(dim, cx, cz) in &dirty_coords {
             let Some(col) = self.chunks.get(&(dim, cx, cz)) else {
                 continue;

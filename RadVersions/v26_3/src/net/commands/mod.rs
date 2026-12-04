@@ -555,7 +555,7 @@ pub(super) async fn build_command_suggestions(
                             .first()
                             .is_some_and(|t| t.eq_ignore_ascii_case("remove")) =>
                 {
-                    let access = state.access.read().await;
+                    let access = state.access.read();
                     let names: Vec<String> = access
                         .whitelist_entries
                         .iter()
@@ -569,7 +569,7 @@ pub(super) async fn build_command_suggestions(
                     )
                 }
                 "deop" if arg_index == 0 => {
-                    let access = state.access.read().await;
+                    let access = state.access.read();
                     let names: Vec<String> =
                         access.op_entries.iter().map(|e| e.name.clone()).collect();
                     collect_matching_literals(
@@ -578,7 +578,7 @@ pub(super) async fn build_command_suggestions(
                     )
                 }
                 "pardon" if arg_index == 0 => {
-                    let access = state.access.read().await;
+                    let access = state.access.read();
                     let names: Vec<String> = access.banned.iter().cloned().collect();
                     collect_matching_literals(
                         names.iter().map(|n| (n.as_str(), Some("Banned player"))),
@@ -586,7 +586,7 @@ pub(super) async fn build_command_suggestions(
                     )
                 }
                 "kick" | "ban" | "op" | "whitelist" if arg_index == 0 || arg_index == 1 => {
-                    let players = state.players.read().await;
+                    let players = state.players.read();
                     let names: Vec<String> = players.values().map(|p| p.username.clone()).collect();
                     let mut opts: Vec<(&str, Option<&str>)> = names
                         .iter()
@@ -598,7 +598,7 @@ pub(super) async fn build_command_suggestions(
                     collect_matching_literals(opts, current_token)
                 }
                 "tp" if arg_index == 0 => {
-                    let players = state.players.read().await;
+                    let players = state.players.read();
                     let names: Vec<String> = players.values().map(|p| p.username.clone()).collect();
                     let mut opts: Vec<(&str, Option<&str>)> = vec![
                         ("@s", Some("Current player")),
@@ -616,7 +616,7 @@ pub(super) async fn build_command_suggestions(
                     let lower = current_token.to_ascii_lowercase();
                     let mut out = Vec::new();
                     if arg_index == 0 {
-                        let players = state.players.read().await;
+                        let players = state.players.read();
                         let names: Vec<String> =
                             players.values().map(|p| p.username.clone()).collect();
                         let mut p_opts: Vec<(&str, Option<&str>)> = vec![
@@ -670,7 +670,7 @@ pub(super) async fn handle_command_suggestions(
     req: &CommandSuggestionsRequest,
 ) {
     let sender_uuid = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players
             .values()
             .find(|p| p.tx.same_channel(tx))
@@ -757,7 +757,7 @@ pub(crate) async fn handle_server_command(
     inventory: Option<&std::sync::Mutex<PlayerInventory>>,
 ) {
     let sender_uuid = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players
             .values()
             .find(|p| p.tx.same_channel(tx))
@@ -1082,7 +1082,7 @@ async fn handle_server_command_inner(
         }
         if let Some(kind) = MobKind::parse(mob_name) {
             let spawn_result = {
-                let mut entities = state.entities.write().await;
+                let mut entities = state.entities.write();
                 if entities.all_mobs().count() >= state.config.max_mobs {
                     None
                 } else {
@@ -1101,7 +1101,7 @@ async fn handle_server_command_inner(
             };
             if let Some((eid, spawn_pkt)) = spawn_result {
                 if matches!(kind, MobKind::Villager) {
-                    state.villagers.write().await.insert(
+                    state.villagers.write().insert(
                         eid,
                         crate::gameplay::villager::VillagerMerchant::new(
                             crate::gameplay::villager::VillagerProfession::Farmer,
@@ -1127,7 +1127,7 @@ async fn handle_server_command_inner(
             } else {
                 crate::gameplay::vehicles_bosses::BossKind::Wither
             };
-            state.bosses.write().await.insert(
+            state.bosses.write().insert(
                 eid,
                 crate::gameplay::vehicles_bosses::BossState::new(
                     kind,
@@ -1145,7 +1145,7 @@ async fn handle_server_command_inner(
             } else {
                 crate::gameplay::vehicles_bosses::VehicleKind::Boat
             };
-            state.vehicles.write().await.insert(
+            state.vehicles.write().insert(
                 eid,
                 crate::gameplay::vehicles_bosses::VehicleState {
                     entity_id: eid,
@@ -1175,7 +1175,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Console cannot /heal itself.".into());
             return;
         };
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         for p in players.values_mut() {
             if p.tx.same_channel(sender_tx) {
                 p.hp = 20.0;
@@ -1202,7 +1202,7 @@ async fn handle_server_command_inner(
             Err(e) => reply_cmd(tx, format!("Save failed: {e}")),
         }
     } else if cmd.eq_ignore_ascii_case("list") {
-        let players = state.players.read().await;
+        let players = state.players.read();
         let names: Vec<&str> = players.values().map(|p| p.username.as_str()).collect();
         reply_cmd(
             tx,
@@ -1230,7 +1230,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Usage: /gamerule <rule> [value]".into());
             return;
         };
-        let mut rules = state.game_rules.write().await;
+        let mut rules = state.game_rules.write();
         if let Some(value) = args.next() {
             if args.next().is_some() {
                 reply_cmd(tx, "Usage: /gamerule <rule> [value]".into());
@@ -1265,7 +1265,7 @@ async fn handle_server_command_inner(
             return;
         }
         let updated_entries = {
-            let mut players = state.players.write().await;
+            let mut players = state.players.write();
             let mut entries = Vec::with_capacity(target_ids.len());
             for p in players.values_mut() {
                 if target_ids.contains(&p.entity_id) {
@@ -1357,7 +1357,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, format!("No player matched selector '{target_sel}'."));
             return;
         }
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         for p in players.values_mut() {
             if target_ids.contains(&p.entity_id) {
                 let tp_id = 1000 + p.entity_id;
@@ -1469,7 +1469,7 @@ async fn handle_server_command_inner(
         }
         let key = target.to_ascii_lowercase();
         let inserted = {
-            let mut access = state.access.write().await;
+            let mut access = state.access.write();
             let added = access.banned.insert(key);
             if added {
                 access.mark_dirty();
@@ -1494,7 +1494,7 @@ async fn handle_server_command_inner(
         }
         let key = target.to_ascii_lowercase();
         let removed = {
-            let mut access = state.access.write().await;
+            let mut access = state.access.write();
             let ok = access.banned.remove(&key);
             if ok {
                 access.mark_dirty();
@@ -1518,7 +1518,7 @@ async fn handle_server_command_inner(
         match parts.next() {
             Some("on") => {
                 {
-                    let mut access = state.access.write().await;
+                    let mut access = state.access.write();
                     if !access.whitelist_enabled {
                         access.whitelist_enabled = true;
                         access.mark_dirty();
@@ -1537,7 +1537,7 @@ async fn handle_server_command_inner(
                 }
             }
             Some("off") => {
-                let mut access = state.access.write().await;
+                let mut access = state.access.write();
                 if access.whitelist_enabled {
                     access.whitelist_enabled = false;
                     access.mark_dirty();
@@ -1545,11 +1545,11 @@ async fn handle_server_command_inner(
                 reply_cmd(tx, "Whitelist is now turned off.".into());
             }
             Some("reload") => {
-                let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
+                let world_dir = state.world.read().world_dir().map(PathBuf::from);
                 if let Some(dir) = world_dir {
                     let loaded = AccessControl::load_from_dir(&dir);
                     {
-                        let mut access = state.access.write().await;
+                        let mut access = state.access.write();
                         access.whitelist = loaded.whitelist;
                         access.whitelist_entries = loaded.whitelist_entries;
                     }
@@ -1572,7 +1572,7 @@ async fn handle_server_command_inner(
                 }
             }
             Some("list") => {
-                let access = state.access.read().await;
+                let access = state.access.read();
                 let mut entries: Vec<String> = access
                     .whitelist_entries
                     .iter()
@@ -1618,7 +1618,7 @@ async fn handle_server_command_inner(
                     return;
                 };
                 let (resolved_uuid, resolved_name) = {
-                    let players = state.players.read().await;
+                    let players = state.players.read();
                     if let Ok(u) = Uuid::parse_str(target) {
                         if let Some(p) = players.values().find(|p| p.uuid == u) {
                             (Some(p.uuid), p.username.clone())
@@ -1640,7 +1640,7 @@ async fn handle_server_command_inner(
                     } else {
                         None
                     };
-                let mut access = state.access.write().await;
+                let mut access = state.access.write();
                 if access.add_whitelist(binding_uuid, resolved_name.clone()) {
                     reply_cmd(tx, format!("Added {resolved_name} to the whitelist."));
                 } else {
@@ -1652,7 +1652,7 @@ async fn handle_server_command_inner(
                     reply_cmd(tx, "Usage: /whitelist remove <player|uuid>".into());
                     return;
                 };
-                let mut access = state.access.write().await;
+                let mut access = state.access.write();
                 if access.remove_whitelist(target) {
                     reply_cmd(tx, format!("Removed {target} from the whitelist."));
                 } else {
@@ -1672,7 +1672,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "You do not have permission to use /ops.".into());
             return;
         }
-        let access = state.access.read().await;
+        let access = state.access.read();
         let mut entries: Vec<String> = state
             .config
             .admins
@@ -1710,7 +1710,7 @@ async fn handle_server_command_inner(
             return;
         };
         if target.eq_ignore_ascii_case("list") {
-            let access = state.access.read().await;
+            let access = state.access.read();
             let mut entries: Vec<String> = state
                 .config
                 .admins
@@ -1753,7 +1753,7 @@ async fn handle_server_command_inner(
             return;
         }
         let (resolved_uuid, resolved_name, target_tx) = {
-            let players = state.players.read().await;
+            let players = state.players.read();
             if let Ok(u) = Uuid::parse_str(target) {
                 if let Some(p) = players.values().find(|p| p.uuid == u) {
                     (
@@ -1782,12 +1782,10 @@ async fn handle_server_command_inner(
         } else {
             None
         };
-        let changed =
-            state
-                .access
-                .write()
-                .await
-                .add_op(binding_uuid, resolved_name.clone(), req_level);
+        let changed = state
+            .access
+            .write()
+            .add_op(binding_uuid, resolved_name.clone(), req_level);
         if changed {
             if let Some((target_id, ttx)) = target_tx {
                 let new_lvl = state.permission_level(&resolved_name, resolved_uuid).await;
@@ -1828,10 +1826,10 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Usage: /deop <player|uuid>".into());
             return;
         }
-        let removed = state.access.write().await.remove_op(target);
+        let removed = state.access.write().remove_op(target);
         if removed {
             let target_info = {
-                let players = state.players.read().await;
+                let players = state.players.read();
                 let parsed_uuid = Uuid::parse_str(target).ok();
                 players
                     .values()
@@ -1945,29 +1943,29 @@ async fn handle_server_command_inner(
             );
             return;
         }
-        let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
+        let world_dir = state.world.read().world_dir().map(PathBuf::from);
         let mut kicked_whitelist = 0usize;
         if let Some(ref dir) = world_dir {
             let loaded_access = AccessControl::load_from_dir(dir);
-            *state.access.write().await = loaded_access;
+            *state.access.write() = loaded_access;
             kicked_whitelist = state.enforce_whitelist_online().await;
         }
         let reloaded = crate::radon::ServerRadonManager::load_dir(std::path::Path::new("radons"));
         let radon_count = reloaded.list().len();
-        *state.radons.write().await = reloaded;
+        *state.radons.write() = reloaded;
         let loaded_recipes = {
-            let world = state.world.read().await;
+            let world = state.world.read();
             world
                 .world_dir()
                 .map(crate::gameplay::inventory::load_custom_recipes_from_dir)
                 .unwrap_or_default()
         };
         let rcount = loaded_recipes.len();
-        *state.recipes.write().await = loaded_recipes;
+        *state.recipes.write() = loaded_recipes;
 
         // Push refreshed declare_commands to all online players without disconnecting them.
         let targets: Vec<super::OutboundSender> = {
-            let players = state.players.read().await;
+            let players = state.players.read();
             players.values().map(|p| p.tx.clone()).collect()
         };
         let mut pkt_buf = bytes::BytesMut::new();
@@ -1991,7 +1989,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Permission denied.".into());
             return;
         }
-        let radons = state.radons.read().await;
+        let radons = state.radons.read();
         let names = radons.list();
         if names.is_empty() {
             reply_cmd(tx, "No server radons loaded in radons/.".into());
@@ -2011,7 +2009,7 @@ async fn handle_server_command_inner(
             return;
         };
         let uuid = {
-            let players = state.players.read().await;
+            let players = state.players.read();
             players
                 .values()
                 .find(|p| p.tx.same_channel(sender_tx))
@@ -2021,7 +2019,6 @@ async fn handle_server_command_inner(
             let st = state
                 .player_stats
                 .read()
-                .await
                 .get(&uuid)
                 .copied()
                 .unwrap_or_default();
@@ -2046,7 +2043,7 @@ async fn handle_server_command_inner(
             return;
         };
         let sender_eid = {
-            let players = state.players.read().await;
+            let players = state.players.read();
             players
                 .iter()
                 .find(|(_, p)| p.tx.same_channel(sender_tx))
@@ -2105,7 +2102,7 @@ async fn handle_server_command_inner(
         let mut cleared_players = 0usize;
         let mut cleared_items = 0i32;
         {
-            let mut players = state.players.write().await;
+            let mut players = state.players.write();
             for eid in &targets {
                 if let Some(p) = players.get_mut(eid) {
                     for slot in &mut p.inventory {
@@ -2161,7 +2158,7 @@ async fn handle_server_command_inner(
         let mut killed = 0usize;
         for eid in targets {
             let ptx = {
-                let mut players = state.players.write().await;
+                let mut players = state.players.write();
                 if let Some(p) = players.get_mut(&eid) {
                     p.hp = 0.0;
                     p.dead = true;
@@ -2208,7 +2205,7 @@ async fn handle_server_command_inner(
         }
         if action == "query" {
             let unit = parts.get(3).map_or("points", |u| *u).to_ascii_lowercase();
-            let players = state.players.read().await;
+            let players = state.players.read();
             for eid in targets {
                 if let Some(p) = players.get(&eid) {
                     let msg = if unit == "levels" {
@@ -2233,7 +2230,7 @@ async fn handle_server_command_inner(
         let mut updated = 0usize;
         for eid in targets {
             let pkt_and_tx = {
-                let mut players = state.players.write().await;
+                let mut players = state.players.write();
                 if let Some(p) = players.get_mut(&eid) {
                     match (action.as_str(), is_levels) {
                         ("add", true) => p.xp.add_levels(amount),
@@ -2277,7 +2274,7 @@ async fn handle_server_command_inner(
         match parts.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("objectives") => match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("list") => {
-                    let sb = state.scoreboard.read().await;
+                    let sb = state.scoreboard.read();
                     let objs = sb.list_objectives();
                     if objs.is_empty() {
                         reply_cmd(tx, "There are no scoreboard objectives.".into());
@@ -2297,7 +2294,7 @@ async fn handle_server_command_inner(
                     } else {
                         None
                     };
-                    let ok = state.scoreboard.write().await.add_objective(
+                    let ok = state.scoreboard.write().add_objective(
                         name,
                         criteria,
                         display.as_deref(),
@@ -2310,7 +2307,7 @@ async fn handle_server_command_inner(
                 }
                 Some("remove") if parts.len() >= 4 => {
                     let name = parts[3];
-                    if state.scoreboard.write().await.remove_objective(name) {
+                    if state.scoreboard.write().remove_objective(name) {
                         reply_cmd(tx, format!("Removed objective [{name}]."));
                     } else {
                         reply_cmd(tx, format!("Objective [{name}] does not exist."));
@@ -2323,7 +2320,7 @@ async fn handle_server_command_inner(
                         return;
                     };
                     let obj = parts.get(4).copied();
-                    if state.scoreboard.write().await.set_display(slot, obj) {
+                    if state.scoreboard.write().set_display(slot, obj) {
                         reply_cmd(
                             tx,
                             format!("Updated display slot '{}'.", slot.as_str()),
@@ -2339,7 +2336,7 @@ async fn handle_server_command_inner(
             },
             Some("players") => match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("get") if parts.len() >= 5 => {
-                    let score = state.scoreboard.read().await.get_score(parts[4], parts[3]);
+                    let score = state.scoreboard.read().get_score(parts[4], parts[3]);
                     match score {
                         Some(v) => reply_cmd(tx, format!("{} has {} in [{}].", parts[3], v, parts[4])),
                         None => reply_cmd(tx, format!("No score for {} in [{}].", parts[3], parts[4])),
@@ -2350,7 +2347,7 @@ async fn handle_server_command_inner(
                         reply_cmd(tx, "Score must be an integer.".into());
                         return;
                     };
-                    if state.scoreboard.write().await.set_score(parts[4], parts[3], val) {
+                    if state.scoreboard.write().set_score(parts[4], parts[3], val) {
                         reply_cmd(tx, format!("Set {}'s [{}] score to {val}.", parts[3], parts[4]));
                     } else {
                         reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
@@ -2361,7 +2358,7 @@ async fn handle_server_command_inner(
                         reply_cmd(tx, "Delta must be an integer.".into());
                         return;
                     };
-                    if let Some(new_val) = state.scoreboard.write().await.add_score(parts[4], parts[3], delta) {
+                    if let Some(new_val) = state.scoreboard.write().add_score(parts[4], parts[3], delta) {
                         reply_cmd(tx, format!("Set {}'s [{}] score to {new_val}.", parts[3], parts[4]));
                     } else {
                         reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
@@ -2372,7 +2369,7 @@ async fn handle_server_command_inner(
                         reply_cmd(tx, "Delta must be an integer.".into());
                         return;
                     };
-                    if let Some(new_val) = state.scoreboard.write().await.add_score(parts[4], parts[3], -delta) {
+                    if let Some(new_val) = state.scoreboard.write().add_score(parts[4], parts[3], -delta) {
                         reply_cmd(tx, format!("Set {}'s [{}] score to {new_val}.", parts[3], parts[4]));
                     } else {
                         reply_cmd(tx, format!("Objective [{}] does not exist.", parts[4]));
@@ -2382,7 +2379,6 @@ async fn handle_server_command_inner(
                     let count = state
                         .scoreboard
                         .write()
-                        .await
                         .reset_score(parts.get(4).copied(), parts[3]);
                     reply_cmd(tx, format!("Reset {count} score(s) for {}.", parts[3]));
                 }
@@ -2421,14 +2417,14 @@ async fn handle_server_command_inner(
         let adv_arg = parts[3];
         let mut target_uuids = Vec::new();
         {
-            let players = state.players.read().await;
+            let players = state.players.read();
             for eid in targets {
                 if let Some(p) = players.get(&eid) {
                     target_uuids.push((p.uuid, p.username.clone()));
                 }
             }
         }
-        let mut adv_map = state.advancements.write().await;
+        let mut adv_map = state.advancements.write();
         for (puuid, pname) in target_uuids {
             let tracker = adv_map.entry(puuid).or_default();
             match action.as_str() {
@@ -2486,7 +2482,7 @@ async fn handle_server_command_inner(
             reply_cmd(tx, "Usage: /function <namespace:path>".into());
             return;
         }
-        let world_dir = state.world.read().await.world_dir().map(PathBuf::from);
+        let world_dir = state.world.read().world_dir().map(PathBuf::from);
         let Some(world_dir) = world_dir else {
             reply_cmd(
                 tx,
@@ -2568,7 +2564,7 @@ async fn resolve_target_entity_ids(
     sender_tx: Option<&OutboundSender>,
     selector: &str,
 ) -> Vec<i32> {
-    let players = state.players.read().await;
+    let players = state.players.read();
     match selector {
         "@s" => sender_tx
             .and_then(|stx| players.values().find(|p| p.tx.same_channel(stx)))
@@ -2609,7 +2605,7 @@ async fn resolve_target_entity_ids(
 }
 
 async fn kick_online_player(state: &ServerState, target: &str, reason: &str) -> bool {
-    let players = state.players.read().await;
+    let players = state.players.read();
     let mut kicked = false;
     for p in players.values() {
         if p.username.eq_ignore_ascii_case(target) {

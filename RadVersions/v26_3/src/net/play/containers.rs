@@ -22,7 +22,6 @@ pub(super) async fn handle_container_click(
     let cur_dim = state
         .players
         .read()
-        .await
         .get(&entity_id)
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
@@ -31,7 +30,7 @@ pub(super) async fn handle_container_click(
         if let Some(fpos) = (*open_furnace_pos)
             && fpos.0 == cur_dim
         {
-            let mut furnaces = state.furnaces.write().await;
+            let mut furnaces = state.furnaces.write();
             if let Some(f) = furnaces.get_mut_in(fpos.0, fpos.1, fpos.2, fpos.3) {
                 let mut fslots = [
                     rad_core::packet::play::SimpleSlot {
@@ -85,125 +84,117 @@ pub(super) async fn handle_container_click(
     if (*open_chest_pos).is_some_and(|pos| pos.0 != cur_dim) {
         (*open_chest_pos) = None;
     }
-    let mut containers = if click.window_id.0 > 0 && !is_craft3x3 {
-        Some(state.containers.write().await)
-    } else {
-        None
-    };
     let click_res = {
-        let chest_ref = containers.as_deref_mut().and_then(|c| {
-            let pos = (*open_chest_pos)?;
-            c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
-                .map(|(s, comp)| (s, Some(comp)))
-        });
-        inventory.lock().unwrap().apply_container_click_with_drop(
-            click.window_id.0,
-            click.state_id.0,
-            click.slot,
-            click.button,
-            click.mode.0,
-            chest_ref,
-        )
-    };
-    match click_res {
-        Ok((chest_modified, maybe_dropped)) => {
-            if chest_modified && let Some(ref mut c) = containers {
-                c.mark_dirty();
-            }
-            if is_craft3x3
-                && let Ok(bytes) = {
-                    let inv_guard = inventory.lock().unwrap();
-                    encode_to_bytes(&inv_guard.to_crafting_container_set_content(click.window_id.0))
+        let mut containers = if click.window_id.0 > 0 && !is_craft3x3 {
+            Some(state.containers.write())
+        } else {
+            None
+        };
+        let res = {
+            let chest_ref = containers.as_deref_mut().and_then(|c| {
+                let pos = (*open_chest_pos)?;
+                c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
+                    .map(|(s, comp)| (s, Some(comp)))
+            });
+            inventory.lock().unwrap().apply_container_click_with_drop(
+                click.window_id.0,
+                click.state_id.0,
+                click.slot,
+                click.button,
+                click.mode.0,
+                chest_ref,
+            )
+        };
+        match &res {
+            Ok((chest_modified, _maybe_dropped)) => {
+                if *chest_modified && let Some(ref mut c) = containers {
+                    c.mark_dirty();
                 }
-            {
-                let _ = tx.try_send(bytes);
-            } else if let Some(ref mut c) = containers
-                && let Some(pos) = (*open_chest_pos)
-                && let Some((chest_slots, chest_comps)) =
-                    c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
-            {
-                if let Ok(bytes) = {
-                    let inv_guard = inventory.lock().unwrap();
-                    encode_to_bytes(&inv_guard.to_chest_container_set_content_stacks(
-                        click.window_id.0,
-                        chest_slots,
-                        chest_comps,
-                    ))
-                } {
+                if is_craft3x3
+                    && let Ok(bytes) = {
+                        let inv_guard = inventory.lock().unwrap();
+                        encode_to_bytes(
+                            &inv_guard.to_crafting_container_set_content(click.window_id.0),
+                        )
+                    }
+                {
                     let _ = tx.try_send(bytes);
-                }
-                if chest_modified {
-                    let other_viewers: Vec<_> = {
-                        let players = state.players.read().await;
-                        players
-                            .iter()
-                            .filter(|&(&eid, p)| eid != entity_id && p.open_chest == Some(pos))
-                            .filter_map(|(_, p)| p.chest_sync_tx.clone())
-                            .collect()
-                    };
-                    for sync_tx in other_viewers {
-                        let _ = sync_tx.send(pos);
+                } else if let Some(ref mut c) = containers
+                    && let Some(pos) = (*open_chest_pos)
+                    && let Some((chest_slots, chest_comps)) =
+                        c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
+                {
+                    if let Ok(bytes) = {
+                        let inv_guard = inventory.lock().unwrap();
+                        encode_to_bytes(&inv_guard.to_chest_container_set_content_stacks(
+                            click.window_id.0,
+                            chest_slots,
+                            chest_comps,
+                        ))
+                    } {
+                        let _ = tx.try_send(bytes);
+                    }
+                    if *chest_modified {
+                        let other_viewers: Vec<_> = {
+                            let players = state.players.read();
+                            players
+                                .iter()
+                                .filter(|&(&eid, p)| eid != entity_id && p.open_chest == Some(pos))
+                                .filter_map(|(_, p)| p.chest_sync_tx.clone())
+                                .collect()
+                        };
+                        for sync_tx in other_viewers {
+                            let _ = sync_tx.send(pos);
+                        }
                     }
                 }
             }
-            drop(containers);
-            if let Some(mut drop_stack) = maybe_dropped {
-                let (pdim, px, py, pz, pyaw, ppitch) = {
-                    let players = state.players.read().await;
-                    players
-                        .get(&entity_id)
-                        .map_or((cur_dim, cur_x, cur_y, cur_z, 0.0f32, 0.0f32), |p| {
-                            (p.dimension, p.x, p.y, p.z, p.yaw, p.pitch)
-                        })
-                };
-                let yaw_rad = f64::from(pyaw).to_radians();
-                let pitch_rad = f64::from(ppitch).to_radians();
-                let vx = -yaw_rad.sin() * pitch_rad.cos() * 0.3;
-                let vy = -pitch_rad.sin() * 0.3 + 0.1;
-                let vz = yaw_rad.cos() * pitch_rad.cos() * 0.3;
-                if spawn_and_broadcast_dropped_item(
-                    state,
-                    pdim,
-                    [px, py + 1.32, pz],
-                    [vx, vy, vz],
-                    drop_stack.clone(),
-                    40,
-                )
-                .await
-                .is_none()
+            Err(()) => {
+                if is_craft3x3
+                    && let Ok(bytes) = {
+                        let inv_guard = inventory.lock().unwrap();
+                        encode_to_bytes(
+                            &inv_guard.to_crafting_container_set_content(click.window_id.0),
+                        )
+                    }
                 {
-                    inventory.lock().unwrap().insert_item_stack(&mut drop_stack);
+                    let _ = tx.try_send(bytes);
                 }
             }
-            sync_player_inventory(state, entity_id, inventory, tx).await;
         }
-        Err(()) => {
-            if is_craft3x3
-                && let Ok(bytes) = {
-                    let inv_guard = inventory.lock().unwrap();
-                    encode_to_bytes(&inv_guard.to_crafting_container_set_content(click.window_id.0))
-                }
-            {
-                let _ = tx.try_send(bytes);
-            } else if let Some(ref mut c) = containers
-                && let Some(pos) = (*open_chest_pos)
-                && let Some((chest_slots, chest_comps)) =
-                    c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
-                && let Ok(bytes) = {
-                    let inv_guard = inventory.lock().unwrap();
-                    encode_to_bytes(&inv_guard.to_chest_container_set_content_stacks(
-                        click.window_id.0,
-                        chest_slots,
-                        chest_comps,
-                    ))
-                }
-            {
-                let _ = tx.try_send(bytes);
-            }
-            drop(containers);
-            sync_player_inventory(state, entity_id, inventory, tx).await;
+        // containers guard dropped here
+        res
+    };
+    // Now handle the drop_stack part which requires await - but only if we had a valid click_res
+    if let Ok((_, Some(mut drop_stack))) = click_res {
+        let (pdim, px, py, pz, pyaw, ppitch) = {
+            let players = state.players.read();
+            players
+                .get(&entity_id)
+                .map_or((cur_dim, cur_x, cur_y, cur_z, 0.0f32, 0.0f32), |p| {
+                    (p.dimension, p.x, p.y, p.z, p.yaw, p.pitch)
+                })
+        };
+        let yaw_rad = f64::from(pyaw).to_radians();
+        let pitch_rad = f64::from(ppitch).to_radians();
+        let vx = -yaw_rad.sin() * pitch_rad.cos() * 0.3;
+        let vy = -pitch_rad.sin() * 0.3 + 0.1;
+        let vz = yaw_rad.cos() * pitch_rad.cos() * 0.3;
+        if spawn_and_broadcast_dropped_item(
+            state,
+            pdim,
+            [px, py + 1.32, pz],
+            [vx, vy, vz],
+            drop_stack.clone(),
+            40,
+        )
+        .await
+        .is_none()
+        {
+            inventory.lock().unwrap().insert_item_stack(&mut drop_stack);
         }
     }
+    sync_player_inventory(state, entity_id, inventory, tx).await;
 }
 
 pub(super) async fn handle_container_close(
@@ -222,7 +213,7 @@ pub(super) async fn handle_container_close(
         }
         *open_chest_pos = None;
         *open_furnace_pos = None;
-        if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+        if let Some(p) = state.players.write().get_mut(&entity_id) {
             p.open_chest = None;
         }
     }

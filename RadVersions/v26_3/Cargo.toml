@@ -15,6 +15,9 @@ default = []
 [dependencies]
 bytes = { workspace = true }
 flate2 = { workspace = true }
+parking_lot = "0.5"
+rand = "0.8"
+rustc-hash = "2"
 rad-api = { path = "../../RadAPI", features = ["v1"] }
 rad-core = { path = "../../RadCore", default-features = false, features = ["updater"] }
 rad-version = { path = "../common", default-features = false }

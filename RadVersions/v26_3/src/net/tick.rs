@@ -4,6 +4,7 @@ use super::*;
 use crate::gameplay::entity::MobPlayerTarget;
 use rad_core::logic_abi::{ByteView, HostContext};
 use rad_core::types::Decode;
+use rustc_hash::FxHashMap;
 use std::ffi::c_void;
 
 /// Synchronous Play-state input events produced by pure byte-stream I/O tasks.
@@ -37,8 +38,8 @@ pub enum TickPhase {
 pub type TickHook = Box<dyn FnMut(TickPhase, u64, Option<&HostContext>) + Send>;
 
 struct HostServices<'a> {
-    players: &'a HashMap<i32, PlayerSession>,
-    blobs: &'a mut HashMap<Vec<u8>, Vec<u8>>,
+    players: &'a FxHashMap<i32, PlayerSession>,
+    blobs: &'a mut rustc_hash::FxHashMap<Vec<u8>, Vec<u8>>,
 }
 
 unsafe extern "C" fn get_state_blob(
@@ -152,7 +153,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
         let mut ticker = interval(Duration::from_nanos(tick_ns));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ka_seq: i64 = 1;
-        let mut blobs = HashMap::new();
+        let mut blobs = FxHashMap::default();
 
         loop {
             tokio::select! {
@@ -165,7 +166,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     let mut buf = bytes::BytesMut::new();
                     if rad_core::codec::encode_packet(&pkt, &mut buf).is_ok() {
                         let bytes = buf.freeze();
-                        let players = state.players.read().await;
+                        let players = state.players.read();
                         for player in players.values() {
                             let _ = player.tx.try_send(bytes.clone());
                         }
@@ -189,7 +190,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                             uuid: _,
                             username: _,
                         } => {
-                            let mut players = state.players.write().await;
+                            let mut players = state.players.write();
                             if let Some(player) = players.get_mut(&(session_id as i32)) {
                                 player.chunk_batch_state.chunk_credit += 64.0;
                             }
@@ -202,11 +203,16 @@ pub(crate) fn spawn_tick_loop_with_hook(
                             let mut cursor = std::io::Cursor::new(payload);
                             if let Ok(packet_id) = rad_core::types::VarInt::decode(&mut cursor)
                                 && packet_id.0 == rad_core::packet::play::ChunkBatchReceived::ID
-                                && let Ok(batch) = rad_core::packet::play::ChunkBatchReceived::decode_body(&mut cursor)
+                                && let Ok(batch) =
+                                    rad_core::packet::play::ChunkBatchReceived::decode_body(
+                                        &mut cursor,
+                                    )
                             {
-                                let mut players = state.players.write().await;
+                                let mut players = state.players.write();
                                 if let Some(player) = players.get_mut(&(session_id as i32)) {
-                                    player.chunk_batch_state.on_batch_received(batch.chunks_received.0);
+                                    player
+                                        .chunk_batch_state
+                                        .on_batch_received(batch.chunks_received.0);
                                 }
                             }
                         }
@@ -216,7 +222,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
             }
             let tick_num = state.tick_count.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(hook) = hook.as_mut() {
-                let players = state.players.read().await;
+                let players = state.players.read();
                 let mut services = HostServices {
                     players: &players,
                     blobs: &mut blobs,
@@ -237,7 +243,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
             }
             // Stream chunks based on available credit.
             {
-                let mut players = state.players.write().await;
+                let mut players = state.players.write();
                 for player in players.values_mut() {
                     // Accumulate credit
                     player.chunk_batch_state.chunk_credit +=
@@ -247,7 +253,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                         let batch_size = 1;
                         if player.chunk_batch_state.try_consume_credit(batch_size) {
                             let mut chunk_batch = BytesMut::with_capacity(4096);
-                            let mut world = state.world.write().await;
+                            let mut world = state.world.write();
                             let chunk_pkt = world.chunk_packet_in(player.dimension, cx, cz);
                             let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
                             let _ = encode_packet(
@@ -278,7 +284,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     .await;
                 if tick_num.is_multiple_of(tps * 5) && state.config.max_mobs > 0 {
                     let first_overworld = {
-                        let players = state.players.read().await;
+                        let players = state.players.read();
                         players
                             .values()
                             .find(|p| p.dimension == crate::world::worldgen::DimensionId::Overworld)
@@ -295,8 +301,8 @@ pub(crate) fn spawn_tick_loop_with_hook(
                             0,
                         );
                         let spawned = {
-                            let mut world = state.world.write().await;
-                            let mut entities = state.entities.write().await;
+                            let mut world = state.world.write();
+                            let mut entities = state.entities.write();
                             entities.try_natural_spawn(
                                 &mut world,
                                 state.registries.provider().as_ref(),
@@ -343,10 +349,10 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 step_player_portals(&state).await;
             }
             let (sim_updates, fb_spawns, fb_moves, fb_removed, support_drops) = {
-                let mut world = state.world.write().await;
-                let mut sim = state.world_sim.write().await;
+                let mut world = state.world.write();
+                let mut sim = state.world_sim.write();
                 let mut updates = sim.step_in_area(&mut world, tick_num, &sim_area);
-                let previous_y: HashMap<_, _> = sim
+                let previous_y: FxHashMap<_, _> = sim
                     .falling_blocks
                     .iter()
                     .map(|fb| (fb.entity_id, fb.y))
@@ -464,10 +470,9 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 state
                     .furnaces
                     .write()
-                    .await
                     .tick_in_area_with(&sim_area, state.registries.provider().as_ref());
-                state.brewing_stands.write().await.tick_all();
-                for vehicle in state.vehicles.write().await.values_mut() {
+                state.brewing_stands.write().tick_all();
+                for vehicle in state.vehicles.write().values_mut() {
                     vehicle.step_tick(true);
                 }
             }
@@ -475,7 +480,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
             if tick_num.is_multiple_of(regen_interval) {
                 step_player_survival_tick(&state, tick_num).await;
             }
-            let tick_actions = state.radons.read().await.dispatch_tick(tick_num);
+            let tick_actions = state.radons.read().dispatch_tick(tick_num);
             if !tick_actions.is_empty() {
                 state.execute_radon_actions(tick_actions).await;
             }
@@ -503,8 +508,8 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 // Isolate checkpoint writes and prevent failed candidates
                 // from emitting packets or disconnecting live sessions.
                 let mut services = HostServices {
-                    players: &HashMap::new(),
-                    blobs: &mut HashMap::new(),
+                    players: &FxHashMap::default(),
+                    blobs: &mut FxHashMap::default(),
                 };
                 let context = HostContext {
                     ctx: std::ptr::from_mut(&mut services).cast(),
@@ -531,7 +536,7 @@ pub async fn step_player_survival_tick(state: &ServerState, tick_num: u64) {
     let difficulty = state.difficulty.load(Ordering::Relaxed);
     let mut updates: Vec<(OutboundSender, f32, i32, f32)> = Vec::new();
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         for p in players.values_mut() {
             if p.dead || (p.game_mode != 0 && p.game_mode != 2) {
                 continue;
@@ -593,7 +598,7 @@ pub async fn step_player_survival_tick(state: &ServerState, tick_num: u64) {
 impl ServerState {
     /// Builds the current active [`crate::world::sim::SimulationArea`] from all connected players' positions and dimensions.
     pub async fn simulation_area(&self) -> crate::world::sim::SimulationArea {
-        let players = self.players.read().await;
+        let players = self.players.read();
         let coords: Vec<_> = players.values().map(|p| (p.dimension, p.x, p.z)).collect();
         crate::world::sim::SimulationArea::new(self.config.simulation_distance, coords)
     }
@@ -612,8 +617,8 @@ pub async fn step_world_tick_in_area(
     sim_area: &crate::world::sim::SimulationArea,
 ) {
     let player_targets: Vec<MobPlayerTarget> = {
-        let players = state.players.read().await;
-        let inventories = state.live_inventories.read().await;
+        let players = state.players.read();
+        let inventories = state.live_inventories.read();
         players
             .values()
             .map(|p| {
@@ -650,12 +655,12 @@ pub async fn step_world_tick_in_area(
     let _region_phases =
         crate::world::parallel_tick::partition_non_adjacent_regions(&sim_coords, 4);
 
-    let day_time = state.level_meta.read().await.day_time;
-    let mob_griefing = state.game_rules.read().await.mob_griefing;
+    let day_time = state.level_meta.read().day_time;
+    let mob_griefing = state.game_rules.read().mob_griefing;
 
     let (events, bred_babies) = {
-        let mut world = state.world.write().await;
-        let mut entities = state.entities.write().await;
+        let mut world = state.world.write();
+        let mut entities = state.entities.write();
         let evs = entities.tick_in_area_with_context(
             &mut world,
             &player_targets,
@@ -705,7 +710,6 @@ pub async fn step_world_tick_in_area(
                 let spawn = state
                     .entities
                     .write()
-                    .await
                     .spawn_projectile_in(
                         dimension,
                         entity_id,
@@ -730,7 +734,7 @@ pub async fn step_world_tick_in_area(
                 on_ground,
             } => {
                 let entity_pos = {
-                    let entities = state.entities.read().await;
+                    let entities = state.entities.read();
                     entities.mob_pos(entity_id)
                 };
                 let move_pkt = MoveEntityPosRot {
@@ -903,7 +907,6 @@ pub async fn step_world_tick_in_area(
                 let targets: Vec<_> = state
                     .players
                     .read()
-                    .await
                     .values()
                     .filter(|p| {
                         p.dimension == dimension
@@ -930,7 +933,7 @@ pub async fn step_world_tick_in_area(
                 }
                 if mob_griefing {
                     let air = state.registries.blocks.air.min_state;
-                    let mut world = state.world.write().await;
+                    let mut world = state.world.write();
                     for bx in (x.floor() as i32 - 3)..=(x.floor() as i32 + 3) {
                         for by in (y.floor() as i32 - 3)..=(y.floor() as i32 + 3) {
                             for bz in (z.floor() as i32 - 3)..=(z.floor() as i32 + 3) {
@@ -1077,7 +1080,7 @@ pub async fn step_world_tick_in_area(
         f64,
         OutboundSender,
     )> = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players
             .values()
             .filter(|p| !p.dead && p.game_mode != 3)
@@ -1110,8 +1113,8 @@ pub async fn step_world_tick_in_area(
 
         let mut outcomes = Vec::new();
         {
-            let live_invs = state.live_inventories.read().await;
-            let mut entities = state.entities.write().await;
+            let live_invs = state.live_inventories.read();
+            let mut entities = state.entities.write();
             let item_ids: Vec<i32> = entities
                 .all_dropped_items()
                 .filter(|item| item.pickup_delay_ticks == 0)
@@ -1190,25 +1193,26 @@ pub async fn step_world_tick_in_area(
         }
 
         if !outcomes.is_empty() {
-            let mut players = state.players.write().await;
-            for outcome in &outcomes {
-                let (pid, saved) = match outcome {
-                    PickupOutcome::Removed {
-                        player_eid,
-                        saved_inv,
-                        ..
+            {
+                let mut players = state.players.write();
+                for outcome in &outcomes {
+                    let (pid, saved) = match outcome {
+                        PickupOutcome::Removed {
+                            player_eid,
+                            saved_inv,
+                            ..
+                        }
+                        | PickupOutcome::Partial {
+                            player_eid,
+                            saved_inv,
+                            ..
+                        } => (*player_eid, saved_inv),
+                    };
+                    if let Some(p) = players.get_mut(&pid) {
+                        p.inventory = saved.clone();
                     }
-                    | PickupOutcome::Partial {
-                        player_eid,
-                        saved_inv,
-                        ..
-                    } => (*player_eid, saved_inv),
-                };
-                if let Some(p) = players.get_mut(&pid) {
-                    p.inventory = saved.clone();
                 }
-            }
-            drop(players);
+            } // players guard dropped here
 
             for outcome in outcomes {
                 match outcome {
@@ -1306,7 +1310,7 @@ pub async fn spawn_and_broadcast_dropped_item(
     }
     let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
     let (spawn_pkt, meta_pkt) = {
-        let mut entities = state.entities.write().await;
+        let mut entities = state.entities.write();
         let item =
             entities.spawn_dropped_item_in(dimension, eid, pos, vel, stack, pickup_delay_ticks)?;
         (
@@ -1334,7 +1338,7 @@ pub(super) async fn apply_player_damage(
         return;
     }
     let damage_ctx = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players.get(&entity_id).and_then(|p| {
             if p.dead || (p.game_mode != 0 && p.game_mode != 2) {
                 None
@@ -1351,14 +1355,14 @@ pub(super) async fn apply_player_damage(
         })
     };
     if let Some(ref ctx) = damage_ctx {
-        let (res, actions) = state.radons.read().await.dispatch_damage(ctx, amount);
+        let (res, actions) = state.radons.read().dispatch_damage(ctx, amount);
         state.execute_radon_actions(actions).await;
         if res == ServerEventResult::Cancel {
             return;
         }
     }
     let update = {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         let Some(p) = players.get_mut(&entity_id) else {
             return;
         };
@@ -1433,7 +1437,7 @@ pub async fn step_player_portals(state: &ServerState) {
     }
 
     let snapshot: Vec<(i32, DimensionId, f64, f64, f64, u8, bool)> = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         players
             .iter()
             .map(|(&eid, p)| (eid, p.dimension, p.x, p.y, p.z, p.game_mode, p.dead))
@@ -1449,8 +1453,8 @@ pub async fn step_player_portals(state: &ServerState) {
     let mut transitions: Vec<PortalTransition> = Vec::new();
 
     {
-        let mut world = state.world.write().await;
-        let mut pstate = state.portal_state.write().await;
+        let mut world = state.world.write();
+        let mut pstate = state.portal_state.write();
 
         // Prune disconnected players.
         pstate.retain(|eid, _| snapshot.iter().any(|(id, ..)| id == eid));

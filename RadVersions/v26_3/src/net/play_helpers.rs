@@ -25,7 +25,7 @@ pub(super) async fn sync_player_inventory(
         let pkt = inv_guard.to_container_set_content_stacks();
         (saved_slots, inv_guard.selected_hotbar, pkt)
     };
-    if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+    if let Some(p) = state.players.write().get_mut(&entity_id) {
         p.inventory = saved_slots;
         p.selected_hotbar = selected_hotbar;
     }
@@ -53,7 +53,7 @@ pub(super) async fn handle_player_move(
     effective_view_distance: i32,
 ) {
     // Ignore stale client movement packets while a server-initiated teleport is unconfirmed.
-    if let Some(p) = state.players.read().await.get(&entity_id)
+    if let Some(p) = state.players.read().get(&entity_id)
         && p.pending_teleport_id.is_some()
     {
         return;
@@ -62,7 +62,7 @@ pub(super) async fn handle_player_move(
     let (nx, ny, nz) = new_pos.unwrap_or((*cur_x, *cur_y, *cur_z));
     let (nyaw, npitch) = new_rot.unwrap_or((*cur_yaw, *cur_pitch));
 
-    let (player_mode, cur_dim) = state.players.read().await.get(&entity_id).map_or(
+    let (player_mode, cur_dim) = state.players.read().get(&entity_id).map_or(
         (
             state.config.game_mode,
             crate::world::worldgen::DimensionId::Overworld,
@@ -71,7 +71,7 @@ pub(super) async fn handle_player_move(
     );
 
     let on_ground = {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         if new_pos.is_some() {
             let max_world = f64::from(state.config.max_world_size);
             let within_world = nx.abs() <= max_world && nz.abs() <= max_world;
@@ -89,7 +89,7 @@ pub(super) async fn handle_player_move(
                 state.registries.provider().as_ref(),
             );
             if !within_world || validation != MoveValidation::Accepted {
-                if let Some(p) = state.players.write().await.get_mut(&entity_id) {
+                if let Some(p) = state.players.write().get_mut(&entity_id) {
                     p.pending_teleport_id = Some(99);
                 }
                 if let Ok(bytes) = encode_to_bytes(&SynchronizePlayerPosition {
@@ -119,7 +119,7 @@ pub(super) async fn handle_player_move(
         )
     };
     let resets_fall = player_mode == 1 || player_mode == 3 || {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         let bx = nx.floor() as i32;
         let by = ny.floor() as i32;
         let bz = nz.floor() as i32;
@@ -165,7 +165,7 @@ pub(super) async fn handle_player_move(
     *cur_pitch = npitch;
 
     let mut fall_damage = 0.0f32;
-    if let Some(session) = state.players.write().await.get_mut(&entity_id) {
+    if let Some(session) = state.players.write().get_mut(&entity_id) {
         let was_on_ground = session.on_ground;
         session.x = nx;
         session.y = ny;
@@ -199,7 +199,6 @@ pub(super) async fn handle_player_move(
     let cur_dim = state
         .players
         .read()
-        .await
         .get(&entity_id)
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
@@ -329,7 +328,6 @@ pub(super) async fn sync_player_chunks(
         let chunk_data = state
             .world
             .write()
-            .await
             .generate_chunks_parallel(dim, to_load.clone());
 
         // Build a lookup map for neighbors
@@ -355,7 +353,7 @@ pub(super) async fn sync_player_chunks(
                         chunk_lookup.get(&(cx_val, cz_val + 1)).copied(),
                     ];
                     let pkt = {
-                        let world = state.world.read().await;
+                        let world = state.world.read();
                         world.chunk_packet_from_column(col, dim, cx_val, cz_val, &neighbors)
                     };
                     let _ = encode_packet(&pkt, &mut batch);

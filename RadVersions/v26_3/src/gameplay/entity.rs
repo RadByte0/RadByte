@@ -1,6 +1,6 @@
 //! Entity & basic mob AI simulation with chunk-bucket spatial indexing for `RadServer`.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use rad_core::packet::play::{ItemStack, MetadataEntry, MetadataValue, SetEntityData, SpawnEntity};
 use rad_core::types::{LpVec3, VarInt};
@@ -718,11 +718,11 @@ impl DroppedItemEntity {
 #[derive(Debug, Default)]
 pub struct EntityManager {
     tick_number: u64,
-    mobs: HashMap<i32, MobEntity>,
-    mob_paths: HashMap<i32, MobPath>,
-    chunk_buckets: HashMap<(DimensionId, i32, i32), Vec<i32>>,
-    projectiles: HashMap<i32, ProjectileEntity>,
-    dropped_items: HashMap<i32, DroppedItemEntity>,
+    mobs: FxHashMap<i32, MobEntity>,
+    mob_paths: FxHashMap<i32, MobPath>,
+    chunk_buckets: FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
+    projectiles: FxHashMap<i32, ProjectileEntity>,
+    dropped_items: FxHashMap<i32, DroppedItemEntity>,
 }
 
 impl EntityManager {
@@ -1248,7 +1248,7 @@ impl EntityManager {
         let mut chunk_moves: Vec<ChunkMove> = Vec::new();
         let mut exploded_mobs = Vec::new();
         let mut sunburned_mobs = Vec::new();
-        let mut sky_cache = HashMap::new();
+        let mut sky_cache = FxHashMap::default();
         self.mob_paths.retain(|id, _| self.mobs.contains_key(id));
         let mut path_budget = 4;
         self.tick_number = self.tick_number.wrapping_add(1);
@@ -2188,7 +2188,7 @@ fn is_sky_exposed(
     x: i32,
     y: i32,
     z: i32,
-    cache: &mut HashMap<(DimensionId, i32, i32), bool>,
+    cache: &mut FxHashMap<(DimensionId, i32, i32), bool>,
 ) -> bool {
     if let Some(exposed) = cache.get(&(dimension, x, z)) {
         return *exposed;
@@ -2583,7 +2583,7 @@ pub fn write_entities_to_world_mca(
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use rad_core::nbt::{NbtTag, encode_named_nbt};
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
     use std::io::Write;
 
     let legacy = world_dir.join("dropped_items.json");
@@ -2594,7 +2594,7 @@ pub fn write_entities_to_world_mca(
         return Ok(());
     }
 
-    let mut by_chunk: HashMap<(DimensionId, i32, i32), Vec<NbtTag>> = HashMap::new();
+    let mut by_chunk: FxHashMap<(DimensionId, i32, i32), Vec<NbtTag>> = FxHashMap::default();
     for item in items {
         let Some(item_name) = registries.item_name_by_id(item.stack.item_id) else {
             continue;
