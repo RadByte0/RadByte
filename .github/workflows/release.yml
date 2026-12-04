@@ -114,7 +114,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || 'stable' }}
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || matrix.target == 'aarch64-pc-windows-gnu' && 'nightly' || 'stable' }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
