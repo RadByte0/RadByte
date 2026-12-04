@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.5"
+version = "0.13.6"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/RadByte0/RadByte"
@@ -30,7 +30,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 fastnbt = "2.6.3"
 hmac = "0.12"
 libloading = "0.8"
-mimalloc = "0.1"
+mimalloc = { version = "0.1", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rsa = "0.9"
@@ -49,7 +49,7 @@ wasmi = "0.40"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
