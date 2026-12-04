@@ -196,10 +196,7 @@ async fn command_suggestions_are_filtered_by_permissions_and_suggest_arguments()
     assert!(denied_give.matches.is_empty());
 
     // Promote to level 2 operator and verify /gamemode + /give item suggestions.
-    state
-        .access
-        .write()
-        .add_op(None, "Builder".to_owned(), 2);
+    state.access.write().add_op(None, "Builder".to_owned(), 2);
 
     let gm_sug = build_command_suggestions(
         &state,
@@ -402,10 +399,7 @@ async fn function_command_executes_mcfunction_and_blocks_traversal() {
     )
     .await;
     assert_eq!(
-        state
-            .scoreboard
-            .read()
-            .get_score("fn_score", "Tester"),
+        state.scoreboard.read().get_score("fn_score", "Tester"),
         Some(77)
     );
 

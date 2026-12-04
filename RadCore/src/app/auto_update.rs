@@ -3,6 +3,44 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
+/// Validate downloaded binary/library magic header for the current platform.
+pub fn validate_magic_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // Windows PE: "MZ"
+    if cfg!(windows) && bytes[0] == b'M' && bytes[1] == b'Z' {
+        return true;
+    }
+    // Linux ELF: "\x7fELF"
+    if cfg!(target_os = "linux") && bytes[0] == 0x7f && &bytes[1..4] == b"ELF" {
+        return true;
+    }
+    // macOS Mach-O: various magic numbers
+    if cfg!(target_os = "macos") {
+        let magic = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        // MH_MAGIC, MH_CIGAM, MH_MAGIC_64, MH_CIGAM_64, FAT_MAGIC, FAT_CIGAM
+        if matches!(
+            magic,
+            0xFEEDFACE | 0xCEFAEDFE | 0xFEEDFACF | 0xCFFAEDFE | 0xCAFEBABE | 0xBEBAFECA
+        ) {
+            return true;
+        }
+    }
+    // For cross-platform validation, also accept if it matches any known format
+    cfg!(windows) && bytes[0] == b'M' && bytes[1] == b'Z'
+        || cfg!(target_os = "linux") && bytes[0] == 0x7f && &bytes[1..4] == b"ELF"
+        || {
+            cfg!(target_os = "macos") && {
+                let magic = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                matches!(
+                    magic,
+                    0xFEEDFACE | 0xCEFAEDFE | 0xFEEDFACF | 0xCFFAEDFE | 0xCAFEBABE | 0xBEBAFECA
+                )
+            }
+        }
+}
+
 /// Returns `true` if `raw` is a console update command (`"update"` or `"<launcher_prefix> update"`).
 #[must_use]
 pub fn is_console_update_command(raw: &str, launcher_prefix: &str) -> bool {
@@ -737,6 +775,12 @@ pub fn stream_reader_to_file<R: std::io::Read>(
     if let Err(e) = std::fs::rename(&tmp_path, dest) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to finalize staged update: {e}"));
+    }
+
+    // Validate platform-specific magic header after write
+    if !validate_magic_header(&std::fs::read(dest).map_err(|e| e.to_string())?) {
+        let _ = std::fs::remove_file(dest);
+        return Err("staged update binary has invalid magic header for this platform".into());
     }
 
     let sha256 = hasher
@@ -1729,8 +1773,13 @@ mod tests {
         std::fs::write(&exe_path, b"known-good-v0.6.0").unwrap();
 
         // Staged newer binary + tag, then simulate stale version check cleanup
+        // Use a valid PE header for Windows tests, or skip magic validation for test
+        #[cfg(windows)]
+        let staged_data = b"MZ\x90\x00staged-v0.6.1"; // PE header "MZ"
+        #[cfg(not(windows))]
+        let staged_data = b"\x7fELFstaged-v0.6.1"; // ELF header
         stream_reader_to_file(
-            std::io::Cursor::new(b"staged-v0.6.1".as_slice()),
+            std::io::Cursor::new(staged_data.as_slice()),
             &new_path,
             1024,
             true,

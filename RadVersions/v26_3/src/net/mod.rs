@@ -795,6 +795,21 @@ impl ServerState {
         }
     }
 
+    /// Broadcasts a pre-encoded packet (zero-copy) to all players in `dim` except `exclude_entity_id`.
+    pub async fn broadcast_bytes_in_dimension_except(
+        &self,
+        dim: crate::world::worldgen::DimensionId,
+        bytes: bytes::Bytes,
+        exclude_entity_id: Option<i32>,
+    ) {
+        let players = self.players.read();
+        for (&eid, session) in players.iter() {
+            if Some(eid) != exclude_entity_id && session.dimension == dim {
+                let _ = session.tx.try_send(bytes.clone());
+            }
+        }
+    }
+
     /// Broadcasts an encoded packet to players in `dim` within `view_distance` of `entity_pos`.
     pub async fn broadcast_in_view_distance_except<P: Packet>(
         &self,
@@ -806,6 +821,30 @@ impl ServerState {
         let Ok(bytes) = encode_to_bytes(pkt) else {
             return;
         };
+        let vd = self.config.view_distance;
+        let players = self.players.read();
+        for (&eid, session) in players.iter() {
+            if Some(eid) != exclude_entity_id
+                && session.dimension == dim
+                && crate::world::async_chunks::is_within_view_distance(
+                    (session.x, session.z),
+                    entity_pos,
+                    vd,
+                )
+            {
+                let _ = session.tx.try_send(bytes.clone());
+            }
+        }
+    }
+
+    /// Broadcasts a pre-encoded packet (zero-copy) to players in `dim` within `view_distance` of `entity_pos`.
+    pub async fn broadcast_bytes_in_view_distance_except(
+        &self,
+        dim: crate::world::worldgen::DimensionId,
+        entity_pos: (f64, f64),
+        bytes: bytes::Bytes,
+        exclude_entity_id: Option<i32>,
+    ) {
         let vd = self.config.view_distance;
         let players = self.players.read();
         for (&eid, session) in players.iter() {

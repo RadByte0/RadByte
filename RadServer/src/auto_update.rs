@@ -477,19 +477,18 @@ fn download_library_with_backoff(
                         continue;
                     }
 
-                    // Verify ELF magic header on Unix systems
-                    #[cfg(unix)]
+                    // Verify platform-specific magic header
                     {
                         use std::io::Read;
                         if let Ok(file) = std::fs::File::open(&tmp_path) {
                             let mut reader = std::io::BufReader::new(file);
                             let mut magic = [0u8; 4];
                             if reader.read_exact(&mut magic).is_ok()
-                                && magic != [0x7f, b'E', b'L', b'F']
+                                && !rad_core::auto_update::validate_magic_header(&magic)
                             {
                                 tracing::warn!(
                                     asset = %asset,
-                                    "downloaded file is not a valid ELF binary, retrying"
+                                    "downloaded file has invalid magic header for this platform, retrying"
                                 );
                                 let _ = std::fs::remove_file(&tmp_path);
                                 attempts += 1;

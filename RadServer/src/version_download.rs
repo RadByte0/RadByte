@@ -9,6 +9,28 @@ use sha2::{Digest, Sha256};
 
 const MAX_LIBRARY_SIZE: u64 = 256 * 1024 * 1024;
 
+/// Validate downloaded binary/library magic header for all supported platforms.
+fn validate_magic_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // Windows PE: "MZ"
+    if bytes[0] == b'M' && bytes[1] == b'Z' {
+        return true;
+    }
+    // Linux ELF: "\x7fELF"
+    if bytes[0] == 0x7f && &bytes[1..4] == b"ELF" {
+        return true;
+    }
+    // macOS Mach-O: various magic numbers
+    let magic = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // MH_MAGIC, MH_CIGAM, MH_MAGIC_64, MH_CIGAM_64, FAT_MAGIC, FAT_CIGAM
+    matches!(
+        magic,
+        0xFEEDFACE | 0xCEFAEDFE | 0xFEEDFACF | 0xCFFAEDFE | 0xCAFEBABE | 0xBEBAFECA
+    )
+}
+
 pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
     let Some(lib) = package.manifest().library.as_ref() else {
         return Ok(());
@@ -60,6 +82,7 @@ pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
         .send()
         .map_err(|e| format!("library download failed: {e}"))?;
     let response = if response.status() == reqwest::StatusCode::NOT_FOUND {
+        // Fallback to legacy naming scheme
         let old_asset = match std::env::consts::OS {
             "windows" => format!("rad_version_26_3-{target}.dll"),
             "linux" => format!("librad_version_26_3-{target}.so"),
@@ -90,6 +113,10 @@ pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
                 .into(),
         );
     }
+    // Validate platform-specific magic header
+    if !validate_magic_header(&bytes) {
+        return Err("downloaded library has invalid magic header for this platform".into());
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -101,4 +128,37 @@ pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
         return Err(format!("cannot write {}: {error}", destination.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_magic_header_windows_pe() {
+        // PE header starts with MZ - accepted on all platforms now
+        assert!(validate_magic_header(b"MZ\x90\x00"));
+        // ELF should also be accepted (cross-platform validation)
+        assert!(validate_magic_header(&[0x7f, b'E', b'L', b'F']));
+    }
+
+    #[test]
+    fn test_validate_magic_header_linux_elf() {
+        // ELF header starts with 0x7f ELF - accepted on all platforms
+        assert!(validate_magic_header(&[0x7f, b'E', b'L', b'F']));
+        // PE should also be accepted (cross-platform validation)
+        assert!(validate_magic_header(b"MZ\x90\x00"));
+    }
+
+    #[test]
+    fn test_validate_magic_header_macos_macho() {
+        // Mach-O 32-bit: 0xFEEDFACE (little-endian bytes: 0xCE 0xFA 0xED 0xFE)
+        assert!(validate_magic_header(&[0xCE, 0xFA, 0xED, 0xFE])); // little-endian 0xFEEDFACE
+        // Mach-O 64-bit: 0xFEEDFACF (little-endian bytes: 0xCF 0xFA 0xED 0xFE)
+        assert!(validate_magic_header(&[0xCF, 0xFA, 0xED, 0xFE])); // little-endian 0xFEEDFACF
+        // Universal binary: 0xCAFEBABE (little-endian bytes: 0xBE 0xBA 0xFE 0xCA)
+        assert!(validate_magic_header(&[0xBE, 0xBA, 0xFE, 0xCA])); // little-endian 0xCAFEBABE
+        // PE should also be accepted (cross-platform validation)
+        assert!(validate_magic_header(b"MZ\x90\x00"));
+    }
 }
