@@ -18,6 +18,15 @@ bungeecord_messaging = true
 radons_dir = "radons"
 radonfigs_dir = "radonfigs"
 
+[timeouts]
+# Connection timeout reduced from 3000ms to 1500ms for faster fallback handling
+handshake_timeout_ms = 1500
+connect_timeout_ms = 1500
+read_timeout_ms = 30000
+compression_threshold = -1
+compression_level = -1
+max_packet_size = 2097152
+
 [servers.server]
 ip = "0.0.0.0"
 port = 25565

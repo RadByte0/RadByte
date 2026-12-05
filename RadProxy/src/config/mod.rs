@@ -73,9 +73,9 @@ impl Default for HoldConfig {
         Self {
             enabled: true,
             hold_on_join: true,
-            max_hold_seconds: 600,
-            poll_interval_ms: 500,
-            keepalive_interval_seconds: 10,
+            max_hold_seconds: 60,
+            poll_interval_ms: 100,
+            keepalive_interval_seconds: 5,
             freeze_in_place: true,
             status_actionbar: "Server is restarting, holding your session...".into(),
         }
@@ -444,7 +444,7 @@ fn default_query_map() -> String {
 }
 
 fn default_connect_timeout_ms() -> u64 {
-    3000
+    1500
 }
 
 fn default_seamless_restart_timeout_secs() -> u64 {
@@ -499,7 +499,7 @@ impl Default for ProxyConfigFile {
             enforce_max_players: false,
             ping_passthrough: PingPassthroughMode::None,
             sample_players_in_ping: false,
-            handshake_timeout_ms: 3000,
+            handshake_timeout_ms: 1500,
             connect_timeout_ms: default_connect_timeout_ms(),
             max_packet_size: 2 * 1024 * 1024,
             max_connections_per_ip: 16,
