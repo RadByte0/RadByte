@@ -124,7 +124,7 @@ jobs:
         if: matrix.target == 'aarch64-pc-windows-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-aarch64-mingw-w64
+          sudo apt-get install -y mingw-w64
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
