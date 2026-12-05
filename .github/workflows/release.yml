@@ -112,9 +112,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.target != 'aarch64-pc-windows-gnu'
         with:
-          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || matrix.target == 'aarch64-pc-windows-gnu' && 'nightly' || 'stable' }}
-          targets: ${{ matrix.target != 'aarch64-pc-windows-gnu' && matrix.target || '' }}
+          targets: ${{ matrix.target }}
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || 'stable' }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.target == 'aarch64-pc-windows-gnu'
+        with:
+          toolchain: nightly
       - name: Install aarch64-pc-windows-gnu cross-linker
         if: matrix.target == 'aarch64-pc-windows-gnu'
         run: |
