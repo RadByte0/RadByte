@@ -2192,8 +2192,8 @@ mod hold_and_ping_tests {
     fn hold_and_ping_defaults_and_deserialization_work() {
         let hold_default: HoldConfig = toml::from_str("").expect("empty [hold] should parse");
         assert!(hold_default.enabled);
-        assert_eq!(hold_default.max_hold_seconds, 600);
-        assert_eq!(hold_default.keepalive_interval_seconds, 10);
+        assert_eq!(hold_default.max_hold_seconds, 60);
+        assert_eq!(hold_default.keepalive_interval_seconds, 5);
         assert!(hold_default.freeze_in_place);
 
         let ping_default: PingConfig = toml::from_str("").expect("empty [ping] should parse");

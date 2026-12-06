@@ -675,7 +675,7 @@ impl ProxyState {
         // A watcher and an operator can request reload at the same time.
         // Serialize the whole lifecycle so neither reload disables the other's
         // newly installed Radons or publishes an older configuration last.
-        let _reload_guard = self.reload_lock.lock().expect("reload lock poisoned");
+        let _reload_guard = self.reload_lock.lock();
         let started = Instant::now();
         let prev_bind = self.config.load().bind_addr;
         let new_cfg = ProxyConfig::load_or_create(config_path)?;
@@ -1390,14 +1390,14 @@ impl ResourcePackCache {
     pub(crate) fn record_loaded(&self, pack_id: Uuid, hash: String) {
         self.loaded
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("resource pack cache poisoned")
             .insert(pack_id, hash);
     }
 
     pub(crate) fn is_already_loaded(&self, pack_id: Uuid, hash: &str) -> bool {
         self.loaded
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("resource pack cache poisoned")
             .get(&pack_id)
             .is_some_and(|h| h == hash)
     }
@@ -1405,7 +1405,7 @@ impl ResourcePackCache {
     pub(crate) fn remove(&self, pack_id: Uuid) {
         self.loaded
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("resource pack cache poisoned")
             .remove(&pack_id);
     }
 }

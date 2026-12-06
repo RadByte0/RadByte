@@ -4,8 +4,10 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex as ParkingMutex;
 
 const SHARD_COUNT: usize = 64;
 
@@ -20,7 +22,7 @@ struct IpEntry {
 pub struct IpFilter {
     max_connections_per_ip: usize,
     rate_limit_per_sec: u32,
-    shards: Vec<Mutex<HashMap<IpAddr, IpEntry>>>,
+    shards: Vec<ParkingMutex<HashMap<IpAddr, IpEntry>>>,
 }
 
 impl IpFilter {
@@ -28,7 +30,7 @@ impl IpFilter {
     #[must_use]
     pub fn new(max_connections_per_ip: usize, rate_limit_per_sec: u32) -> Self {
         let shards = (0..SHARD_COUNT)
-            .map(|_| Mutex::new(HashMap::new()))
+            .map(|_| ParkingMutex::new(HashMap::new()))
             .collect();
         Self {
             max_connections_per_ip,
@@ -38,7 +40,7 @@ impl IpFilter {
     }
 
     #[inline]
-    fn shard_for(&self, ip: IpAddr) -> &Mutex<HashMap<IpAddr, IpEntry>> {
+    fn shard_for(&self, ip: IpAddr) -> &ParkingMutex<HashMap<IpAddr, IpEntry>> {
         let mut hasher = DefaultHasher::new();
         ip.hash(&mut hasher);
         &self.shards[(hasher.finish() as usize) % SHARD_COUNT]
@@ -54,7 +56,7 @@ impl IpFilter {
         }
 
         let now = Instant::now();
-        let mut map = self.shard_for(ip).lock().expect("ip filter mutex poisoned");
+        let mut map = self.shard_for(ip).lock();
 
         // Periodically prune stale idle entries to prevent unbounded memory growth under flood.
         if map.len() > 256 {
@@ -92,7 +94,7 @@ impl IpFilter {
     }
 
     fn release(&self, ip: IpAddr) {
-        let mut map = self.shard_for(ip).lock().expect("ip filter mutex poisoned");
+        let mut map = self.shard_for(ip).lock();
         if let Some(entry) = map.get_mut(&ip) {
             entry.active = entry.active.saturating_sub(1);
             if entry.active == 0

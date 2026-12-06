@@ -120,13 +120,12 @@ pub(super) async fn connect_with_fallback(
     initial_addr: SocketAddr,
     cfg: &ProxyConfig,
 ) -> Option<(Option<String>, SocketAddr, TcpStream)> {
-    let initial_allowed = initial_name.is_none_or(|name| can_access_server(username, name, cfg));
-    if initial_allowed
-        && let Ok(Ok(stream)) = timeout(cfg.connect_timeout, TcpStream::connect(initial_addr)).await
-    {
-        return Some((initial_name.map(str::to_owned), initial_addr, stream));
-    }
+    let mut targets: Vec<(Option<String>, SocketAddr)> = Vec::new();
 
+    let initial_allowed = initial_name.is_none_or(|name| can_access_server(username, name, cfg));
+    if initial_allowed {
+        targets.push((initial_name.map(str::to_owned), initial_addr));
+    }
     for name in &cfg.try_servers {
         if Some(name.as_str()) == initial_name || !can_access_server(username, name, cfg) {
             continue;
@@ -137,9 +136,34 @@ pub(super) async fn connect_with_fallback(
         if addr == initial_addr {
             continue;
         }
-        if let Ok(Ok(stream)) = timeout(cfg.connect_timeout, TcpStream::connect(addr)).await {
-            return Some((Some(name.clone()), addr, stream));
-        }
+        targets.push((Some(name.clone()), addr));
     }
-    None
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    // Try all candidate backends in parallel; the first successful connect wins.
+    // This avoids waiting the full connect_timeout on a dead primary before
+    // trying fallbacks, which was the biggest contributor to slow login.
+    let connect_timeout = cfg.connect_timeout;
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Option<String>, SocketAddr, TcpStream)>();
+    for (name, addr) in targets {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let ok = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            if let Some(stream) = ok {
+                let _ = tx.send((name, addr, stream));
+            }
+        });
+    }
+    drop(tx);
+
+    tokio::time::timeout(cfg.connect_timeout, rx.recv())
+        .await
+        .unwrap_or_default()
 }

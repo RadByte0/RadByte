@@ -10,18 +10,18 @@ struct TargetInfo {
 
 const TARGETS: [TargetInfo; 8] = [
     TargetInfo {
-        triple: "x86_64-pc-windows-gnu",
+        triple: "x86_64-pc-windows-msvc",
         exe: ".exe",
         library: "rad_version_26_3",
         ext: ".dll",
-        label: "Windows x64 (GNU)",
+        label: "Windows x64 (MSVC)",
     },
     TargetInfo {
-        triple: "aarch64-pc-windows-gnu",
+        triple: "aarch64-pc-windows-msvc",
         exe: ".exe",
         library: "rad_version_26_3",
         ext: ".dll",
-        label: "Windows ARM64 (GNU)",
+        label: "Windows ARM64 (MSVC)",
     },
     TargetInfo {
         triple: "x86_64-unknown-linux-gnu",
@@ -160,7 +160,7 @@ mod tests {
         std::fs::create_dir_all(&build).unwrap();
 
         assert!(stage("unknown-target", &build, &out).is_err());
-        assert!(stage("x86_64-pc-windows-gnu", &build, &out).is_err());
+        assert!(stage("x86_64-pc-windows-msvc", &build, &out).is_err());
 
         for f in [
             "rad-server.exe",
@@ -171,13 +171,13 @@ mod tests {
         ] {
             std::fs::write(build.join(f), b"bin").unwrap();
         }
-        stage("x86_64-pc-windows-gnu", &build, &out).unwrap();
-        assert!(out.join("rad-server-x86_64-pc-windows-gnu.exe").is_file());
+        stage("x86_64-pc-windows-msvc", &build, &out).unwrap();
+        assert!(out.join("rad-server-x86_64-pc-windows-msvc.exe").is_file());
         assert!(
-            out.join("rad-version-26.3-x86_64-pc-windows-gnu.dll")
+            out.join("rad-version-26.3-x86_64-pc-windows-msvc.dll")
                 .is_file()
         );
-        assert!(out.join("rad-api-v1-x86_64-pc-windows-gnu.dll").is_file());
+        assert!(out.join("rad-api-v1-x86_64-pc-windows-msvc.dll").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

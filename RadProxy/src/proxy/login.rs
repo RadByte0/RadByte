@@ -632,7 +632,7 @@ fn strip_formatting_and_tags(raw: &str) -> String {
 
 async fn probe_status_ping(addr: SocketAddr) -> bool {
     let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(addr)).await
+        tokio::time::timeout(Duration::from_millis(75), TcpStream::connect(addr)).await
     else {
         return false;
     };
@@ -648,7 +648,7 @@ async fn probe_status_ping(addr: SocketAddr) -> bool {
     {
         return false;
     }
-    if tokio::time::timeout(Duration::from_millis(100), stream.write_all(&out))
+    if tokio::time::timeout(Duration::from_millis(75), stream.write_all(&out))
         .await
         .is_err()
     {
@@ -657,7 +657,7 @@ async fn probe_status_ping(addr: SocketAddr) -> bool {
     let mut buf = BytesMut::with_capacity(1024);
     matches!(
         tokio::time::timeout(
-            Duration::from_millis(150),
+            Duration::from_millis(100),
             read_next_frame(&mut stream, &mut buf, 65_536),
         )
         .await,
@@ -692,7 +692,7 @@ impl BackendProbes {
             return true;
         }
         self.check_with(addr, async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             !probe_status_ping(addr).await
         })
         .await
@@ -803,7 +803,7 @@ async fn hold_joining_player_until_backend_ready(
     let now = tokio::time::Instant::now();
     let deadline = now + Duration::from_secs(hold_timeout_secs);
     let initial_cooldown = if poll_ms >= 200 {
-        Duration::from_secs(2)
+        Duration::from_millis(500)
     } else {
         Duration::from_millis(poll_ms * 2)
     };
@@ -938,7 +938,7 @@ async fn hold_player_during_restart(
     let now = tokio::time::Instant::now();
     let deadline = now + Duration::from_secs(hold_timeout_secs);
     let initial_cooldown = if cfg.seamless_restart_poll_ms >= 200 {
-        Duration::from_secs(2)
+        Duration::from_millis(500)
     } else {
         Duration::from_millis(cfg.seamless_restart_poll_ms * 2)
     };

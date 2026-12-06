@@ -105,9 +105,9 @@ pub async fn verify_mojang_session(
     }
     let mut resp = None;
     let mut last_error = None;
-    for attempt in 0..3 {
+    for attempt in 0..2 {
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(3),
             http.get("https://sessionserver.mojang.com/session/minecraft/hasJoined")
                 .query(&query)
                 .send(),
@@ -115,7 +115,7 @@ pub async fn verify_mojang_session(
         .await;
         match response {
             Ok(Ok(response)) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                if attempt == 2 {
+                if attempt == 1 {
                     resp = Some(response);
                     break;
                 }
@@ -127,7 +127,7 @@ pub async fn verify_mojang_session(
             Ok(Err(error)) => last_error = Some(error.to_string()),
             Err(_) => last_error = Some("request timed out".to_owned()),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt + 1))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
     }
     let resp = resp.ok_or_else(|| {
         Error::Crypto(format!(
@@ -143,7 +143,7 @@ pub async fn verify_mojang_session(
     }
 
     let body: MojangHasJoinedResponse =
-        tokio::time::timeout(std::time::Duration::from_secs(8), resp.json())
+        tokio::time::timeout(std::time::Duration::from_secs(3), resp.json())
             .await
             .map_err(|_| Error::Crypto("Mojang session response timed out".into()))?
             .map_err(|e| Error::Crypto(format!("invalid Mojang session JSON: {e}")))?;

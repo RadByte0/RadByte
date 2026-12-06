@@ -726,14 +726,15 @@ async fn e2e_play_disconnect_moves_to_fallback() {
     });
 
     let fallback_task = tokio::spawn(async move {
-        let (mut sock, _) = fallback_listener.accept().await.unwrap();
-        let mut buf = BytesMut::new();
-        let _ = read_next_frame(&mut sock, &mut buf, 65536)
-            .await
-            .unwrap()
-            .unwrap()
-            .decode_as::<Handshake>()
-            .unwrap();
+        let (mut sock, mut buf, _hs) = loop {
+            let (mut s, _) = fallback_listener.accept().await.unwrap();
+            let mut b = BytesMut::new();
+            if let Ok(Some(frame)) = read_next_frame(&mut s, &mut b, 65536).await
+                && let Ok(hs) = frame.decode_as::<Handshake>()
+            {
+                break (s, b, hs);
+            }
+        };
         let login = read_next_frame(&mut sock, &mut buf, 65536)
             .await
             .unwrap()
