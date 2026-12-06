@@ -89,6 +89,8 @@ jobs:
         include:
           - target: x86_64-pc-windows-gnu
             os: windows-latest
+          - target: aarch64-pc-windows-gnu
+            os: ubuntu-latest
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
           - target: x86_64-unknown-linux-gnu
@@ -110,10 +112,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || 'stable' }}
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || matrix.target == 'aarch64-pc-windows-gnu' && 'nightly' || 'stable' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          cache-on-failure: true
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Setup Zig & cargo-zigbuild
         if: matrix.zigbuild
         uses: mlugg/setup-zig@v2
@@ -122,16 +127,28 @@ jobs:
       - name: Install cargo-zigbuild
         if: matrix.zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
+      - name: Add aarch64-pc-windows-gnu target & cross-linker
+        if: matrix.target == 'aarch64-pc-windows-gnu'
+        run: |
+          rustup target add aarch64-pc-windows-gnu
+          sudo apt-get update
+          sudo apt-get install -y g++-aarch64-mingw-w64
       - name: Build workspace (standard)
         if: "!matrix.zigbuild"
         env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
           RADBYTE_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
+          CC: ${{ matrix.target == 'aarch64-pc-windows-gnu' && 'aarch64-w64-mingw32-gcc' || '' }}
+          CXX: ${{ matrix.target == 'aarch64-pc-windows-gnu' && 'aarch64-w64-mingw32-g++' || '' }}
           RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-pc-windows-gnu' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-apple-darwin' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-unknown-linux-musl' && '-C target-cpu=x86-64-v3' || '' }}
         run: cargo build --workspace --release --locked --target ${{ matrix.target }}
       - name: Build workspace (zigbuild)
         if: matrix.zigbuild
         env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
           RADBYTE_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
           RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-musl' && '-C target-cpu=x86-64-v3 -C target-feature=-crt-static' || '-C target-feature=-crt-static' }}
