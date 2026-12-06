@@ -31,7 +31,8 @@ jobs:
           <details>
           <summary>RadServer</summary>
 
-          - Windows x64 (GNU): [Download](${BASE}/rad-server-x86_64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-server-x86_64-pc-windows-gnu.exe)
+          - Windows ARM64: [Download](${BASE}/rad-server-aarch64-pc-windows-gnu.exe)
           - Linux x64: [Download](${BASE}/rad-server-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-server-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-server-x86_64-unknown-linux-musl)
@@ -44,7 +45,8 @@ jobs:
           <details>
           <summary>RadProxy</summary>
 
-          - Windows x64 (GNU): [Download](${BASE}/rad-proxy-x86_64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-proxy-x86_64-pc-windows-gnu.exe)
+          - Windows ARM64: [Download](${BASE}/rad-proxy-aarch64-pc-windows-gnu.exe)
           - Linux x64: [Download](${BASE}/rad-proxy-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-proxy-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-proxy-x86_64-unknown-linux-musl)
@@ -57,7 +59,8 @@ jobs:
           <details>
           <summary>RadLimbo</summary>
 
-          - Windows x64 (GNU): [Download](${BASE}/rad-limbo-x86_64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-limbo-x86_64-pc-windows-gnu.exe)
+          - Windows ARM64: [Download](${BASE}/rad-limbo-aarch64-pc-windows-gnu.exe)
           - Linux x64: [Download](${BASE}/rad-limbo-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-limbo-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-limbo-x86_64-unknown-linux-musl)

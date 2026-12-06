@@ -22,6 +22,7 @@ RadByte gives you a single-binary launcher experience for hosting a game server 
 | **RadProxy** | High-performance L7 Minecraft proxy with hostname routing, forwarding (`modern` / `bungeeguard` / `legacy`), and WASM **Radons** | No |
 | **RadLimbo** | Ultra-lightweight fallback / waiting-room server | No |
 | **RadAPI** | Versioned plugin & WASM guest SDK (`apis/v1/`), auto-installed **only** when `radons/` has plugins | No |
+| **RadBridge** | Universal plugin/mod (Java 8–27, MC 1.7.2–latest) for seamless backend restarts with `RadProxy` | Java server/proxy |
 
 ---
 
@@ -38,10 +39,10 @@ No manual compilation required — grab the latest binaries from the **[Releases
    - **RadProxy / RadLimbo:** Configure Listen IP, Port, Backend Address, Forwarding Mode, and Auto-update, then hit **Save & Start**.
 
 > [!TIP]
-> **Console Controls:**
-> - Type commands directly in the bottom `> ` prompt (`help`, `op`, `say`, `reload`, `stop`).
+> **Console Controls & CLI Flags:**
+> - Type commands directly in the bottom `> ` prompt: `help`, `version`, `tps` / `mspt` / `status`, `save-all`, `update` (`rs update`, `rp update`, `rl update`), `op`, `say`, `stop`.
 > - Scroll logs inside the terminal with your **Mouse Wheel**, **`PgUp` / `PgDn`**, or **`↑` / `↓`**.
-> - Re-open the first-run configuration anytime with `--setup`.
+> - Standard CLI flags across all launchers: `--nogui`, `--config <path>`, `--version`, `--check-update`, `--no-auto-update`, `--local <dir>`, `--setup`.
 
 ### Pelican / Pterodactyl / Docker (`--nogui`)
 Ready-to-import panel eggs are included in [`deploy/`](deploy/):
@@ -58,6 +59,8 @@ When running inside Pelican, Pterodactyl, Docker, or with `--nogui`, the interac
 * **Antigravity-Style Console UI:** Clean `RadByte` header with live **per-thread CPU%** (`100%` per core) and **RAM in Mbit**, internal log scrolling, and a pinned command input bar.
 * **Built-In Auto-Updater:** Automatically checks GitHub Releases on startup and updates the launcher, `versions/` library, and `apis/` runtime when enabled (`auto-update=true` in `rad.properties`, or disable via `--no-auto-update` / `RADBYTE_AUTO_UPDATE=false`).
 * **On-Demand `RadAPI`:** `RadAPI` is packaged separately per OS (`rad-api-v1-*`) and is only downloaded into `apis/v1/` when you actually place `.wasm` or `.toml` plugins in `radons/`.
+* **Unified `config_version = 3`:** Clean grouped TOML configs (`server.toml`, `proxy.toml`, `limbo.toml`) with automatic migration from older versions and `profile_cache.json` skin persistence.
+* **Seamless Restarts:** `RadProxy` hold mode + `RadBridge` keep players connected in-place while backend servers restart or update.
 * **Vanilla-Clean Server Files:** Stores player permissions and bans in standard `ops.json`, `whitelist.json`, and `banned-players.json` — no redundant clutter files.
 * **Cross-Platform Ready:** Pre-built for **Windows** (`x64`, `ARM64`), **Linux** (`x64`, `ARM64`, plus `musl` for Alpine/Docker), and **macOS** (`Intel`, `Apple Silicon`).
 
@@ -89,6 +92,7 @@ cargo test --workspace --locked
 * **`RadProxy/`** — High-performance L7 Minecraft proxy with HAProxy, velocity/legacy forwarding, and `wasmi` Radon sandbox.
 * **`RadLimbo/`** — Lightweight waiting-room server.
 * **`RadAPI/`** — Versioned plugin & WASM guest SDK (`rlib` + `cdylib`).
+* **`RadBridge/`** — Universal Java 8–27 plugin/mod for seamless backend restarts.
 * **`RadTools/`** — Release staging, release notes generator, and version package builder.
 
 </details>
