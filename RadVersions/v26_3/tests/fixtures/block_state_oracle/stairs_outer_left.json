@@ -1,0 +1,22 @@
+{
+  "name": "stairs_outer_left",
+  "steps": [
+    { "op": "set", "block": "minecraft:oak_stairs", "pos": [1, 64, 0] },
+    {
+      "op": "place",
+      "block": "minecraft:oak_stairs",
+      "pos": [0, 64, 0],
+      "yaw": 270.0,
+      "face": 1,
+      "cursor_y": 0.5
+    },
+    { "op": "tick", "ticks": 3 }
+  ],
+  "expected": [
+    {
+      "pos": [0, 64, 0],
+      "block": "minecraft:oak_stairs",
+      "properties": { "facing": "east", "half": "bottom", "shape": "outer_left" }
+    }
+  ]
+}

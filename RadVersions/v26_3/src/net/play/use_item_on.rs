@@ -684,6 +684,50 @@ pub(super) async fn handle_use_item_on(
             use_on.cursor_y,
             &state.registries,
         );
+        // Doors: hinge goes on the side with the supporting block, like vanilla.
+        if state
+            .registries
+            .block_by_state(block_state)
+            .is_some_and(|b| b.name.ends_with("_door"))
+            && let Some(hinge) = {
+                let mut world = state.world.write();
+                crate::world::sim::door_hinge_at(
+                    &mut world,
+                    cur_dim,
+                    (place_pos.x, place_pos.y, place_pos.z),
+                    block_state,
+                    &state.registries,
+                )
+            }
+            && let Some(with_hinge) = state
+                .registries
+                .state_with_properties(block_state, &[("hinge", hinge)])
+        {
+            block_state = with_hinge;
+        }
+        // Chests: connect to an adjacent single chest with the same facing.
+        if state
+            .registries
+            .block_by_state(block_state)
+            .is_some_and(|b| b.name == "minecraft:chest" || b.name == "minecraft:trapped_chest")
+            && let Some(kind) = {
+                let mut world = state.world.write();
+                crate::world::sim::chest_type_for_placement(
+                    &mut world,
+                    cur_dim,
+                    place_pos.x,
+                    place_pos.y,
+                    place_pos.z,
+                    block_state,
+                    &state.registries,
+                )
+            }
+            && let Some(with_type) = state
+                .registries
+                .state_with_properties(block_state, &[("type", kind)])
+        {
+            block_state = with_type;
+        }
         // Merge matching single slab into double slab when clicking its inner face
         let mut final_place_pos = place_pos;
         if let (Some(placed_def), Some(clicked_def)) = (
@@ -694,10 +738,17 @@ pub(super) async fn handle_use_item_on(
             && clicked_def.max_state - clicked_def.min_state == 5
         {
             let clicked_rel = clicked_state - clicked_def.min_state;
-            let is_top = clicked_rel < 2;
-            let is_bottom = (2..4).contains(&clicked_rel);
+            let clicked_type = state.registries.state_property(clicked_state, "type");
+            let is_top = clicked_type.map_or(clicked_rel < 2, |t| t == "top");
+            let is_bottom = clicked_type.map_or((2..4).contains(&clicked_rel), |t| t == "bottom");
             if (is_bottom && use_on.face.0 == 1) || (is_top && use_on.face.0 == 0) {
-                block_state = clicked_def.min_state + 5; // double, waterlogged=false
+                block_state = state
+                    .registries
+                    .state_with_properties(
+                        clicked_state,
+                        &[("type", "double"), ("waterlogged", "false")],
+                    )
+                    .unwrap_or(clicked_def.min_state + 5); // double, waterlogged=false
                 final_place_pos = use_on.location;
             }
         }
@@ -718,6 +769,14 @@ pub(super) async fn handle_use_item_on(
                 .world
                 .write()
                 .get_block_in(cur_dim, place_pos.x, place_pos.y, place_pos.z);
+        let target_is_water_source = is_water_source(target_state, &state.registries);
+        if target_is_water_source
+            && let Some(waterlogged) = state
+                .registries
+                .state_with_properties(block_state, &[("waterlogged", "true")])
+        {
+            block_state = waterlogged;
+        }
         let merging_double_slab = state
             .registries
             .block_by_state(block_state)
@@ -844,7 +903,10 @@ pub(super) async fn handle_use_item_on(
                         .block_by_state(block_state)
                         .is_some_and(|b| b.name.ends_with("_door"))
                     {
-                        let upper_state = block_state.saturating_sub(8);
+                        let upper_state = state
+                            .registries
+                            .state_with_properties(block_state, &[("half", "upper")])
+                            .unwrap_or(block_state.saturating_sub(8));
                         let upper_y = place_pos.y + 1;
                         let upper_placed = {
                             let mut world = state.world.write();
@@ -980,14 +1042,40 @@ const fn bonemeal_crop_next_state(
     Some(if next > max_state { max_state } else { next })
 }
 
+/// Returns `true` when `state` is a water source block (`level=0`), which is
+/// the only case that may turn a placed block waterlogged.
+fn is_water_source(state: u16, registries: &crate::registries::Version26_3Registries) -> bool {
+    registries
+        .block_by_state(state)
+        .is_some_and(|block| block.name == "minecraft:water")
+        && registries
+            .state_property(state, "level")
+            .map_or(state == registries.blocks.water.min_state, |level| {
+                level == "0"
+            })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::bonemeal_crop_next_state;
+    use super::{bonemeal_crop_next_state, is_water_source};
+    use crate::registries::{Version26_3Registries, synthetic_26_3_test_provider};
+    use std::sync::Arc;
 
     #[test]
     fn bonemeal_advances_crop_growth_and_clamps_at_max_stage() {
         assert_eq!(bonemeal_crop_next_state(100, 100, 107), Some(102));
         assert_eq!(bonemeal_crop_next_state(106, 100, 107), Some(107));
         assert_eq!(bonemeal_crop_next_state(107, 100, 107), None);
+    }
+
+    #[test]
+    fn only_water_sources_allow_waterlogging() {
+        let regs =
+            Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
+                .expect("synthetic registries");
+        let water_min = regs.blocks.water.min_state;
+        assert!(is_water_source(water_min, &regs));
+        assert!(!is_water_source(water_min + 1, &regs));
+        assert!(!is_water_source(regs.blocks.air.default_state, &regs));
     }
 }

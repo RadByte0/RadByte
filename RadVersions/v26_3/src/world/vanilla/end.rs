@@ -22,6 +22,8 @@ pub struct EndBlockPalette {
     pub bedrock: u16,
     pub purpur_block: u16,
     pub chorus_plant: u16,
+    /// Biome registry IDs for the End dimension.
+    pub biomes: super::biome_ids::BiomeIds,
 }
 
 impl Default for EndBlockPalette {
@@ -33,6 +35,7 @@ impl Default for EndBlockPalette {
             bedrock: 1,
             purpur_block: 50,
             chorus_plant: 51,
+            biomes: super::biome_ids::BiomeIds::default(),
         }
     }
 }
@@ -45,8 +48,9 @@ impl EndBlockPalette {
             end_stone: pal.end_stone,
             obsidian: pal.obsidian,
             bedrock: pal.bedrock,
-            purpur_block: pal.end_stone,
-            chorus_plant: pal.end_stone,
+            purpur_block: pal.purpur_block,
+            chorus_plant: pal.chorus_plant,
+            biomes: pal.biomes,
         }
     }
 }
@@ -59,9 +63,10 @@ pub struct VanillaEndGenerator {
 impl VanillaEndGenerator {
     #[must_use]
     pub fn new(seed: i64) -> Self {
-        let mut rng = Xoroshiro128PlusPlus::from_seed(seed ^ 0x454E_4400);
+        let rng = Xoroshiro128PlusPlus::from_seed(seed ^ 0x454E_4400);
+        let fork = |name: &str| rng.fork_with_name(name);
         Self {
-            island_noise: NormalNoise::new(&mut rng, -7, &[1.0, 1.0, 0.5]),
+            island_noise: NormalNoise::new(&mut fork("minecraft:end_island"), -7, &[1.0, 1.0, 0.5]),
         }
     }
 
@@ -96,6 +101,7 @@ impl VanillaEndGenerator {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
+                col.set_biome_column(lx, lz, palette.biomes.end(self.biome_at(wx, wz)));
                 let dist =
                     ((f64::from(wx) * f64::from(wx)) + (f64::from(wz) * f64::from(wz))).sqrt();
 

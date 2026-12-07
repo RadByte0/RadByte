@@ -785,6 +785,38 @@ impl RegistryData {
         }
         regs
     }
+
+    /// Builds the 26.3 synchronized registries, replacing the biome registry with
+    /// `biome_names` (ordered by registry ID) when the version package provides it.
+    ///
+    /// `inline_nbt` mirrors [`Self::minimal_fallback_nbt_26_3`] for clients that
+    /// did not acknowledge the `minecraft:core` known pack.
+    pub fn vanilla_26_3_with_biomes(biome_names: Option<&[String]>, inline_nbt: bool) -> Vec<Self> {
+        let mut regs = Self::minimal_vanilla_26_3();
+        if let Some(names) = biome_names {
+            for reg in &mut regs {
+                if reg.registry_id == "minecraft:worldgen/biome" {
+                    reg.entries = names
+                        .iter()
+                        .map(|name| RegistryEntry {
+                            id: name.clone(),
+                            data: None,
+                        })
+                        .collect();
+                }
+            }
+        }
+        if inline_nbt {
+            for reg in &mut regs {
+                for entry in &mut reg.entries {
+                    if entry.data.is_none() {
+                        entry.data = Some(NbtTag::Compound(BTreeMap::new()));
+                    }
+                }
+            }
+        }
+        regs
+    }
 }
 
 impl Packet for RegistryData {
@@ -1210,5 +1242,40 @@ mod tests {
         let err = ConfigUpdateTags::for_registries_with_provider(&regs, &UnknownMemberProvider)
             .unwrap_err();
         assert!(matches!(err, RegistryProviderError::ValidationError(_)));
+    }
+
+    #[test]
+    fn biome_registry_entries_follow_provider_order() {
+        let names = vec!["minecraft:plains".to_owned(), "minecraft:desert".to_owned()];
+        let regs = RegistryData::vanilla_26_3_with_biomes(Some(&names), false);
+        let biome = regs
+            .iter()
+            .find(|r| r.registry_id == "minecraft:worldgen/biome")
+            .unwrap();
+        assert_eq!(
+            biome
+                .entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["minecraft:plains", "minecraft:desert"]
+        );
+        assert!(biome.entries.iter().all(|e| e.data.is_none()));
+
+        let fallback = RegistryData::vanilla_26_3_with_biomes(Some(&names), true);
+        let biome = fallback
+            .iter()
+            .find(|r| r.registry_id == "minecraft:worldgen/biome")
+            .unwrap();
+        assert!(biome.entries.iter().all(|e| e.data.is_some()));
+
+        // Without biome data the plains-only registry is preserved.
+        let plain = RegistryData::vanilla_26_3_with_biomes(None, false);
+        let biome = plain
+            .iter()
+            .find(|r| r.registry_id == "minecraft:worldgen/biome")
+            .unwrap();
+        assert_eq!(biome.entries.len(), 1);
+        assert_eq!(biome.entries[0].id, "minecraft:plains");
     }
 }

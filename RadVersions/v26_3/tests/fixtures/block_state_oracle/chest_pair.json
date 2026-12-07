@@ -1,0 +1,12 @@
+{
+  "name": "chest_pair",
+  "steps": [
+    { "op": "place", "block": "minecraft:chest", "pos": [0, 64, 0], "yaw": 180.0, "face": 1 },
+    { "op": "place", "block": "minecraft:chest", "pos": [1, 64, 0], "yaw": 180.0, "face": 1 },
+    { "op": "tick", "ticks": 3 }
+  ],
+  "expected": [
+    { "pos": [0, 64, 0], "block": "minecraft:chest", "properties": { "type": "right" } },
+    { "pos": [1, 64, 0], "block": "minecraft:chest", "properties": { "type": "left" } }
+  ]
+}

@@ -26,6 +26,23 @@ impl RegistryProvider for ArcPackageRegistryProvider {
         LoadedPackageRegistryProvider::new(&self.0).block_by_state(state)
     }
 
+    fn block_properties(
+        &self,
+        block_name: &str,
+    ) -> Option<&[rad_core::version_package::BlockPropertyDef]> {
+        self.0
+            .block_by_name(block_name)
+            .map(|block| block.properties.as_slice())
+    }
+
+    fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+        self.0.state_property(state, property)
+    }
+
+    fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        self.0.state_with_properties(state, properties)
+    }
+
     fn item_by_name(&self, name: &str) -> Option<i32> {
         LoadedPackageRegistryProvider::new(&self.0).item_by_name(name)
     }
@@ -40,6 +57,20 @@ impl RegistryProvider for ArcPackageRegistryProvider {
 
     fn menu_by_name(&self, name: &str) -> Option<i32> {
         LoadedPackageRegistryProvider::new(&self.0).menu_by_name(name)
+    }
+
+    fn biome_by_name(&self, name: &str) -> Option<i32> {
+        self.0.biome_id_by_name(name)
+    }
+
+    fn biome_name_by_id(&self, id: i32) -> Option<String> {
+        self.0
+            .biome_names()
+            .and_then(|names| names.get(id as usize).cloned())
+    }
+
+    fn biome_names(&self) -> Option<Vec<String>> {
+        self.0.biome_names()
     }
 
     fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
@@ -414,6 +445,24 @@ impl Version26_3Registries {
     /// Looks up a block entry by global block state ID.
     pub fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
         self.provider.block_by_state(state)
+    }
+
+    /// Returns the property table of a block, when the version package provides it.
+    pub fn block_properties(
+        &self,
+        name: &str,
+    ) -> Option<&[rad_core::version_package::BlockPropertyDef]> {
+        self.provider.block_properties(name)
+    }
+
+    /// Returns the value of `property` for a block state.
+    pub fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+        self.provider.state_property(state, property)
+    }
+
+    /// Returns `state` with every recognised `(property, value)` pair applied.
+    pub fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        self.provider.state_with_properties(state, properties)
     }
 
     /// Looks up an item ID by resource name.

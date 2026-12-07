@@ -182,6 +182,19 @@ pub struct BlockMiningProperties {
     pub min_tool_tier: Option<u8>,
 }
 
+/// One block property and its ordered values, e.g. `facing = [north, south, west, east]`.
+///
+/// The order of properties and of their values defines the mixed-radix layout of
+/// block state IDs: the last property varies fastest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockPropertyDef {
+    /// Property name (e.g. `"facing"`).
+    pub name: String,
+    /// Ordered property values (e.g. `["north", "south", "west", "east"]`).
+    pub values: Vec<String>,
+}
+
 /// Runtime block definition loaded from `data/blocks.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockPackageDef {
@@ -197,6 +210,74 @@ pub struct BlockPackageDef {
     pub max_state: u16,
     /// Optional independently supplied mining data.
     pub mining: Option<BlockMiningProperties>,
+    /// Block properties in mixed-radix order (most significant first).
+    ///
+    /// Empty for blocks without properties. When present, the product of all
+    /// value counts equals `max_state - min_state + 1`.
+    pub properties: Vec<BlockPropertyDef>,
+}
+
+impl BlockPackageDef {
+    /// Number of states covered by this block (`max_state - min_state + 1`).
+    #[must_use]
+    pub fn state_count(&self) -> u32 {
+        u32::from(self.max_state - self.min_state) + 1
+    }
+
+    /// Returns the mixed-radix offset of `state` within this block.
+    fn state_offset(&self, state: u16) -> Option<u32> {
+        (state >= self.min_state && state <= self.max_state)
+            .then(|| u32::from(state - self.min_state))
+    }
+
+    /// Multiplier of the property at `index` in the mixed-radix state ID.
+    fn property_stride(&self, index: usize) -> u32 {
+        self.properties[index + 1..]
+            .iter()
+            .map(|p| u32::try_from(p.values.len()).unwrap_or(u32::MAX))
+            .product()
+    }
+
+    /// Returns the value of `property` for `state`, or `None` when the state is
+    /// out of range or the block has no such property.
+    #[must_use]
+    pub fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+        let offset = self.state_offset(state)?;
+        for (index, p) in self.properties.iter().enumerate() {
+            if p.name != property {
+                continue;
+            }
+            let stride = self.property_stride(index);
+            let digit = usize::try_from(offset / stride).ok()? % p.values.len();
+            return p.values.get(digit).map(String::as_str);
+        }
+        None
+    }
+
+    /// Returns a copy of `state` with every recognised `(property, value)` pair
+    /// applied. Returns `None` for legacy packages that carry no property table,
+    /// so callers can fall back to their historical state arithmetic.
+    #[must_use]
+    pub fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        if self.properties.is_empty() {
+            return None;
+        }
+        let mut offset = self.state_offset(state)?;
+        for (name, value) in properties {
+            let Some(index) = self.properties.iter().position(|p| p.name == *name) else {
+                continue;
+            };
+            let p = &self.properties[index];
+            let Some(new_digit) = p.values.iter().position(|v| v == value) else {
+                continue;
+            };
+            let stride = self.property_stride(index);
+            let old_digit = usize::try_from(offset / stride).ok()? % p.values.len();
+            offset = offset - u32::try_from(old_digit).ok()? * stride
+                + u32::try_from(new_digit).ok()? * stride;
+        }
+        self.min_state.checked_add(u16::try_from(offset).ok()?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -224,6 +305,8 @@ struct BlockJsonEntry {
     max_state: u16,
     #[serde(default)]
     mining: Option<BlockMiningProperties>,
+    #[serde(default)]
+    properties: Vec<BlockPropertyDef>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +316,11 @@ struct EntitiesJsonFile {
 
 #[derive(Deserialize)]
 struct MenusJsonFile {
+    entries: Vec<NamedIdJsonEntry>,
+}
+
+#[derive(Deserialize)]
+struct BiomesJsonFile {
     entries: Vec<NamedIdJsonEntry>,
 }
 
@@ -275,6 +363,8 @@ pub struct LoadedVersionPackage {
     blocks_by_state: Vec<BlockPackageDef>,
     entities_by_name: HashMap<String, i32>,
     menus_by_name: HashMap<String, i32>,
+    biomes_by_name: Option<HashMap<String, i32>>,
+    biomes_ordered: Option<Vec<(String, i32)>>,
     block_tags: Option<Vec<TagDefinition>>,
     item_tags: Option<Vec<TagDefinition>>,
     core_registry_tags: Option<Vec<RegistryTagSet>>,
@@ -456,6 +546,27 @@ impl LoadedVersionPackage {
             resolved_files["menus"].1.entry_count,
             "menu",
         )?;
+        let (biomes_by_name, biomes_ordered) = if let Some((biomes_path, biomes_meta)) =
+            resolved_files.get("biomes")
+        {
+            let biomes_bytes = read_and_verify_data_file(biomes_path, biomes_meta)?;
+            let biomes_json: BiomesJsonFile = serde_json::from_slice(&biomes_bytes)
+                .map_err(|e| VersionPackageError::new(biomes_path, format!("invalid JSON: {e}")))?;
+            let by_name = parse_named_ids(
+                biomes_json.entries,
+                biomes_path,
+                biomes_meta.entry_count,
+                "biome",
+            )?;
+            let mut ordered: Vec<(String, i32)> = by_name
+                .iter()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect();
+            ordered.sort_by_key(|(_, id)| *id);
+            (Some(by_name), Some(ordered))
+        } else {
+            (None, None)
+        };
 
         let (block_tags, item_tags, core_registry_tags) = if let Some((tags_path, tags_meta)) =
             resolved_files.get("tags")
@@ -486,6 +597,8 @@ impl LoadedVersionPackage {
             blocks_by_state,
             entities_by_name,
             menus_by_name,
+            biomes_by_name,
+            biomes_ordered,
             block_tags,
             item_tags,
             core_registry_tags,
@@ -716,6 +829,8 @@ impl LoadedVersionPackage {
             blocks_by_state: Vec::new(),
             entities_by_name: HashMap::new(),
             menus_by_name: HashMap::new(),
+            biomes_by_name: None,
+            biomes_ordered: None,
             block_tags: None,
             item_tags: None,
             core_registry_tags: None,
@@ -732,11 +847,32 @@ impl LoadedVersionPackage {
     /// Resolves a block state ID to its namespaced block name.
     #[must_use]
     pub fn block_name_by_state(&self, state_id: u16) -> Option<&str> {
+        self.block_by_state(state_id).map(|b| b.name.as_str())
+    }
+
+    /// Resolves a block state ID to its block definition.
+    #[must_use]
+    pub fn block_by_state(&self, state_id: u16) -> Option<&BlockPackageDef> {
         let idx = self
             .blocks_by_state
             .partition_point(|b| b.min_state <= state_id);
         let b = self.blocks_by_state.get(idx.checked_sub(1)?)?;
-        (state_id <= b.max_state).then_some(b.name.as_str())
+        (state_id <= b.max_state).then_some(b)
+    }
+
+    /// Returns the value of `property` for `state_id`, when the packaged data
+    /// includes this block's property table.
+    #[must_use]
+    pub fn state_property(&self, state_id: u16, property: &str) -> Option<&str> {
+        self.block_by_state(state_id)?
+            .state_property(state_id, property)
+    }
+
+    /// Returns `state_id` with every recognised `(property, value)` pair applied.
+    #[must_use]
+    pub fn state_with_properties(&self, state_id: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        self.block_by_state(state_id)?
+            .state_with_properties(state_id, properties)
     }
 
     /// Resolves an entity type ID by namespaced or short name.
@@ -769,6 +905,21 @@ impl LoadedVersionPackage {
     #[must_use]
     pub fn core_registry_tags(&self) -> Option<&[RegistryTagSet]> {
         self.core_registry_tags.as_deref()
+    }
+
+    /// Resolves a biome registry ID by namespaced or short name.
+    #[must_use]
+    pub fn biome_id_by_name(&self, raw: &str) -> Option<i32> {
+        let key = normalize_namespaced(raw)?;
+        self.biomes_by_name.as_ref()?.get(&key).copied()
+    }
+
+    /// Returns biome names ordered by registry ID, if `data/biomes.json` was provided.
+    #[must_use]
+    pub fn biome_names(&self) -> Option<Vec<String>> {
+        self.biomes_ordered
+            .as_ref()
+            .map(|ordered| ordered.iter().map(|(name, _)| name.clone()).collect())
     }
 }
 
@@ -1069,6 +1220,46 @@ fn parse_blocks(
                 ),
             ));
         }
+        let mut property_names = HashSet::new();
+        let mut state_count: u64 = 1;
+        for property in &entry.properties {
+            if property.name.trim().is_empty()
+                || property.values.is_empty()
+                || !property_names.insert(property.name.as_str())
+            {
+                return Err(VersionPackageError::new(
+                    path,
+                    format!("invalid block property for '{}'", entry.name),
+                ));
+            }
+            let mut seen_values = HashSet::new();
+            for value in &property.values {
+                if value.is_empty() || !seen_values.insert(value.as_str()) {
+                    return Err(VersionPackageError::new(
+                        path,
+                        format!(
+                            "invalid values for property '{}' of '{}'",
+                            property.name, entry.name
+                        ),
+                    ));
+                }
+            }
+            state_count = state_count.saturating_mul(property.values.len() as u64);
+        }
+        // Packages without property tables are legacy/partial data: their state
+        // ranges are trusted as-is. When properties are supplied they must
+        // describe exactly the declared state range.
+        if !entry.properties.is_empty()
+            && state_count != u64::from(entry.max_state - entry.min_state) + 1
+        {
+            return Err(VersionPackageError::new(
+                path,
+                format!(
+                    "property value count product {} does not match state range for '{}'",
+                    state_count, entry.name
+                ),
+            ));
+        }
         if by_name
             .insert(
                 entry.name.clone(),
@@ -1079,6 +1270,7 @@ fn parse_blocks(
                     min_state: entry.min_state,
                     max_state: entry.max_state,
                     mining: entry.mining,
+                    properties: entry.properties,
                 },
             )
             .is_some()
@@ -1290,6 +1482,97 @@ mod tests {
     }
 
     #[test]
+    fn maps_property_values_to_mixed_radix_state_ids() {
+        // facing (2 values) is most significant, powered (2 values) least.
+        let json = r#"{"blocks":[{"block_id":1,"name":"test:lever","default_state":10,"min_state":10,"max_state":13,"properties":[{"name":"facing","values":["north","east"]},{"name":"powered","values":["false","true"]}]}]}"#;
+        let parsed = parse_blocks(
+            serde_json::from_str(json).unwrap(),
+            Path::new("blocks.json"),
+            1,
+        )
+        .unwrap();
+        let block = &parsed["test:lever"];
+        assert_eq!(block.state_count(), 4);
+        assert_eq!(block.state_property(10, "facing"), Some("north"));
+        assert_eq!(block.state_property(11, "powered"), Some("true"));
+        assert_eq!(block.state_property(12, "facing"), Some("east"));
+        assert_eq!(block.state_property(13, "powered"), Some("true"));
+        assert_eq!(
+            block.state_with_properties(10, &[("powered", "true")]),
+            Some(11)
+        );
+        assert_eq!(
+            block.state_with_properties(11, &[("facing", "east")]),
+            Some(13)
+        );
+        // Unknown properties/values are ignored, the state is preserved.
+        assert_eq!(
+            block.state_with_properties(10, &[("unknown", "x"), ("facing", "bogus")]),
+            Some(10)
+        );
+        assert_eq!(block.state_property(9, "facing"), None);
+        assert_eq!(block.state_property(14, "facing"), None);
+    }
+
+    #[test]
+    fn legacy_packages_without_properties_cannot_map_state_properties() {
+        let legacy = r#"{"blocks":[{"block_id":1,"name":"test:a","default_state":0,"min_state":0,"max_state":5}]}"#;
+        let parsed = parse_blocks(
+            serde_json::from_str(legacy).unwrap(),
+            Path::new("blocks.json"),
+            1,
+        )
+        .unwrap();
+        let block = &parsed["test:a"];
+        assert_eq!(block.state_property(2, "facing"), None);
+        assert_eq!(block.state_with_properties(0, &[("facing", "north")]), None);
+    }
+
+    #[test]
+    fn rejects_inconsistent_property_tables() {
+        // Product of value counts (4) does not match the state range (3).
+        let mismatch = r#"{"blocks":[{"block_id":1,"name":"test:a","default_state":0,"min_state":0,"max_state":2,"properties":[{"name":"facing","values":["north","east"]},{"name":"powered","values":["false","true"]}]}]}"#;
+        assert!(
+            parse_blocks(
+                serde_json::from_str(mismatch).unwrap(),
+                Path::new("blocks.json"),
+                1
+            )
+            .is_err()
+        );
+        // Duplicate property name.
+        let duplicate_name = r#"{"blocks":[{"block_id":1,"name":"test:a","default_state":0,"min_state":0,"max_state":3,"properties":[{"name":"facing","values":["north","east"]},{"name":"facing","values":["up","down"]}]}]}"#;
+        assert!(
+            parse_blocks(
+                serde_json::from_str(duplicate_name).unwrap(),
+                Path::new("blocks.json"),
+                1
+            )
+            .is_err()
+        );
+        // Duplicate property value.
+        let duplicate_value = r#"{"blocks":[{"block_id":1,"name":"test:a","default_state":0,"min_state":0,"max_state":1,"properties":[{"name":"facing","values":["north","north"]}]}]}"#;
+        assert!(
+            parse_blocks(
+                serde_json::from_str(duplicate_value).unwrap(),
+                Path::new("blocks.json"),
+                1
+            )
+            .is_err()
+        );
+        // Legacy packages without a property table keep loading.
+        let legacy = r#"{"blocks":[{"block_id":1,"name":"test:a","default_state":0,"min_state":0,"max_state":5}]}"#;
+        assert!(
+            parse_blocks(
+                serde_json::from_str(legacy).unwrap(),
+                Path::new("blocks.json"),
+                1
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn loads_synthetic_package_via_registry_provider_and_rejects_missing_or_corrupt() {
         use crate::registry_provider::{LoadedPackageRegistryProvider, RegistryProvider};
 
@@ -1305,12 +1588,15 @@ mod tests {
         let blocks_json = br#"{"blocks":[{"block_id":0,"name":"test:air","default_state":0,"min_state":0,"max_state":0},{"block_id":1,"name":"test:stone","default_state":1,"min_state":1,"max_state":1}]}"#;
         let entities_json = br#"{"entries":[{"id":"test:pig","id_num":1}]}"#;
         let menus_json = br#"{"entries":[{"id":"test:menu","id_num":0}]}"#;
+        let biomes_json =
+            br#"{"entries":[{"id":"test:plains","id_num":0},{"id":"test:desert","id_num":1}]}"#;
 
-        let files_spec: [(&str, &str, &[u8], usize); 4] = [
+        let files_spec: [(&str, &str, &[u8], usize); 5] = [
             ("items", "data/items.json", items_json, 2),
             ("blocks", "data/blocks.json", blocks_json, 2),
             ("entities", "data/entities.json", entities_json, 1),
             ("menus", "data/menus.json", menus_json, 1),
+            ("biomes", "data/biomes.json", biomes_json, 2),
         ];
 
         let mut files = Vec::new();
@@ -1349,6 +1635,11 @@ mod tests {
         assert_eq!(provider.item_by_name("test:stone"), Some(1));
         assert_eq!(provider.block_by_state(1).unwrap().block_id, 1);
         assert_eq!(provider.block_by_state(1).unwrap().name, "test:stone");
+        assert_eq!(provider.biome_by_name("test:desert"), Some(1));
+        assert_eq!(
+            provider.biome_names(),
+            Some(vec!["test:plains".to_owned(), "test:desert".to_owned()])
+        );
         assert!(provider.block_tags().is_err());
 
         // Missing directory must fail cleanly

@@ -169,6 +169,14 @@ pub struct WorldgenPalette {
     pub sand: u16,
     /// Sandstone state ID.
     pub sandstone: u16,
+    /// Snow block state ID.
+    pub snow_block: u16,
+    /// Terracotta state ID.
+    pub terracotta: u16,
+    /// Emerald ore state ID.
+    pub emerald_ore: u16,
+    /// End portal frame state ID.
+    pub end_portal_frame: u16,
     /// Water source state ID.
     pub water: u16,
     /// Lava source state ID.
@@ -239,6 +247,12 @@ pub struct WorldgenPalette {
     pub glass: u16,
     /// Nether bricks state ID.
     pub nether_bricks: u16,
+    /// Stone bricks state ID.
+    pub stone_bricks: u16,
+    /// Purpur block state ID.
+    pub purpur_block: u16,
+    /// Chorus plant state ID.
+    pub chorus_plant: u16,
     /// Nether quartz ore state ID.
     pub nether_quartz_ore: u16,
     /// Nether gold ore state ID.
@@ -247,8 +261,32 @@ pub struct WorldgenPalette {
     pub glowstone: u16,
     /// Netherrack state ID.
     pub netherrack: u16,
+    /// Soul sand state ID.
+    pub soul_sand: u16,
+    /// Basalt state ID.
+    pub basalt: u16,
+    /// Blackstone state ID.
+    pub blackstone: u16,
+    /// Crimson nylium state ID.
+    pub crimson_nylium: u16,
+    /// Warped nylium state ID.
+    pub warped_nylium: u16,
+    /// Ancient debris state ID.
+    pub ancient_debris: u16,
     /// End stone state ID.
     pub end_stone: u16,
+    /// Sugar cane state ID.
+    pub sugar_cane: u16,
+    /// Kelp state ID.
+    pub kelp: u16,
+    /// Moss block state ID.
+    pub moss_block: u16,
+    /// Pointed dripstone state ID.
+    pub pointed_dripstone: u16,
+    /// Sculk state ID.
+    pub sculk: u16,
+    /// Biome registry IDs for every generated dimension.
+    pub biomes: crate::world::vanilla::biome_ids::BiomeIds,
 }
 
 impl WorldgenPalette {
@@ -284,10 +322,19 @@ impl WorldgenPalette {
         let oak_log = req("minecraft:oak_log")?;
         let oak_leaves = req("minecraft:oak_leaves")?;
         let netherrack = req("minecraft:netherrack")?;
+        let soul_sand = req("minecraft:soul_sand")?;
+        let basalt = req("minecraft:basalt")?;
+        let blackstone = req("minecraft:blackstone")?;
+        let crimson_nylium = req("minecraft:crimson_nylium")?;
+        let warped_nylium = req("minecraft:warped_nylium")?;
+        let ancient_debris = req("minecraft:ancient_debris")?;
         let end_stone = req("minecraft:end_stone")?;
         let cobblestone = opt("minecraft:cobblestone", stone);
         let mossy_cobblestone = opt("minecraft:mossy_cobblestone", cobblestone);
         let obsidian = opt("minecraft:obsidian", stone);
+        let nether_bricks = opt("minecraft:nether_bricks", netherrack);
+        let nether_quartz_ore = opt("minecraft:nether_quartz_ore", netherrack);
+        let nether_gold_ore = opt("minecraft:nether_gold_ore", netherrack);
         Ok(Self {
             air,
             bedrock,
@@ -297,6 +344,10 @@ impl WorldgenPalette {
             grass_block,
             sand,
             sandstone: opt("minecraft:sandstone", sand),
+            snow_block: opt("minecraft:snow_block", stone),
+            terracotta: opt("minecraft:terracotta", sand),
+            emerald_ore: opt("minecraft:emerald_ore", diamond_ore),
+            end_portal_frame: opt("minecraft:end_portal_frame", obsidian),
             water,
             lava: opt("minecraft:lava", air),
             coal_ore,
@@ -334,12 +385,27 @@ impl WorldgenPalette {
             ),
             furnace: opt("minecraft:furnace", cobblestone),
             glass: opt("minecraft:glass", air),
-            nether_bricks: opt("minecraft:nether_bricks", netherrack),
-            nether_quartz_ore: opt("minecraft:nether_quartz_ore", netherrack),
-            nether_gold_ore: opt("minecraft:nether_gold_ore", netherrack),
+            nether_bricks,
+            nether_quartz_ore,
+            nether_gold_ore,
+            ancient_debris,
+            soul_sand,
+            basalt,
+            blackstone,
+            crimson_nylium,
+            warped_nylium,
             glowstone: opt("minecraft:glowstone", netherrack),
+            stone_bricks: opt("minecraft:stone_bricks", stone),
+            purpur_block: opt("minecraft:purpur_block", end_stone),
+            chorus_plant: opt("minecraft:chorus_plant", air),
+            sugar_cane: opt("minecraft:sugar_cane", air),
+            kelp: opt("minecraft:kelp", air),
+            moss_block: opt("minecraft:moss_block", grass_block),
+            pointed_dripstone: opt("minecraft:pointed_dripstone", stone),
+            sculk: opt("minecraft:sculk", opt("minecraft:deepslate", stone)),
             netherrack,
             end_stone,
+            biomes: crate::world::vanilla::biome_ids::BiomeIds::resolve(provider),
         })
     }
 }
@@ -681,7 +747,7 @@ fn generate_overworld(
     cz: i32,
     palette: &WorldgenPalette,
 ) {
-    const SEA_LEVEL: i32 = 64;
+    const SEA_LEVEL: i32 = 63;
     let mut center_biome = OverworldBiome::Plains;
     let mut center_surface = 64;
 
@@ -984,6 +1050,10 @@ mod tests {
             grass_block: 4,
             sand: 5,
             sandstone: 5,
+            snow_block: 5,
+            terracotta: 5,
+            emerald_ore: 9,
+            end_portal_frame: 2,
             water: 6,
             lava: 0,
             coal_ore: 7,
@@ -1019,11 +1089,26 @@ mod tests {
             furnace: 2,
             glass: 0,
             nether_bricks: 12,
+            stone_bricks: 2,
+            purpur_block: 13,
+            chorus_plant: 13,
             nether_quartz_ore: 12,
             nether_gold_ore: 12,
+            ancient_debris: 12,
+            soul_sand: 12,
+            basalt: 12,
+            blackstone: 12,
+            crimson_nylium: 12,
+            warped_nylium: 12,
             glowstone: 12,
             netherrack: 12,
             end_stone: 13,
+            sugar_cane: 12,
+            kelp: 12,
+            moss_block: 12,
+            pointed_dripstone: 12,
+            sculk: 12,
+            biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
         };
         let nether = generate_seeded_chunk_with(42, DimensionId::Nether, 0, 0, &palette);
         assert_eq!(nether.get_block(0, 0, 0), palette.bedrock);
@@ -1052,6 +1137,10 @@ mod tests {
             grass_block: 5,
             sand: 6,
             sandstone: 7,
+            snow_block: 7,
+            terracotta: 7,
+            emerald_ore: 9,
+            end_portal_frame: 2,
             water: 8,
             lava: 8,
             coal_ore: 9,
@@ -1087,11 +1176,26 @@ mod tests {
             furnace: 2,
             glass: 0,
             nether_bricks: 12,
+            stone_bricks: 2,
+            purpur_block: 13,
+            chorus_plant: 13,
             nether_quartz_ore: 12,
             nether_gold_ore: 12,
+            ancient_debris: 12,
+            soul_sand: 12,
+            basalt: 12,
+            blackstone: 12,
+            crimson_nylium: 12,
+            warped_nylium: 12,
             glowstone: 12,
             netherrack: 12,
             end_stone: 13,
+            sugar_cane: 12,
+            kelp: 12,
+            moss_block: 12,
+            pointed_dripstone: 12,
+            sculk: 12,
+            biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
         };
         let t0 = std::time::Instant::now();
         for cx in -2..=2 {

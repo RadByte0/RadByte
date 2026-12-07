@@ -25,6 +25,32 @@ pub struct FeaturePalette {
     pub water: u16,
 }
 
+impl FeaturePalette {
+    /// Builds the decoration palette from the resolved worldgen palette.
+    #[must_use]
+    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        Self {
+            oak_log: pal.oak_log,
+            oak_leaves: pal.oak_leaves,
+            birch_log: pal.birch_log,
+            birch_leaves: pal.birch_leaves,
+            spruce_log: pal.spruce_log,
+            spruce_leaves: pal.spruce_leaves,
+            short_grass: pal.short_grass,
+            flower: pal.poppy,
+            cactus: pal.cactus,
+            sugar_cane: pal.sugar_cane,
+            kelp: pal.kelp,
+            moss_block: pal.moss_block,
+            pointed_dripstone: pal.pointed_dripstone,
+            sculk: pal.sculk,
+            dirt: pal.dirt,
+            grass_block: pal.grass_block,
+            water: pal.water,
+        }
+    }
+}
+
 impl Default for FeaturePalette {
     fn default() -> Self {
         Self {

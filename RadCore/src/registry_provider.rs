@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::version_package::LoadedVersionPackage;
+use crate::version_package::{BlockPropertyDef, LoadedVersionPackage};
 
 /// Maximum number of entries allowed in a single registry or tag list when
 /// validating external/synthetic inputs.
@@ -87,6 +87,24 @@ pub trait RegistryProvider: Send + Sync {
     /// Looks up a block entry by numeric block state ID.
     fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry>;
 
+    /// Returns the property table of `block_name`, when this source provides it.
+    fn block_properties(&self, block_name: &str) -> Option<&[BlockPropertyDef]> {
+        let _ = block_name;
+        None
+    }
+
+    /// Returns the value of `property` for block state `state`.
+    fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+        let _ = (state, property);
+        None
+    }
+
+    /// Returns `state` with every recognised `(property, value)` pair applied.
+    fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        let _ = (state, properties);
+        None
+    }
+
     /// Looks up an item ID by namespaced name.
     fn item_by_name(&self, name: &str) -> Option<i32>;
 
@@ -98,6 +116,23 @@ pub trait RegistryProvider: Send + Sync {
 
     /// Looks up a menu/screen handler ID by namespaced name.
     fn menu_by_name(&self, name: &str) -> Option<i32>;
+
+    /// Looks up a biome registry ID by namespaced name.
+    fn biome_by_name(&self, name: &str) -> Option<i32> {
+        let _ = name;
+        None
+    }
+
+    /// Looks up a biome registry name by numeric ID.
+    fn biome_name_by_id(&self, id: i32) -> Option<String> {
+        let _ = id;
+        None
+    }
+
+    /// Returns biome names ordered by registry ID.
+    fn biome_names(&self) -> Option<Vec<String>> {
+        None
+    }
 
     /// Returns block tags if provided by this source.
     fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError>;
@@ -183,6 +218,20 @@ impl RegistryProvider for LoadedPackageRegistryProvider<'_> {
         self.block_by_name(name)
     }
 
+    fn block_properties(&self, block_name: &str) -> Option<&[BlockPropertyDef]> {
+        self.package
+            .block_by_name(block_name)
+            .map(|b| b.properties.as_slice())
+    }
+
+    fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+        self.package.state_property(state, property)
+    }
+
+    fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+        self.package.state_with_properties(state, properties)
+    }
+
     fn item_by_name(&self, name: &str) -> Option<i32> {
         self.package.item_id_by_name(name)
     }
@@ -197,6 +246,20 @@ impl RegistryProvider for LoadedPackageRegistryProvider<'_> {
 
     fn menu_by_name(&self, name: &str) -> Option<i32> {
         self.package.menu_id_by_name(name)
+    }
+
+    fn biome_by_name(&self, name: &str) -> Option<i32> {
+        self.package.biome_id_by_name(name)
+    }
+
+    fn biome_name_by_id(&self, id: i32) -> Option<String> {
+        self.package
+            .biome_names()
+            .and_then(|names| names.get(id as usize).cloned())
+    }
+
+    fn biome_names(&self) -> Option<Vec<String>> {
+        self.package.biome_names()
     }
 
     fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {

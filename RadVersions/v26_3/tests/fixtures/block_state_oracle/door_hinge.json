@@ -1,0 +1,21 @@
+{
+  "name": "door_hinge",
+  "steps": [
+    { "op": "set", "block": "minecraft:stone", "pos": [1, 64, 0] },
+    {
+      "op": "place",
+      "block": "minecraft:oak_door",
+      "pos": [0, 64, 0],
+      "yaw": 180.0,
+      "face": 1
+    },
+    { "op": "tick", "ticks": 1 }
+  ],
+  "expected": [
+    {
+      "pos": [0, 64, 0],
+      "block": "minecraft:oak_door",
+      "properties": { "hinge": "right", "half": "lower", "facing": "north" }
+    }
+  ]
+}

@@ -1380,8 +1380,9 @@ fn survival_e2e_v12_39_no_isolated_logs_and_smooth_rivers() {
 
     let palette = VanillaBlockPalette::default();
     let feat = FeaturePalette::default();
-    // Using seed 0 (default Minecraft seed) which has known biome distribution
-    let generator = VanillaOverworldGenerator::new(0);
+    // Seed 5 lands on a forested, above-sea-level region around the origin with
+    // the current noise seeding (biome distribution depends on the seed).
+    let generator = VanillaOverworldGenerator::new(5);
     let mut total_logs = 0usize;
     let mut total_leaves = 0usize;
     let mut total_foliage = 0usize;
@@ -1415,8 +1416,6 @@ fn survival_e2e_v12_39_no_isolated_logs_and_smooth_rivers() {
         }
     }
 
-    // With Minecraft 26.3 worldgen, expect some trees in the test region
-    // The test region is larger (-8..8) to ensure we find forest biomes
     assert!(total_logs >= 5, "expected tree logs, got {total_logs}");
     assert!(
         total_leaves >= 10,

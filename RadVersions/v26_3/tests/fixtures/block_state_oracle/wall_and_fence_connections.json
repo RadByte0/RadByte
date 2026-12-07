@@ -1,0 +1,22 @@
+{
+  "name": "wall_and_fence_connections",
+  "steps": [
+    { "op": "set", "block": "minecraft:cobblestone_wall", "pos": [0, 64, 0] },
+    { "op": "set", "block": "minecraft:cobblestone_wall", "pos": [1, 64, 0] },
+    { "op": "set", "block": "minecraft:oak_fence", "pos": [0, 64, 2] },
+    { "op": "set", "block": "minecraft:oak_fence", "pos": [0, 64, 3] },
+    { "op": "tick", "ticks": 3 }
+  ],
+  "expected": [
+    {
+      "pos": [0, 64, 0],
+      "block": "minecraft:cobblestone_wall",
+      "properties": { "east": "low", "north": "none", "up": "true" }
+    },
+    {
+      "pos": [0, 64, 2],
+      "block": "minecraft:oak_fence",
+      "properties": { "south": "true", "north": "false" }
+    }
+  ]
+}

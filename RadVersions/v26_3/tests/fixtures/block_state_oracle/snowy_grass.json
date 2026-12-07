@@ -1,0 +1,15 @@
+{
+  "name": "snowy_grass",
+  "steps": [
+    { "op": "set", "block": "minecraft:grass_block", "pos": [5, 64, 5] },
+    { "op": "set", "block": "minecraft:snow", "pos": [5, 65, 5] },
+    { "op": "tick", "ticks": 3 }
+  ],
+  "expected": [
+    {
+      "pos": [5, 64, 5],
+      "block": "minecraft:grass_block",
+      "properties": { "snowy": "true" }
+    }
+  ]
+}

@@ -332,6 +332,27 @@ fn install_with_source(
                 entry_count: count,
             });
         }
+        let biomes_path = data.join("biomes.json");
+        if biomes_path.exists() {
+            let bytes = std::fs::read(biomes_path).map_err(|e| e.to_string())?;
+            if bytes.len() > 32 * 1024 * 1024 {
+                return Err("biomes.json is too large".into());
+            }
+            let biomes: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| format!("Invalid biomes.json: {e}"))?;
+            let count = biomes["entries"].as_array().map_or(0, Vec::len);
+            if count == 0 {
+                return Err("biomes.json has no entries".into());
+            }
+            std::fs::write(stage.join("data/biomes.json"), &bytes).map_err(|e| e.to_string())?;
+            files.push(VersionPackageFile {
+                id: "biomes".into(),
+                path: "data/biomes.json".into(),
+                size_bytes: bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                entry_count: count,
+            });
+        }
         let manifest = VersionManifest {
             schema_version: 1,
             game_version: "26.3".into(),
@@ -1371,6 +1392,30 @@ fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result<(),
         .map_err(|e| e.to_string())?;
     }
 
+    if let Some(entries) = registries["minecraft:worldgen/biome"]["entries"].as_object() {
+        let mut biomes: Vec<(String, i32)> = entries
+            .iter()
+            .filter_map(|(name, v)| {
+                v["protocol_id"]
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok())
+                    .map(|id| (name.clone(), id))
+            })
+            .collect();
+        biomes.sort_by_key(|(_, id)| *id);
+        let biomes_json = serde_json::json!({
+            "entries": biomes
+                .iter()
+                .map(|(name, id)| serde_json::json!({ "id": name, "id_num": id }))
+                .collect::<Vec<_>>()
+        });
+        std::fs::write(
+            out_data_dir.join("biomes.json"),
+            serde_json::to_vec(&biomes_json).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
     let block_ids: BTreeMap<String, u16> = collect_registry("minecraft:block")?
         .into_iter()
         .filter_map(|(name, id)| u16::try_from(id).ok().map(|u| (name, u)))
@@ -1386,9 +1431,37 @@ fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result<(),
         let states = def["states"]
             .as_array()
             .ok_or_else(|| format!("block '{name}' has no states array"))?;
+        let declared_properties: Vec<(String, Vec<String>)> = def["properties"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .map(|(prop_name, values)| {
+                        let values = values
+                            .as_array()
+                            .ok_or_else(|| {
+                                format!("property '{prop_name}' of '{name}' is not an array")
+                            })?
+                            .iter()
+                            .map(|value| {
+                                value.as_str().map(str::to_owned).ok_or_else(|| {
+                                    format!(
+                                        "property '{prop_name}' of '{name}' has a non-string value"
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok((prop_name.clone(), values))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+
         let mut min_state = u16::MAX;
         let mut max_state = 0u16;
         let mut default_state = None;
+        let mut states_by_id: Vec<(u16, BTreeMap<String, usize>)> =
+            Vec::with_capacity(states.len());
         for st in states {
             let sid = st["id"]
                 .as_u64()
@@ -1399,20 +1472,66 @@ fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result<(),
             if st["default"].as_bool() == Some(true) {
                 default_state = Some(sid);
             }
+            let mut values = BTreeMap::new();
+            if let Some(props) = st["properties"].as_object() {
+                for (prop_name, value) in props {
+                    let value = value.as_str().ok_or_else(|| {
+                        format!("state property '{prop_name}' of '{name}' is not a string")
+                    })?;
+                    let allowed = declared_properties
+                        .iter()
+                        .find(|(declared, _)| declared == prop_name)
+                        .ok_or_else(|| {
+                            format!("state property '{prop_name}' of '{name}' is not declared")
+                        })?
+                        .1
+                        .as_slice();
+                    let index = allowed
+                        .iter()
+                        .position(|allowed| allowed == value)
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid value '{value}' for property '{prop_name}' of '{name}'"
+                            )
+                        })?;
+                    values.insert(prop_name.clone(), index);
+                }
+            }
+            states_by_id.push((sid, values));
         }
         if min_state > max_state {
             return Err(format!("block '{name}' has empty states"));
         }
-        converted_blocks.push((
-            block_id,
-            serde_json::json!({
-                "block_id": block_id,
-                "name": name,
-                "default_state": default_state.unwrap_or(min_state),
-                "min_state": min_state,
-                "max_state": max_state,
-            }),
-        ));
+        states_by_id.sort_unstable_by_key(|(id, _)| *id);
+        for (offset, (sid, _)) in states_by_id.iter().enumerate() {
+            let expected = min_state
+                .checked_add(u16::try_from(offset).map_err(|e| e.to_string())?)
+                .ok_or_else(|| format!("block '{name}' has overflowing state ids"))?;
+            if *sid != expected {
+                return Err(format!("block '{name}' has non-contiguous state ids"));
+            }
+        }
+        let ordered_properties = derive_property_order(&declared_properties, &states_by_id)
+            .map_err(|e| format!("block '{name}': {e}"))?;
+
+        let mut converted = serde_json::json!({
+            "block_id": block_id,
+            "name": name,
+            "default_state": default_state.unwrap_or(min_state),
+            "min_state": min_state,
+            "max_state": max_state,
+        });
+        if !ordered_properties.is_empty() {
+            converted["properties"] = serde_json::Value::Array(
+                ordered_properties
+                    .iter()
+                    .map(|(prop_name, values)| {
+                        serde_json::json!({ "name": prop_name, "values": values })
+                    })
+                    .collect(),
+            );
+        }
+        converted_blocks.push((block_id, converted));
     }
     converted_blocks.sort_by_key(|(id, _)| *id);
     let blocks_json = serde_json::json!({
@@ -1424,6 +1543,53 @@ fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result<(),
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Derives the mixed-radix property order (most significant first) from the
+/// explicit state IDs in Mojang's `blocks.json` report.
+///
+/// State IDs are assigned like an odometer: the last property varies fastest.
+/// For each candidate property the digit observed in every state must equal
+/// `(state_offset / stride) % value_count`, which uniquely determines the order.
+fn derive_property_order(
+    properties: &[(String, Vec<String>)],
+    states: &[(u16, BTreeMap<String, usize>)],
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut remaining: Vec<usize> = (0..properties.len())
+        .filter(|&i| properties[i].1.len() > 1)
+        .collect();
+    let singles: Vec<usize> = (0..properties.len())
+        .filter(|&i| properties[i].1.len() == 1)
+        .collect();
+    let mut least_significant = Vec::new();
+    let mut stride: u32 = 1;
+    while !remaining.is_empty() {
+        let mut chosen = None;
+        for &index in &remaining {
+            let count = u32::try_from(properties[index].1.len())
+                .map_err(|_| "too many property values".to_string())?;
+            let matches = states.iter().enumerate().all(|(offset, (_, values))| {
+                let digit = values.get(&properties[index].0).copied().unwrap_or(0) as u32;
+                digit == (offset as u32 / stride) % count
+            });
+            if matches {
+                chosen = Some(index);
+                break;
+            }
+        }
+        let index = chosen
+            .ok_or_else(|| "cannot derive mixed-radix property order from state ids".to_string())?;
+        stride =
+            stride.saturating_mul(u32::try_from(properties[index].1.len()).unwrap_or(u32::MAX));
+        least_significant.push(index);
+        remaining.retain(|&candidate| candidate != index);
+    }
+    let mut order: Vec<usize> = least_significant.into_iter().rev().collect();
+    order.extend(singles);
+    Ok(order
+        .into_iter()
+        .map(|index| properties[index].clone())
+        .collect())
 }
 
 #[cfg(test)]
@@ -1440,7 +1606,7 @@ mod tests {
         std::fs::write(
             reports.join("registries.json"),
             r#"{
-              "minecraft:block": { "entries": { "minecraft:air": { "protocol_id": 0 }, "minecraft:stone": { "protocol_id": 1 } } },
+              "minecraft:block": { "entries": { "minecraft:air": { "protocol_id": 0 }, "minecraft:stone": { "protocol_id": 1 }, "minecraft:lever": { "protocol_id": 2 } } },
               "minecraft:item": { "entries": { "minecraft:air": { "protocol_id": 0 }, "minecraft:stone": { "protocol_id": 1 } } },
               "minecraft:entity_type": { "entries": { "minecraft:pig": { "protocol_id": 94 } } },
               "minecraft:menu": { "entries": { "minecraft:generic_9x3": { "protocol_id": 2 } } }
@@ -1451,7 +1617,16 @@ mod tests {
             reports.join("blocks.json"),
             r#"{
               "minecraft:air": { "states": [ { "id": 0, "default": true } ] },
-              "minecraft:stone": { "states": [ { "id": 1, "default": true } ] }
+              "minecraft:stone": { "states": [ { "id": 1, "default": true } ] },
+              "minecraft:lever": {
+                "properties": { "powered": ["false", "true"], "facing": ["north", "east"] },
+                "states": [
+                  { "id": 2, "default": true, "properties": { "facing": "north", "powered": "false" } },
+                  { "id": 3, "properties": { "facing": "north", "powered": "true" } },
+                  { "id": 4, "properties": { "facing": "east", "powered": "false" } },
+                  { "id": 5, "properties": { "facing": "east", "powered": "true" } }
+                ]
+              }
             }"#,
         )
         .unwrap();
@@ -1461,6 +1636,12 @@ mod tests {
             serde_json::from_slice(&std::fs::read(out.join("blocks.json")).unwrap()).unwrap();
         assert_eq!(blocks["blocks"][1]["name"], "minecraft:stone");
         assert_eq!(blocks["blocks"][1]["default_state"], 1);
+        assert_eq!(blocks["blocks"][2]["name"], "minecraft:lever");
+        assert_eq!(blocks["blocks"][2]["min_state"], 2);
+        assert_eq!(blocks["blocks"][2]["max_state"], 5);
+        // facing is most significant, powered varies fastest.
+        assert_eq!(blocks["blocks"][2]["properties"][0]["name"], "facing");
+        assert_eq!(blocks["blocks"][2]["properties"][1]["name"], "powered");
         let entities: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out.join("entities.json")).unwrap()).unwrap();
         assert_eq!(entities["entries"][0]["id"], "minecraft:pig");

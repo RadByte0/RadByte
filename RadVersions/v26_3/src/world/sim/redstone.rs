@@ -42,12 +42,25 @@ pub struct RedstoneWireState {
 impl RedstoneWireState {
     /// Decodes a `minecraft:redstone_wire` state ID using `regs`.
     #[must_use]
-    pub const fn from_state_id_with(state: u16, regs: &Version26_3Registries) -> Option<Self> {
+    pub fn from_state_id_with(state: u16, regs: &Version26_3Registries) -> Option<Self> {
         let min = regs.blocks.redstone_wire.min_state;
         let max = regs.blocks.redstone_wire.max_state;
         if state < min || state > max {
             return None;
         }
+        if let Some(power) = regs
+            .state_property(state, "power")
+            .and_then(|power| power.parse::<u8>().ok())
+        {
+            return Some(Self {
+                east: wire_connection_from_name(regs.state_property(state, "east")),
+                north: wire_connection_from_name(regs.state_property(state, "north")),
+                power,
+                south: wire_connection_from_name(regs.state_property(state, "south")),
+                west: wire_connection_from_name(regs.state_property(state, "west")),
+            });
+        }
+        // Legacy packages without a property table: keep the historical layout.
         let mut idx = state - min;
         let west = WireConnection::from_u8((idx % 3) as u8);
         idx /= 3;
@@ -69,14 +82,43 @@ impl RedstoneWireState {
 
     /// Encodes back into a `minecraft:redstone_wire` state ID using `regs`.
     #[must_use]
-    pub const fn to_state_id_with(self, regs: &Version26_3Registries) -> u16 {
-        let p = if self.power > 15 { 15 } else { self.power } as u16;
+    pub fn to_state_id_with(self, regs: &Version26_3Registries) -> u16 {
+        let p = self.power.min(15);
+        let power = p.to_string();
+        if let Some(state) = regs.state_with_properties(
+            regs.blocks.redstone_wire.default_state,
+            &[
+                ("east", wire_connection_name(self.east)),
+                ("north", wire_connection_name(self.north)),
+                ("power", power.as_str()),
+                ("south", wire_connection_name(self.south)),
+                ("west", wire_connection_name(self.west)),
+            ],
+        ) {
+            return state;
+        }
         regs.blocks.redstone_wire.min_state
             + (self.east as u16) * 432
             + (self.north as u16) * 144
-            + p * 9
+            + u16::from(p) * 9
             + (self.south as u16) * 3
             + (self.west as u16)
+    }
+}
+
+fn wire_connection_from_name(value: Option<&str>) -> WireConnection {
+    match value {
+        Some("up") => WireConnection::Up,
+        Some("side") => WireConnection::Side,
+        _ => WireConnection::None,
+    }
+}
+
+const fn wire_connection_name(connection: WireConnection) -> &'static str {
+    match connection {
+        WireConnection::Up => "up",
+        WireConnection::Side => "side",
+        WireConnection::None => "none",
     }
 }
 
@@ -91,8 +133,19 @@ pub(crate) fn piston_info_with(
         _ => return None,
     };
     let rel = usize::from(state - block.min_state);
-    let extended = rel < 6;
-    let facing_idx = rel % 6;
+    let extended = regs
+        .state_property(state, "extended")
+        .map_or(rel < 6, |extended| extended == "true");
+    let facing_idx = regs
+        .state_property(state, "facing")
+        .map_or(rel % 6, |facing| match facing {
+            "north" => 0,
+            "east" => 1,
+            "south" => 2,
+            "west" => 3,
+            "up" => 4,
+            _ => 5,
+        });
     Some((sticky, extended, facing_idx))
 }
 
@@ -272,6 +325,30 @@ fn is_piston_powered_at(
         || (y < MAX_WORLD_Y_MINUS_1 && check_pos(world, x, y + 1, z, true))
 }
 
+/// Maps the legacy horizontal index (`north=0, south=1, west=2, east=3`) to
+/// the property value used by Minecraft block states.
+fn nswe_name(index: u16) -> &'static str {
+    match index {
+        0 => "north",
+        1 => "south",
+        2 => "west",
+        _ => "east",
+    }
+}
+
+/// Maps the legacy six-way index (`north=0, east=1, south=2, west=3, up=4, down=5`)
+/// to the property value used by Minecraft block states.
+fn sixway_name(index: u16) -> &'static str {
+    match index {
+        0 => "north",
+        1 => "east",
+        2 => "south",
+        3 => "west",
+        4 => "up",
+        _ => "down",
+    }
+}
+
 /// Computes the oriented block state ID using `regs` when a player places `raw_state`.
 pub(crate) fn orient_block_on_place_with(
     raw_state: u16,
@@ -331,28 +408,144 @@ pub(crate) fn orient_block_on_place_with(
     let name = block.name.as_str();
     let min = block.min_state;
 
+    // Property-driven orientation. When the version package ships a property
+    // table we address states by property name instead of arithmetic offsets;
+    // otherwise we fall through to the legacy offset logic below.
+    let top = face == 0 || (face >= 2 && cursor_y > 0.5);
+    let horizontal = nswe_name(player_nswe);
+    let opposite = nswe_name(opposite_nswe);
+    let mut props: Vec<(&str, &str)> = Vec::new();
+    if regs.state_property(raw_state, "axis").is_some() {
+        props.push((
+            "axis",
+            match face {
+                0 | 1 => "y",
+                2 | 3 => "z",
+                _ => "x",
+            },
+        ));
+    }
+    if name.ends_with("_slab") {
+        props.push(("type", if top { "top" } else { "bottom" }));
+        props.push(("waterlogged", "false"));
+    } else if name.ends_with("_stairs") {
+        props.push(("facing", horizontal));
+        props.push(("half", if top { "top" } else { "bottom" }));
+        props.push(("shape", "straight"));
+        props.push(("waterlogged", "false"));
+    } else if name.ends_with("_trapdoor") {
+        props.push(("facing", opposite));
+        props.push(("half", if top { "top" } else { "bottom" }));
+        props.push(("open", "false"));
+        props.push(("powered", "false"));
+        props.push(("waterlogged", "false"));
+    } else if name.ends_with("_door") {
+        props.push(("facing", horizontal));
+        props.push(("half", "lower"));
+        props.push(("hinge", "left"));
+        props.push(("open", "false"));
+        props.push(("powered", "false"));
+    } else if name.ends_with("_fence_gate") {
+        props.push(("facing", horizontal));
+        props.push(("open", "false"));
+        props.push(("powered", "false"));
+        props.push(("in_wall", "false"));
+    } else if name == "minecraft:chest" || name == "minecraft:trapped_chest" {
+        props.push(("facing", opposite));
+        props.push(("type", "single"));
+        props.push(("waterlogged", "false"));
+    } else if matches!(
+        name,
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+    ) {
+        props.push(("facing", opposite));
+        props.push(("lit", "false"));
+    } else if name == "minecraft:piston" || name == "minecraft:sticky_piston" {
+        props.push(("facing", sixway_name(opposite_6way)));
+        props.push(("extended", "false"));
+    } else if name == "minecraft:dispenser" || name == "minecraft:dropper" {
+        props.push(("facing", sixway_name(opposite_6way)));
+        props.push(("triggered", "false"));
+    } else if name == "minecraft:observer" {
+        props.push(("facing", sixway_name(player_6way)));
+        props.push(("powered", "false"));
+    } else if name == "minecraft:repeater" {
+        props.push(("facing", opposite));
+        props.push(("delay", "1"));
+        props.push(("locked", "false"));
+        props.push(("powered", "false"));
+    } else if name == "minecraft:comparator" {
+        props.push(("facing", opposite));
+        props.push(("mode", "compare"));
+        props.push(("powered", "false"));
+    } else if name == "minecraft:lever" || name.ends_with("_button") {
+        props.push((
+            "face",
+            match face {
+                0 => "ceiling",
+                1 => "floor",
+                2..=5 => "wall",
+                _ => "floor",
+            },
+        ));
+        props.push((
+            "facing",
+            if (2..=5).contains(&face) {
+                nswe_name((face - 2) as u16)
+            } else {
+                opposite
+            },
+        ));
+        props.push(("powered", "false"));
+    }
+    if !props.is_empty()
+        && let Some(oriented) = regs.state_with_properties(raw_state, &props)
+    {
+        return oriented;
+    }
+
     // Wall torches when placed on a horizontal face (2..=5)
     if (2..=5).contains(&face) {
         let wall_facing = (face - 2) as u16; // 2->0(north), 3->1(south), 4->2(west), 5->3(east)
         match name {
             "minecraft:torch" => {
                 if let Some(wb) = regs.block_by_name("minecraft:wall_torch") {
-                    return wb.min_state + wall_facing;
+                    return regs
+                        .state_with_properties(
+                            wb.default_state,
+                            &[("facing", nswe_name(wall_facing))],
+                        )
+                        .unwrap_or(wb.min_state + wall_facing);
                 }
             }
             "minecraft:soul_torch" => {
                 if let Some(wb) = regs.block_by_name("minecraft:soul_wall_torch") {
-                    return wb.min_state + wall_facing;
+                    return regs
+                        .state_with_properties(
+                            wb.default_state,
+                            &[("facing", nswe_name(wall_facing))],
+                        )
+                        .unwrap_or(wb.min_state + wall_facing);
                 }
             }
             "minecraft:redstone_torch" => {
                 if let Some(wb) = regs.block_by_name("minecraft:redstone_wall_torch") {
-                    return wb.min_state + wall_facing * 2; // lit=true (+0)
+                    return regs
+                        .state_with_properties(
+                            wb.default_state,
+                            &[("facing", nswe_name(wall_facing)), ("lit", "true")],
+                        )
+                        .unwrap_or(wb.min_state + wall_facing * 2); // lit=true (+0)
                 }
             }
             "minecraft:copper_torch" => {
                 if let Some(wb) = regs.block_by_name("minecraft:copper_wall_torch") {
-                    return wb.min_state + wall_facing;
+                    return regs
+                        .state_with_properties(
+                            wb.default_state,
+                            &[("facing", nswe_name(wall_facing))],
+                        )
+                        .unwrap_or(wb.min_state + wall_facing);
                 }
             }
             _ => {}
@@ -519,6 +712,9 @@ pub(super) fn button_is_powered_with(state: u16, regs: &Version26_3Registries) -
     if !block.name.ends_with("_button") {
         return None;
     }
+    if let Some(powered) = regs.state_property(state, "powered") {
+        return Some(powered == "true");
+    }
     Some((state - block.min_state).is_multiple_of(2))
 }
 
@@ -526,6 +722,13 @@ pub(super) fn button_toggle_state_with(state: u16, regs: &Version26_3Registries)
     let block = regs.block_by_state(state)?;
     if !block.name.ends_with("_button") {
         return None;
+    }
+    let powered = button_is_powered_with(state, regs)?;
+    if let Some(toggled) = regs.state_with_properties(
+        state,
+        &[("powered", if powered { "false" } else { "true" })],
+    ) {
+        return Some(toggled);
     }
     let rel = state - block.min_state;
     Some(if rel.is_multiple_of(2) {
@@ -536,20 +739,28 @@ pub(super) fn button_toggle_state_with(state: u16, regs: &Version26_3Registries)
 }
 
 fn lever_is_powered_with(state: u16, regs: &Version26_3Registries) -> Option<bool> {
-    if (regs.blocks.lever.min_state..=regs.blocks.lever.max_state).contains(&state) {
-        Some((state - regs.blocks.lever.min_state).is_multiple_of(2))
-    } else {
-        None
+    if !(regs.blocks.lever.min_state..=regs.blocks.lever.max_state).contains(&state) {
+        return None;
     }
+    if let Some(powered) = regs.state_property(state, "powered") {
+        return Some(powered == "true");
+    }
+    Some((state - regs.blocks.lever.min_state).is_multiple_of(2))
 }
 
 fn lever_toggle_state_with(state: u16, regs: &Version26_3Registries) -> Option<u16> {
-    if (regs.blocks.lever.min_state..=regs.blocks.lever.max_state).contains(&state) {
-        let offset = state - regs.blocks.lever.min_state;
-        Some(regs.blocks.lever.min_state + (offset ^ 1))
-    } else {
-        None
+    if !(regs.blocks.lever.min_state..=regs.blocks.lever.max_state).contains(&state) {
+        return None;
     }
+    let powered = lever_is_powered_with(state, regs)?;
+    if let Some(toggled) = regs.state_with_properties(
+        state,
+        &[("powered", if powered { "false" } else { "true" })],
+    ) {
+        return Some(toggled);
+    }
+    let offset = state - regs.blocks.lever.min_state;
+    Some(regs.blocks.lever.min_state + (offset ^ 1))
 }
 
 pub(super) fn repeater_info_with(
@@ -564,6 +775,22 @@ pub(super) fn repeater_info_with(
     let max = repeater.max_state;
     if !(min..=max).contains(&state) {
         return None;
+    }
+    if let (Some(delay), Some(facing), Some(locked), Some(powered)) = (
+        regs.state_property(state, "delay"),
+        regs.state_property(state, "facing"),
+        regs.state_property(state, "locked"),
+        regs.state_property(state, "powered"),
+    ) {
+        let delay = delay.parse::<u8>().ok()?;
+        let facing = match facing {
+            "north" => 0,
+            "south" => 1,
+            "west" => 2,
+            "east" => 3,
+            _ => return None,
+        };
+        return Some((delay, facing, locked == "true", powered == "true"));
     }
     let rel = state - min;
     let delay = ((rel / 16) + 1) as u8;
@@ -789,11 +1016,21 @@ impl WorldSim {
                     updates.push((tx, ty, tz, cs));
                 }
             }
-            let head_base = regs
-                .block_by_name("minecraft:piston_head")
-                .map(|b| b.min_state)
-                .unwrap_or(2385);
-            let head_state = head_base + (facing_idx as u16) * 4 + 2 + u16::from(sticky);
+            let head_entry = regs.block_by_name("minecraft:piston_head");
+            let head_base = head_entry.as_ref().map_or(2385, |b| b.min_state);
+            let head_state = head_entry
+                .as_ref()
+                .and_then(|b| {
+                    regs.state_with_properties(
+                        b.default_state,
+                        &[
+                            ("facing", sixway_name(facing_idx as u16)),
+                            ("short", "false"),
+                            ("type", if sticky { "sticky" } else { "normal" }),
+                        ],
+                    )
+                })
+                .unwrap_or(head_base + (facing_idx as u16) * 4 + 2 + u16::from(sticky));
             let hx = x + dx;
             let hy = y + dy;
             let hz = z + dz;
@@ -802,7 +1039,9 @@ impl WorldSim {
             {
                 updates.push((hx, hy, hz, head_state));
             }
-            let ext_state = cur - 6;
+            let ext_state = regs
+                .state_with_properties(cur, &[("extended", "true")])
+                .unwrap_or(cur - 6);
             if world.set_block_in(dim, x, y, z, ext_state) {
                 updates.push((x, y, z, ext_state));
             }
@@ -818,7 +1057,9 @@ impl WorldSim {
             {
                 updates.push((hx, hy, hz, 0));
             }
-            let ret_state = cur + 6;
+            let ret_state = regs
+                .state_with_properties(cur, &[("extended", "false")])
+                .unwrap_or(cur + 6);
             if world.set_block_in(dim, x, y, z, ret_state) {
                 updates.push((x, y, z, ret_state));
             }
@@ -887,34 +1128,48 @@ impl WorldSim {
         };
         let name = block.name.as_str();
         let rel = cur - block.min_state;
+        let toggle_open = |state: u16| -> Option<u16> {
+            let open = regs.state_property(state, "open")?;
+            regs.state_with_properties(
+                state,
+                &[("open", if open == "true" { "false" } else { "true" })],
+            )
+        };
         if name.ends_with("_trapdoor") && name != "minecraft:iron_trapdoor" {
-            let next = block.min_state + (rel ^ 4);
+            let next = toggle_open(cur).unwrap_or(block.min_state + (rel ^ 4));
             if world.set_block_in(dim, x, y, z, next) {
                 return vec![(x, y, z, next)];
             }
         } else if name.ends_with("_fence_gate") {
-            let next = block.min_state + (rel ^ 2);
+            let next = toggle_open(cur).unwrap_or(block.min_state + (rel ^ 2));
             if world.set_block_in(dim, x, y, z, next) {
                 return vec![(x, y, z, next)];
             }
         } else if name.ends_with("_door") && name != "minecraft:iron_door" {
-            let next = block.min_state + (rel ^ 2);
+            let next = toggle_open(cur).unwrap_or(block.min_state + (rel ^ 2));
             let mut updates = Vec::new();
             if world.set_block_in(dim, x, y, z, next) {
                 updates.push((x, y, z, next));
             }
-            let other_y = if (rel / 8).is_multiple_of(2) {
-                y - 1 // upper -> lower
-            } else {
-                y + 1 // lower -> upper
+            let other_y = match regs.state_property(cur, "half") {
+                Some("upper") => y - 1,
+                Some("lower") => y + 1,
+                _ => {
+                    if (rel / 8).is_multiple_of(2) {
+                        y - 1 // upper -> lower
+                    } else {
+                        y + 1 // lower -> upper
+                    }
+                }
             };
             if other_y >= MIN_WORLD_Y {
                 let other_cur = world.get_block_in(dim, x, other_y, z);
                 if let Some(other_block) = regs.block_by_state(other_cur)
                     && other_block.name == name
                 {
-                    let other_next =
-                        other_block.min_state + ((other_cur - other_block.min_state) ^ 2);
+                    let other_next = toggle_open(other_cur).unwrap_or(
+                        other_block.min_state + ((other_cur - other_block.min_state) ^ 2),
+                    );
                     if world.set_block_in(dim, x, other_y, z, other_next) {
                         updates.push((x, other_y, z, other_next));
                     }
@@ -1364,15 +1619,41 @@ mod tests {
         BlockRegistryEntry, RegistryProvider, RegistryProviderError, RegistryTagSet, TagDefinition,
         VersionMetadata,
     };
+    use rad_core::version_package::BlockPropertyDef;
     use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct TestBlockProperties {
+        name: String,
+        min_state: u16,
+        properties: Vec<BlockPropertyDef>,
+    }
 
     #[derive(Debug)]
     struct RedstoneTestProvider {
         blocks: Vec<BlockRegistryEntry>,
+        properties: Vec<TestBlockProperties>,
+        with_properties: bool,
+    }
+
+    fn test_property(name: &str, values: &[&str]) -> BlockPropertyDef {
+        BlockPropertyDef {
+            name: name.to_owned(),
+            values: values.iter().map(|value| (*value).to_owned()).collect(),
+        }
     }
 
     impl RedstoneTestProvider {
         fn new() -> Self {
+            Self::build(true)
+        }
+
+        /// Same blocks, but without any property table (legacy version package).
+        fn legacy() -> Self {
+            Self::build(false)
+        }
+
+        fn build(with_properties: bool) -> Self {
             let base = synthetic_26_3_test_provider();
             let mut blocks = Vec::new();
             let mut next_state = 0u16;
@@ -1383,6 +1664,7 @@ mod tests {
                 ("minecraft:piston", 12),
                 ("minecraft:piston_head", 24),
                 ("minecraft:sticky_piston", 12),
+                ("minecraft:cobblestone_wall", 324),
             ];
             let mut idx = 0u16;
             while let Some(entry) = base.block_by_state(idx) {
@@ -1415,7 +1697,59 @@ mod tests {
                 });
                 next_state = max_state + 1;
             }
-            Self { blocks }
+            let properties = [
+                (
+                    "minecraft:cobblestone_wall",
+                    vec![
+                        test_property("north", &["none", "low", "tall"]),
+                        test_property("east", &["none", "low", "tall"]),
+                        test_property("south", &["none", "low", "tall"]),
+                        test_property("west", &["none", "low", "tall"]),
+                        test_property("up", &["true", "false"]),
+                        test_property("waterlogged", &["false", "true"]),
+                    ],
+                ),
+                (
+                    "minecraft:redstone_wire",
+                    vec![
+                        test_property("north", &["none", "side", "up"]),
+                        test_property("east", &["none", "side", "up"]),
+                        test_property("south", &["none", "side", "up"]),
+                        test_property("west", &["none", "side", "up"]),
+                        test_property(
+                            "power",
+                            &[
+                                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+                                "13", "14", "15",
+                            ],
+                        ),
+                    ],
+                ),
+                (
+                    "minecraft:piston",
+                    vec![
+                        test_property("facing", &["north", "east", "south", "west", "up", "down"]),
+                        test_property("extended", &["false", "true"]),
+                    ],
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(name, properties)| {
+                blocks
+                    .iter()
+                    .find(|block| block.name == name)
+                    .map(|block| TestBlockProperties {
+                        name: name.to_owned(),
+                        min_state: block.min_state,
+                        properties,
+                    })
+            })
+            .collect();
+            Self {
+                blocks,
+                properties,
+                with_properties,
+            }
         }
     }
 
@@ -1433,6 +1767,40 @@ mod tests {
                 .iter()
                 .find(|b| state >= b.min_state && state <= b.max_state)
                 .cloned()
+        }
+
+        fn block_properties(&self, block_name: &str) -> Option<&[BlockPropertyDef]> {
+            if !self.with_properties {
+                return None;
+            }
+            self.properties
+                .iter()
+                .find(|entry| entry.name == block_name)
+                .map(|entry| entry.properties.as_slice())
+        }
+
+        fn state_property(&self, state: u16, property: &str) -> Option<&str> {
+            if !self.with_properties {
+                return None;
+            }
+            let block = self.block_by_state(state)?;
+            let entry = self
+                .properties
+                .iter()
+                .find(|entry| entry.name == block.name)?;
+            state_property_in(&entry.properties, entry.min_state, state, property)
+        }
+
+        fn state_with_properties(&self, state: u16, properties: &[(&str, &str)]) -> Option<u16> {
+            if !self.with_properties {
+                return None;
+            }
+            let block = self.block_by_state(state)?;
+            let entry = self
+                .properties
+                .iter()
+                .find(|entry| entry.name == block.name)?;
+            state_with_properties_in(&entry.properties, entry.min_state, state, properties)
         }
 
         fn item_by_name(&self, name: &str) -> Option<i32> {
@@ -1462,6 +1830,193 @@ mod tests {
         fn core_registry_tags(&self) -> Result<Vec<RegistryTagSet>, RegistryProviderError> {
             Ok(Vec::new())
         }
+    }
+
+    fn property_stride(schema: &[BlockPropertyDef], index: usize) -> u32 {
+        schema[index + 1..].iter().fold(1u32, |acc, property| {
+            acc.saturating_mul(u32::try_from(property.values.len()).unwrap_or(u32::MAX))
+        })
+    }
+
+    fn state_property_in<'a>(
+        schema: &'a [BlockPropertyDef],
+        min_state: u16,
+        state: u16,
+        property: &str,
+    ) -> Option<&'a str> {
+        let offset = u32::from(state.checked_sub(min_state)?);
+        for (index, candidate) in schema.iter().enumerate() {
+            if candidate.name != property {
+                continue;
+            }
+            let stride = property_stride(schema, index);
+            let digit = usize::try_from(offset / stride).ok()? % candidate.values.len();
+            return candidate.values.get(digit).map(String::as_str);
+        }
+        None
+    }
+
+    fn state_with_properties_in(
+        schema: &[BlockPropertyDef],
+        min_state: u16,
+        state: u16,
+        properties: &[(&str, &str)],
+    ) -> Option<u16> {
+        if schema.is_empty() {
+            return None;
+        }
+        let mut offset = u32::from(state.checked_sub(min_state)?);
+        for (name, value) in properties {
+            let Some(index) = schema.iter().position(|property| property.name == *name) else {
+                continue;
+            };
+            let property = &schema[index];
+            let Some(new_digit) = property
+                .values
+                .iter()
+                .position(|candidate| candidate == value)
+            else {
+                continue;
+            };
+            let stride = property_stride(schema, index);
+            let old_digit = usize::try_from(offset / stride).ok()? % property.values.len();
+            offset = offset - u32::try_from(old_digit).ok()? * stride
+                + u32::try_from(new_digit).ok()? * stride;
+        }
+        min_state.checked_add(u16::try_from(offset).ok()?)
+    }
+
+    #[test]
+    fn wall_shape_uses_wall_side_values_and_straight_line_post_rule() {
+        let regs = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(RedstoneTestProvider::new()), true)
+                .expect("redstone test registries"),
+        );
+        let mut world = WorldState::new_with_registries(None, Arc::clone(&regs));
+        let wall = regs
+            .block_by_name("minecraft:cobblestone_wall")
+            .unwrap()
+            .default_state;
+
+        // Corner: an adjacent wall to the east connects as `tall` and keeps the post.
+        assert!(world.set_block(1, 64, 0, wall));
+        assert!(world.set_block(2, 64, 0, wall));
+        let corner = crate::world::sim::block_shapes::updated_shape_state(
+            &mut world,
+            DimensionId::Overworld,
+            1,
+            64,
+            0,
+            wall,
+            &regs,
+        )
+        .expect("corner wall shape should change");
+        assert_eq!(regs.state_property(corner, "east"), Some("low"));
+        assert_eq!(regs.state_property(corner, "north"), Some("none"));
+        assert_eq!(regs.state_property(corner, "up"), Some("true"));
+
+        // A connected wall above raises the side to `tall`.
+        let above = regs
+            .state_with_properties(wall, &[("east", "low")])
+            .expect("wall above state");
+        assert!(world.set_block(1, 65, 0, above));
+        let supported = crate::world::sim::block_shapes::updated_shape_state(
+            &mut world,
+            DimensionId::Overworld,
+            1,
+            64,
+            0,
+            corner,
+            &regs,
+        )
+        .expect("supported wall shape should change");
+        assert_eq!(regs.state_property(supported, "east"), Some("tall"));
+
+        // Straight N-S run: no centre post.
+        assert!(world.set_block(5, 64, 5, wall));
+        assert!(world.set_block(5, 64, 4, wall));
+        assert!(world.set_block(5, 64, 6, wall));
+        let straight = crate::world::sim::block_shapes::updated_shape_state(
+            &mut world,
+            DimensionId::Overworld,
+            5,
+            64,
+            5,
+            wall,
+            &regs,
+        )
+        .expect("straight wall shape should change");
+        assert_eq!(regs.state_property(straight, "north"), Some("low"));
+        assert_eq!(regs.state_property(straight, "south"), Some("low"));
+        assert_eq!(regs.state_property(straight, "up"), Some("false"));
+    }
+
+    #[test]
+    fn redstone_wire_roundtrips_through_named_properties() {
+        let regs = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(RedstoneTestProvider::new()), true)
+                .expect("redstone test registries"),
+        );
+        let wire = RedstoneWireState {
+            east: WireConnection::Up,
+            north: WireConnection::Side,
+            power: 7,
+            south: WireConnection::None,
+            west: WireConnection::Side,
+        };
+        let state = wire.to_state_id_with(&regs);
+        assert_eq!(regs.state_property(state, "east"), Some("up"));
+        assert_eq!(regs.state_property(state, "north"), Some("side"));
+        assert_eq!(regs.state_property(state, "south"), Some("none"));
+        assert_eq!(regs.state_property(state, "west"), Some("side"));
+        assert_eq!(regs.state_property(state, "power"), Some("7"));
+        assert_eq!(
+            RedstoneWireState::from_state_id_with(state, &regs),
+            Some(wire)
+        );
+    }
+
+    #[test]
+    fn orient_piston_uses_named_facing() {
+        let regs = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(RedstoneTestProvider::new()), true)
+                .expect("redstone test registries"),
+        );
+        let piston = regs
+            .block_by_name("minecraft:piston")
+            .unwrap()
+            .default_state;
+        // Looking north (yaw 180) makes the piston face south.
+        let oriented = orient_block_on_place_with(piston, 180.0, 0.0, 1, 0.5, &regs);
+        assert_eq!(regs.state_property(oriented, "facing"), Some("south"));
+        assert_eq!(regs.state_property(oriented, "extended"), Some("false"));
+    }
+
+    #[test]
+    fn legacy_provider_falls_back_to_offset_arithmetic() {
+        let regs = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(RedstoneTestProvider::legacy()), true)
+                .expect("legacy redstone test registries"),
+        );
+        // Piston orientation without a property table uses the historical offsets:
+        // min + 6 (extended=false) + opposite six-way direction.
+        let piston = regs.block_by_name("minecraft:piston").unwrap();
+        let oriented = orient_block_on_place_with(piston.default_state, 180.0, 0.0, 1, 0.5, &regs);
+        assert_eq!(oriented, piston.min_state + 8);
+
+        // Redstone wire round-trips through the legacy index layout.
+        let wire = RedstoneWireState {
+            east: WireConnection::None,
+            north: WireConnection::Side,
+            power: 9,
+            south: WireConnection::Up,
+            west: WireConnection::None,
+        };
+        let state = wire.to_state_id_with(&regs);
+        assert_eq!(
+            RedstoneWireState::from_state_id_with(state, &regs),
+            Some(wire)
+        );
     }
 
     #[test]
@@ -1507,8 +2062,10 @@ mod tests {
         // delay=1 (0), facing=west (2*4=8), locked=false (2), powered=false (1) => offset 11.
         let repeater_west_unpowered = rep_min + 11;
         let piston_min = regs.block_by_name("minecraft:piston").unwrap().min_state;
-        // piston: extended=false (6), facing=east (1) => min + 7
-        let piston_east = piston_min + 7;
+        // piston: facing=east, extended=false
+        let piston_east = regs
+            .state_with_properties(piston_min, &[("facing", "east"), ("extended", "false")])
+            .unwrap_or(piston_min + 7);
 
         for x in 0..=8 {
             assert!(world.set_block(x, 63, 0, stone));
@@ -1534,10 +2091,14 @@ mod tests {
             .expect("front block should be redstone wire");
         assert_eq!(front_wire.power, 15);
 
-        // Piston at x=5 should be extended (extended=true => offset < 6) and head at x=6
+        // Piston at x=5 should be extended and head at x=6
         let piston_state = world.get_block(5, 64, 0);
+        let piston_extended = match regs.state_property(piston_state, "extended") {
+            Some(extended) => extended == "true",
+            None => piston_state - piston_min < 6,
+        };
         assert!(
-            piston_state - piston_min < 6,
+            piston_extended,
             "piston should be extended, got state {piston_state}"
         );
         let head_min = regs

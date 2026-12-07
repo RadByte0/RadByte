@@ -204,7 +204,7 @@ pub struct BlendedNoise {
 }
 
 impl BlendedNoise {
-    /// Constructs `BlendedNoise` from `rng`.
+    /// Constructs `BlendedNoise` from an already-forked RNG (using `minecraft:blended_noise`).
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
         let amps = [1.0; 8];

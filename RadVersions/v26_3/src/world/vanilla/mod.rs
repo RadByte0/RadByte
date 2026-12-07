@@ -1,12 +1,15 @@
 //! Vanilla Minecraft 26.3 Overworld terrain, biome, cave, aquifer, surface-rule, and ore generator.
 
 pub mod biome;
+#[allow(missing_docs)]
+pub mod biome_ids;
 pub mod datapack;
 pub mod density;
 pub mod end;
 pub mod features;
 pub mod nether;
 pub mod noise;
+pub mod oracle;
 pub mod random;
 pub mod structures;
 
@@ -19,7 +22,7 @@ use crate::world::OVERWORLD_SECTIONS;
 use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
 
 /// Vanilla Overworld sea level for Minecraft 26.3.
-pub const SEA_LEVEL: i32 = 64;
+pub const SEA_LEVEL: i32 = 63;
 
 /// Evaluates a piecewise-linear spline over sorted `(x, y)` control points.
 #[must_use]
@@ -73,6 +76,12 @@ pub struct VanillaBlockPalette {
     pub lapis_ore: u16,
     pub diamond_ore: u16,
     pub emerald_ore: u16,
+    /// Decoration palette resolved from the same worldgen source.
+    pub features: features::FeaturePalette,
+    /// Structure palette resolved from the same worldgen source.
+    pub structures: structures::StructurePalette,
+    /// Biome registry IDs resolved from the same worldgen source.
+    pub biomes: biome_ids::BiomeIds,
 }
 
 impl Default for VanillaBlockPalette {
@@ -97,6 +106,9 @@ impl Default for VanillaBlockPalette {
             lapis_ore: 16,
             diamond_ore: 17,
             emerald_ore: 18,
+            features: features::FeaturePalette::default(),
+            structures: structures::StructurePalette::default(),
+            biomes: biome_ids::BiomeIds::default(),
         }
     }
 }
@@ -112,8 +124,8 @@ impl VanillaBlockPalette {
             dirt: pal.dirt,
             grass_block: pal.grass_block,
             sand: pal.sand,
-            terracotta: pal.sandstone,
-            snow_block: pal.stone,
+            terracotta: pal.terracotta,
+            snow_block: pal.snow_block,
             water: pal.water,
             lava: pal.lava,
             coal_ore: pal.coal_ore,
@@ -123,7 +135,10 @@ impl VanillaBlockPalette {
             redstone_ore: pal.redstone_ore,
             lapis_ore: pal.lapis_ore,
             diamond_ore: pal.diamond_ore,
-            emerald_ore: pal.diamond_ore,
+            emerald_ore: pal.emerald_ore,
+            features: features::FeaturePalette::from_worldgen(pal),
+            structures: structures::StructurePalette::from_worldgen(pal),
+            biomes: pal.biomes,
         }
     }
 }
@@ -156,38 +171,71 @@ impl VanillaOverworldGenerator {
     /// Initializes all deterministic noise samplers and Overworld density functions from `seed`.
     #[must_use]
     pub fn new(seed: i64) -> Self {
-        let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+        let rng = Xoroshiro128PlusPlus::from_seed(seed);
+        let fork = |name: &str| rng.fork_with_name(name);
         // Noise parameters from worldgen.json (Minecraft 1.20.3 / 26.3)
         // Temperature: firstOctave=-10, 6 amplitudes
-        let temperature = NormalNoise::new(&mut rng, -10, &[1.5, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let temperature = NormalNoise::new(
+            &mut fork("minecraft:temperature"),
+            -10,
+            &[1.5, 0.0, 1.0, 0.0, 0.0, 0.0],
+        );
         // Humidity derived from vegetation: firstOctave=-8, 6 amplitudes
-        let humidity = NormalNoise::new(&mut rng, -8, &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let humidity = NormalNoise::new(
+            &mut fork("minecraft:humidity"),
+            -8,
+            &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        );
         // Continentalness: firstOctave=-9, 9 amplitudes
-        let continentalness =
-            NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]);
+        let continentalness = NormalNoise::new(
+            &mut fork("minecraft:continentalness"),
+            -9,
+            &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        );
         // Erosion: firstOctave=-9, 5 amplitudes
-        let erosion = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 0.0, 1.0, 1.0]);
+        let erosion = NormalNoise::new(
+            &mut fork("minecraft:erosion"),
+            -9,
+            &[1.0, 1.0, 0.0, 1.0, 1.0],
+        );
         // Weirdness: firstOctave=-9, 6 amplitudes (used for biome climate and terrain peaks/valleys)
-        let weirdness = NormalNoise::new(&mut rng, -9, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let weirdness = NormalNoise::new(
+            &mut fork("minecraft:weirdness"),
+            -9,
+            &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        );
         // Cave cheese: firstOctave=-8, 9 amplitudes
-        let cave_cheese =
-            NormalNoise::new(&mut rng, -8, &[0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0]);
+        let cave_cheese = NormalNoise::new(
+            &mut fork("minecraft:cave_cheese"),
+            -8,
+            &[0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0],
+        );
         // Cave spaghetti: firstOctave=-6, 2 amplitudes
-        let cave_spaghetti = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        let cave_spaghetti =
+            NormalNoise::new(&mut fork("minecraft:cave_spaghetti"), -6, &[1.0, 1.0]);
         // Cave noodle: firstOctave=-5, 2 amplitudes
-        let cave_noodle = NormalNoise::new(&mut rng, -5, &[1.0, 1.0]);
+        let cave_noodle = NormalNoise::new(&mut fork("minecraft:cave_noodle"), -5, &[1.0, 1.0]);
         // Aquifer barrier: firstOctave=-6, 2 amplitudes
-        let aquifer_barrier = NormalNoise::new(&mut rng, -6, &[1.0, 0.5]);
+        let aquifer_barrier =
+            NormalNoise::new(&mut fork("minecraft:aquifer_barrier"), -6, &[1.0, 0.5]);
         // Aquifer fluid level floodedness: firstOctave=-6, 2 amplitudes
-        let aquifer_fluid_level_floodedness = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        let aquifer_fluid_level_floodedness = NormalNoise::new(
+            &mut fork("minecraft:aquifer_fluid_level_floodedness"),
+            -6,
+            &[1.0, 1.0],
+        );
         // Aquifer fluid level spread: firstOctave=-6, 2 amplitudes
-        let aquifer_fluid_level_spread = NormalNoise::new(&mut rng, -6, &[1.0, 1.0]);
+        let aquifer_fluid_level_spread = NormalNoise::new(
+            &mut fork("minecraft:aquifer_fluid_level_spread"),
+            -6,
+            &[1.0, 1.0],
+        );
         // Aquifer lava: firstOctave=-4, 1 amplitude
-        let aquifer_lava = NormalNoise::new(&mut rng, -4, &[1.0]);
+        let aquifer_lava = NormalNoise::new(&mut fork("minecraft:aquifer_lava"), -4, &[1.0]);
         // Ore noise: firstOctave=-4, 2 amplitudes
-        let ore_noise = NormalNoise::new(&mut rng, -4, &[1.0, 1.0]);
+        let ore_noise = NormalNoise::new(&mut fork("minecraft:ore_vein_a"), -4, &[1.0, 1.0]);
         // Blended noise for 3D terrain features
-        let blended = BlendedNoise::new(&mut rng);
+        let blended = BlendedNoise::new(&mut fork("minecraft:blended_noise"));
 
         let cont_df = DensityFunction::Noise(continentalness.clone(), 0.25, 0.0);
         let offset_df = DensityFunction::Spline(Box::new(cont_df), CubicSpline::overworld_offset());
@@ -222,15 +270,11 @@ impl VanillaOverworldGenerator {
         }
     }
 
-    /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`).
+    /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`)
+    /// using MD5 hash of the key as in vanilla Minecraft.
     #[must_use]
     pub fn fork_with_name(&self, key: &str) -> Xoroshiro128PlusPlus {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in key.as_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        Xoroshiro128PlusPlus::from_seed(self.seed ^ (hash as i64))
+        Xoroshiro128PlusPlus::from_seed(self.seed).fork_with_name(key)
     }
 
     /// Samples the 6D climate point at `(wx, wy, wz)`.
@@ -347,6 +391,7 @@ impl VanillaOverworldGenerator {
                     }
                 }
                 surface_ys[lx * 16 + lz] = surface_y;
+                col.set_biome_column(lx, lz, palette.biomes.overworld(surface_biome));
 
                 for wy in MIN_WORLD_Y..320 {
                     let block = if wy == MIN_WORLD_Y {
@@ -400,24 +445,16 @@ impl VanillaOverworldGenerator {
             }
         }
 
-        if palette.grass_block == VanillaBlockPalette::default().grass_block {
-            features::decorate_chunk(
-                self.seed,
-                cx,
-                cz,
-                &mut col,
-                &surface_ys,
-                &biomes,
-                &features::FeaturePalette::default(),
-            );
-        }
-        structures::place_structures_in_chunk(
+        features::decorate_chunk(
             self.seed,
             cx,
             cz,
             &mut col,
-            &structures::StructurePalette::default(),
+            &surface_ys,
+            &biomes,
+            &palette.features,
         );
+        structures::place_structures_in_chunk(self.seed, cx, cz, &mut col, &palette.structures);
 
         col
     }

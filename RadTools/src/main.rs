@@ -1,4 +1,5 @@
 //! Cross-platform developer and release tooling for RadByte.
+mod oracle;
 mod provenance;
 mod release;
 mod version_package;
@@ -9,7 +10,8 @@ fn usage() -> &'static str {
     "Usage: rad-tools stage-release <target> [build-directory] [output-directory]\n\
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
-     rad-tools audit-provenance [project-directory]"
+     rad-tools audit-provenance [project-directory]\n\
+     rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>]"
 }
 
 fn main() {
@@ -63,6 +65,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             provenance::audit(&root)
         }
+        "oracle-worldgen" => oracle::command(&args[1..]),
         _ => Err(usage().into()),
     }
 }

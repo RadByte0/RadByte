@@ -1,5 +1,6 @@
 //! World simulation: scheduled block ticks, gravity blocks, fluid spread, crops, redstone, and furnaces.
 
+mod block_shapes;
 #[allow(missing_docs, dead_code)]
 pub mod fluids_fire_gravity;
 mod furnace;
@@ -8,7 +9,10 @@ pub mod lighting_and_growth;
 #[allow(missing_docs, dead_code)]
 pub mod mechanics;
 mod redstone;
+#[cfg(test)]
+mod state_oracle;
 
+pub(crate) use block_shapes::{chest_type_for_placement, door_hinge_at};
 pub use furnace::{FurnaceEntity, FurnaceKind, FurnaceStore};
 pub use redstone::{RedstoneWireState, WireConnection};
 use redstone::{
@@ -233,6 +237,7 @@ pub(crate) enum SimAction {
     WallSupportCheck,
     ButtonRelease,
     RepeaterTick,
+    UpdateShape,
 }
 
 impl SimAction {
@@ -247,6 +252,7 @@ impl SimAction {
             Self::WallSupportCheck => 6,
             Self::ButtonRelease => 7,
             Self::RepeaterTick => 8,
+            Self::UpdateShape => 9,
         }
     }
 
@@ -261,6 +267,7 @@ impl SimAction {
             Self::WallSupportCheck => "wall_support_check".to_owned(),
             Self::ButtonRelease => "button_release".to_owned(),
             Self::RepeaterTick => "repeater_tick".to_owned(),
+            Self::UpdateShape => "update_shape".to_owned(),
         }
     }
 
@@ -280,6 +287,7 @@ impl SimAction {
             "wall_support_check" => Some(Self::WallSupportCheck),
             "button_release" => Some(Self::ButtonRelease),
             "repeater_tick" => Some(Self::RepeaterTick),
+            "update_shape" => Some(Self::UpdateShape),
             _ => None,
         }
     }
@@ -477,6 +485,16 @@ impl WorldSim {
                             y: by,
                             z: bz,
                             action: SimAction::CropGrow,
+                        });
+                    }
+                    s if block_shapes::is_shape_sensitive(s, &regs) => {
+                        self.push(ScheduledEntry {
+                            due_tick: cur_tick.saturating_add(1),
+                            dim,
+                            x: bx,
+                            y: by,
+                            z: bz,
+                            action: SimAction::UpdateShape,
                         });
                     }
                     _ => {}
@@ -992,6 +1010,17 @@ impl WorldSim {
                                     .into_iter()
                                     .map(|(bx, by, bz, s)| (dim, bx, by, bz, s)),
                             );
+                        }
+                    }
+                    SimAction::UpdateShape => {
+                        let regs = std::sync::Arc::clone(world.registries());
+                        let state = world.get_block_in(dim, x, y, z);
+                        if let Some(new_state) =
+                            block_shapes::updated_shape_state(world, dim, x, y, z, state, &regs)
+                            && world.set_block_in(dim, x, y, z, new_state)
+                        {
+                            updates.push((dim, x, y, z, new_state));
+                            self.on_block_changed_in(world, dim, x, y, z, cur_tick);
                         }
                     }
                 }

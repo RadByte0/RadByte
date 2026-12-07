@@ -1316,6 +1316,7 @@ name = "rad-tools"
 version = "0.14.0"
 dependencies = [
  "rad-core",
+ "rad-version-26-3",
  "regex",
  "serde_json",
  "sha2",

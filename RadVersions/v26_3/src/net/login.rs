@@ -372,10 +372,11 @@ pub(super) async fn run_configuration(
         }
     };
 
+    let biome_names = provider.biome_names();
     let registries = if client_has_core {
-        RegistryData::minimal_vanilla_26_3()
+        RegistryData::vanilla_26_3_with_biomes(biome_names.as_deref(), false)
     } else {
-        RegistryData::minimal_fallback_nbt_26_3()
+        RegistryData::vanilla_26_3_with_biomes(biome_names.as_deref(), true)
     };
     for reg in &registries {
         if encode_packet(reg, &mut batch).is_err() {

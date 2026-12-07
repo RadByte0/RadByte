@@ -154,6 +154,22 @@ impl Xoroshiro128PlusPlus {
         ((self.next_long() >> 40) as f32) * (1.0 / ((1_u32 << 24) as f32))
     }
 
+    /// Forks a new RNG from this one using MD5 hash of `name` as in vanilla `seedFromHashOf`.
+    ///
+    /// The 128-bit MD5 digest is XOR-ed into the current state as in vanilla
+    /// `XoroshiroPositionalRandomFactory` (with a zero-state guard).
+    #[must_use]
+    pub fn fork_with_name(&self, name: &str) -> Self {
+        let (hash_lo, hash_hi) = md5_128(name.as_bytes());
+        let lo = self.lo ^ hash_lo;
+        let hi = self.hi ^ hash_hi;
+        if lo == 0 && hi == 0 {
+            Self::from_seed(0)
+        } else {
+            Self { lo, hi }
+        }
+    }
+
     /// Forks a positional child RNG at `(x, y, z)`.
     #[must_use]
     pub fn fork_positional(&mut self, x: i32, y: i32, z: i32) -> Self {

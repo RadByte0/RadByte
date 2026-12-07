@@ -32,11 +32,103 @@ const HEADER_BYTES: usize = 8192;
 const MAX_CHUNK_STORAGE_RAW_BYTES: usize = 1024 * 1024;
 const DIRECT_PALETTE_BPE: u8 = 15;
 
+/// Encodes a `4x4x4` biome PalettedContainer (protocol 777).
+///
+/// Uses a single-valued container for uniform sections, an indirect palette
+/// (1-3 bits) for up to 8 distinct biomes, and direct entries otherwise.
+fn encode_biome_container(biomes: &SectionBiomes, out: &mut BytesMut, biome_registry_size: usize) {
+    let mut palette: Vec<u16> = Vec::with_capacity(8);
+    for &id in &biomes.0 {
+        if !palette.contains(&id) {
+            palette.push(id);
+        }
+    }
+    if palette.len() == 1 {
+        out.put_u8(0);
+        let _ = VarInt(i32::from(palette[0])).encode(out);
+        return;
+    }
+    let (bits, write_palette) = if palette.len() <= 8 {
+        let bits = (usize::BITS - (palette.len() - 1).leading_zeros()) as u8;
+        (bits.clamp(1, 3), true)
+    } else {
+        // Direct palette: bits per entry is determined by the biome registry size,
+        // not by the max value in this section. Vanilla clients always use
+        // `ceil(log2(biome_registry_size))` bits for biomes in direct mode.
+        let bits = biome_registry_size
+            .saturating_sub(1)
+            .checked_ilog2()
+            .map_or(1, |b| b + 1) as u8;
+        (bits.max(4), false)
+    };
+    out.put_u8(bits);
+    if write_palette {
+        let _ = VarInt(palette.len() as i32).encode(out);
+        for &id in &palette {
+            let _ = VarInt(i32::from(id)).encode(out);
+        }
+    }
+    let entries_per_long = 64 / usize::from(bits);
+    let long_count = BIOME_CELLS.div_ceil(entries_per_long);
+    for l in 0..long_count {
+        let mut word: u64 = 0;
+        for j in 0..entries_per_long {
+            let cell = l * entries_per_long + j;
+            if cell < BIOME_CELLS {
+                let value = if write_palette {
+                    palette
+                        .iter()
+                        .position(|&id| id == biomes.0[cell])
+                        .unwrap_or(0) as u64
+                } else {
+                    u64::from(biomes.0[cell])
+                };
+                word |= value << (j * usize::from(bits));
+            }
+        }
+        out.put_u64(word);
+    }
+}
+
 /// Error returned when reading or decoding an `.mca` chunk payload fails validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnvilDecodeError {
     /// Non-empty chunk slot had corrupt zlib, exceeded limits, or was not `RAD1` format.
     ForeignOrCorrupt,
+}
+
+/// Number of `4x4x4` biome cells in a chunk section.
+pub const BIOME_CELLS: usize = 64;
+
+/// Biome registry IDs for one chunk section, indexed by `(y << 4) | (z << 2) | x`
+/// over `4x4x4` cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionBiomes(pub [u16; BIOME_CELLS]);
+
+impl SectionBiomes {
+    /// All cells share the same biome ID.
+    #[must_use]
+    pub const fn uniform(id: u16) -> Self {
+        Self([id; BIOME_CELLS])
+    }
+
+    /// Gets the biome ID at local cell `(0..4, 0..4, 0..4)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn get(&self, x: usize, y: usize, z: usize) -> u16 {
+        self.0[(y << 4) | (z << 2) | x]
+    }
+
+    /// Sets the biome ID at local cell `(0..4, 0..4, 0..4)`.
+    pub fn set(&mut self, x: usize, y: usize, z: usize, id: u16) {
+        self.0[(y << 4) | (z << 2) | x] = id;
+    }
+}
+
+impl Default for SectionBiomes {
+    fn default() -> Self {
+        Self::uniform(0)
+    }
 }
 
 /// Memory-efficient 16x16x16 chunk section.
@@ -145,9 +237,7 @@ impl ChunkSection {
             }
         }
 
-        // Biomes PalettedContainer (single-valued plains = 0, no long array follows in 777)
-        out.put_u8(0);
-        let _ = VarInt(0).encode(out);
+        // Biome paletted container is encoded per section by the column.
     }
 }
 
@@ -171,6 +261,8 @@ pub struct ChunkColumn {
     pub block_ticks: Vec<std::collections::BTreeMap<String, rad_core::nbt::NbtTag>>,
     /// Preserved Vanilla light nibbles when loaded from `.mca` and unmodified.
     pub vanilla_light: Option<Box<VanillaChunkLight>>,
+    /// Biome IDs per section (`4x4x4` cells each), parallel to `sections`.
+    pub biomes: Vec<SectionBiomes>,
     /// Whether this chunk has unsaved modifications.
     pub dirty: bool,
     /// Monotonic mutation revision for race-free async saves.
@@ -192,6 +284,19 @@ impl ChunkColumn {
                     for &id in arr.iter() {
                         out.extend_from_slice(&id.to_le_bytes());
                     }
+                }
+            }
+        }
+        // Biome storage is appended only when it carries information; legacy
+        // all-plains columns keep the compact pre-biome checkpoint size.
+        if self
+            .biomes
+            .iter()
+            .any(|section| section.0.iter().any(|&id| id != 0))
+        {
+            for section in &self.biomes {
+                for id in section.0 {
+                    out.extend_from_slice(&id.to_le_bytes());
                 }
             }
         }
@@ -231,14 +336,30 @@ impl ChunkColumn {
                 _ => return Err(invalid()),
             }
         }
-        if !rest.is_empty() {
-            return Err(invalid());
+        let mut biomes = Vec::with_capacity(sections.len());
+        if rest.is_empty() {
+            // Checkpoints written before biome storage was added.
+            biomes.resize(sections.len(), SectionBiomes::default());
+        } else {
+            let expected = sections.len() * BIOME_CELLS * 2;
+            if rest.len() != expected {
+                return Err(invalid());
+            }
+            let (cells, _) = rest.as_chunks::<2>();
+            for section in cells.as_chunks::<BIOME_CELLS>().0 {
+                let mut ids = [0u16; BIOME_CELLS];
+                for (dst, pair) in ids.iter_mut().zip(section) {
+                    *dst = u16::from_le_bytes(*pair);
+                }
+                biomes.push(SectionBiomes(ids));
+            }
         }
         Ok(Self {
             sections,
             block_entities: Vec::new(),
             block_ticks: Vec::new(),
             vanilla_light: None,
+            biomes,
             dirty: false,
             revision: 0,
         })
@@ -263,6 +384,7 @@ impl ChunkColumn {
             block_entities: Vec::new(),
             block_ticks: Vec::new(),
             vanilla_light: None,
+            biomes: vec![SectionBiomes::default(); OVERWORLD_SECTIONS],
             dirty: false,
             revision: 0,
         }
@@ -271,11 +393,13 @@ impl ChunkColumn {
     /// Creates a [`ChunkColumn`] from pre-built sections.
     #[must_use]
     pub fn from_sections(sections: Vec<ChunkSection>) -> Self {
+        let biomes = vec![SectionBiomes::default(); sections.len()];
         Self {
             sections,
             block_entities: Vec::new(),
             block_ticks: Vec::new(),
             vanilla_light: None,
+            biomes,
             dirty: false,
             revision: 0,
         }
@@ -312,6 +436,40 @@ impl ChunkColumn {
         true
     }
 
+    /// Gets the biome registry ID at chunk-local `(x, y, z)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn get_biome(&self, x: usize, y: i32, z: usize) -> u16 {
+        if !(MIN_WORLD_Y..MAX_WORLD_Y).contains(&y) || x >= 16 || z >= 16 {
+            return 0;
+        }
+        let sec_idx = ((y - MIN_WORLD_Y) / 16) as usize;
+        let local_y = ((y - MIN_WORLD_Y) % 16) as usize;
+        self.biomes
+            .get(sec_idx)
+            .map_or(0, |section| section.get(x / 4, local_y / 4, z / 4))
+    }
+
+    /// Sets the biome of one block column across every section.
+    pub fn set_biome_column(&mut self, x: usize, z: usize, biome: u16) {
+        if x >= 16 || z >= 16 {
+            return;
+        }
+        let mut changed = false;
+        for section in &mut self.biomes {
+            for y in 0..4 {
+                if section.get(x / 4, y, z / 4) != biome {
+                    section.set(x / 4, y, z / 4, biome);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Serializes this chunk column into a [`LevelChunkWithLight`] packet using `provider`.
     #[must_use]
     pub fn to_packet_with(
@@ -345,8 +503,18 @@ impl ChunkColumn {
         neighbors: [Option<&Self>; 4],
     ) -> LevelChunkWithLight {
         let mut data = BytesMut::with_capacity(1024);
-        for sec in &self.sections {
+        for (idx, sec) in self.sections.iter().enumerate() {
             sec.encode_paletted(&mut data);
+            match self.biomes.get(idx) {
+                Some(biomes) => {
+                    encode_biome_container(biomes, &mut data, tables.biome_registry_size)
+                }
+                None => encode_biome_container(
+                    &SectionBiomes::default(),
+                    &mut data,
+                    tables.biome_registry_size,
+                ),
+            }
         }
 
         let total_light_sections = OVERWORLD_SECTIONS + 2; // 26 sections: below(-1), 0..23, above(24)
@@ -787,6 +955,19 @@ impl ChunkColumn {
                 }
             }
         }
+        // Biome storage is appended only when it carries information; legacy
+        // all-plains columns keep the compact pre-biome payload size.
+        if self
+            .biomes
+            .iter()
+            .any(|section| section.0.iter().any(|&id| id != 0))
+        {
+            for section in &self.biomes {
+                for id in section.0 {
+                    raw.put_u16(id);
+                }
+            }
+        }
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&raw)?;
         enc.finish()
@@ -839,11 +1020,35 @@ impl ChunkColumn {
                 return Err(AnvilDecodeError::ForeignOrCorrupt);
             }
         }
+        let mut biomes = Vec::with_capacity(OVERWORLD_SECTIONS);
+        if cursor < raw.len() {
+            let expected = OVERWORLD_SECTIONS * BIOME_CELLS * 2;
+            if raw.len() - cursor != expected {
+                return Err(AnvilDecodeError::ForeignOrCorrupt);
+            }
+            for _ in 0..OVERWORLD_SECTIONS {
+                let mut ids = [0u16; BIOME_CELLS];
+                for slot in ids.iter_mut() {
+                    let slice = raw
+                        .get(cursor..cursor + 2)
+                        .ok_or(AnvilDecodeError::ForeignOrCorrupt)?;
+                    let bytes: [u8; 2] = slice
+                        .try_into()
+                        .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+                    cursor += 2;
+                    *slot = u16::from_be_bytes(bytes);
+                }
+                biomes.push(SectionBiomes(ids));
+            }
+        } else {
+            biomes.resize(OVERWORLD_SECTIONS, SectionBiomes::default());
+        }
         Ok(Self {
             sections,
             block_entities: Vec::new(),
             block_ticks: Vec::new(),
             vanilla_light: None,
+            biomes,
             dirty: false,
             revision: 0,
         })
@@ -897,6 +1102,7 @@ impl ChunkColumn {
         };
 
         let mut section_biomes = Vec::new();
+        let mut biomes = vec![SectionBiomes::default(); OVERWORLD_SECTIONS];
         let mut sections = vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS];
         let total_light_sections = OVERWORLD_SECTIONS + 2;
         let mut vanilla_sky = vec![[0u8; 2048]; total_light_sections];
@@ -930,8 +1136,8 @@ impl ChunkColumn {
                 }
                 has_vanilla_light = true;
             }
-            if let Some(NbtTag::Compound(biomes)) = sec.get("biomes")
-                && let Some(NbtTag::List(b_pal)) = biomes.get("palette")
+            if let Some(NbtTag::Compound(biome_data)) = sec.get("biomes")
+                && let Some(NbtTag::List(b_pal)) = biome_data.get("palette")
             {
                 let names: Vec<String> = b_pal
                     .iter()
@@ -941,7 +1147,40 @@ impl ChunkColumn {
                     })
                     .collect();
                 if !names.is_empty() {
-                    section_biomes.push((*y_idx, names));
+                    section_biomes.push((*y_idx, names.clone()));
+                    let palette: Vec<u16> = names
+                        .iter()
+                        .map(|name| {
+                            provider
+                                .biome_by_name(name)
+                                .and_then(|id| u16::try_from(id).ok())
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    let cells: Vec<u16> = if palette.len() == 1 {
+                        vec![palette[0]; BIOME_CELLS]
+                    } else {
+                        let bits = ((palette.len() - 1).ilog2() as usize + 1).max(1);
+                        let per_long = 64 / bits;
+                        let mask = (1u64 << bits) - 1;
+                        let mut cells = Vec::with_capacity(BIOME_CELLS);
+                        match biome_data.get("data") {
+                            Some(NbtTag::LongArray(longs)) => {
+                                for idx in 0..BIOME_CELLS {
+                                    let word =
+                                        longs.get(idx / per_long).copied().unwrap_or(0) as u64;
+                                    let pal_idx =
+                                        ((word >> ((idx % per_long) * bits)) & mask) as usize;
+                                    cells.push(palette.get(pal_idx).copied().unwrap_or(palette[0]));
+                                }
+                            }
+                            _ => cells.extend(vec![palette[0]; BIOME_CELLS]),
+                        }
+                        cells
+                    };
+                    if let Some(section) = biomes.get_mut(sec_pos as usize) {
+                        section.0.copy_from_slice(&cells);
+                    }
                 }
             }
             let Some(NbtTag::Compound(bs)) = sec.get("block_states") else {
@@ -1019,6 +1258,7 @@ impl ChunkColumn {
                 block_entities: block_entities.clone(),
                 block_ticks,
                 vanilla_light,
+                biomes,
                 dirty: false,
                 revision: 0,
             },
@@ -1087,7 +1327,57 @@ impl ChunkColumn {
             let mut sec_map = by_y.remove(&y_idx).unwrap_or_default();
             sec_map.insert("Y".to_owned(), NbtTag::Byte(y_idx));
             sec_map.insert("block_states".to_owned(), NbtTag::Compound(bs));
-            if !sec_map.contains_key("biomes") {
+            // Write biome palette and data array for this section.
+            if let Some(section_biomes) = self.biomes.get(sec_idx) {
+                let mut palette_map: BTreeMap<u16, u64> = BTreeMap::new();
+                let mut palette_list = Vec::new();
+                let mut data_indices = Vec::with_capacity(BIOME_CELLS);
+                for &id in &section_biomes.0 {
+                    let idx = if let Some(&existing) = palette_map.get(&id) {
+                        existing
+                    } else {
+                        let next = palette_list.len() as u64;
+                        palette_map.insert(id, next);
+                        palette_list.push(id);
+                        next
+                    };
+                    data_indices.push(idx);
+                }
+                let mut biomes_map = BTreeMap::new();
+                biomes_map.insert(
+                    "palette".to_owned(),
+                    NbtTag::List(
+                        palette_list
+                            .iter()
+                            .map(|&id| {
+                                provider
+                                    .biome_name_by_id(id as i32)
+                                    .map(NbtTag::String)
+                                    .unwrap_or(NbtTag::String("minecraft:plains".to_owned()))
+                            })
+                            .collect(),
+                    ),
+                );
+                if palette_list.len() > 1 {
+                    // Encode data array as LongArray (protocol 777 uses long array for biomes).
+                    let bits = ((palette_list.len() - 1).ilog2() as usize + 1).max(1);
+                    let entries_per_long = 64 / bits;
+                    let long_count = BIOME_CELLS.div_ceil(entries_per_long);
+                    let mut longs = Vec::with_capacity(long_count);
+                    for l in 0..long_count {
+                        let mut word: u64 = 0;
+                        for j in 0..entries_per_long {
+                            let cell = l * entries_per_long + j;
+                            if cell < BIOME_CELLS {
+                                word |= data_indices[cell] << (j * bits);
+                            }
+                        }
+                        longs.push(word as i64);
+                    }
+                    biomes_map.insert("data".to_owned(), NbtTag::LongArray(longs));
+                }
+                sec_map.insert("biomes".to_owned(), NbtTag::Compound(biomes_map));
+            } else if !sec_map.contains_key("biomes") {
                 let mut biomes = BTreeMap::new();
                 biomes.insert(
                     "palette".to_owned(),
@@ -1154,5 +1444,131 @@ impl ChunkColumn {
         enc.write_all(&raw_nbt)
             .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
         enc.finish().map_err(|_| AnvilDecodeError::ForeignOrCorrupt)
+    }
+}
+
+#[cfg(test)]
+mod biome_tests {
+    use super::*;
+
+    fn read_varint(buf: &[u8], offset: &mut usize) -> i32 {
+        let mut value = 0i32;
+        let mut shift = 0;
+        loop {
+            let byte = buf[*offset];
+            *offset += 1;
+            value |= i32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_u64(buf: &[u8], offset: &mut usize) -> u64 {
+        let bytes: [u8; 8] = buf[*offset..*offset + 8].try_into().unwrap();
+        *offset += 8;
+        u64::from_be_bytes(bytes)
+    }
+
+    fn decode_biome_container(bytes: &[u8]) -> Vec<u16> {
+        let mut offset = 0usize;
+        let bits = bytes[offset];
+        offset += 1;
+        let mut palette = Vec::new();
+        if bits == 0 {
+            palette.push(u16::try_from(read_varint(bytes, &mut offset)).unwrap());
+            return vec![palette[0]; BIOME_CELLS];
+        }
+        if bits <= 3 {
+            let len = usize::try_from(read_varint(bytes, &mut offset)).unwrap();
+            for _ in 0..len {
+                palette.push(u16::try_from(read_varint(bytes, &mut offset)).unwrap());
+            }
+        }
+        let entries_per_long = 64 / usize::from(bits);
+        let long_count = BIOME_CELLS.div_ceil(entries_per_long);
+        let words: Vec<u64> = (0..long_count)
+            .map(|_| read_u64(bytes, &mut offset))
+            .collect();
+        assert_eq!(offset, bytes.len(), "container fully consumed");
+        let mask = (1u64 << bits) - 1;
+        (0..BIOME_CELLS)
+            .map(|cell| {
+                let word = words[cell / entries_per_long];
+                let shift = (cell % entries_per_long) as u32 * u32::from(bits);
+                let raw = ((word >> shift) & mask) as u16;
+                if palette.is_empty() {
+                    raw
+                } else {
+                    palette[usize::from(raw)]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn biome_container_roundtrips_single_indirect_and_direct_palettes() {
+        let uniform = SectionBiomes::uniform(39);
+        let mut out = BytesMut::new();
+        encode_biome_container(&uniform, &mut out, 64);
+        assert_eq!(out[0], 0);
+        assert_eq!(decode_biome_container(&out), uniform.0.to_vec());
+
+        let mut few = SectionBiomes::uniform(1);
+        few.set(0, 0, 0, 2);
+        few.set(3, 3, 3, 3);
+        let mut out = BytesMut::new();
+        encode_biome_container(&few, &mut out, 64);
+        assert_eq!(out[0], 2);
+        assert_eq!(decode_biome_container(&out), few.0.to_vec());
+
+        let mut many = SectionBiomes::uniform(0);
+        for (cell, id) in many.0.iter_mut().enumerate() {
+            *id = u16::try_from(cell % 20).unwrap();
+        }
+        let mut out = BytesMut::new();
+        encode_biome_container(&many, &mut out, 64);
+        assert!(out[0] >= 4);
+        assert_eq!(decode_biome_container(&out), many.0.to_vec());
+    }
+
+    #[test]
+    fn rad1_storage_roundtrips_biomes() {
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        let mut column = ChunkColumn::flat();
+        column.set_biome_column(3, 4, 7);
+        let compressed = column.encode_storage_bytes().unwrap();
+        let decoded =
+            ChunkColumn::decode_storage_bytes_checked_with(&compressed, &provider).unwrap();
+        assert_eq!(decoded.get_biome(3, 64, 4), 7);
+        assert_eq!(decoded.get_biome(4, 64, 4), 0);
+        assert_eq!(decoded.get_block(3, 64, 4), column.get_block(3, 64, 4));
+
+        // Legacy RAD1 payloads without biome data still decode as plains.
+        let mut legacy = ChunkColumn::flat();
+        legacy.set_biome_column(3, 4, 0);
+        let compressed = legacy.encode_storage_bytes().unwrap();
+        let decoded =
+            ChunkColumn::decode_storage_bytes_checked_with(&compressed, &provider).unwrap();
+        assert_eq!(decoded.get_biome(3, 64, 4), 0);
+    }
+
+    #[test]
+    fn chunk_biomes_survive_checkpoint_roundtrip_and_legacy_input() {
+        let mut column = ChunkColumn::flat();
+        column.set_biome_column(3, 4, 7);
+        assert_eq!(column.get_biome(3, 64, 4), 7);
+        assert_eq!(column.get_biome(4, 64, 4), 0);
+
+        let mut bytes = Vec::new();
+        column.encode_raw_checkpoint(&mut bytes);
+        let decoded = ChunkColumn::decode_raw_checkpoint(&bytes).unwrap();
+        assert_eq!(decoded.get_biome(3, 64, 4), 7);
+
+        // Checkpoints written before biome storage still decode.
+        let legacy_len = bytes.len() - column.sections.len() * BIOME_CELLS * 2;
+        let legacy = ChunkColumn::decode_raw_checkpoint(&bytes[..legacy_len]).unwrap();
+        assert_eq!(legacy.get_biome(3, 64, 4), 0);
     }
 }

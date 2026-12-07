@@ -627,6 +627,9 @@ pub fn block_light_opacity_with(
 pub struct LightTables {
     opacity: Vec<u8>,
     emission: Vec<u8>,
+    /// Number of entries in the `minecraft:worldgen/biome` registry.
+    /// Used for direct-palette biome encoding (bits per entry = ceil(log2(biome_registry_size))).
+    pub biome_registry_size: usize,
 }
 
 impl LightTables {
@@ -641,7 +644,15 @@ impl LightTables {
             opacity.push(block_light_opacity_with(state, provider));
             emission.push(block_light_emission_with(state, provider));
         }
-        Self { opacity, emission }
+        let biome_registry_size = provider
+            .biome_names()
+            .map(|names| names.len())
+            .unwrap_or(64); // Vanilla default fallback
+        Self {
+            opacity,
+            emission,
+            biome_registry_size,
+        }
     }
 
     /// Returns precomputed light opacity (`0`, `1`, or `15`) for `state_id`.

@@ -13,6 +13,21 @@ pub struct StructurePalette {
     pub end_portal_frame: u16,
 }
 
+impl StructurePalette {
+    /// Builds the structure palette from the resolved worldgen palette.
+    #[must_use]
+    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        Self {
+            cobblestone: pal.cobblestone,
+            stone_bricks: pal.stone_bricks,
+            obsidian: pal.obsidian,
+            oak_planks: pal.oak_planks,
+            sandstone: pal.sandstone,
+            end_portal_frame: pal.end_portal_frame,
+        }
+    }
+}
+
 impl Default for StructurePalette {
     fn default() -> Self {
         Self {

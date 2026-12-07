@@ -32,6 +32,8 @@ pub struct NetherBlockPalette {
     pub nether_gold_ore: u16,
     pub ancient_debris: u16,
     pub nether_bricks: u16,
+    /// Biome registry IDs for the Nether dimension.
+    pub biomes: super::biome_ids::BiomeIds,
 }
 
 impl Default for NetherBlockPalette {
@@ -50,6 +52,7 @@ impl Default for NetherBlockPalette {
             nether_gold_ore: 46,
             ancient_debris: 47,
             nether_bricks: 48,
+            biomes: super::biome_ids::BiomeIds::default(),
         }
     }
 }
@@ -62,15 +65,16 @@ impl NetherBlockPalette {
             bedrock: pal.bedrock,
             netherrack: pal.netherrack,
             lava: pal.lava,
-            soul_sand: pal.netherrack,
-            basalt: pal.netherrack,
-            blackstone: pal.netherrack,
-            crimson_nylium: pal.netherrack,
-            warped_nylium: pal.netherrack,
+            soul_sand: pal.soul_sand,
+            basalt: pal.basalt,
+            blackstone: pal.blackstone,
+            crimson_nylium: pal.crimson_nylium,
+            warped_nylium: pal.warped_nylium,
             nether_quartz_ore: pal.nether_quartz_ore,
             nether_gold_ore: pal.nether_gold_ore,
-            ancient_debris: pal.nether_gold_ore,
+            ancient_debris: pal.ancient_debris,
             nether_bricks: pal.nether_bricks,
+            biomes: pal.biomes,
         }
     }
 }
@@ -87,13 +91,18 @@ pub struct VanillaNetherGenerator {
 impl VanillaNetherGenerator {
     #[must_use]
     pub fn new(seed: i64) -> Self {
-        let mut rng = Xoroshiro128PlusPlus::from_seed(seed ^ 0x4E45_5448);
+        let rng = Xoroshiro128PlusPlus::from_seed(seed ^ 0x4E45_5448);
+        let fork = |name: &str| rng.fork_with_name(name);
         Self {
             seed,
-            terrain: NormalNoise::new(&mut rng, -6, &[1.0, 1.0, 0.5]),
-            temperature: NormalNoise::new(&mut rng, -8, &[1.0, 1.0]),
-            humidity: NormalNoise::new(&mut rng, -8, &[1.0, 1.0]),
-            ore_noise: NormalNoise::new(&mut rng, -4, &[1.0, 1.0]),
+            terrain: NormalNoise::new(&mut fork("minecraft:nether_terrain"), -6, &[1.0, 1.0, 0.5]),
+            temperature: NormalNoise::new(
+                &mut fork("minecraft:nether_temperature"),
+                -8,
+                &[1.0, 1.0],
+            ),
+            humidity: NormalNoise::new(&mut fork("minecraft:nether_humidity"), -8, &[1.0, 1.0]),
+            ore_noise: NormalNoise::new(&mut fork("minecraft:nether_ore_vein_a"), -4, &[1.0, 1.0]),
         }
     }
 
@@ -130,6 +139,7 @@ impl VanillaNetherGenerator {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
                 let biome = self.biome_at(wx, wz);
+                col.set_biome_column(lx, lz, palette.biomes.nether(biome));
 
                 for wy in 0..128 {
                     let block = if wy == 0 || wy == 127 {
