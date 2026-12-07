@@ -1,0 +1,14 @@
+{
+  "name": "leaves_persistent_on_place",
+  "steps": [
+    { "op": "place", "block": "minecraft:oak_leaves", "pos": [2, 64, 2], "face": 1 },
+    { "op": "tick", "ticks": 1 }
+  ],
+  "expected": [
+    {
+      "pos": [2, 64, 2],
+      "block": "minecraft:oak_leaves",
+      "properties": { "persistent": "true" }
+    }
+  ]
+}

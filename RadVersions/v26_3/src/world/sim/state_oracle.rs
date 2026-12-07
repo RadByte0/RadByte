@@ -180,6 +180,12 @@ pub fn run_scenario(
                 {
                     state = typed;
                 }
+                if name.ends_with("_leaves")
+                    && let Some(persistent) =
+                        regs.state_with_properties(state, &[("persistent", "true")])
+                {
+                    state = persistent;
+                }
                 if !world.set_block_in(DimensionId::Overworld, pos[0], pos[1], pos[2], state) {
                     return Err(format!("cannot place '{block}' at {pos:?}"));
                 }
@@ -372,6 +378,25 @@ mod tests {
                     "minecraft:oak_slab",
                     6,
                     vec![prop("type", &["bottom", "top", "double"]), waterlogged()],
+                ),
+                (
+                    "minecraft:oak_fence_gate",
+                    32,
+                    vec![
+                        facing(),
+                        prop("open", &["false", "true"]),
+                        prop("powered", &["false", "true"]),
+                        prop("in_wall", &["false", "true"]),
+                    ],
+                ),
+                (
+                    "minecraft:oak_leaves",
+                    28,
+                    vec![
+                        prop("distance", &["1", "2", "3", "4", "5", "6", "7"]),
+                        prop("persistent", &["false", "true"]),
+                        waterlogged(),
+                    ],
                 ),
                 (
                     "minecraft:grass_block",

@@ -705,6 +705,17 @@ pub(super) async fn handle_use_item_on(
         {
             block_state = with_hinge;
         }
+        // Leaves placed by a player are persistent, like vanilla.
+        if state
+            .registries
+            .block_by_state(block_state)
+            .is_some_and(|b| b.name.ends_with("_leaves"))
+            && let Some(persistent) = state
+                .registries
+                .state_with_properties(block_state, &[("persistent", "true")])
+        {
+            block_state = persistent;
+        }
         // Chests: connect to an adjacent single chest with the same facing.
         if state
             .registries

@@ -23,6 +23,7 @@ pub(crate) fn is_shape_sensitive(state: u16, regs: &Version26_3Registries) -> bo
     };
     let name = block.name.as_str();
     name.ends_with("_fence")
+        || name.ends_with("_fence_gate")
         || name.ends_with("_wall")
         || name.ends_with("_pane")
         || name.ends_with("_stairs")
@@ -83,6 +84,20 @@ pub(crate) fn updated_shape_state(
             };
             props.push((prop, if connected { "true" } else { "false" }));
         }
+    }
+
+    if name.ends_with("_fence_gate") && regs.state_property(state, "in_wall").is_some() {
+        let facing = regs.state_property(state, "facing").unwrap_or("north");
+        // Walls attach along the gate's width axis, perpendicular to `facing`.
+        let attached = [clockwise(facing), counter_clockwise(facing)]
+            .into_iter()
+            .any(|direction| {
+                let (dx, dz) = horizontal_offset(direction);
+                is_named(world.get_block_in(dim, x + dx, y, z + dz), regs, |n| {
+                    n.ends_with("_wall")
+                })
+            });
+        props.push(("in_wall", if attached { "true" } else { "false" }));
     }
 
     if regs.state_property(state, "snowy").is_some() {

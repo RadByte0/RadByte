@@ -223,9 +223,9 @@ impl BlendedNoise {
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
         Self {
-            min_limit: PerlinNoise::new(rng, -8, &[1.0; 16]),
-            max_limit: PerlinNoise::new(rng, -8, &[1.0; 16]),
-            main_noise: PerlinNoise::new(rng, -4, &[1.0; 8]),
+            min_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
+            max_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
+            main_noise: PerlinNoise::new(rng, -7, &[1.0; 8]),
         }
     }
 
