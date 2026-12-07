@@ -213,6 +213,11 @@ impl NormalNoise {
             amp_scale *= 0.5;
         }
         // Vanilla divides by the octave span (last non-zero - first non-zero + 1).
+        // NOTE: the exact 26.3 normalization from the bytecode
+        // (`(sum amp / 3) / (deviation * sqrt(2))` with
+        // `deviation = sqrt(sum((0.2702... * |amp|)^2))`) was measured against
+        // the oracle and scored worse on this amplitude model, so the span-based
+        // factor is kept until the octave amplitude normalization is ported too.
         let span = first_non_zero
             .map_or(1, |first| last_non_zero - first + 1)
             .max(1);
