@@ -8,16 +8,97 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use rad_core::protocol::nbt::{NbtTag, decode_named_nbt};
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BlockStateRef {
-    #[serde(rename = "Name")]
     pub name: String,
+}
+
+impl<'de> Deserialize<'de> for BlockStateRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let name = match value {
+            serde_json::Value::String(name) => name,
+            serde_json::Value::Object(map) => map
+                .get("Name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "expected a block state string or {Name: ...} object",
+                ));
+            }
+        };
+        Ok(Self { name })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NoiseRangeDef {
     pub min_y: i32,
     pub height: i32,
+    #[serde(default = "default_one")]
+    pub size_horizontal: i32,
+    #[serde(default = "default_one")]
+    pub size_vertical: i32,
+}
+
+fn default_one() -> i32 {
+    1
+}
+
+/// A `worldgen/noise/*.json` noise parameter definition.
+///
+/// Supports both the legacy `firstOctave`/`amplitudes` shape and the 26.3
+/// `base_octave`/`octave_count`/`base_amplitude`/`amplitude_modifiers` shape.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NoiseDef {
+    #[serde(rename = "firstOctave", default)]
+    pub first_octave: Option<i32>,
+    #[serde(default)]
+    pub amplitudes: Option<Vec<f64>>,
+    #[serde(default)]
+    pub base_octave: Option<i32>,
+    #[serde(default)]
+    pub octave_count: Option<usize>,
+    #[serde(default)]
+    pub base_amplitude: Option<f64>,
+    #[serde(default)]
+    pub amplitude_modifiers: Option<Vec<f64>>,
+}
+
+impl NoiseDef {
+    /// First octave of this noise.
+    #[must_use]
+    pub fn first_octave(&self) -> i32 {
+        self.first_octave.or(self.base_octave).unwrap_or(0)
+    }
+
+    /// Per-octave amplitudes, normalized from either JSON shape.
+    #[must_use]
+    pub fn amplitudes(&self) -> Vec<f64> {
+        if let Some(amplitudes) = &self.amplitudes {
+            return amplitudes.clone();
+        }
+        let base = self.base_amplitude.unwrap_or(1.0);
+        let modifiers = self.amplitude_modifiers.as_deref();
+        // Without an explicit count vanilla treats the noise as a single octave;
+        // absent modifiers leave the base amplitude unchanged.
+        let count = self
+            .octave_count
+            .unwrap_or_else(|| modifiers.map_or(1, <[f64]>::len));
+        (0..count)
+            .map(|index| {
+                base * modifiers
+                    .and_then(|modifiers| modifiers.get(index))
+                    .copied()
+                    .unwrap_or(1.0)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +111,9 @@ pub struct NoiseSettingsDef {
     pub ore_veins_enabled: bool,
     pub default_block: BlockStateRef,
     pub default_fluid: BlockStateRef,
+    /// Named density functions of the noise router (`final_density`, `continents`, ...).
+    #[serde(default)]
+    pub noise_router: BTreeMap<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -164,23 +248,56 @@ pub fn read_jar_entries(
     Ok(out)
 }
 
+fn read_pack_entries(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
+    if path.is_dir() {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    stack.push(entry_path);
+                    continue;
+                }
+                let name = entry_path
+                    .strip_prefix(path)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(name, std::fs::read(&entry_path).ok()?);
+            }
+        }
+        Some(out)
+    } else if path.is_file() {
+        read_jar_entries(path, "data/minecraft/").ok()
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VanillaDatapack {
     pub noise_settings: BTreeMap<String, NoiseSettingsDef>,
     pub biomes: BTreeMap<String, BiomeDef>,
     pub placed_features: BTreeMap<String, PlacedFeatureDef>,
     pub structures: BTreeMap<String, StructureTemplate>,
+    /// `worldgen/noise/*.json` keyed by `minecraft:<path>`.
+    pub noises: BTreeMap<String, NoiseDef>,
+    /// `worldgen/density_function/**/*.json` keyed by `minecraft:<path>`.
+    pub density_functions: BTreeMap<String, serde_json::Value>,
 }
 
 impl VanillaDatapack {
-    /// Loads `data/minecraft/worldgen/` and `data/minecraft/structure/` from `jar_path` with fallback defaults.
+    /// Loads `data/minecraft/worldgen/` and `data/minecraft/structure/` from a jar or an
+    /// extracted datapack directory with fallback defaults.
     #[must_use]
     pub fn load_from_jar_or_fallback(jar_path: Option<&Path>) -> Self {
         let mut pack = Self::fallback();
-        let Some(path) = jar_path.filter(|p| p.is_file()) else {
+        let Some(path) = jar_path.filter(|p| p.is_file() || p.is_dir()) else {
             return pack;
         };
-        let Ok(entries) = read_jar_entries(path, "data/minecraft/") else {
+        let Some(entries) = read_pack_entries(path) else {
             return pack;
         };
         for (name, bytes) in entries {
@@ -208,6 +325,19 @@ impl VanillaDatapack {
                 && let Some(tmpl) = StructureTemplate::from_gzipped_nbt(&bytes)
             {
                 pack.structures.insert(key.to_owned(), tmpl);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/noise/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<NoiseDef>(&bytes)
+            {
+                pack.noises.insert(format!("minecraft:{key}"), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/density_function/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                pack.density_functions
+                    .insert(format!("minecraft:{key}"), def);
             }
         }
         pack
@@ -223,6 +353,8 @@ impl VanillaDatapack {
                 noise: NoiseRangeDef {
                     min_y: -64,
                     height: 384,
+                    size_horizontal: 1,
+                    size_vertical: 1,
                 },
                 aquifers_enabled: true,
                 ore_veins_enabled: true,
@@ -232,6 +364,7 @@ impl VanillaDatapack {
                 default_fluid: BlockStateRef {
                     name: "minecraft:water".to_owned(),
                 },
+                noise_router: BTreeMap::new(),
             },
         );
         noise_settings.insert(
@@ -241,6 +374,8 @@ impl VanillaDatapack {
                 noise: NoiseRangeDef {
                     min_y: 0,
                     height: 128,
+                    size_horizontal: 1,
+                    size_vertical: 1,
                 },
                 aquifers_enabled: false,
                 ore_veins_enabled: false,
@@ -250,6 +385,7 @@ impl VanillaDatapack {
                 default_fluid: BlockStateRef {
                     name: "minecraft:lava".to_owned(),
                 },
+                noise_router: BTreeMap::new(),
             },
         );
         noise_settings.insert(
@@ -259,6 +395,8 @@ impl VanillaDatapack {
                 noise: NoiseRangeDef {
                     min_y: 0,
                     height: 128,
+                    size_horizontal: 1,
+                    size_vertical: 1,
                 },
                 aquifers_enabled: false,
                 ore_veins_enabled: false,
@@ -268,6 +406,7 @@ impl VanillaDatapack {
                 default_fluid: BlockStateRef {
                     name: "minecraft:air".to_owned(),
                 },
+                noise_router: BTreeMap::new(),
             },
         );
         Self {
@@ -275,6 +414,8 @@ impl VanillaDatapack {
             biomes: BTreeMap::new(),
             placed_features: BTreeMap::new(),
             structures: BTreeMap::new(),
+            noises: BTreeMap::new(),
+            density_functions: BTreeMap::new(),
         }
     }
 }
@@ -301,6 +442,25 @@ mod tests {
         buf.extend_from_slice(&0_u16.to_le_bytes());
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn datapack_loads_extracted_server_worldgen_when_available() {
+        let Ok(dir) = std::env::var("RADBYTE_VANILLA_DATAPACK_DIR") else {
+            return;
+        };
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(Path::new(&dir)));
+        assert!(!pack.noises.is_empty(), "no noises loaded");
+        assert!(
+            !pack.density_functions.is_empty(),
+            "no density functions loaded"
+        );
+        assert!(
+            pack.noise_settings["overworld"]
+                .noise_router
+                .contains_key("final_density"),
+            "overworld noise router missing final_density"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod biome;
 pub mod biome_ids;
 pub mod datapack;
 pub mod density;
+pub mod density_json;
 pub mod end;
 pub mod features;
 pub mod nether;
@@ -156,15 +157,14 @@ pub struct VanillaOverworldGenerator {
     cave_spaghetti: NormalNoise,
     cave_noodle: NormalNoise,
     aquifer_barrier: NormalNoise,
-    #[allow(dead_code)]
     aquifer_fluid_level_floodedness: NormalNoise,
-    #[allow(dead_code)]
     aquifer_fluid_level_spread: NormalNoise,
-    #[allow(dead_code)]
     aquifer_lava: NormalNoise,
     ore_noise: NormalNoise,
     blended: BlendedNoise,
     final_density: DensityFunction,
+    /// `true` when `final_density` is the resolved vanilla noise router.
+    datapack_density: bool,
 }
 
 impl VanillaOverworldGenerator {
@@ -267,7 +267,108 @@ impl VanillaOverworldGenerator {
             ore_noise,
             blended,
             final_density,
+            datapack_density: false,
         }
+    }
+
+    /// Builds a generator whose `final_density` is the real vanilla noise router
+    /// resolved from `pack` (`noise_settings/overworld.json` + `noise/*` +
+    /// `density_function/**`).
+    ///
+    /// Returns `None` when the datapack lacks the required registries, so callers
+    /// can fall back to [`Self::new`].
+    #[must_use]
+    pub fn from_datapack(seed: i64, pack: &datapack::VanillaDatapack) -> Option<Self> {
+        Self::from_datapack_checked(seed, pack).ok()
+    }
+
+    /// Like [`Self::from_datapack`] but reports why resolution failed.
+    pub fn from_datapack_checked(
+        seed: i64,
+        pack: &datapack::VanillaDatapack,
+    ) -> Result<Self, String> {
+        let settings = pack
+            .noise_settings
+            .get("overworld")
+            .ok_or_else(|| {
+                format!(
+                    "datapack has no 'overworld' noise settings (loaded {} settings, {} noises, {} density functions)",
+                    pack.noise_settings.len(),
+                    pack.noises.len(),
+                    pack.density_functions.len()
+                )
+            })?;
+        let final_json = settings.noise_router.get("final_density").ok_or_else(|| {
+            format!(
+                "overworld noise router has no 'final_density' (keys: {:?})",
+                settings.noise_router.keys().collect::<Vec<_>>()
+            )
+        })?;
+        let mut resolver =
+            density_json::DensityResolver::new(&pack.noises, &pack.density_functions, seed);
+        let final_density = resolver
+            .resolve(final_json)
+            .map_err(|e| format!("cannot resolve final_density: {e}"))?;
+
+        let noise = |name: &str| -> Option<NormalNoise> {
+            let def = pack.noises.get(name)?;
+            let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_with_name(name);
+            Some(NormalNoise::new(
+                &mut rng,
+                def.first_octave(),
+                &def.amplitudes(),
+            ))
+        };
+        let noise_or_default = |name: &str, first_octave: i32, amplitudes: &[f64]| {
+            noise(name).unwrap_or_else(|| {
+                let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_with_name(name);
+                NormalNoise::new(&mut rng, first_octave, amplitudes)
+            })
+        };
+
+        let temperature = noise("minecraft:temperature")
+            .ok_or("datapack has no 'minecraft:temperature' noise")?;
+        let humidity =
+            noise("minecraft:vegetation").ok_or("datapack has no 'minecraft:vegetation' noise")?;
+        let continentalness = noise("minecraft:continentalness")
+            .ok_or("datapack has no 'minecraft:continentalness' noise")?;
+        let erosion =
+            noise("minecraft:erosion").ok_or("datapack has no 'minecraft:erosion' noise")?;
+        let weirdness =
+            noise("minecraft:ridge").ok_or("datapack has no 'minecraft:ridge' noise")?;
+        let cave_cheese = noise_or_default("minecraft:cave_cheese", -8, &[1.0, 1.0]);
+        let cave_spaghetti = noise_or_default("minecraft:spaghetti_2d", -6, &[1.0, 1.0]);
+        let cave_noodle = noise_or_default("minecraft:noodle", -5, &[1.0, 1.0]);
+        let aquifer_barrier = noise_or_default("minecraft:aquifer_barrier", -6, &[1.0, 0.5]);
+        let aquifer_fluid_level_floodedness =
+            noise_or_default("minecraft:aquifer_fluid_level_floodedness", -6, &[1.0, 1.0]);
+        let aquifer_fluid_level_spread =
+            noise_or_default("minecraft:aquifer_fluid_level_spread", -6, &[1.0, 1.0]);
+        let aquifer_lava = noise_or_default("minecraft:aquifer_lava", -4, &[1.0]);
+        let ore_noise = noise_or_default("minecraft:ore_vein_a", -4, &[1.0, 1.0]);
+        let blended = BlendedNoise::new(
+            &mut Xoroshiro128PlusPlus::from_seed(seed).fork_with_name("minecraft:terrain"),
+        );
+
+        Ok(Self {
+            seed,
+            temperature,
+            humidity,
+            continentalness,
+            erosion,
+            weirdness,
+            cave_cheese,
+            cave_spaghetti,
+            cave_noodle,
+            aquifer_barrier,
+            aquifer_fluid_level_floodedness,
+            aquifer_fluid_level_spread,
+            aquifer_lava,
+            ore_noise,
+            blended,
+            final_density,
+            datapack_density: true,
+        })
     }
 
     /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`)
@@ -322,13 +423,17 @@ impl VanillaOverworldGenerator {
         cont_boost + ridge_boost + river_carve + noise_3d - 0.35
     }
 
-    /// Computes the surface Y height at world `(wx, wz)` using `final_density` + 3D multi-noise offset.
+    /// Computes the surface Y height at world `(wx, wz)` using `final_density` (+ fallback 3D offset).
     #[must_use]
     pub fn surface_height_at(&self, wx: i32, wz: i32) -> i32 {
         for wy in (MIN_WORLD_Y..320).rev() {
-            if self.final_density.compute(wx, wy, wz) + self.compute_3d_density_offset(wx, wy, wz)
-                > 0.0
-            {
+            let density = self.final_density.compute(wx, wy, wz)
+                + if self.datapack_density {
+                    0.0
+                } else {
+                    self.compute_3d_density_offset(wx, wy, wz)
+                };
+            if density > 0.0 {
                 return wy;
             }
         }
@@ -379,13 +484,16 @@ impl VanillaOverworldGenerator {
                 let surface_biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
                 biomes[lx * 16 + lz] = surface_biome;
 
-                // Find surface height from interpolated density + 3D multi-noise offset.
+                // Find surface height from interpolated density (+ fallback 3D offset).
                 let mut surface_y = MIN_WORLD_Y;
                 for wy in (MIN_WORLD_Y..320).rev() {
-                    if noise_chunk.sample_local(lx, wy, lz)
-                        + self.compute_3d_density_offset(wx, wy, wz)
-                        > 0.0
-                    {
+                    let density = noise_chunk.sample_local(lx, wy, lz)
+                        + if self.datapack_density {
+                            0.0
+                        } else {
+                            self.compute_3d_density_offset(wx, wy, wz)
+                        };
+                    if density > 0.0 {
                         surface_y = wy;
                         break;
                     }
@@ -406,24 +514,27 @@ impl VanillaOverworldGenerator {
                         }
                     } else {
                         let density = noise_chunk.sample_local(lx, wy, lz)
-                            + self.compute_3d_density_offset(wx, wy, wz);
+                            + if self.datapack_density {
+                                0.0
+                            } else {
+                                self.compute_3d_density_offset(wx, wy, wz)
+                            };
                         if density <= 0.0 {
                             if wy <= SEA_LEVEL {
                                 palette.water
                             } else {
                                 palette.air
                             }
-                        } else if self.is_cave(wx, wy, wz) {
-                            // Use aquifer barrier for water placement in caves (v12.39 baseline)
-                            if wy < -54 {
+                        } else if !self.datapack_density && self.is_cave(wx, wy, wz) {
+                            // Aquifer approximation using all four vanilla aquifer noises.
+                            let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
+                            let barrier = self.aquifer_barrier.sample(px, py, pz);
+                            let flooded = self.aquifer_fluid_level_floodedness.sample(px, py, pz);
+                            let spread = self.aquifer_fluid_level_spread.sample(px, py, pz);
+                            let lava = self.aquifer_lava.sample(px, py, pz);
+                            if wy < -54 && lava > -0.3 {
                                 palette.lava
-                            } else if self.aquifer_barrier.sample(
-                                f64::from(wx),
-                                f64::from(wy),
-                                f64::from(wz),
-                            ) > 0.35
-                                && wy <= 48
-                            {
+                            } else if barrier > 0.35 && flooded + spread > 0.0 && wy <= 48 {
                                 palette.water
                             } else {
                                 palette.air
@@ -558,6 +669,21 @@ impl VanillaOverworldGenerator {
 mod tests {
     use super::random::LegacyRandom;
     use super::*;
+
+    #[test]
+    fn datapack_density_profile_is_sane_when_available() {
+        let Ok(dir) = std::env::var("RADBYTE_VANILLA_DATAPACK_DIR") else {
+            return;
+        };
+        let pack =
+            datapack::VanillaDatapack::load_from_jar_or_fallback(Some(std::path::Path::new(&dir)));
+        let generator = VanillaOverworldGenerator::from_datapack_checked(5, &pack)
+            .expect("resolved datapack generator");
+        // Deep underground is solid, high sky is empty.
+        assert!(generator.final_density.compute(0, -60, 0) > 0.0);
+        assert!(generator.final_density.compute(37, -40, -21) > 0.0);
+        assert!(generator.final_density.compute(0, 200, 0) < 0.0);
+    }
 
     #[test]
     fn xoroshiro_and_legacy_random_are_deterministic() {

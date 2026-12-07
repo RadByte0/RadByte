@@ -279,10 +279,22 @@ pub fn compare_vanilla_region_dir(
     chunks: &[(i32, i32)],
     regs: &Version26_3Registries,
 ) -> Result<RegionDiffReport, AnvilDecodeError> {
+    let generator = VanillaOverworldGenerator::new(seed);
+    compare_vanilla_region_dir_with_generator(world_dir, &generator, chunks, regs)
+}
+
+/// Compares Vanilla `.mca` chunks in `world_dir` against a preconfigured `generator`
+/// (e.g. one built from the real datapack with
+/// [`VanillaOverworldGenerator::from_datapack`]).
+pub fn compare_vanilla_region_dir_with_generator(
+    world_dir: &Path,
+    generator: &VanillaOverworldGenerator,
+    chunks: &[(i32, i32)],
+    regs: &Version26_3Registries,
+) -> Result<RegionDiffReport, AnvilDecodeError> {
     let wg_palette = WorldgenPalette::from_provider(regs.provider().as_ref())
         .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
     let palette = VanillaBlockPalette::from_worldgen(&wg_palette);
-    let generator = VanillaOverworldGenerator::new(seed);
 
     let mut chunks_compared = 0_usize;
     let mut chunks_missing = 0_usize;

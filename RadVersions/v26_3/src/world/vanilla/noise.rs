@@ -213,6 +213,8 @@ pub struct BlendedNoise {
     min_limit: PerlinNoise,
     max_limit: PerlinNoise,
     main_noise: PerlinNoise,
+    xz_scale: f64,
+    y_scale: f64,
 }
 
 impl BlendedNoise {
@@ -222,16 +224,27 @@ impl BlendedNoise {
     /// 8 octaves for the main noise.
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
+        Self::with_scales(rng, 1.0, 1.0)
+    }
+
+    /// Constructs `BlendedNoise` with explicit horizontal/vertical coordinate scales.
+    #[must_use]
+    pub fn with_scales(rng: &mut Xoroshiro128PlusPlus, xz_scale: f64, y_scale: f64) -> Self {
         Self {
             min_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
             max_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
             main_noise: PerlinNoise::new(rng, -7, &[1.0; 8]),
+            xz_scale,
+            y_scale,
         }
     }
 
     /// Samples blended 3D terrain noise at `(x, y, z)`.
     #[must_use]
     pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
+        let x = x * self.xz_scale;
+        let y = y * self.y_scale;
+        let z = z * self.xz_scale;
         let selector = (self.main_noise.sample(x * 0.5, y * 0.5, z * 0.5) * 12.8).clamp(0.0, 1.0);
         let min_v = self.min_limit.sample(x, y, z);
         let max_v = self.max_limit.sample(x, y, z);

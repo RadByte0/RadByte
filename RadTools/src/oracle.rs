@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use rad_core::version_package::LoadedVersionPackage;
 use rad_version_26_3::registries::{ArcPackageRegistryProvider, Version26_3Registries};
-use rad_version_26_3::world::vanilla::oracle::compare_vanilla_region_dir;
+use rad_version_26_3::world::vanilla::VanillaOverworldGenerator;
+use rad_version_26_3::world::vanilla::datapack::VanillaDatapack;
+use rad_version_26_3::world::vanilla::oracle::compare_vanilla_region_dir_with_generator;
 
 /// Parsed `oracle-worldgen` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub struct WorldgenOracleArgs {
     pub package: PathBuf,
     /// Chunk radius around the origin (`-radius..=radius` on both axes).
     pub radius: i32,
+    /// Optional vanilla datapack (server jar or extracted `data/minecraft/worldgen`).
+    pub datapack: Option<PathBuf>,
 }
 
 impl WorldgenOracleArgs {
@@ -28,6 +32,7 @@ impl WorldgenOracleArgs {
         let mut seed = None;
         let mut package = None;
         let mut radius = 2_i32;
+        let mut datapack = None;
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             let value = iter
@@ -49,6 +54,7 @@ impl WorldgenOracleArgs {
                         .parse::<i32>()
                         .map_err(|e| format!("invalid --radius '{value}': {e}"))?;
                 }
+                Some("--datapack") => datapack = Some(PathBuf::from(value)),
                 other => return Err(format!("unknown flag {other:?}")),
             }
         }
@@ -57,6 +63,7 @@ impl WorldgenOracleArgs {
             seed: seed.ok_or("--seed is required")?,
             package: package.ok_or("--package is required")?,
             radius: radius.clamp(0, 32),
+            datapack,
         })
     }
 
@@ -80,9 +87,20 @@ pub fn run(args: &WorldgenOracleArgs) -> Result<String, String> {
     let provider = Arc::new(ArcPackageRegistryProvider(Arc::new(package)));
     let regs = Version26_3Registries::from_provider(provider, false)
         .map_err(|e| format!("cannot resolve 26.3 registries: {e}"))?;
-    let report =
-        compare_vanilla_region_dir(&args.world_dir, args.seed, &args.chunk_coords(), &regs)
-            .map_err(|e| format!("cannot compare region directory: {e:?}"))?;
+    let generator = match &args.datapack {
+        Some(path) => {
+            let pack = VanillaDatapack::load_from_jar_or_fallback(Some(path));
+            VanillaOverworldGenerator::from_datapack_checked(args.seed, &pack)?
+        }
+        None => VanillaOverworldGenerator::new(args.seed),
+    };
+    let report = compare_vanilla_region_dir_with_generator(
+        &args.world_dir,
+        &generator,
+        &args.chunk_coords(),
+        &regs,
+    )
+    .map_err(|e| format!("cannot compare region directory: {e:?}"))?;
     Ok(report.format_report())
 }
 
@@ -102,6 +120,7 @@ mod tests {
     };
     use rad_version_26_3::registries::synthetic_26_3_test_provider;
     use rad_version_26_3::world::anvil::AnvilRegion;
+    use rad_version_26_3::world::vanilla::oracle::compare_vanilla_region_dir;
     use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
 
     /// Synthetic provider extended with every block `WorldgenPalette` requires.

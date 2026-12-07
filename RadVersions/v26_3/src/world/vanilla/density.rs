@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use super::noise::NormalNoise;
+use super::noise::{BlendedNoise, NormalNoise};
 
 /// Piecewise cubic Hermite spline used for Overworld `offset`, `factor`, and `jaggedness`.
 #[derive(Debug, Clone)]
@@ -87,6 +87,70 @@ impl CubicSpline {
     }
 }
 
+/// Nested vanilla spline: control points whose values are either constants or
+/// further splines over other density functions.
+#[derive(Debug, Clone)]
+pub struct SplineTree {
+    /// Density function providing the spline coordinate.
+    pub coordinate: Box<DensityFunction>,
+    /// `(location, value, derivative)` control points sorted by location.
+    pub points: Vec<(f64, SplineValue, f64)>,
+}
+
+/// Value of a [`SplineTree`] control point.
+#[derive(Debug, Clone)]
+pub enum SplineValue {
+    /// Constant value.
+    Constant(f64),
+    /// Nested spline evaluated at the same position.
+    Spline(Box<SplineTree>),
+    /// Arbitrary density function evaluated at the same position.
+    Function(Box<DensityFunction>),
+}
+
+impl SplineValue {
+    fn eval(&self, x: i32, y: i32, z: i32) -> f64 {
+        match self {
+            Self::Constant(v) => *v,
+            Self::Spline(tree) => tree.eval(x, y, z),
+            Self::Function(df) => df.compute(x, y, z),
+        }
+    }
+}
+
+impl SplineTree {
+    /// Evaluates the spline at `(x, y, z)` using cubic Hermite interpolation.
+    #[must_use]
+    pub fn eval(&self, x: i32, y: i32, z: i32) -> f64 {
+        let value = self.coordinate.compute(x, y, z);
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        let first = &self.points[0];
+        if value <= first.0 {
+            return first.1.eval(x, y, z) + first.2 * (value - first.0);
+        }
+        let last = &self.points[self.points.len() - 1];
+        if value >= last.0 {
+            return last.1.eval(x, y, z) + last.2 * (value - last.0);
+        }
+        for window in self.points.windows(2) {
+            let (x0, v0, d0) = &window[0];
+            let (x1, v1, d1) = &window[1];
+            if value >= *x0 && value <= *x1 {
+                let value0 = v0.eval(x, y, z);
+                let value1 = v1.eval(x, y, z);
+                let dx = (x1 - x0).max(1e-9);
+                let t = (value - x0) / dx;
+                let a = d0 * dx - (value1 - value0);
+                let b = -d1 * dx + (value1 - value0);
+                return (1.0 - t) * value0 + t * value1 + t * (1.0 - t) * (a * (1.0 - t) + b * t);
+            }
+        }
+        0.0
+    }
+}
+
 /// Vanilla `DensityFunction` AST node with chunk-level caching wrappers.
 #[derive(Debug, Clone)]
 pub enum DensityFunction {
@@ -115,6 +179,8 @@ pub enum DensityFunction {
     },
     /// Addition.
     Add(Box<DensityFunction>, Box<DensityFunction>),
+    /// Subtraction (`left - right`).
+    Sub(Box<DensityFunction>, Box<DensityFunction>),
     /// Multiplication.
     Mul(Box<DensityFunction>, Box<DensityFunction>),
     /// Minimum.
@@ -155,9 +221,23 @@ pub enum DensityFunction {
         cache: Arc<RwLock<HashMap<(i32, i32, i32, i32), f64>>>,
     },
     /// Single-evaluation cache wrapper - caches the first evaluation result.
-    CacheOnce(Box<DensityFunction>),
+    CacheOnce {
+        inner: Box<DensityFunction>,
+        cache: Arc<RwLock<Option<(i32, i32, i32, f64)>>>,
+    },
     /// Cell-interpolated wrapper - evaluates at 4x8x4 cell boundaries and trilinearly interpolates.
     Interpolated(Box<DensityFunction>),
+    /// Nested vanilla spline tree.
+    SplineTree(Box<SplineTree>),
+    /// Vanilla `OldBlendedNoise` terrain sampler.
+    Blended(BlendedNoise),
+    /// Vanilla `find_top_surface`: highest Y where the input is positive.
+    FindTopSurface {
+        input: Box<DensityFunction>,
+        lower_bound: i32,
+        upper_bound: i32,
+        cell_height: i32,
+    },
 }
 
 impl DensityFunction {
@@ -177,10 +257,10 @@ impl DensityFunction {
                 shift_y,
                 shift_z,
             } => {
-                let sx = f64::from(x) + shift_x.compute(x, y, z);
-                let sy = f64::from(y) + shift_y.compute(x, y, z);
-                let sz = f64::from(z) + shift_z.compute(x, y, z);
-                noise.sample(sx * xz_scale, sy * y_scale, sz * xz_scale)
+                let sx = f64::from(x) * xz_scale + shift_x.compute(x, y, z);
+                let sy = f64::from(y) * y_scale + shift_y.compute(x, y, z);
+                let sz = f64::from(z) * xz_scale + shift_z.compute(x, y, z);
+                noise.sample(sx, sy, sz)
             }
             Self::Spline(input, spline) => spline.eval(input.compute(x, y, z)),
             Self::RangeChoice {
@@ -198,6 +278,7 @@ impl DensityFunction {
                 }
             }
             Self::Add(a, b) => a.compute(x, y, z) + b.compute(x, y, z),
+            Self::Sub(a, b) => a.compute(x, y, z) - b.compute(x, y, z),
             Self::Mul(a, b) => a.compute(x, y, z) * b.compute(x, y, z),
             Self::Min(a, b) => a.compute(x, y, z).min(b.compute(x, y, z)),
             Self::Max(a, b) => a.compute(x, y, z).max(b.compute(x, y, z)),
@@ -270,32 +351,40 @@ impl DensityFunction {
                     inner.compute(x, y, z)
                 }
             }
-            Self::CacheOnce(inner) => {
-                // Single evaluation cache using thread-local storage
-                // Uses Option<f64> for cleaner semantics than the previous complex version
-                thread_local! {
-                    static CACHE_COORDS: std::cell::RefCell<Option<(i32, i32, i32)>> =
-                        std::cell::RefCell::new(None);
-                    static CACHED_VALUE: std::cell::RefCell<Option<f64>> =
-                        std::cell::RefCell::new(None);
-                }
-                CACHE_COORDS.with(|cc| {
-                    CACHED_VALUE.with(|cv| {
-                        // Check if we have a cached value for this coordinate
-                        if let Some((cx, cy, cz)) = *cc.borrow() {
-                            if cx == x && cy == y && cz == z {
-                                return cv.borrow().unwrap();
-                            }
+            Self::CacheOnce { inner, cache } => {
+                let key = (x, y, z);
+                if let Ok(mut guard) = cache.write() {
+                    if let Some((cx, cy, cz, value)) = *guard {
+                        if (cx, cy, cz) == key {
+                            return value;
                         }
-                        // Compute and cache
-                        let value = inner.compute(x, y, z);
-                        *cc.borrow_mut() = Some((x, y, z));
-                        *cv.borrow_mut() = Some(value);
-                        value
-                    })
-                })
+                    }
+                    let value = inner.compute(x, y, z);
+                    *guard = Some((x, y, z, value));
+                    value
+                } else {
+                    inner.compute(x, y, z)
+                }
             }
             Self::Interpolated(inner) => inner.compute(x, y, z),
+            Self::SplineTree(tree) => tree.eval(x, y, z),
+            Self::Blended(noise) => noise.sample(f64::from(x), f64::from(y), f64::from(z)),
+            Self::FindTopSurface {
+                input,
+                lower_bound,
+                upper_bound,
+                cell_height,
+            } => {
+                let step = (*cell_height).max(1);
+                let mut top_y = *upper_bound;
+                while top_y >= *lower_bound {
+                    if input.compute(x, top_y, z) > 0.0 {
+                        return f64::from(top_y);
+                    }
+                    top_y -= step;
+                }
+                f64::from(*lower_bound)
+            }
         }
     }
 }
