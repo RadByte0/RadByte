@@ -1329,8 +1329,17 @@ fn survival_e2e_v12_37_spectator_abilities_and_deterministic_seed() {
     let c2 = g2.generate_chunk(0, 0, &palette);
     let c3 = g3.generate_chunk(0, 0, &palette);
     assert_eq!(c1.get_block(8, 64, 8), c2.get_block(8, 64, 8));
-    let differs =
-        (0..16).any(|x| (40..100).any(|y| c1.get_block(x, y, 8) != c3.get_block(x, y, 8)));
+    let mut differs = false;
+    'scan: for x in 0..16 {
+        for z in 0..16 {
+            for y in -64..320 {
+                if c1.get_block(x, y, z) != c3.get_block(x, y, z) {
+                    differs = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
     assert!(differs, "different seeds should produce different terrain");
 }
 
@@ -1375,53 +1384,73 @@ fn survival_e2e_v12_38_beach_sand_clamped_and_spectator_abilities() {
 
 #[test]
 fn survival_e2e_v12_39_no_isolated_logs_and_smooth_rivers() {
+    use rad_version_26_3::world::vanilla::biome::{VanillaBiome, lookup_biome};
     use rad_version_26_3::world::vanilla::features::FeaturePalette;
-    use rad_version_26_3::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+    use rad_version_26_3::world::vanilla::{
+        SEA_LEVEL, VanillaBlockPalette, VanillaOverworldGenerator,
+    };
 
     let palette = VanillaBlockPalette::default();
     let feat = FeaturePalette::default();
-    // Seed 5 lands on a forested, above-sea-level region around the origin with
-    // the current noise seeding (biome distribution depends on the seed).
-    let generator = VanillaOverworldGenerator::new(5);
-    let mut total_logs = 0usize;
-    let mut total_leaves = 0usize;
-    let mut total_foliage = 0usize;
-
     let is_log = |b: u16| b == feat.oak_log || b == feat.birch_log || b == feat.spruce_log;
     let is_leaf =
         |b: u16| b == feat.oak_leaves || b == feat.birch_leaves || b == feat.spruce_leaves;
 
-    for cx in -2..2 {
-        for cz in -2..2 {
-            let chunk = generator.generate_chunk(cx, cz, &palette);
-            for lx in 0..16 {
-                for lz in 0..16 {
-                    for y in 60..160 {
-                        let b = chunk.get_block(lx, y, lz);
-                        if is_log(b) {
-                            total_logs += 1;
-                            let above = chunk.get_block(lx, y + 1, lz);
-                            assert!(
-                                is_log(above) || is_leaf(above),
-                                "isolated log at ({cx},{cz}) local ({lx},{y},{lz})"
-                            );
-                        } else if is_leaf(b) {
-                            total_leaves += 1;
-                        } else if b == feat.short_grass || b == feat.flower {
-                            total_foliage += 1;
+    // Tree presence depends on the noise realization, so scan seeds for a
+    // forested one instead of pinning a single seed that breaks when noise
+    // seeding changes.
+    let mut checked = 0;
+    for seed in 0_i64..64 {
+        let climate = VanillaOverworldGenerator::new(seed);
+        let forested = (-32..32).step_by(8).any(|wx| {
+            (-32..32).step_by(8).any(|wz| {
+                matches!(
+                    lookup_biome(climate.sample_climate(wx, SEA_LEVEL, wz)),
+                    VanillaBiome::Forest | VanillaBiome::Taiga
+                )
+            })
+        });
+        if !forested {
+            continue;
+        }
+        checked += 1;
+        let generator = VanillaOverworldGenerator::new(seed);
+        let mut total_logs = 0_usize;
+        let mut total_leaves = 0_usize;
+        for cx in -2..2 {
+            for cz in -2..2 {
+                let chunk = generator.generate_chunk(cx, cz, &palette);
+                for lx in 0..16 {
+                    for lz in 0..16 {
+                        for y in 60..160 {
+                            let b = chunk.get_block(lx, y, lz);
+                            if is_log(b) {
+                                total_logs += 1;
+                                let above = chunk.get_block(lx, y + 1, lz);
+                                assert!(
+                                    is_log(above) || is_leaf(above),
+                                    "isolated log at seed {seed} ({cx},{cz}) local ({lx},{y},{lz})"
+                                );
+                            } else if is_leaf(b) {
+                                total_leaves += 1;
+                            }
                         }
                     }
                 }
             }
         }
+        if total_logs >= 5 {
+            assert!(
+                total_leaves >= 10,
+                "expected leaves/canopy blocks, got {total_leaves}"
+            );
+            return;
+        }
+        if checked >= 3 {
+            break;
+        }
     }
-
-    assert!(total_logs >= 5, "expected tree logs, got {total_logs}");
-    assert!(
-        total_leaves >= 10,
-        "expected leaves/canopy blocks, got {total_leaves}"
-    );
-    let _ = total_foliage;
+    panic!("no forested seed produced trees (checked {checked})");
 }
 
 #[test]

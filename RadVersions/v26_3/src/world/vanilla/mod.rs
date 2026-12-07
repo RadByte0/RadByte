@@ -17,7 +17,7 @@ pub mod structures;
 use biome::{ClimatePoint, VanillaBiome, lookup_biome};
 use density::{CubicSpline, DensityFunction, NoiseChunk};
 use noise::{BlendedNoise, NormalNoise};
-use random::{Xoroshiro128PlusPlus, positional_named};
+use random::Xoroshiro128PlusPlus;
 
 use crate::world::OVERWORLD_SECTIONS;
 use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
@@ -313,9 +313,11 @@ impl VanillaOverworldGenerator {
             .resolve(final_json)
             .map_err(|e| format!("cannot resolve final_density: {e}"))?;
 
+        let mut base_rng = Xoroshiro128PlusPlus::from_seed(seed);
+        let factory = base_rng.fork_positional_factory();
         let noise = |name: &str| -> Option<NormalNoise> {
             let def = pack.noises.get(name)?;
-            let mut rng = positional_named(seed, name);
+            let mut rng = factory.fork_with_name(name);
             Some(NormalNoise::new(
                 &mut rng,
                 def.first_octave(),
@@ -324,7 +326,7 @@ impl VanillaOverworldGenerator {
         };
         let noise_or_default = |name: &str, first_octave: i32, amplitudes: &[f64]| {
             noise(name).unwrap_or_else(|| {
-                let mut rng = positional_named(seed, name);
+                let mut rng = factory.fork_with_name(name);
                 NormalNoise::new(&mut rng, first_octave, amplitudes)
             })
         };
@@ -349,7 +351,7 @@ impl VanillaOverworldGenerator {
             noise_or_default("minecraft:aquifer_fluid_level_spread", -6, &[1.0, 1.0]);
         let aquifer_lava = noise_or_default("minecraft:aquifer_lava", -4, &[1.0]);
         let ore_noise = noise_or_default("minecraft:ore_vein_a", -4, &[1.0, 1.0]);
-        let mut terrain_rng = positional_named(seed, "minecraft:terrain");
+        let mut terrain_rng = factory.fork_with_name("minecraft:terrain");
         let blended = BlendedNoise::new(&mut terrain_rng);
         let preliminary_surface_level = settings
             .noise_router

@@ -126,19 +126,33 @@ impl Xoroshiro128PlusPlus {
         result
     }
 
+    /// Generates the next 32-bit unsigned integer (upper half of `next_long`).
+    #[inline]
+    pub fn next_u32(&mut self) -> u32 {
+        (self.next_long() >> 32) as u32
+    }
+
     /// Generates the next 32-bit signed integer.
     #[inline]
     pub fn next_int(&mut self) -> i32 {
         (self.next_long() & 0xFFFF_FFFF) as i32
     }
 
-    /// Generates a bounded non-negative integer in `0..bound`.
+    /// Generates a bounded non-negative integer in `0..bound` using Lemire's
+    /// multiply-shift method with rejection.
     #[inline]
     pub fn next_int_bounded(&mut self, bound: u32) -> u32 {
         if bound <= 1 {
             return 0;
         }
-        ((self.next_long() >> 32) % u64::from(bound)) as u32
+        let bound = u64::from(bound);
+        loop {
+            let product = u64::from(self.next_u32()).wrapping_mul(bound);
+            if (product & 0xFFFF_FFFF) < bound {
+                continue;
+            }
+            return (product >> 32) as u32;
+        }
     }
 
     /// Generates a uniform `f64` in `[0.0, 1.0)`.
@@ -200,8 +214,8 @@ impl Xoroshiro128PlusPlus {
 /// `RandomState` chain: `from_seed(seed).fork_positional().fork_with_name(name)`.
 #[must_use]
 pub fn positional_named(seed: i64, name: &str) -> Xoroshiro128PlusPlus {
-    let base = Xoroshiro128PlusPlus::from_seed(seed);
-    base.fork_with_name(name)
+    let mut base = Xoroshiro128PlusPlus::from_seed(seed);
+    base.fork_positional_factory().fork_with_name(name)
 }
 
 /// Vanilla `LegacyRandom` (`java.util.Random` 48-bit LCG).

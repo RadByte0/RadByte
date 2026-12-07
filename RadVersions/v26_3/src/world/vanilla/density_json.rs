@@ -13,13 +13,13 @@ use serde_json::Value;
 use super::datapack::NoiseDef;
 use super::density::{DensityFunction, SplineTree, SplineValue};
 use super::noise::{BlendedNoise, NormalNoise};
-use super::random::positional_named;
+use super::random::Xoroshiro128PlusPlus;
 
 /// Resolves density-function JSON using the datapack's noise and density registries.
 pub struct DensityResolver<'a> {
     noises: &'a BTreeMap<String, NoiseDef>,
     named: &'a BTreeMap<String, Value>,
-    seed: i64,
+    factory: Xoroshiro128PlusPlus,
     resolved: HashMap<String, DensityFunction>,
     resolving: Vec<String>,
 }
@@ -32,10 +32,12 @@ impl<'a> DensityResolver<'a> {
         named: &'a BTreeMap<String, Value>,
         seed: i64,
     ) -> Self {
+        let mut base = Xoroshiro128PlusPlus::from_seed(seed);
+        let factory = base.fork_positional_factory();
         Self {
             noises,
             named,
-            seed,
+            factory,
             resolved: HashMap::new(),
             resolving: Vec::new(),
         }
@@ -87,7 +89,7 @@ impl<'a> DensityResolver<'a> {
             .noises
             .get(name)
             .ok_or_else(|| format!("unknown noise '{name}'"))?;
-        let mut rng = positional_named(self.seed, name);
+        let mut rng = self.factory.fork_with_name(name);
         Ok(NormalNoise::new(
             &mut rng,
             def.first_octave(),
@@ -253,23 +255,22 @@ impl<'a> DensityResolver<'a> {
                 shift_y: Box::new(child(self, "shift_y")?),
                 shift_z: Box::new(child(self, "shift_z")?),
             },
-            "minecraft:shift_a" | "minecraft:shift_b" => {
-                let is_a = kind.ends_with("shift_a");
-                DensityFunction::ShiftedNoise {
-                    noise: self.noise_for(
-                        field("noise")?
-                            .as_str()
-                            .ok_or("'shift_a/shift_b.noise' must be a string")?,
-                    )?,
-                    xz_scale: 0.25,
-                    y_scale: 0.0,
-                    shift_x: Box::new(DensityFunction::Constant(0.0)),
-                    shift_y: Box::new(DensityFunction::Constant(if is_a { 4.0 } else { 0.0 })),
-                    shift_z: Box::new(DensityFunction::Constant(if is_a { 0.0 } else { 4.0 })),
-                }
-            }
+            "minecraft:shift_a" => DensityFunction::ShiftA(
+                self.noise_for(
+                    field("noise")?
+                        .as_str()
+                        .ok_or("'shift_a.noise' must be a string")?,
+                )?,
+            ),
+            "minecraft:shift_b" => DensityFunction::ShiftB(
+                self.noise_for(
+                    field("noise")?
+                        .as_str()
+                        .ok_or("'shift_b.noise' must be a string")?,
+                )?,
+            ),
             "minecraft:old_blended_noise" => {
-                let mut rng = positional_named(self.seed, "minecraft:terrain");
+                let mut rng = self.factory.fork_with_name("minecraft:terrain");
                 DensityFunction::Blended(BlendedNoise::with_parameters(
                     &mut rng,
                     number("xz_scale")?,

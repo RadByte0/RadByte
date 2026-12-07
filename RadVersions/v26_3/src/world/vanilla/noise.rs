@@ -157,11 +157,23 @@ impl PerlinNoise {
     }
 }
 
-/// Vanilla `NormalNoise` (dual `PerlinNoise` with `INPUT_FACTOR`).
+/// One octave of a vanilla `NormalNoise`: a pair of single-octave Perlin noises.
+#[derive(Debug, Clone)]
+struct NoiseOctave {
+    first: ImprovedNoise,
+    second: ImprovedNoise,
+    frequency: f64,
+    amplitude: f64,
+}
+
+/// Vanilla `NormalNoise` (paired octave noises with `INPUT_FACTOR`).
+///
+/// Mirrors 26.3 `NormalNoise.create`: two positional factories are forked from
+/// the noise RNG, and each octave seeds its `first`/`second` Perlin noise from
+/// `fromHashOf("octave_<n>")` on the respective factory.
 #[derive(Debug, Clone)]
 pub struct NormalNoise {
-    first: PerlinNoise,
-    second: PerlinNoise,
+    octaves: Vec<NoiseOctave>,
     value_factor: f64,
 }
 
@@ -171,25 +183,39 @@ impl NormalNoise {
     /// Constructs a `NormalNoise` from `rng`, `first_octave`, and `amplitudes`.
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus, first_octave: i32, amplitudes: &[f64]) -> Self {
-        let first = PerlinNoise::new(rng, first_octave, amplitudes);
-        let second = PerlinNoise::new(rng, first_octave, amplitudes);
-        // Vanilla divides by the octave span (last non-zero - first non-zero + 1),
-        // not by the number of non-zero amplitudes.
+        let first_factory = rng.fork_positional_factory();
+        let second_factory = rng.fork_positional_factory();
+        let mut octaves = Vec::with_capacity(amplitudes.len());
+        let mut freq = 2.0_f64.powi(first_octave);
+        // Normalizes the amplitude sum to ~1, like vanilla's octave amplitudes.
+        let mut amp_scale = 2.0_f64.powi(amplitudes.len() as i32 - 1)
+            / (2.0_f64.powi(amplitudes.len() as i32) - 1.0);
         let mut first_non_zero = None;
         let mut last_non_zero = 0usize;
         for (index, &amp) in amplitudes.iter().enumerate() {
             if amp != 0.0 {
                 first_non_zero.get_or_insert(index);
                 last_non_zero = index;
+                let seed_name = format!("octave_{}", first_octave + index as i32);
+                let mut first_rng = first_factory.fork_with_name(&seed_name);
+                let mut second_rng = second_factory.fork_with_name(&seed_name);
+                octaves.push(NoiseOctave {
+                    first: ImprovedNoise::new(&mut first_rng),
+                    second: ImprovedNoise::new(&mut second_rng),
+                    frequency: freq,
+                    amplitude: amp * amp_scale,
+                });
             }
+            freq *= 2.0;
+            amp_scale *= 0.5;
         }
+        // Vanilla divides by the octave span (last non-zero - first non-zero + 1).
         let span = first_non_zero
             .map_or(1, |first| last_non_zero - first + 1)
             .max(1);
         let value_factor = 0.166_666_666_666_666_66 / (0.1 * (1.0 + 1.0 / (span as f64)));
         Self {
-            first,
-            second,
+            octaves,
             value_factor,
         }
     }
@@ -197,13 +223,20 @@ impl NormalNoise {
     /// Samples normalized noise at `(x, y, z)`.
     #[must_use]
     pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
-        let a = self.first.sample(x, y, z);
-        let b = self.second.sample(
-            x * Self::INPUT_FACTOR,
-            y * Self::INPUT_FACTOR,
-            z * Self::INPUT_FACTOR,
-        );
-        (a + b) * self.value_factor
+        let mut total = 0.0;
+        for octave in &self.octaves {
+            let frequency = octave.frequency;
+            total += (octave
+                .first
+                .noise(x * frequency, y * frequency, z * frequency)
+                + octave.second.noise(
+                    x * frequency * Self::INPUT_FACTOR,
+                    y * frequency * Self::INPUT_FACTOR,
+                    z * frequency * Self::INPUT_FACTOR,
+                ))
+                * octave.amplitude;
+        }
+        total * self.value_factor
     }
 }
 

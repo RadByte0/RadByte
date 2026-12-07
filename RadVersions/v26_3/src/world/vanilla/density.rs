@@ -378,7 +378,7 @@ impl DensityFunction {
             Self::ShiftB(noise) => {
                 noise.sample(f64::from(z) * 0.25, f64::from(x) * 0.25, 0.0) * 4.0
             }
-            Self::Blended(noise) => noise.sample(f64::from(x), f64::from(y), f64::from(z)),
+            Self::Blended(noise) => noise.sample_vanilla(f64::from(x), f64::from(y), f64::from(z)),
             Self::FindTopSurface {
                 input,
                 lower_bound,
