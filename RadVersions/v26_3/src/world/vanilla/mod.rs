@@ -773,15 +773,22 @@ impl VanillaOverworldGenerator {
             f64::from(wy) * 0.2,
             f64::from(wz) * 0.2,
         );
-        if ore_v > 0.68 {
+        // Vanilla ores are ~1-3% of stone; the old 0.68 threshold produced ~10%+.
+        if ore_v > 0.90 {
+            let mountain = matches!(biome, VanillaBiome::StonyPeaks | VanillaBiome::SnowyPeaks);
             return match wy {
-                -63..=-16 => palette.diamond_ore,
-                -15..=0 => palette.redstone_ore,
-                1..=32 => palette.lapis_ore,
+                -64..=-16 => {
+                    if mountain {
+                        palette.emerald_ore
+                    } else {
+                        palette.diamond_ore
+                    }
+                }
+                -15..=15 => palette.redstone_ore,
+                16..=32 => palette.lapis_ore,
                 33..=48 => palette.gold_ore,
                 49..=72 => palette.iron_ore,
                 73..=96 => palette.copper_ore,
-                97..=160 => palette.emerald_ore,
                 _ => palette.coal_ore,
             };
         }
