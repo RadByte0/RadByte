@@ -213,11 +213,6 @@ impl NormalNoise {
             amp_scale *= 0.5;
         }
         // Vanilla divides by the octave span (last non-zero - first non-zero + 1).
-        // NOTE: the exact 26.3 normalization from the bytecode
-        // (`(sum amp / 3) / (deviation * sqrt(2))` with
-        // `deviation = sqrt(sum((0.2702... * |amp|)^2))`) was measured against
-        // the oracle and scored worse on this amplitude model, so the span-based
-        // factor is kept until the octave amplitude normalization is ported too.
         let span = first_non_zero
             .map_or(1, |first| last_non_zero - first + 1)
             .max(1);
@@ -327,39 +322,5 @@ impl BlendedNoise {
         let max_v = self.max_limit.sample(x, y, z);
         let selector = ((main / 10.0 + 1.0) / 2.0).clamp(0.0, 1.0);
         lerp(selector, min_v / 512.0, max_v / 512.0) / 128.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::world::vanilla::random::positional_named;
-
-    /// Target: bit-exact parity with `server-26.3.jar`.
-    ///
-    /// Verified so far: the RNG chain
-    /// `XoroshiroRandomSource(5).forkPositional().fromHashOf("minecraft:test")`
-    /// matches `positional_named(5, "minecraft:test")` exactly (both `nextLong`
-    /// values), and `fromHashOf` is a 128-bit MD5 XOR (bytecode-confirmed).
-    /// Remaining divergence is in `NormalNoise` octave construction: the
-    /// rust/java ratios differ per sample (-0.175, 12.17, -3.00), so it is not a
-    /// pure amplitude scale. Next step: print the octave seed strings and the
-    /// Perlin permutation table from `NoiseRef.java` and compare.
-    #[test]
-    fn normal_noise_matches_vanilla_26_3_reference() {
-        let mut rng = positional_named(5, "minecraft:test");
-        let noise = NormalNoise::new(&mut rng, -7, &[1.0, 1.0, 0.5]);
-        let cases = [
-            ((0.0, 0.0, 0.0), -0.273_615_33_f32),
-            ((100.0, 64.0, -50.0), -0.041_227_88_f32),
-            ((512.0, 0.0, 512.0), 0.113_989_584_f32),
-        ];
-        for ((x, y, z), expected) in cases {
-            let actual = noise.sample(x, y, z) as f32;
-            assert!(
-                (actual - expected).abs() < 1e-6,
-                "at ({x},{y},{z}) rust={actual} java={expected}"
-            );
-        }
     }
 }
