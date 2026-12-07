@@ -131,13 +131,16 @@ impl PerlinNoise {
     /// Creates a `PerlinNoise` from `rng`, `first_octave`, and `amplitudes`.
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus, first_octave: i32, amplitudes: &[f64]) -> Self {
+        let factory = rng.fork_positional_factory();
         let mut octaves = Vec::with_capacity(amplitudes.len());
         let mut freq = 2.0_f64.powi(first_octave);
         let mut amp_scale = 2.0_f64.powi(amplitudes.len() as i32 - 1)
             / (2.0_f64.powi(amplitudes.len() as i32) - 1.0);
-        for &amp in amplitudes {
-            let noise = ImprovedNoise::new(rng);
+        for (index, &amp) in amplitudes.iter().enumerate() {
             if amp != 0.0 {
+                let mut oct_rng =
+                    factory.fork_with_name(&format!("octave_{}", first_octave + index as i32));
+                let noise = ImprovedNoise::new(&mut oct_rng);
                 octaves.push((noise, freq, amp * amp_scale));
             }
             freq *= 2.0;

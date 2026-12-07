@@ -200,12 +200,8 @@ impl StructureTemplate {
     }
 }
 
-/// Reads entries matching `prefix` from a ZIP/JAR file using pure Rust (stored + Deflate).
-pub fn read_jar_entries(
-    jar_path: &Path,
-    prefix: &str,
-) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    let data = std::fs::read(jar_path)?;
+/// Reads entries matching `prefix` from a ZIP/JAR byte slice using pure Rust (stored + Deflate).
+fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut off = 0_usize;
     while off + 30 <= data.len() {
@@ -245,7 +241,16 @@ pub fn read_jar_entries(
         }
         off = data_end;
     }
-    Ok(out)
+    out
+}
+
+/// Reads entries matching `prefix` from a ZIP/JAR file using pure Rust (stored + Deflate).
+pub fn read_jar_entries(
+    jar_path: &Path,
+    prefix: &str,
+) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    let data = std::fs::read(jar_path)?;
+    Ok(read_zip_bytes(&data, prefix))
 }
 
 fn read_pack_entries(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
@@ -270,7 +275,17 @@ fn read_pack_entries(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
         }
         Some(out)
     } else if path.is_file() {
-        read_jar_entries(path, "data/minecraft/").ok()
+        let data = std::fs::read(path).ok()?;
+        let direct = read_zip_bytes(&data, "data/minecraft/");
+        if !direct.is_empty() {
+            return Some(direct);
+        }
+        // Mojang bundler JARs store the actual server JAR under META-INF/versions/.
+        let nested = read_zip_bytes(&data, "META-INF/versions/");
+        let (_, inner_bytes) = nested
+            .into_iter()
+            .find(|(name, _)| name.ends_with(".jar"))?;
+        Some(read_zip_bytes(&inner_bytes, "data/minecraft/"))
     } else {
         None
     }

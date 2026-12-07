@@ -355,7 +355,8 @@ impl VanillaOverworldGenerator {
         let blended = BlendedNoise::new(&mut terrain_rng);
         let preliminary_surface_level = settings
             .noise_router
-            .get("preliminary_surface_level")
+            .get("chunk_surface_level")
+            .or_else(|| settings.noise_router.get("preliminary_surface_level"))
             .and_then(|json| resolver.resolve(json).ok());
 
         Ok(Self {
