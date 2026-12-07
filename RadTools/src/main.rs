@@ -11,7 +11,8 @@ fn usage() -> &'static str {
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
-     rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>]"
+     rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>]\n\
+     rad-tools convert-reports <reports-directory> <data-output-directory>"
 }
 
 fn main() {
@@ -66,6 +67,10 @@ fn run() -> Result<(), String> {
             provenance::audit(&root)
         }
         "oracle-worldgen" => oracle::command(&args[1..]),
+        "convert-reports" if args.len() == 3 => rad_core::version_package::convert_mojang_reports(
+            &PathBuf::from(&args[1]),
+            &PathBuf::from(&args[2]),
+        ),
         _ => Err(usage().into()),
     }
 }

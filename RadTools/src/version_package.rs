@@ -66,10 +66,11 @@ pub fn create(data: &Path, library: &Path, versions: &Path) -> Result<(), String
         ("blocks", "blocks"),
         ("entities", "entries"),
         ("menus", "entries"),
+        ("biomes", "entries"),
         ("tags", ""),
     ] {
         let path = data.join(format!("{id}.json"));
-        if id == "tags" && !path.exists() {
+        if (id == "tags" || id == "biomes") && !path.exists() {
             continue;
         }
         let bytes =
