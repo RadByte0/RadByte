@@ -215,6 +215,11 @@ pub struct BlendedNoise {
     main_noise: PerlinNoise,
     xz_scale: f64,
     y_scale: f64,
+    xz_factor: f64,
+    y_factor: f64,
+    /// Reserved for vanilla's smear smoothing; the selector uses the plain main noise.
+    #[allow(dead_code)]
+    smear_scale_multiplier: f64,
 }
 
 impl BlendedNoise {
@@ -230,16 +235,33 @@ impl BlendedNoise {
     /// Constructs `BlendedNoise` with explicit horizontal/vertical coordinate scales.
     #[must_use]
     pub fn with_scales(rng: &mut Xoroshiro128PlusPlus, xz_scale: f64, y_scale: f64) -> Self {
+        Self::with_parameters(rng, xz_scale, y_scale, 80.0, 160.0, 8.0)
+    }
+
+    /// Constructs `BlendedNoise` with the full vanilla parameter set from
+    /// `worldgen/density_function/*/base_3d_noise.json`.
+    #[must_use]
+    pub fn with_parameters(
+        rng: &mut Xoroshiro128PlusPlus,
+        xz_scale: f64,
+        y_scale: f64,
+        xz_factor: f64,
+        y_factor: f64,
+        smear_scale_multiplier: f64,
+    ) -> Self {
         Self {
             min_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
             max_limit: PerlinNoise::new(rng, -15, &[1.0; 16]),
             main_noise: PerlinNoise::new(rng, -7, &[1.0; 8]),
             xz_scale,
             y_scale,
+            xz_factor,
+            y_factor,
+            smear_scale_multiplier,
         }
     }
 
-    /// Samples blended 3D terrain noise at `(x, y, z)`.
+    /// Samples blended 3D terrain noise at `(x, y, z)` with the legacy scaling.
     #[must_use]
     pub fn sample(&self, x: f64, y: f64, z: f64) -> f64 {
         let x = x * self.xz_scale;
@@ -249,5 +271,20 @@ impl BlendedNoise {
         let min_v = self.min_limit.sample(x, y, z);
         let max_v = self.max_limit.sample(x, y, z);
         lerp(selector, min_v, max_v)
+    }
+
+    /// Samples the exact vanilla `OldBlendedNoise` formula.
+    #[must_use]
+    pub fn sample_vanilla(&self, x: f64, y: f64, z: f64) -> f64 {
+        let x = x * 684.412 * self.xz_scale;
+        let y = y * 684.412 * self.y_scale;
+        let z = z * 684.412 * self.xz_scale;
+        let main =
+            self.main_noise
+                .sample(x / self.xz_factor, y / self.y_factor, z / self.xz_factor);
+        let min_v = self.min_limit.sample(x, y, z);
+        let max_v = self.max_limit.sample(x, y, z);
+        let selector = ((main / 10.0 + 1.0) / 2.0).clamp(0.0, 1.0);
+        lerp(selector, min_v / 512.0, max_v / 512.0) / 128.0
     }
 }

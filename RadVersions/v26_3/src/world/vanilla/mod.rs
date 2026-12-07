@@ -17,7 +17,7 @@ pub mod structures;
 use biome::{ClimatePoint, VanillaBiome, lookup_biome};
 use density::{CubicSpline, DensityFunction, NoiseChunk};
 use noise::{BlendedNoise, NormalNoise};
-use random::Xoroshiro128PlusPlus;
+use random::{Xoroshiro128PlusPlus, positional_named};
 
 use crate::world::OVERWORLD_SECTIONS;
 use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
@@ -165,6 +165,8 @@ pub struct VanillaOverworldGenerator {
     final_density: DensityFunction,
     /// `true` when `final_density` is the resolved vanilla noise router.
     datapack_density: bool,
+    /// Resolved `preliminary_surface_level` used to separate sky water from aquifers.
+    preliminary_surface_level: Option<DensityFunction>,
 }
 
 impl VanillaOverworldGenerator {
@@ -268,6 +270,7 @@ impl VanillaOverworldGenerator {
             blended,
             final_density,
             datapack_density: false,
+            preliminary_surface_level: None,
         }
     }
 
@@ -312,7 +315,7 @@ impl VanillaOverworldGenerator {
 
         let noise = |name: &str| -> Option<NormalNoise> {
             let def = pack.noises.get(name)?;
-            let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_with_name(name);
+            let mut rng = positional_named(seed, name);
             Some(NormalNoise::new(
                 &mut rng,
                 def.first_octave(),
@@ -321,7 +324,7 @@ impl VanillaOverworldGenerator {
         };
         let noise_or_default = |name: &str, first_octave: i32, amplitudes: &[f64]| {
             noise(name).unwrap_or_else(|| {
-                let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_with_name(name);
+                let mut rng = positional_named(seed, name);
                 NormalNoise::new(&mut rng, first_octave, amplitudes)
             })
         };
@@ -346,9 +349,12 @@ impl VanillaOverworldGenerator {
             noise_or_default("minecraft:aquifer_fluid_level_spread", -6, &[1.0, 1.0]);
         let aquifer_lava = noise_or_default("minecraft:aquifer_lava", -4, &[1.0]);
         let ore_noise = noise_or_default("minecraft:ore_vein_a", -4, &[1.0, 1.0]);
-        let blended = BlendedNoise::new(
-            &mut Xoroshiro128PlusPlus::from_seed(seed).fork_with_name("minecraft:terrain"),
-        );
+        let mut terrain_rng = positional_named(seed, "minecraft:terrain");
+        let blended = BlendedNoise::new(&mut terrain_rng);
+        let preliminary_surface_level = settings
+            .noise_router
+            .get("preliminary_surface_level")
+            .and_then(|json| resolver.resolve(json).ok());
 
         Ok(Self {
             seed,
@@ -368,6 +374,7 @@ impl VanillaOverworldGenerator {
             blended,
             final_density,
             datapack_density: true,
+            preliminary_surface_level,
         })
     }
 
@@ -500,6 +507,13 @@ impl VanillaOverworldGenerator {
                 }
                 surface_ys[lx * 16 + lz] = surface_y;
                 col.set_biome_column(lx, lz, palette.biomes.overworld(surface_biome));
+                let preliminary_surface = if self.datapack_density {
+                    self.preliminary_surface_level
+                        .as_ref()
+                        .map_or(f64::from(surface_y), |df| df.compute(wx, 0, wz))
+                } else {
+                    f64::from(surface_y)
+                };
 
                 for wy in MIN_WORLD_Y..320 {
                     let block = if wy == MIN_WORLD_Y {
@@ -520,7 +534,22 @@ impl VanillaOverworldGenerator {
                                 self.compute_3d_density_offset(wx, wy, wz)
                             };
                         if density <= 0.0 {
-                            if wy <= SEA_LEVEL {
+                            if self.datapack_density {
+                                let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
+                                if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
+                                    palette.water
+                                } else if f64::from(wy) <= preliminary_surface {
+                                    if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
+                                        palette.lava
+                                    } else if self.aquifer_is_water(px, py, pz) {
+                                        palette.water
+                                    } else {
+                                        palette.air
+                                    }
+                                } else {
+                                    palette.air
+                                }
+                            } else if wy <= SEA_LEVEL {
                                 palette.water
                             } else {
                                 palette.air
@@ -568,6 +597,19 @@ impl VanillaOverworldGenerator {
         structures::place_structures_in_chunk(self.seed, cx, cz, &mut col, &palette.structures);
 
         col
+    }
+
+    /// Approximates vanilla `NoiseBasedAquifer` substance selection: the barrier
+    /// noise decides whether a cell is open, while floodedness/spread provide the
+    /// local fluid level.
+    fn aquifer_is_water(&self, x: f64, y: f64, z: f64) -> bool {
+        let barrier = self.aquifer_barrier.sample(x, y, z);
+        if barrier > -0.1 {
+            return false;
+        }
+        let flooded = self.aquifer_fluid_level_floodedness.sample(x, y, z);
+        let spread = self.aquifer_fluid_level_spread.sample(x, y, z);
+        flooded + spread * 0.5 > 0.6
     }
 
     fn is_cave(&self, wx: i32, wy: i32, wz: i32) -> bool {

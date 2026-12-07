@@ -229,6 +229,10 @@ pub enum DensityFunction {
     Interpolated(Box<DensityFunction>),
     /// Nested vanilla spline tree.
     SplineTree(Box<SplineTree>),
+    /// Vanilla `shift_a`: `noise.sample(x*0.25, 0, z*0.25) * 4`.
+    ShiftA(NormalNoise),
+    /// Vanilla `shift_b`: `noise.sample(z*0.25, x*0.25, 0) * 4`.
+    ShiftB(NormalNoise),
     /// Vanilla `OldBlendedNoise` terrain sampler.
     Blended(BlendedNoise),
     /// Vanilla `find_top_surface`: highest Y where the input is positive.
@@ -368,6 +372,12 @@ impl DensityFunction {
             }
             Self::Interpolated(inner) => inner.compute(x, y, z),
             Self::SplineTree(tree) => tree.eval(x, y, z),
+            Self::ShiftA(noise) => {
+                noise.sample(f64::from(x) * 0.25, 0.0, f64::from(z) * 0.25) * 4.0
+            }
+            Self::ShiftB(noise) => {
+                noise.sample(f64::from(z) * 0.25, f64::from(x) * 0.25, 0.0) * 4.0
+            }
             Self::Blended(noise) => noise.sample(f64::from(x), f64::from(y), f64::from(z)),
             Self::FindTopSurface {
                 input,

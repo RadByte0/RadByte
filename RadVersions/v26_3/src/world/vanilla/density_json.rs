@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::datapack::NoiseDef;
 use super::density::{DensityFunction, SplineTree, SplineValue};
 use super::noise::{BlendedNoise, NormalNoise};
-use super::random::Xoroshiro128PlusPlus;
+use super::random::positional_named;
 
 /// Resolves density-function JSON using the datapack's noise and density registries.
 pub struct DensityResolver<'a> {
@@ -87,7 +87,7 @@ impl<'a> DensityResolver<'a> {
             .noises
             .get(name)
             .ok_or_else(|| format!("unknown noise '{name}'"))?;
-        let mut rng = Xoroshiro128PlusPlus::from_seed(self.seed).fork_with_name(name);
+        let mut rng = positional_named(self.seed, name);
         Ok(NormalNoise::new(
             &mut rng,
             def.first_octave(),
@@ -269,12 +269,14 @@ impl<'a> DensityResolver<'a> {
                 }
             }
             "minecraft:old_blended_noise" => {
-                let mut rng =
-                    Xoroshiro128PlusPlus::from_seed(self.seed).fork_with_name("minecraft:terrain");
-                DensityFunction::Blended(BlendedNoise::with_scales(
+                let mut rng = positional_named(self.seed, "minecraft:terrain");
+                DensityFunction::Blended(BlendedNoise::with_parameters(
                     &mut rng,
                     number("xz_scale")?,
                     number("y_scale")?,
+                    number("xz_factor")?,
+                    number("y_factor")?,
+                    number("smear_scale_multiplier")?,
                 ))
             }
             "minecraft:interpolated" => {

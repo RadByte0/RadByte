@@ -87,8 +87,7 @@ pub struct Xoroshiro128PlusPlus {
 }
 
 impl Xoroshiro128PlusPlus {
-    /// Seeds from a 64-bit world seed using Mojang's Stafford Mix13 expansion.
-    #[must_use]
+    /// Seeds from a 64-bit world seed using Mojang's Stafford Mix13 expansion.    #[must_use]
     pub fn from_seed(seed: i64) -> Self {
         let s0 = (seed as u64) ^ 0x6A09_E667_F3BC_C909;
         let s1 = s0.wrapping_add(GOLDEN_GAMMA);
@@ -170,6 +169,21 @@ impl Xoroshiro128PlusPlus {
         }
     }
 
+    /// Forks a positional factory seed by consuming two `next_long` values.
+    ///
+    /// Matches vanilla `RandomState`'s positional factory chain
+    /// (`from_seed(seed).fork_positional()`), with a zero-state guard. Named
+    /// `_factory` because [`Self::fork_positional`] already forks at `(x, y, z)`.
+    #[must_use]
+    pub fn fork_positional_factory(&mut self) -> Self {
+        let lo = self.next_long();
+        let hi = self.next_long();
+        if lo == 0 && hi == 0 {
+            Self::from_seed(0)
+        } else {
+            Self { lo, hi }
+        }
+    }
     /// Forks a positional child RNG at `(x, y, z)`.
     #[must_use]
     pub fn fork_positional(&mut self, x: i32, y: i32, z: i32) -> Self {
@@ -180,6 +194,14 @@ impl Xoroshiro128PlusPlus {
         let hi = mix_stafford_13(self.hi ^ GOLDEN_GAMMA);
         Self { lo, hi }
     }
+}
+
+/// Deterministic RNG for a named datapack noise following vanilla's
+/// `RandomState` chain: `from_seed(seed).fork_positional().fork_with_name(name)`.
+#[must_use]
+pub fn positional_named(seed: i64, name: &str) -> Xoroshiro128PlusPlus {
+    let base = Xoroshiro128PlusPlus::from_seed(seed);
+    base.fork_with_name(name)
 }
 
 /// Vanilla `LegacyRandom` (`java.util.Random` 48-bit LCG).

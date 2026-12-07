@@ -357,8 +357,13 @@ fn is_solid(state: u16, regs: &Version26_3Registries) -> bool {
     if is_named(state, regs, |name| name.ends_with("_leaves")) {
         return false;
     }
-    crate::world::physics::block_collision_boxes_with(state, regs.provider().as_ref())
-        .is_some_and(|boxes| boxes.len() == 1 && boxes[0] == crate::world::physics::BlockBox::FULL)
+    crate::world::physics::block_collision_boxes_with(state, regs.provider().as_ref()).is_some_and(
+        |boxes| {
+            boxes
+                .iter()
+                .any(|b| b == &crate::world::physics::BlockBox::FULL)
+        },
+    )
 }
 
 fn wall_side(
