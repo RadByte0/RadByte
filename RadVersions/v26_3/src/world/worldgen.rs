@@ -197,6 +197,20 @@ pub struct WorldgenPalette {
     pub diamond_ore: u16,
     /// Deepslate diamond ore state ID.
     pub deepslate_diamond_ore: u16,
+    /// Deepslate coal ore state ID.
+    pub deepslate_coal_ore: u16,
+    /// Deepslate iron ore state ID.
+    pub deepslate_iron_ore: u16,
+    /// Deepslate copper ore state ID.
+    pub deepslate_copper_ore: u16,
+    /// Deepslate gold ore state ID.
+    pub deepslate_gold_ore: u16,
+    /// Deepslate redstone ore state ID.
+    pub deepslate_redstone_ore: u16,
+    /// Deepslate emerald ore state ID.
+    pub deepslate_emerald_ore: u16,
+    /// Deepslate lapis ore state ID.
+    pub deepslate_lapis_ore: u16,
     /// Oak log state ID.
     pub oak_log: u16,
     /// Oak leaves state ID.
@@ -358,6 +372,28 @@ impl WorldgenPalette {
             lapis_ore: opt("minecraft:lapis_ore", coal_ore),
             diamond_ore,
             deepslate_diamond_ore: opt("minecraft:deepslate_diamond_ore", diamond_ore),
+            deepslate_coal_ore: opt("minecraft:deepslate_coal_ore", coal_ore),
+            deepslate_iron_ore: opt("minecraft:deepslate_iron_ore", iron_ore),
+            deepslate_copper_ore: opt(
+                "minecraft:deepslate_copper_ore",
+                opt("minecraft:copper_ore", iron_ore),
+            ),
+            deepslate_gold_ore: opt(
+                "minecraft:deepslate_gold_ore",
+                opt("minecraft:gold_ore", iron_ore),
+            ),
+            deepslate_redstone_ore: opt(
+                "minecraft:deepslate_redstone_ore",
+                opt("minecraft:redstone_ore", coal_ore),
+            ),
+            deepslate_emerald_ore: opt(
+                "minecraft:deepslate_emerald_ore",
+                opt("minecraft:emerald_ore", diamond_ore),
+            ),
+            deepslate_lapis_ore: opt(
+                "minecraft:deepslate_lapis_ore",
+                opt("minecraft:lapis_ore", coal_ore),
+            ),
             oak_log,
             oak_leaves,
             birch_log: opt("minecraft:birch_log", oak_log),
@@ -1064,6 +1100,13 @@ mod tests {
             lapis_ore: 7,
             diamond_ore: 9,
             deepslate_diamond_ore: 9,
+            deepslate_coal_ore: 7,
+            deepslate_iron_ore: 8,
+            deepslate_copper_ore: 8,
+            deepslate_gold_ore: 8,
+            deepslate_redstone_ore: 7,
+            deepslate_emerald_ore: 9,
+            deepslate_lapis_ore: 7,
             oak_log: 10,
             oak_leaves: 11,
             birch_log: 10,
@@ -1151,6 +1194,13 @@ mod tests {
             lapis_ore: 9,
             diamond_ore: 9,
             deepslate_diamond_ore: 9,
+            deepslate_coal_ore: 7,
+            deepslate_iron_ore: 8,
+            deepslate_copper_ore: 8,
+            deepslate_gold_ore: 8,
+            deepslate_redstone_ore: 7,
+            deepslate_emerald_ore: 9,
+            deepslate_lapis_ore: 7,
             oak_log: 10,
             oak_leaves: 11,
             birch_log: 10,

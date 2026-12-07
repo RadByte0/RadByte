@@ -77,6 +77,14 @@ pub struct VanillaBlockPalette {
     pub lapis_ore: u16,
     pub diamond_ore: u16,
     pub emerald_ore: u16,
+    pub deepslate_coal_ore: u16,
+    pub deepslate_copper_ore: u16,
+    pub deepslate_iron_ore: u16,
+    pub deepslate_gold_ore: u16,
+    pub deepslate_redstone_ore: u16,
+    pub deepslate_lapis_ore: u16,
+    pub deepslate_diamond_ore: u16,
+    pub deepslate_emerald_ore: u16,
     /// Decoration palette resolved from the same worldgen source.
     pub features: features::FeaturePalette,
     /// Structure palette resolved from the same worldgen source.
@@ -107,6 +115,14 @@ impl Default for VanillaBlockPalette {
             lapis_ore: 16,
             diamond_ore: 17,
             emerald_ore: 18,
+            deepslate_coal_ore: 19,
+            deepslate_copper_ore: 20,
+            deepslate_iron_ore: 21,
+            deepslate_gold_ore: 22,
+            deepslate_redstone_ore: 23,
+            deepslate_lapis_ore: 24,
+            deepslate_diamond_ore: 25,
+            deepslate_emerald_ore: 26,
             features: features::FeaturePalette::default(),
             structures: structures::StructurePalette::default(),
             biomes: biome_ids::BiomeIds::default(),
@@ -137,6 +153,14 @@ impl VanillaBlockPalette {
             lapis_ore: pal.lapis_ore,
             diamond_ore: pal.diamond_ore,
             emerald_ore: pal.emerald_ore,
+            deepslate_coal_ore: pal.deepslate_coal_ore,
+            deepslate_copper_ore: pal.deepslate_copper_ore,
+            deepslate_iron_ore: pal.deepslate_iron_ore,
+            deepslate_gold_ore: pal.deepslate_gold_ore,
+            deepslate_redstone_ore: pal.deepslate_redstone_ore,
+            deepslate_lapis_ore: pal.deepslate_lapis_ore,
+            deepslate_diamond_ore: pal.deepslate_diamond_ore,
+            deepslate_emerald_ore: pal.deepslate_emerald_ore,
             features: features::FeaturePalette::from_worldgen(pal),
             structures: structures::StructurePalette::from_worldgen(pal),
             biomes: pal.biomes,
@@ -533,6 +557,26 @@ impl VanillaOverworldGenerator {
         (0, SEA_LEVEL + 1, 0)
     }
 
+    /// Interpolated density refined near the zero boundary, where the `4x8`
+    /// interpolation error actually changes the solid/air decision (cave and
+    /// surface edges). Far from zero the cheap interpolated value is exact enough.
+    fn refined_density(
+        &self,
+        noise_chunk: &NoiseChunk,
+        lx: usize,
+        wy: i32,
+        lz: usize,
+        wx: i32,
+        wz: i32,
+    ) -> f64 {
+        let interpolated = noise_chunk.sample_local(lx, wy, lz);
+        if self.datapack_density && interpolated.abs() < 0.15 {
+            self.final_density.compute(wx, wy, wz)
+        } else {
+            interpolated
+        }
+    }
+
     /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
@@ -553,7 +597,7 @@ impl VanillaOverworldGenerator {
                 // Find surface height from interpolated density (+ fallback 3D offset).
                 let mut surface_y = MIN_WORLD_Y;
                 for wy in (MIN_WORLD_Y..320).rev() {
-                    let density = noise_chunk.sample_local(lx, wy, lz)
+                    let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
                         + if self.datapack_density {
                             0.0
                         } else {
@@ -594,7 +638,7 @@ impl VanillaOverworldGenerator {
                             palette.deepslate
                         }
                     } else {
-                        let density = noise_chunk.sample_local(lx, wy, lz)
+                        let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
                             + if self.datapack_density {
                                 0.0
                             } else {
@@ -776,24 +820,30 @@ impl VanillaOverworldGenerator {
         // Vanilla ores are ~1-3% of stone; the old 0.68 threshold produced ~10%+.
         if ore_v > 0.90 {
             let mountain = matches!(biome, VanillaBiome::StonyPeaks | VanillaBiome::SnowyPeaks);
-            return match wy {
-                -64..=-16 => {
-                    if mountain {
-                        palette.emerald_ore
-                    } else {
-                        palette.diamond_ore
-                    }
-                }
-                -15..=15 => palette.redstone_ore,
-                16..=32 => palette.lapis_ore,
-                33..=48 => palette.gold_ore,
-                49..=72 => palette.iron_ore,
-                73..=96 => palette.copper_ore,
-                _ => palette.coal_ore,
-            };
+            return ore_state_for(wy, base == palette.deepslate, mountain, palette);
         }
         base
     }
+}
+
+/// Ore block for a given height, using deepslate variants inside the deepslate layer.
+fn ore_state_for(wy: i32, deep: bool, mountain: bool, palette: &VanillaBlockPalette) -> u16 {
+    let (normal, deepslate) = match wy {
+        -64..=-16 => {
+            if mountain {
+                (palette.emerald_ore, palette.deepslate_emerald_ore)
+            } else {
+                (palette.diamond_ore, palette.deepslate_diamond_ore)
+            }
+        }
+        -15..=15 => (palette.redstone_ore, palette.deepslate_redstone_ore),
+        16..=32 => (palette.lapis_ore, palette.deepslate_lapis_ore),
+        33..=48 => (palette.gold_ore, palette.deepslate_gold_ore),
+        49..=72 => (palette.iron_ore, palette.deepslate_iron_ore),
+        73..=96 => (palette.copper_ore, palette.deepslate_copper_ore),
+        _ => (palette.coal_ore, palette.deepslate_coal_ore),
+    };
+    if deep { deepslate } else { normal }
 }
 
 #[cfg(test)]
@@ -814,6 +864,32 @@ mod tests {
         assert!(generator.final_density.compute(0, -60, 0) > 0.0);
         assert!(generator.final_density.compute(37, -40, -21) > 0.0);
         assert!(generator.final_density.compute(0, 200, 0) < 0.0);
+    }
+
+    #[test]
+    fn deepslate_ores_replace_deepslate_base() {
+        let palette = VanillaBlockPalette::default();
+        assert_eq!(
+            ore_state_for(-20, true, false, &palette),
+            palette.deepslate_diamond_ore
+        );
+        assert_eq!(
+            ore_state_for(-20, false, false, &palette),
+            palette.diamond_ore
+        );
+        assert_eq!(
+            ore_state_for(10, true, false, &palette),
+            palette.deepslate_redstone_ore
+        );
+        assert_eq!(ore_state_for(60, false, false, &palette), palette.iron_ore);
+        assert_eq!(
+            ore_state_for(-20, true, true, &palette),
+            palette.deepslate_emerald_ore
+        );
+        assert_eq!(
+            ore_state_for(-20, false, true, &palette),
+            palette.emerald_ore
+        );
     }
 
     #[test]
