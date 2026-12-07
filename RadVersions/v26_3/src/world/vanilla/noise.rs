@@ -173,8 +173,20 @@ impl NormalNoise {
     pub fn new(rng: &mut Xoroshiro128PlusPlus, first_octave: i32, amplitudes: &[f64]) -> Self {
         let first = PerlinNoise::new(rng, first_octave, amplitudes);
         let second = PerlinNoise::new(rng, first_octave, amplitudes);
-        let active = amplitudes.iter().filter(|&&a| a != 0.0).count().max(1);
-        let value_factor = 0.166_666_666_666_666_66 / (0.1 * (1.0 + 1.0 / (active as f64)));
+        // Vanilla divides by the octave span (last non-zero - first non-zero + 1),
+        // not by the number of non-zero amplitudes.
+        let mut first_non_zero = None;
+        let mut last_non_zero = 0usize;
+        for (index, &amp) in amplitudes.iter().enumerate() {
+            if amp != 0.0 {
+                first_non_zero.get_or_insert(index);
+                last_non_zero = index;
+            }
+        }
+        let span = first_non_zero
+            .map_or(1, |first| last_non_zero - first + 1)
+            .max(1);
+        let value_factor = 0.166_666_666_666_666_66 / (0.1 * (1.0 + 1.0 / (span as f64)));
         Self {
             first,
             second,
@@ -205,13 +217,15 @@ pub struct BlendedNoise {
 
 impl BlendedNoise {
     /// Constructs `BlendedNoise` from an already-forked RNG (using `minecraft:blended_noise`).
+    ///
+    /// Vanilla `OldBlendedNoise` uses 16 octaves for the min/max limit noise and
+    /// 8 octaves for the main noise.
     #[must_use]
     pub fn new(rng: &mut Xoroshiro128PlusPlus) -> Self {
-        let amps = [1.0; 8];
         Self {
-            min_limit: PerlinNoise::new(rng, -8, &amps),
-            max_limit: PerlinNoise::new(rng, -8, &amps),
-            main_noise: PerlinNoise::new(rng, -4, &[1.0; 4]),
+            min_limit: PerlinNoise::new(rng, -8, &[1.0; 16]),
+            max_limit: PerlinNoise::new(rng, -8, &[1.0; 16]),
+            main_noise: PerlinNoise::new(rng, -4, &[1.0; 8]),
         }
     }
 
