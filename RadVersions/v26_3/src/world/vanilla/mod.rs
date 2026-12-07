@@ -14,7 +14,7 @@ pub mod oracle;
 pub mod random;
 pub mod structures;
 
-use biome::{ClimatePoint, VanillaBiome, lookup_biome};
+use biome::{ClimatePoint, OverworldBiomeTable, VanillaBiome, lookup_biome};
 use density::{CubicSpline, DensityFunction, NoiseChunk};
 use noise::{BlendedNoise, NormalNoise};
 use random::Xoroshiro128PlusPlus;
@@ -144,6 +144,17 @@ impl VanillaBlockPalette {
     }
 }
 
+/// Resolved 6D climate density functions from `noise_settings/overworld.json`.
+#[derive(Debug, Clone)]
+struct ClimateRouter {
+    temperature: DensityFunction,
+    humidity: DensityFunction,
+    continentalness: DensityFunction,
+    erosion: DensityFunction,
+    depth: DensityFunction,
+    weirdness: DensityFunction,
+}
+
 /// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `64`).
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {
@@ -167,6 +178,8 @@ pub struct VanillaOverworldGenerator {
     datapack_density: bool,
     /// Resolved `preliminary_surface_level` used to separate sky water from aquifers.
     preliminary_surface_level: Option<DensityFunction>,
+    /// Resolved 6D climate functions from the datapack noise router.
+    climate_router: Option<ClimateRouter>,
 }
 
 impl VanillaOverworldGenerator {
@@ -271,6 +284,7 @@ impl VanillaOverworldGenerator {
             final_density,
             datapack_density: false,
             preliminary_surface_level: None,
+            climate_router: None,
         }
     }
 
@@ -359,6 +373,38 @@ impl VanillaOverworldGenerator {
             .or_else(|| settings.noise_router.get("preliminary_surface_level"))
             .and_then(|json| resolver.resolve(json).ok());
 
+        let resolve_router_fn = |resolver: &mut density_json::DensityResolver<'_>, key: &str| {
+            settings
+                .noise_router
+                .get(key)
+                .and_then(|json| resolver.resolve(json).ok())
+        };
+        let climate_router = match (
+            resolve_router_fn(&mut resolver, "temperature"),
+            resolve_router_fn(&mut resolver, "vegetation"),
+            resolve_router_fn(&mut resolver, "continents"),
+            resolve_router_fn(&mut resolver, "erosion"),
+            resolve_router_fn(&mut resolver, "depth"),
+            resolve_router_fn(&mut resolver, "ridges"),
+        ) {
+            (
+                Some(temperature),
+                Some(humidity),
+                Some(continentalness),
+                Some(erosion),
+                Some(depth),
+                Some(weirdness),
+            ) => Some(ClimateRouter {
+                temperature,
+                humidity,
+                continentalness,
+                erosion,
+                depth,
+                weirdness,
+            }),
+            _ => None,
+        };
+
         Ok(Self {
             seed,
             temperature,
@@ -378,6 +424,7 @@ impl VanillaOverworldGenerator {
             final_density,
             datapack_density: true,
             preliminary_surface_level,
+            climate_router,
         })
     }
 
@@ -391,6 +438,16 @@ impl VanillaOverworldGenerator {
     /// Samples the 6D climate point at `(wx, wy, wz)`.
     #[must_use]
     pub fn sample_climate(&self, wx: i32, wy: i32, wz: i32) -> ClimatePoint {
+        if let Some(router) = &self.climate_router {
+            return ClimatePoint {
+                temperature: router.temperature.compute(wx, wy, wz),
+                humidity: router.humidity.compute(wx, wy, wz),
+                continentalness: router.continentalness.compute(wx, wy, wz),
+                erosion: router.erosion.compute(wx, wy, wz),
+                depth: router.depth.compute(wx, wy, wz),
+                weirdness: router.weirdness.compute(wx, wy, wz),
+            };
+        }
         let fx = f64::from(wx) * 0.25;
         let fz = f64::from(wz) * 0.25;
         let depth = ((64.0 - f64::from(wy)) / 128.0).clamp(0.0, 1.0);
@@ -487,12 +544,11 @@ impl VanillaOverworldGenerator {
         let base_x = cx * 16;
         let base_z = cz * 16;
 
+        let table = OverworldBiomeTable::overworld();
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
-                let surface_biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
-                biomes[lx * 16 + lz] = surface_biome;
 
                 // Find surface height from interpolated density (+ fallback 3D offset).
                 let mut surface_y = MIN_WORLD_Y;
@@ -509,7 +565,15 @@ impl VanillaOverworldGenerator {
                     }
                 }
                 surface_ys[lx * 16 + lz] = surface_y;
-                col.set_biome_column(lx, lz, palette.biomes.overworld(surface_biome));
+                let surface_biome = if self.climate_router.is_some() {
+                    let name = table.lookup_name(self.sample_climate(wx, surface_y, wz));
+                    VanillaBiome::from_biome_name(name)
+                } else {
+                    let b = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
+                    col.set_biome_column(lx, lz, palette.biomes.overworld(b));
+                    b
+                };
+                biomes[lx * 16 + lz] = surface_biome;
                 let preliminary_surface = if self.datapack_density {
                     self.preliminary_surface_level
                         .as_ref()
@@ -584,6 +648,21 @@ impl VanillaOverworldGenerator {
                     };
 
                     col.set_block(lx, wy, lz, block);
+                }
+            }
+        }
+
+        if self.climate_router.is_some() {
+            for bx in 0..4 {
+                for bz in 0..4 {
+                    let wx = base_x + (bx as i32) * 4;
+                    let wz = base_z + (bz as i32) * 4;
+                    for world_by in 0..(OVERWORLD_SECTIONS * 4) {
+                        let wy = MIN_WORLD_Y + (world_by as i32) * 4;
+                        let climate = self.sample_climate(wx, wy, wz);
+                        let biome_id = palette.biomes.by_name(table.lookup_name(climate));
+                        col.set_biome_cell(bx, world_by, bz, biome_id);
+                    }
                 }
             }
         }

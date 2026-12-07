@@ -200,8 +200,24 @@ impl StructureTemplate {
     }
 }
 
-/// Reads entries matching `prefix` from a ZIP/JAR byte slice using pure Rust (stored + Deflate).
-fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
+fn decode_zip_payload(
+    out: &mut BTreeMap<String, Vec<u8>>,
+    name: &str,
+    method: u16,
+    payload: &[u8],
+) {
+    if method == 0 {
+        out.insert(name.to_owned(), payload.to_vec());
+    } else if method == 8 {
+        let mut dec = DeflateDecoder::new(payload);
+        let mut decompressed = Vec::new();
+        if dec.read_to_end(&mut decompressed).is_ok() {
+            out.insert(name.to_owned(), decompressed);
+        }
+    }
+}
+
+fn read_zip_local_headers(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut off = 0_usize;
     while off + 30 <= data.len() {
@@ -228,18 +244,88 @@ fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
         if let Ok(name) = std::str::from_utf8(&data[name_start..name_start + name_len])
             && name.starts_with(prefix)
         {
-            let payload = &data[data_start..data_end];
-            if method == 0 {
-                out.insert(name.to_owned(), payload.to_vec());
-            } else if method == 8 {
-                let mut dec = DeflateDecoder::new(payload);
-                let mut decompressed = Vec::new();
-                if dec.read_to_end(&mut decompressed).is_ok() {
-                    out.insert(name.to_owned(), decompressed);
-                }
-            }
+            decode_zip_payload(&mut out, name, method, &data[data_start..data_end]);
         }
         off = data_end;
+    }
+    out
+}
+
+/// Reads entries matching `prefix` from a ZIP/JAR byte slice using the ZIP Central Directory
+/// (supporting entries with data descriptors where local-header sizes are zero), falling back
+/// to local-header scanning for minimal synthetic ZIPs without an EOCD record.
+fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
+    if data.len() < 22 {
+        return read_zip_local_headers(data, prefix);
+    }
+    let min_eocd = data.len().saturating_sub(65_557);
+    let Some(eocd_off) = (min_eocd..=data.len() - 22)
+        .rev()
+        .find(|&i| data[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
+    else {
+        return read_zip_local_headers(data, prefix);
+    };
+    let mut out = BTreeMap::new();
+    let cd_size = u32::from_le_bytes([
+        data[eocd_off + 12],
+        data[eocd_off + 13],
+        data[eocd_off + 14],
+        data[eocd_off + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd_off + 16],
+        data[eocd_off + 17],
+        data[eocd_off + 18],
+        data[eocd_off + 19],
+    ]) as usize;
+    let cd_end = cd_offset.saturating_add(cd_size).min(data.len());
+    let mut off = cd_offset;
+    while off + 46 <= cd_end {
+        if data[off..off + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            break;
+        }
+        let method = u16::from_le_bytes([data[off + 10], data[off + 11]]);
+        let comp_size = u32::from_le_bytes([
+            data[off + 20],
+            data[off + 21],
+            data[off + 22],
+            data[off + 23],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[off + 30], data[off + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[off + 32], data[off + 33]]) as usize;
+        let local_offset = u32::from_le_bytes([
+            data[off + 42],
+            data[off + 43],
+            data[off + 44],
+            data[off + 45],
+        ]) as usize;
+        let name_end = off.saturating_add(46).saturating_add(name_len);
+        let next_off = name_end
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if next_off > cd_end {
+            break;
+        }
+        if let Ok(name) = std::str::from_utf8(&data[off + 46..name_end])
+            && name.starts_with(prefix)
+            && local_offset + 30 <= data.len()
+            && data[local_offset..local_offset + 4] == [0x50, 0x4B, 0x03, 0x04]
+        {
+            let local_name_len =
+                u16::from_le_bytes([data[local_offset + 26], data[local_offset + 27]]) as usize;
+            let local_extra_len =
+                u16::from_le_bytes([data[local_offset + 28], data[local_offset + 29]]) as usize;
+            let data_start = local_offset
+                .saturating_add(30)
+                .saturating_add(local_name_len)
+                .saturating_add(local_extra_len);
+            let data_end = data_start.saturating_add(comp_size);
+            if data_end <= data.len() {
+                decode_zip_payload(&mut out, name, method, &data[data_start..data_end]);
+            }
+        }
+        off = next_off;
     }
     out
 }

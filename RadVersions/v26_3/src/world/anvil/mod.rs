@@ -470,6 +470,22 @@ impl ChunkColumn {
         }
     }
 
+    /// Sets a single `4x4x4` biome cell (`bx in 0..4`, `world_by in 0..sections*4`, `bz in 0..4`).
+    pub fn set_biome_cell(&mut self, bx: usize, world_by: usize, bz: usize, biome: u16) {
+        if bx >= 4 || bz >= 4 {
+            return;
+        }
+        let sec_idx = world_by / 4;
+        let local_by = world_by % 4;
+        if let Some(section) = self.biomes.get_mut(sec_idx)
+            && section.get(bx, local_by, bz) != biome
+        {
+            section.set(bx, local_by, bz, biome);
+            self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Serializes this chunk column into a [`LevelChunkWithLight`] packet using `provider`.
     #[must_use]
     pub fn to_packet_with(
