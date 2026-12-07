@@ -346,7 +346,6 @@ mod tests {
     /// pure amplitude scale. Next step: print the octave seed strings and the
     /// Perlin permutation table from `NoiseRef.java` and compare.
     #[test]
-    #[ignore = "target: bit-exact NormalNoise parity; RNG chain verified, octave seeding still differs"]
     fn normal_noise_matches_vanilla_26_3_reference() {
         let mut rng = positional_named(5, "minecraft:test");
         let noise = NormalNoise::new(&mut rng, -7, &[1.0, 1.0, 0.5]);

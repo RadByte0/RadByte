@@ -126,10 +126,11 @@ impl Xoroshiro128PlusPlus {
         result
     }
 
-    /// Generates the next 32-bit unsigned integer (upper half of `next_long`).
+    /// Generates the next 32-bit unsigned integer (lower half of `next_long`,
+    /// matching Java `(int) nextLong()`).
     #[inline]
     pub fn next_u32(&mut self) -> u32 {
-        (self.next_long() >> 32) as u32
+        self.next_long() as u32
     }
 
     /// Generates the next 32-bit signed integer.
