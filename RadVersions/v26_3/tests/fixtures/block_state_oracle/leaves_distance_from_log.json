@@ -1,0 +1,42 @@
+{
+  "name": "leaves_distance_from_log",
+  "steps": [
+    { "op": "set", "block": "minecraft:oak_log", "pos": [0, 64, 0] },
+    {
+      "op": "set",
+      "block": "minecraft:oak_leaves",
+      "pos": [1, 64, 0],
+      "properties": { "persistent": "false", "distance": "7" }
+    },
+    {
+      "op": "set",
+      "block": "minecraft:oak_leaves",
+      "pos": [2, 64, 0],
+      "properties": { "persistent": "false", "distance": "7" }
+    },
+    {
+      "op": "set",
+      "block": "minecraft:oak_leaves",
+      "pos": [3, 64, 0],
+      "properties": { "persistent": "false", "distance": "7" }
+    },
+    { "op": "tick", "ticks": 2 }
+  ],
+  "expected": [
+    {
+      "pos": [1, 64, 0],
+      "block": "minecraft:oak_leaves",
+      "properties": { "distance": "1" }
+    },
+    {
+      "pos": [2, 64, 0],
+      "block": "minecraft:oak_leaves",
+      "properties": { "distance": "2" }
+    },
+    {
+      "pos": [3, 64, 0],
+      "block": "minecraft:oak_leaves",
+      "properties": { "distance": "3" }
+    }
+  ]
+}

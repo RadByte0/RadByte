@@ -1,0 +1,29 @@
+{
+  "name": "tall_plant_two_block",
+  "steps": [
+    { "op": "set", "block": "minecraft:stone", "pos": [2, 63, 2] },
+    { "op": "place", "block": "minecraft:tall_grass", "pos": [2, 64, 2], "face": 1 },
+    { "op": "tick", "ticks": 1 },
+    {
+      "op": "check",
+      "expected": [
+        {
+          "pos": [2, 64, 2],
+          "block": "minecraft:tall_grass",
+          "properties": { "half": "lower" }
+        },
+        {
+          "pos": [2, 65, 2],
+          "block": "minecraft:tall_grass",
+          "properties": { "half": "upper" }
+        }
+      ]
+    },
+    { "op": "break", "pos": [2, 64, 2] },
+    { "op": "tick", "ticks": 2 }
+  ],
+  "expected": [
+    { "pos": [2, 64, 2], "block": "minecraft:air" },
+    { "pos": [2, 65, 2], "block": "minecraft:air" }
+  ]
+}

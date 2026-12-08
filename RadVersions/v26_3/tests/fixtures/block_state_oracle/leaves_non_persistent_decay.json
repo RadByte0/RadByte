@@ -1,0 +1,26 @@
+{
+  "name": "leaves_non_persistent_decay",
+  "steps": [
+    {
+      "op": "set",
+      "block": "minecraft:oak_leaves",
+      "pos": [4, 64, 4],
+      "properties": { "persistent": "false", "distance": "7" }
+    },
+    {
+      "op": "set",
+      "block": "minecraft:oak_leaves",
+      "pos": [6, 64, 4],
+      "properties": { "persistent": "true", "distance": "7" }
+    },
+    { "op": "tick", "ticks": 3 }
+  ],
+  "expected": [
+    { "pos": [4, 64, 4], "block": "minecraft:air" },
+    {
+      "pos": [6, 64, 4],
+      "block": "minecraft:oak_leaves",
+      "properties": { "persistent": "true", "distance": "7" }
+    }
+  ]
+}

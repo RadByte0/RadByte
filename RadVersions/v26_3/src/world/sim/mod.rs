@@ -50,6 +50,265 @@ fn is_fall_through(state: u16, regs: &Version26_3Registries) -> bool {
     regs.is_air_state(state) || regs.is_fluid_state(state)
 }
 
+/// Face-adjacent neighbour offsets used by leaf and two-block propagation.
+const NEIGHBOR_OFFSETS: [(i32, i32, i32); 6] = [
+    (0, 1, 0),
+    (0, -1, 0),
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+];
+
+/// Upper bound on the leaves visited while recomputing one leaf component.
+const MAX_LEAF_COMPONENT: usize = 4096;
+
+/// Returns `true` when `state` belongs to a block whose name satisfies `predicate`.
+fn block_name_matches(
+    state: u16,
+    regs: &Version26_3Registries,
+    predicate: impl FnOnce(&str) -> bool,
+) -> bool {
+    regs.block_by_state(state)
+        .is_some_and(|block| predicate(&block.name))
+}
+
+/// Returns `true` for `minecraft:*_leaves`.
+fn is_leaves_state(state: u16, regs: &Version26_3Registries) -> bool {
+    block_name_matches(state, regs, |name| name.ends_with("_leaves"))
+}
+
+/// Returns `true` for `minecraft:*_log` / `minecraft:*_wood` blocks.
+fn is_log_or_wood_state(state: u16, regs: &Version26_3Registries) -> bool {
+    block_name_matches(state, regs, |name| {
+        name.ends_with("_log") || name.ends_with("_wood")
+    })
+}
+
+/// Returns `true` for bed blocks (`minecraft:*_bed`).
+fn is_bed_state(state: u16, regs: &Version26_3Registries) -> bool {
+    block_name_matches(state, regs, |name| name.ends_with("_bed"))
+}
+
+/// Returns `true` for vanilla double plants that share a two-block column.
+fn is_tall_plant_state(state: u16, regs: &Version26_3Registries) -> bool {
+    block_name_matches(state, regs, |name| {
+        matches!(
+            name,
+            "minecraft:tall_grass"
+                | "minecraft:large_fern"
+                | "minecraft:sunflower"
+                | "minecraft:lilac"
+                | "minecraft:rose_bush"
+                | "minecraft:peony"
+        )
+    })
+}
+
+/// Returns `true` for blocks that occupy two positions (beds and double plants).
+fn is_two_block_state(state: u16, regs: &Version26_3Registries) -> bool {
+    is_bed_state(state, regs) || is_tall_plant_state(state, regs)
+}
+
+/// Horizontal offset `(dx, dz)` for a horizontal facing property value.
+fn facing_offset(facing: &str) -> (i32, i32) {
+    match facing {
+        "north" => (0, -1),
+        "south" => (0, 1),
+        "west" => (-1, 0),
+        _ => (1, 0),
+    }
+}
+
+/// Horizontal direction a player faces for `yaw`, matching placement orientation.
+#[cfg_attr(not(test), allow(dead_code))]
+fn horizontal_facing_from_yaw(yaw: f32) -> &'static str {
+    let y = yaw.rem_euclid(360.0);
+    if !(45.0..315.0).contains(&y) {
+        "south"
+    } else if y < 135.0 {
+        "west"
+    } else if y < 225.0 {
+        "north"
+    } else {
+        "east"
+    }
+}
+
+/// Position of the other half of a bed from `part` and `facing`.
+fn bed_companion_pos(pos: (i32, i32, i32), part: &str, facing: &str) -> (i32, i32, i32) {
+    let (dx, dz) = facing_offset(facing);
+    if part == "head" {
+        (pos.0 - dx, pos.1, pos.2 - dz)
+    } else {
+        (pos.0 + dx, pos.1, pos.2 + dz)
+    }
+}
+
+/// Y coordinate of the other half of a double plant.
+fn tall_plant_companion_y(y: i32, half: &str) -> i32 {
+    if half == "upper" { y - 1 } else { y + 1 }
+}
+
+/// Returns `true` when `state` can be replaced by a newly placed block.
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_replaceable_state(state: u16, regs: &Version26_3Registries) -> bool {
+    regs.is_air_state(state) || regs.is_fluid_state(state)
+}
+
+/// Returns `true` when the block below `(x, y, z)` offers full top-face support.
+fn has_floor_support(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    regs: &Version26_3Registries,
+) -> bool {
+    if y <= MIN_WORLD_Y {
+        return false;
+    }
+    let below = world.get_block_in(dim, x, y - 1, z);
+    rad_version::shapes::block_supports_top_face_with(below, regs.provider().as_ref())
+        .unwrap_or(true)
+}
+
+/// Companion half resolved for a two-block block about to be placed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum TwoBlockPlacement {
+    /// The block occupies a single position.
+    Single,
+    /// The companion position is not replaceable or lacks ground support.
+    Blocked,
+    /// Companion half to place alongside the primary block.
+    Companion {
+        /// Companion world position.
+        pos: (i32, i32, i32),
+        /// Companion block state.
+        state: u16,
+    },
+}
+
+/// Resolves the companion half of a bed or double plant placed at `pos` with `state`.
+///
+/// Returns [`TwoBlockPlacement::Blocked`] when a bed's other half or a double
+/// plant's upper half cannot be placed, so callers must leave the world untouched.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn two_block_companion(
+    world: &mut WorldState,
+    dim: DimensionId,
+    pos: (i32, i32, i32),
+    state: u16,
+    regs: &Version26_3Registries,
+) -> TwoBlockPlacement {
+    if is_bed_state(state, regs) {
+        let facing = regs.state_property(state, "facing").unwrap_or("north");
+        let part = regs.state_property(state, "part").unwrap_or("foot");
+        let companion_pos = bed_companion_pos(pos, part, facing);
+        let existing = world.get_block_in(dim, companion_pos.0, companion_pos.1, companion_pos.2);
+        if !is_replaceable_state(existing, regs) {
+            return TwoBlockPlacement::Blocked;
+        }
+        let companion_part = if part == "head" { "foot" } else { "head" };
+        let Some(companion_state) =
+            regs.state_with_properties(state, &[("part", companion_part), ("occupied", "false")])
+        else {
+            return TwoBlockPlacement::Single;
+        };
+        return TwoBlockPlacement::Companion {
+            pos: companion_pos,
+            state: companion_state,
+        };
+    }
+    if is_tall_plant_state(state, regs) {
+        let half = regs.state_property(state, "half").unwrap_or("lower");
+        let companion_pos = (pos.0, tall_plant_companion_y(pos.1, half), pos.2);
+        let existing = world.get_block_in(dim, companion_pos.0, companion_pos.1, companion_pos.2);
+        if !is_replaceable_state(existing, regs) {
+            return TwoBlockPlacement::Blocked;
+        }
+        if half != "upper" && !has_floor_support(world, dim, pos.0, pos.1, pos.2, regs) {
+            return TwoBlockPlacement::Blocked;
+        }
+        let companion_half = if half == "upper" { "lower" } else { "upper" };
+        let Some(companion_state) = regs.state_with_properties(state, &[("half", companion_half)])
+        else {
+            return TwoBlockPlacement::Single;
+        };
+        return TwoBlockPlacement::Companion {
+            pos: companion_pos,
+            state: companion_state,
+        };
+    }
+    TwoBlockPlacement::Single
+}
+
+/// Applies two-block placement orientation on top of generic orientation.
+///
+/// Beds become `part=foot` facing the player's look direction; double plants
+/// become `half=lower`. Other blocks are returned unchanged.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn orient_two_block_placement(
+    state: u16,
+    yaw: f32,
+    regs: &Version26_3Registries,
+) -> u16 {
+    if is_bed_state(state, regs) {
+        let facing = horizontal_facing_from_yaw(yaw);
+        return regs
+            .state_with_properties(
+                state,
+                &[("facing", facing), ("part", "foot"), ("occupied", "false")],
+            )
+            .unwrap_or(state);
+    }
+    if is_tall_plant_state(state, regs) {
+        return regs
+            .state_with_properties(state, &[("half", "lower")])
+            .unwrap_or(state);
+    }
+    state
+}
+
+/// Returns `true` when the two-block block at `(x, y, z)` lost its companion.
+fn two_block_orphaned(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u16,
+    regs: &Version26_3Registries,
+) -> bool {
+    let Some(block) = regs.block_by_state(state) else {
+        return false;
+    };
+    let name = block.name.as_str();
+    if name.ends_with("_bed") {
+        let facing = regs.state_property(state, "facing").unwrap_or("north");
+        let part = regs.state_property(state, "part").unwrap_or("foot");
+        let (px, py, pz) = bed_companion_pos((x, y, z), part, facing);
+        let partner = world.get_block_in(dim, px, py, pz);
+        return !(regs.block_by_state(partner).is_some_and(|b| b.name == name)
+            && regs
+                .state_property(partner, "part")
+                .is_some_and(|partner_part| partner_part != part));
+    }
+    if is_tall_plant_state(state, regs) {
+        let half = regs.state_property(state, "half").unwrap_or("lower");
+        let partner = world.get_block_in(dim, x, tall_plant_companion_y(y, half), z);
+        let paired = regs.block_by_state(partner).is_some_and(|b| b.name == name)
+            && regs
+                .state_property(partner, "half")
+                .is_some_and(|partner_half| partner_half != half);
+        if !paired {
+            return true;
+        }
+        return half == "lower" && !has_floor_support(world, dim, x, y, z, regs);
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FluidKind {
     Water,
@@ -238,6 +497,9 @@ pub(crate) enum SimAction {
     ButtonRelease,
     RepeaterTick,
     UpdateShape,
+    PairUpdate,
+    LeafDistanceUpdate,
+    LeafDecay,
 }
 
 impl SimAction {
@@ -253,6 +515,9 @@ impl SimAction {
             Self::ButtonRelease => 7,
             Self::RepeaterTick => 8,
             Self::UpdateShape => 9,
+            Self::PairUpdate => 10,
+            Self::LeafDistanceUpdate => 11,
+            Self::LeafDecay => 12,
         }
     }
 
@@ -268,6 +533,9 @@ impl SimAction {
             Self::ButtonRelease => "button_release".to_owned(),
             Self::RepeaterTick => "repeater_tick".to_owned(),
             Self::UpdateShape => "update_shape".to_owned(),
+            Self::PairUpdate => "pair_update".to_owned(),
+            Self::LeafDistanceUpdate => "leaf_distance_update".to_owned(),
+            Self::LeafDecay => "leaf_decay".to_owned(),
         }
     }
 
@@ -288,6 +556,9 @@ impl SimAction {
             "button_release" => Some(Self::ButtonRelease),
             "repeater_tick" => Some(Self::RepeaterTick),
             "update_shape" => Some(Self::UpdateShape),
+            "pair_update" => Some(Self::PairUpdate),
+            "leaf_distance_update" => Some(Self::LeafDistanceUpdate),
+            "leaf_decay" => Some(Self::LeafDecay),
             _ => None,
         }
     }
@@ -407,6 +678,26 @@ impl WorldSim {
             }
             let regs = std::sync::Arc::clone(world.registries());
             let state = world.get_block_in(dim, bx, by, bz);
+            if is_two_block_state(state, &regs) {
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    action: SimAction::PairUpdate,
+                });
+            }
+            if is_leaves_state(state, &regs) || is_log_or_wood_state(state, &regs) {
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    action: SimAction::LeafDistanceUpdate,
+                });
+            }
             let fire_state = regs.blocks.fire.default_state;
             let wheat_min = regs.blocks.wheat.min_state;
             let wheat_max = regs.blocks.wheat.max_state;
@@ -1023,6 +1314,68 @@ impl WorldSim {
                             self.on_block_changed_in(world, dim, x, y, z, cur_tick);
                         }
                     }
+                    SimAction::PairUpdate => {
+                        let regs = std::sync::Arc::clone(world.registries());
+                        let state = world.get_block_in(dim, x, y, z);
+                        if !regs.is_air_state(state)
+                            && two_block_orphaned(world, dim, x, y, z, state, &regs)
+                        {
+                            let air = regs.blocks.air.default_state;
+                            if world.set_block_in(dim, x, y, z, air) {
+                                updates.push((dim, x, y, z, air));
+                                self.on_block_changed_in(world, dim, x, y, z, cur_tick);
+                            }
+                        }
+                    }
+                    SimAction::LeafDistanceUpdate => {
+                        let regs = std::sync::Arc::clone(world.registries());
+                        let state = world.get_block_in(dim, x, y, z);
+                        let mut seeds = Vec::new();
+                        if is_leaves_state(state, &regs) {
+                            seeds.push((x, y, z));
+                        } else {
+                            for (dx, dy, dz) in NEIGHBOR_OFFSETS {
+                                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                                if is_leaves_state(world.get_block_in(dim, nx, ny, nz), &regs) {
+                                    seeds.push((nx, ny, nz));
+                                }
+                            }
+                        }
+                        let mut visited = HashSet::new();
+                        for seed in seeds {
+                            if visited.contains(&seed) {
+                                continue;
+                            }
+                            self.recompute_leaf_component(
+                                world,
+                                dim,
+                                seed,
+                                &mut visited,
+                                cur_tick,
+                                &mut updates,
+                            );
+                        }
+                    }
+                    SimAction::LeafDecay => {
+                        let regs = std::sync::Arc::clone(world.registries());
+                        let state = world.get_block_in(dim, x, y, z);
+                        if is_leaves_state(state, &regs) {
+                            let distance = regs
+                                .state_property(state, "distance")
+                                .and_then(|value| value.parse::<u8>().ok());
+                            let persistent =
+                                regs.state_property(state, "persistent") == Some("true");
+                            if let Some(distance) = distance
+                                && lighting_and_growth::should_leaf_decay(distance, persistent)
+                            {
+                                let air = regs.blocks.air.default_state;
+                                if world.set_block_in(dim, x, y, z, air) {
+                                    updates.push((dim, x, y, z, air));
+                                    self.on_block_changed_in(world, dim, x, y, z, cur_tick);
+                                }
+                            }
+                        }
+                    }
                 }
                 if active_processed >= MAX_SCHEDULED_PER_TICK || scanned >= MAX_SCANNED_PER_TICK {
                     break;
@@ -1313,5 +1666,108 @@ impl WorldSim {
                 }
             }
         }
+    }
+
+    /// Recomputes `distance` for the leaves connected to `seed` and schedules decay.
+    ///
+    /// The whole connected leaf component is walked (through leaves only), the
+    /// adjacent log/wood blocks are collected as distance-0 sources, and every
+    /// leaf is assigned its shortest distance capped at 7. Non-persistent leaves
+    /// that end at distance 7 schedule a [`SimAction::LeafDecay`].
+    fn recompute_leaf_component(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        seed: (i32, i32, i32),
+        visited: &mut HashSet<(i32, i32, i32)>,
+        cur_tick: u64,
+        updates: &mut Vec<(DimensionId, i32, i32, i32, u16)>,
+    ) {
+        let regs = std::sync::Arc::clone(world.registries());
+        let mut component: Vec<(i32, i32, i32)> = Vec::new();
+        let mut in_component: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut logs: Vec<(i32, i32, i32)> = Vec::new();
+        let mut log_set: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::from([seed]);
+        while let Some(pos) = queue.pop_front() {
+            if in_component.contains(&pos) || component.len() >= MAX_LEAF_COMPONENT {
+                continue;
+            }
+            if !is_leaves_state(world.get_block_in(dim, pos.0, pos.1, pos.2), &regs) {
+                continue;
+            }
+            in_component.insert(pos);
+            component.push(pos);
+            for (dx, dy, dz) in NEIGHBOR_OFFSETS {
+                let neighbor = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                let neighbor_state = world.get_block_in(dim, neighbor.0, neighbor.1, neighbor.2);
+                if is_leaves_state(neighbor_state, &regs) {
+                    if !in_component.contains(&neighbor) {
+                        queue.push_back(neighbor);
+                    }
+                } else if is_log_or_wood_state(neighbor_state, &regs) && log_set.insert(neighbor) {
+                    logs.push(neighbor);
+                }
+            }
+        }
+        visited.extend(component.iter().copied());
+        let distances = lighting_and_growth::leaf_distances_from_logs(&logs, |x, y, z| {
+            in_component.contains(&(x, y, z))
+        });
+        for pos in component {
+            let current = world.get_block_in(dim, pos.0, pos.1, pos.2);
+            let distance = distances.get(&pos).copied().unwrap_or(7).max(1);
+            let value = distance.to_string();
+            let state = regs
+                .state_with_properties(current, &[("distance", value.as_str())])
+                .unwrap_or(current);
+            if state != current && !world.set_block_in(dim, pos.0, pos.1, pos.2, state) {
+                continue;
+            }
+            if state != current {
+                updates.push((dim, pos.0, pos.1, pos.2, state));
+            }
+            let persistent = regs.state_property(state, "persistent") == Some("true");
+            if regs.state_property(state, "distance").is_some()
+                && lighting_and_growth::should_leaf_decay(distance, persistent)
+            {
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x: pos.0,
+                    y: pos.1,
+                    z: pos.2,
+                    action: SimAction::LeafDecay,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bed_yaw_mapping_and_companion_positions() {
+        assert_eq!(horizontal_facing_from_yaw(0.0), "south");
+        assert_eq!(horizontal_facing_from_yaw(90.0), "west");
+        assert_eq!(horizontal_facing_from_yaw(180.0), "north");
+        assert_eq!(horizontal_facing_from_yaw(270.0), "east");
+        assert_eq!(horizontal_facing_from_yaw(-90.0), "east");
+        assert_eq!(horizontal_facing_from_yaw(360.0), "south");
+
+        let pos = (2, 64, 2);
+        assert_eq!(bed_companion_pos(pos, "foot", "south"), (2, 64, 3));
+        assert_eq!(bed_companion_pos(pos, "head", "south"), (2, 64, 1));
+        assert_eq!(bed_companion_pos(pos, "foot", "west"), (1, 64, 2));
+        assert_eq!(bed_companion_pos(pos, "head", "east"), (1, 64, 2));
+    }
+
+    #[test]
+    fn tall_plant_companion_is_the_other_half() {
+        assert_eq!(tall_plant_companion_y(64, "lower"), 65);
+        assert_eq!(tall_plant_companion_y(64, "upper"), 63);
+        assert_eq!(tall_plant_companion_y(64, "unknown"), 65);
     }
 }

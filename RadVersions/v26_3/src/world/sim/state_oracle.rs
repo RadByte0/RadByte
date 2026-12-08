@@ -12,7 +12,10 @@ use serde::Deserialize;
 
 use crate::registries::Version26_3Registries;
 use crate::world::WorldState;
-use crate::world::sim::{WorldSim, door_hinge_at, orient_block_on_place_with};
+use crate::world::sim::{
+    TwoBlockPlacement, WorldSim, door_hinge_at, orient_block_on_place_with,
+    orient_two_block_placement, two_block_companion,
+};
 use crate::world::worldgen::DimensionId;
 
 /// One golden scenario file.
@@ -49,6 +52,9 @@ pub enum OracleStep {
         /// Cursor Y within the clicked block (`0.0..=1.0`).
         #[serde(default = "default_cursor")]
         cursor_y: f32,
+        /// Property overrides applied after orientation.
+        #[serde(default)]
+        properties: BTreeMap<String, String>,
     },
     /// Writes the block's default state without placement orientation.
     Set {
@@ -56,6 +62,9 @@ pub enum OracleStep {
         block: String,
         /// World position.
         pos: [i32; 3],
+        /// Property overrides applied to the default state.
+        #[serde(default)]
+        properties: BTreeMap<String, String>,
     },
     /// Removes the block at `pos`.
     Break {
@@ -67,6 +76,11 @@ pub enum OracleStep {
         /// Number of ticks to run.
         #[serde(default = "default_ticks")]
         ticks: u32,
+    },
+    /// Asserts block states at the current point in the scenario.
+    Check {
+        /// Expected block states.
+        expected: Vec<ExpectedBlockState>,
     },
 }
 
@@ -124,6 +138,61 @@ fn describe_state(state: u16, regs: &Version26_3Registries) -> String {
     out
 }
 
+/// Applies `properties` on top of `state`, failing when the registry cannot represent them.
+fn apply_properties(
+    state: u16,
+    properties: &BTreeMap<String, String>,
+    block: &str,
+    regs: &Version26_3Registries,
+) -> Result<u16, String> {
+    if properties.is_empty() {
+        return Ok(state);
+    }
+    let pairs: Vec<(&str, &str)> = properties
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    regs.state_with_properties(state, &pairs)
+        .ok_or_else(|| format!("cannot apply properties {properties:?} to '{block}'"))
+}
+
+/// Compares `expected` block states against the world.
+fn check_expected(
+    scenario_name: &str,
+    expected: &[ExpectedBlockState],
+    world: &mut WorldState,
+    regs: &Version26_3Registries,
+) -> Result<(), String> {
+    for expected in expected {
+        let [x, y, z] = expected.pos;
+        let actual_state = world.get_block_in(DimensionId::Overworld, x, y, z);
+        let actual_block = regs
+            .block_by_state(actual_state)
+            .map_or_else(|| format!("state:{actual_state}"), |b| b.name.clone());
+        if actual_block != expected.block {
+            return Err(format!(
+                "scenario '{scenario_name}': at {:?} expected block {} but got {} ({})",
+                expected.pos,
+                expected.block,
+                actual_block,
+                describe_state(actual_state, regs)
+            ));
+        }
+        for (property, expected_value) in &expected.properties {
+            let actual_value = regs.state_property(actual_state, property);
+            if actual_value != Some(expected_value.as_str()) {
+                return Err(format!(
+                    "scenario '{scenario_name}': at {:?} expected {property}={expected_value} but got {property}={} ({})",
+                    expected.pos,
+                    actual_value.unwrap_or("<missing>"),
+                    describe_state(actual_state, regs)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replays `scenario` on a fresh world and compares the final states.
 ///
 /// Returns the first mismatch as a human-readable diff.
@@ -145,6 +214,7 @@ pub fn run_scenario(
                 pitch,
                 face,
                 cursor_y,
+                properties,
             } => {
                 let raw = regs
                     .block_by_name(block)
@@ -186,8 +256,46 @@ pub fn run_scenario(
                 {
                     state = persistent;
                 }
+                state = orient_two_block_placement(state, *yaw, regs);
+                state = apply_properties(state, properties, block, regs)?;
+                let companion = match two_block_companion(
+                    &mut world,
+                    DimensionId::Overworld,
+                    (pos[0], pos[1], pos[2]),
+                    state,
+                    regs,
+                ) {
+                    TwoBlockPlacement::Blocked => {
+                        return Err(format!(
+                            "cannot place '{block}' at {pos:?}: companion position is blocked"
+                        ));
+                    }
+                    TwoBlockPlacement::Companion { pos, state } => Some((pos, state)),
+                    TwoBlockPlacement::Single => None,
+                };
                 if !world.set_block_in(DimensionId::Overworld, pos[0], pos[1], pos[2], state) {
                     return Err(format!("cannot place '{block}' at {pos:?}"));
+                }
+                if let Some((companion_pos, companion_state)) = companion {
+                    if !world.set_block_in(
+                        DimensionId::Overworld,
+                        companion_pos.0,
+                        companion_pos.1,
+                        companion_pos.2,
+                        companion_state,
+                    ) {
+                        return Err(format!(
+                            "cannot place companion of '{block}' at {companion_pos:?}"
+                        ));
+                    }
+                    sim.on_block_changed_in(
+                        &mut world,
+                        DimensionId::Overworld,
+                        companion_pos.0,
+                        companion_pos.1,
+                        companion_pos.2,
+                        tick,
+                    );
                 }
                 sim.on_block_changed_in(
                     &mut world,
@@ -198,11 +306,16 @@ pub fn run_scenario(
                     tick,
                 );
             }
-            OracleStep::Set { block, pos } => {
-                let state = regs
+            OracleStep::Set {
+                block,
+                pos,
+                properties,
+            } => {
+                let base = regs
                     .block_by_name(block)
                     .ok_or_else(|| format!("unknown block '{block}'"))?
                     .default_state;
+                let state = apply_properties(base, properties, block, regs)?;
                 if !world.set_block_in(DimensionId::Overworld, pos[0], pos[1], pos[2], state) {
                     return Err(format!("cannot set '{block}' at {pos:?}"));
                 }
@@ -232,39 +345,13 @@ pub fn run_scenario(
                     tick += 1;
                 }
             }
-        }
-    }
-
-    for expected in &scenario.expected {
-        let [x, y, z] = expected.pos;
-        let actual_state = world.get_block_in(DimensionId::Overworld, x, y, z);
-        let actual_block = regs
-            .block_by_state(actual_state)
-            .map_or_else(|| format!("state:{actual_state}"), |b| b.name.clone());
-        if actual_block != expected.block {
-            return Err(format!(
-                "scenario '{}': at {:?} expected block {} but got {} ({})",
-                scenario.name,
-                expected.pos,
-                expected.block,
-                actual_block,
-                describe_state(actual_state, regs)
-            ));
-        }
-        for (property, expected_value) in &expected.properties {
-            let actual_value = regs.state_property(actual_state, property);
-            if actual_value != Some(expected_value.as_str()) {
-                return Err(format!(
-                    "scenario '{}': at {:?} expected {property}={expected_value} but got {property}={} ({})",
-                    scenario.name,
-                    expected.pos,
-                    actual_value.unwrap_or("<missing>"),
-                    describe_state(actual_state, regs)
-                ));
+            OracleStep::Check { expected } => {
+                check_expected(&scenario.name, expected, &mut world, regs)?;
             }
         }
     }
-    Ok(())
+
+    check_expected(&scenario.name, &scenario.expected, &mut world, regs)
 }
 
 #[cfg(test)]
@@ -398,6 +485,31 @@ mod tests {
                         waterlogged(),
                     ],
                 ),
+                (
+                    "minecraft:red_bed",
+                    16,
+                    vec![
+                        facing(),
+                        prop("part", &["foot", "head"]),
+                        prop("occupied", &["false", "true"]),
+                    ],
+                ),
+                (
+                    "minecraft:tall_grass",
+                    2,
+                    vec![prop("half", &["lower", "upper"])],
+                ),
+                (
+                    "minecraft:sunflower",
+                    2,
+                    vec![prop("half", &["lower", "upper"])],
+                ),
+                (
+                    "minecraft:lilac",
+                    2,
+                    vec![prop("half", &["lower", "upper"])],
+                ),
+                ("minecraft:oak_log", 3, vec![prop("axis", &["x", "y", "z"])]),
                 (
                     "minecraft:grass_block",
                     2,

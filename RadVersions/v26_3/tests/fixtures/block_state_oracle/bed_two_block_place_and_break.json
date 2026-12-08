@@ -1,0 +1,42 @@
+{
+  "name": "bed_two_block_place_and_break",
+  "steps": [
+    {
+      "op": "place",
+      "block": "minecraft:red_bed",
+      "pos": [2, 64, 2],
+      "yaw": 0.0,
+      "face": 1
+    },
+    { "op": "tick", "ticks": 1 },
+    {
+      "op": "check",
+      "expected": [
+        {
+          "pos": [2, 64, 2],
+          "block": "minecraft:red_bed",
+          "properties": {
+            "part": "foot",
+            "facing": "south",
+            "occupied": "false"
+          }
+        },
+        {
+          "pos": [2, 64, 3],
+          "block": "minecraft:red_bed",
+          "properties": {
+            "part": "head",
+            "facing": "south",
+            "occupied": "false"
+          }
+        }
+      ]
+    },
+    { "op": "break", "pos": [2, 64, 3] },
+    { "op": "tick", "ticks": 2 }
+  ],
+  "expected": [
+    { "pos": [2, 64, 2], "block": "minecraft:air" },
+    { "pos": [2, 64, 3], "block": "minecraft:air" }
+  ]
+}
