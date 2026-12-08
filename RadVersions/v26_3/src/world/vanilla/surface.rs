@@ -61,10 +61,15 @@ pub enum SurfaceRule {
     Block(u16),
     /// `bandlands`: terracotta banding.
     ///
-    /// Evaluation is deliberately not implemented yet: the band colours need a
-    /// separate behavioural spec, so [`SurfaceRule::apply`] conservatively
-    /// yields no block for this variant.
-    Bandlands,
+    /// `palette` holds the resolved block states for band colour digits
+    /// `0..=6` (terracotta, orange, yellow, brown, red, white, light gray).
+    /// [`SurfaceRule::apply`] samples `minecraft:clay_bands_offset` at the
+    /// block X/Z (Y is ignored) and selects a palette entry from the 192-block
+    /// band table. Without that noise field the rule yields no block.
+    Bandlands {
+        /// Resolved block states indexed by band colour digit.
+        palette: [u16; 7],
+    },
     /// `ore_vein`: a density-driven vein of ore inside the terrain.
     ///
     /// Evaluation is deliberately not implemented yet because it needs a
@@ -111,10 +116,7 @@ pub enum SurfaceCondition {
     },
     /// Logical negation.
     Not(Box<SurfaceCondition>),
-    /// Steepness test.
-    ///
-    /// Always `false` for now: it needs column steepness context that is not
-    /// part of [`SurfaceContext`] yet.
+    /// Steepness test: `true` when [`SurfaceContext::steep`] is set.
     Steep,
     /// Compares the solid run above (`floor`) or below (`ceiling`) the position
     /// against the configured depth.
@@ -129,10 +131,8 @@ pub enum SurfaceCondition {
         /// `[0, secondary_depth_range]` before adding it to the allowed depth.
         secondary_depth_range: i32,
     },
-    /// Temperature test.
-    ///
-    /// Always `false` for now: it needs the biome temperature at this column,
-    /// which is not part of [`SurfaceContext`] yet.
+    /// Temperature test: `true` when [`SurfaceContext::biome_temperature`] is
+    /// strictly below `0.15`.
     Temperature,
     /// Random gradient between two anchors.
     VerticalGradient {
@@ -192,6 +192,13 @@ pub struct SurfaceContext<'a> {
     pub min_surface_level: i32,
     /// Biome resource name at this column.
     pub biome: &'a str,
+    /// Biome temperature at this position (the `temperature` field of the
+    /// biome JSON, as `f32`). Consumed by [`SurfaceCondition::Temperature`].
+    pub biome_temperature: f32,
+    /// Whether the column is steep (a rise of at least 3 blocks to the west or
+    /// south). Column-wide, so it does not depend on the block Y. Consumed by
+    /// [`SurfaceCondition::Steep`].
+    pub steep: bool,
     /// Minimum world Y.
     pub min_y: i32,
     /// World height.
@@ -237,7 +244,11 @@ impl SurfaceRule {
                 }
             }
             Self::Block(state) => Some(*state),
-            Self::Bandlands => None,
+            Self::Bandlands { palette } => {
+                let offset_noise = ctx.noise_at(BAND_OFFSET_NOISE, 0.0)?;
+                let index = bandlands_index(ctx.y, offset_noise);
+                Some(palette[usize::from(BAND_TABLE[index])])
+            }
             Self::OreVein { .. } => None,
         }
     }
@@ -262,7 +273,8 @@ impl SurfaceCondition {
                     .is_some_and(|value| value >= *min && value < *max)
             }
             Self::Not(inner) => !inner.test(ctx),
-            Self::Steep | Self::Temperature => false,
+            Self::Steep => ctx.steep,
+            Self::Temperature => ctx.biome_temperature < 0.15,
             Self::StoneDepth {
                 surface_type,
                 offset,
@@ -341,6 +353,46 @@ fn map_secondary_depth(secondary_surface_depth: f64, range: i32) -> i32 {
     ((secondary_surface_depth + 1.0) * 0.5 * f64::from(range)) as i32
 }
 
+/// Noise field sampled by the `bandlands` rule (2D: sampled at Y `0`).
+const BAND_OFFSET_NOISE: &str = "minecraft:clay_bands_offset";
+
+/// Block names for band colour digits `0..=6`, in palette order.
+const BAND_PALETTE_NAMES: [&str; 7] = [
+    "minecraft:terracotta",
+    "minecraft:orange_terracotta",
+    "minecraft:yellow_terracotta",
+    "minecraft:brown_terracotta",
+    "minecraft:red_terracotta",
+    "minecraft:white_terracotta",
+    "minecraft:light_gray_terracotta",
+];
+
+/// Terracotta band colour digits (`0..=6`) for one 192-block banding period.
+const BAND_TABLE: [u8; 192] = band_table(b"101020101333301000001010010101221001010100001000333044400100333563301333300656000106562202003336544444010100004465000100000560650100001000051003301010065000010005001000005000100133330100012564");
+
+/// Converts the 192 ASCII band digits into numeric palette indices at compile
+/// time.
+const fn band_table(raw: &[u8; 192]) -> [u8; 192] {
+    let mut table = [0_u8; 192];
+    let mut index = 0;
+    while index < raw.len() {
+        table[index] = raw[index] - b'0';
+        index += 1;
+    }
+    table
+}
+
+/// Band-table index for world Y `y` and the raw `minecraft:clay_bands_offset`
+/// noise value.
+///
+/// The band offset is `floor(4 * offset_noise - 0.5)` and the index is the
+/// Euclidean remainder of `y + 64 + offset` modulo the 192-block period, so it
+/// is always in `0..192`.
+fn bandlands_index(y: i32, offset_noise: f64) -> usize {
+    let offset = (4.0 * offset_noise - 0.5).floor() as i32;
+    (y + 64 + offset).rem_euclid(192) as usize
+}
+
 /// Parses material rule JSON, resolving named rules, named conditions and
 /// block states.
 pub struct SurfaceRuleParser<'a> {
@@ -397,7 +449,17 @@ impl<'a> SurfaceRuleParser<'a> {
             "minecraft:block" => Ok(SurfaceRule::Block(
                 self.block_state(&json["result_state"], "block rule 'result_state'")?,
             )),
-            "minecraft:bandlands" => Ok(SurfaceRule::Bandlands),
+            "minecraft:bandlands" => {
+                let mut palette = [0_u16; 7];
+                for (slot, name) in palette.iter_mut().zip(BAND_PALETTE_NAMES) {
+                    *slot = self
+                        .provider
+                        .block_by_name(name)
+                        .map(|entry| entry.default_state)
+                        .ok_or_else(|| format!("unknown block '{name}' in bandlands palette"))?;
+                }
+                Ok(SurfaceRule::Bandlands { palette })
+            }
             "minecraft:ore_vein" => Ok(SurfaceRule::OreVein {
                 ore_block: self.block_state(&json["ore_block"], "ore_vein 'ore_block'")?,
                 raw_ore_block: self
@@ -575,10 +637,90 @@ fn parse_anchor(json: &Value) -> Result<Anchor, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rad_core::registry_provider::{RegistryProvider, SyntheticFixtureRegistryProvider};
+    use rad_core::registry_provider::{
+        BlockRegistryEntry, RegistryProvider, RegistryProviderError, RegistryTagSet,
+        SyntheticFixtureRegistryProvider, TagDefinition, VersionMetadata,
+    };
 
-    fn provider() -> SyntheticFixtureRegistryProvider {
-        SyntheticFixtureRegistryProvider::minimal_valid()
+    /// Synthetic fixture extended with the seven terracotta blocks used by the
+    /// `bandlands` palette.
+    struct BandlandsProvider {
+        inner: SyntheticFixtureRegistryProvider,
+        bands: Vec<BlockRegistryEntry>,
+    }
+
+    impl BandlandsProvider {
+        fn new() -> Self {
+            let bands = BAND_PALETTE_NAMES
+                .iter()
+                .enumerate()
+                .map(|(index, name)| BlockRegistryEntry {
+                    block_id: 100 + index as u16,
+                    name: (*name).to_owned(),
+                    default_state: 100 + index as u16,
+                    min_state: 100 + index as u16,
+                    max_state: 100 + index as u16,
+                })
+                .collect();
+            Self {
+                inner: SyntheticFixtureRegistryProvider::minimal_valid(),
+                bands,
+            }
+        }
+    }
+
+    impl RegistryProvider for BandlandsProvider {
+        fn metadata(&self) -> VersionMetadata {
+            self.inner.metadata()
+        }
+
+        fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
+            self.bands
+                .iter()
+                .find(|block| block.name == name)
+                .cloned()
+                .or_else(|| self.inner.block_by_name(name))
+        }
+
+        fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+            self.bands
+                .iter()
+                .find(|block| state >= block.min_state && state <= block.max_state)
+                .cloned()
+                .or_else(|| self.inner.block_by_state(state))
+        }
+
+        fn item_by_name(&self, name: &str) -> Option<i32> {
+            self.inner.item_by_name(name)
+        }
+
+        fn item_name_by_id(&self, id: i32) -> Option<&str> {
+            self.inner.item_name_by_id(id)
+        }
+
+        fn entity_by_name(&self, name: &str) -> Option<i32> {
+            self.inner.entity_by_name(name)
+        }
+
+        fn menu_by_name(&self, name: &str) -> Option<i32> {
+            self.inner.menu_by_name(name)
+        }
+
+        fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
+            self.inner.block_tags()
+        }
+
+        fn item_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
+            self.inner.item_tags()
+        }
+
+        fn core_registry_tags(&self) -> Result<Vec<RegistryTagSet>, RegistryProviderError> {
+            self.inner.core_registry_tags()
+        }
+    }
+
+    fn provider() -> BandlandsProvider {
+        BandlandsProvider::new()
     }
 
     fn context<'a>(
@@ -597,6 +739,8 @@ mod tests {
             water_height: i32::MIN,
             min_surface_level: 40,
             biome,
+            biome_temperature: 0.5,
+            steep: false,
             min_y: -64,
             height: 384,
             noises,
@@ -656,7 +800,7 @@ mod tests {
         assert!(matches!(block, SurfaceRule::Block(_)));
 
         let bandlands = parse(r#"{ "type": "minecraft:bandlands" }"#);
-        assert!(matches!(bandlands, SurfaceRule::Bandlands));
+        assert!(matches!(bandlands, SurfaceRule::Bandlands { .. }));
 
         let ore_vein = parse(
             r#"{
@@ -957,15 +1101,88 @@ mod tests {
     }
 
     #[test]
-    fn steep_and_temperature_are_false_for_now() {
+    fn steep_reads_the_column_context() {
         let none = BTreeMap::new();
         let noises = BTreeMap::new();
-        let ctx = context(64, "minecraft:plains", &noises);
         let steep = parse_condition_json(r#"{ "type": "minecraft:steep" }"#, &none).unwrap();
+        let mut ctx = context(64, "minecraft:plains", &noises);
+        assert!(!steep.test(&ctx));
+        ctx.steep = true;
+        assert!(steep.test(&ctx));
+        // The steepness flag is column-wide, so Y does not change the result.
+        ctx.y = -40;
+        assert!(steep.test(&ctx));
+    }
+
+    #[test]
+    fn temperature_is_strictly_below_015() {
+        let none = BTreeMap::new();
+        let noises = BTreeMap::new();
         let temperature =
             parse_condition_json(r#"{ "type": "minecraft:temperature" }"#, &none).unwrap();
-        assert!(!steep.test(&ctx));
+        let mut ctx = context(64, "minecraft:plains", &noises);
+        ctx.biome_temperature = 0.149;
+        assert!(temperature.test(&ctx));
+        ctx.biome_temperature = 0.15;
         assert!(!temperature.test(&ctx));
+        ctx.biome_temperature = 0.0;
+        assert!(temperature.test(&ctx));
+        ctx.biome_temperature = -0.5;
+        assert!(temperature.test(&ctx));
+        ctx.biome_temperature = 0.151;
+        assert!(!temperature.test(&ctx));
+    }
+
+    #[test]
+    fn bandlands_index_has_period_192_and_expected_samples() {
+        // n = 0.125 gives offset floor(4 * 0.125 - 0.5) = 0.
+        let n = 0.125;
+        assert_eq!(bandlands_index(-64, n), 0);
+        assert_eq!(bandlands_index(0, n), 64);
+        assert_eq!(bandlands_index(79, n), 143);
+        for y in [-130, -64, -1, 0, 5, 79, 127, 191, 192, 300] {
+            assert_eq!(bandlands_index(y, n), bandlands_index(y + 192, n));
+        }
+
+        // Offset boundaries: 0.125 -> 0, 0.124 -> -1, 0.375 -> 1, 0.374 -> 0.
+        assert_eq!(bandlands_index(0, 0.125), 64);
+        assert_eq!(bandlands_index(0, 0.124), 63);
+        assert_eq!(bandlands_index(0, 0.375), 65);
+        assert_eq!(bandlands_index(0, 0.374), 64);
+        // Negative Y wraps around the table.
+        assert_eq!(bandlands_index(-64, 0.124), 191);
+
+        assert_eq!(BAND_TABLE.len(), 192);
+        assert!(BAND_TABLE.iter().all(|digit| *digit <= 6));
+    }
+
+    #[test]
+    fn bandlands_places_the_palette_colour_from_the_clay_bands_noise() {
+        let empty = BTreeMap::new();
+        let bandlands = parse(r#"{ "type": "minecraft:bandlands" }"#);
+        let SurfaceRule::Bandlands { palette } = &bandlands else {
+            panic!("expected a bandlands rule, got {bandlands:?}");
+        };
+        assert_eq!(*palette, [100, 101, 102, 103, 104, 105, 106]);
+
+        let mut noises = BTreeMap::new();
+        let mut rng = Xoroshiro128PlusPlus::from_seed(21);
+        noises.insert(
+            BAND_OFFSET_NOISE.to_owned(),
+            NormalNoise::new(&mut rng, -5, &[1.0]),
+        );
+        let noise = &noises[BAND_OFFSET_NOISE];
+        let offset = noise.sample(3.0, 0.0, -2.0);
+        for y in [-64, -20, 0, 64, 79, 200] {
+            let index = bandlands_index(y, offset);
+            let expected = palette[usize::from(BAND_TABLE[index])];
+            let ctx = context(y, "minecraft:plains", &noises);
+            assert_eq!(bandlands.apply(&ctx), Some(expected), "y = {y}");
+        }
+
+        // Without the offset noise the rule cannot place anything.
+        let ctx = context(64, "minecraft:plains", &empty);
+        assert!(bandlands.apply(&ctx).is_none());
     }
 
     #[test]

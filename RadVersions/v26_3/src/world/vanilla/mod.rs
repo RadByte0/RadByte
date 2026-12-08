@@ -214,6 +214,9 @@ pub struct VanillaOverworldGenerator {
     surface_rule: Option<surface::SurfaceRule>,
     /// Noise fields referenced by the surface rule.
     surface_noises: std::collections::BTreeMap<String, NormalNoise>,
+    /// Biome temperatures (`worldgen/biome/*.json`) keyed by biome resource
+    /// name, consumed by the surface rule `temperature` condition.
+    biome_temperatures: std::collections::BTreeMap<String, f32>,
     /// Structure templates resolved to block state IDs, keyed by template path.
     structure_templates: std::collections::BTreeMap<String, structures::ResolvedStructureTemplate>,
 }
@@ -324,6 +327,7 @@ impl VanillaOverworldGenerator {
             biome_table: OverworldBiomeTable::overworld().clone(),
             surface_rule: None,
             surface_noises: std::collections::BTreeMap::new(),
+            biome_temperatures: std::collections::BTreeMap::new(),
             structure_templates: std::collections::BTreeMap::new(),
         }
     }
@@ -477,6 +481,20 @@ impl VanillaOverworldGenerator {
             .keys()
             .filter_map(|name| noise(name).map(|noise| (name.clone(), noise)))
             .collect();
+        // `pack.biomes` keys are raw paths (for example `plains`), while surface
+        // rules compare against resource names (`minecraft:plains`).
+        let biome_temperatures: std::collections::BTreeMap<String, f32> = pack
+            .biomes
+            .iter()
+            .map(|(name, def)| {
+                let name = if name.contains(':') {
+                    name.clone()
+                } else {
+                    format!("minecraft:{name}")
+                };
+                (name, def.temperature)
+            })
+            .collect();
         let structure_templates = structures::resolve_structure_templates(pack, provider);
 
         Ok(Self {
@@ -502,6 +520,7 @@ impl VanillaOverworldGenerator {
             biome_table: OverworldBiomeTable::overworld().clone(),
             surface_rule,
             surface_noises,
+            biome_temperatures,
             structure_templates,
         })
     }
@@ -631,6 +650,29 @@ impl VanillaOverworldGenerator {
         }
     }
 
+    /// Top solid Y of one column: the highest Y whose refined density is positive.
+    fn column_surface_y(
+        &self,
+        noise_chunk: &NoiseChunk,
+        lx: usize,
+        lz: usize,
+        wx: i32,
+        wz: i32,
+    ) -> i32 {
+        for wy in (MIN_WORLD_Y..320).rev() {
+            let density = self.refined_density(noise_chunk, lx, wy, lz, wx, wz)
+                + if self.datapack_density {
+                    0.0
+                } else {
+                    self.compute_3d_density_offset(wx, wy, wz)
+                };
+            if density > 0.0 {
+                return wy;
+            }
+        }
+        MIN_WORLD_Y
+    }
+
     /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
@@ -645,26 +687,21 @@ impl VanillaOverworldGenerator {
 
         let table = &self.biome_table;
         let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
+        // Surface heights are needed for the whole chunk before the per-column
+        // pass, because the steepness test reads the west and south neighbours.
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
-
-                // Find surface height from interpolated density (+ fallback 3D offset).
-                let mut surface_y = MIN_WORLD_Y;
-                for wy in (MIN_WORLD_Y..320).rev() {
-                    let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
-                        + if self.datapack_density {
-                            0.0
-                        } else {
-                            self.compute_3d_density_offset(wx, wy, wz)
-                        };
-                    if density > 0.0 {
-                        surface_y = wy;
-                        break;
-                    }
-                }
-                surface_ys[lx * 16 + lz] = surface_y;
+                surface_ys[lx * 16 + lz] = self.column_surface_y(&noise_chunk, lx, lz, wx, wz);
+            }
+        }
+        for lx in 0..16 {
+            for lz in 0..16 {
+                let wx = base_x + (lx as i32);
+                let wz = base_z + (lz as i32);
+                let surface_y = surface_ys[lx * 16 + lz];
+                let steep = steep_column(&surface_ys, lx, lz);
                 let (surface_biome, surface_biome_name): (VanillaBiome, &'static str) =
                     if self.climate_router.is_some() {
                         let name = table.lookup_name(self.sample_climate(wx, surface_y, wz));
@@ -856,6 +893,12 @@ impl VanillaOverworldGenerator {
                             water_height: water_heights[index],
                             min_surface_level: preliminary_surface.floor() as i32,
                             biome,
+                            biome_temperature: self
+                                .biome_temperatures
+                                .get(biome)
+                                .copied()
+                                .unwrap_or(0.5),
+                            steep,
                             min_y: MIN_WORLD_Y,
                             height: COLUMN_HEIGHT as i32,
                             noises: &self.surface_noises,
@@ -1068,6 +1111,20 @@ fn ore_state_for(wy: i32, deep: bool, mountain: bool, palette: &VanillaBlockPale
     if deep { deepslate } else { normal }
 }
 
+/// Whether the column at `(lx, lz)` is steep: the column surface rises by at
+/// least 3 blocks to the west (`lx - 1`) or south (`lz + 1`) of it.
+///
+/// At the west/south chunk edge the missing neighbour is clamped to the column
+/// itself, so the step test is `false` there. This is a deliberate
+/// approximation: vanilla 26.3 evaluates steepness per position and is known to
+/// be order-dependent at chunk borders.
+fn steep_column(surface_ys: &[i32; 256], lx: usize, lz: usize) -> bool {
+    let here = surface_ys[lx * 16 + lz];
+    let west = surface_ys[lx.saturating_sub(1) * 16 + lz];
+    let south = surface_ys[lx * 16 + (lz + 1).min(15)];
+    west - here >= 3 || south - here >= 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::random::LegacyRandom;
@@ -1116,6 +1173,28 @@ mod tests {
             ore_state_for(-20, false, true, &palette),
             palette.emerald_ore
         );
+    }
+
+    #[test]
+    fn steep_column_detects_west_and_south_flanks_and_clamps_edges() {
+        let mut surface_ys = [64_i32; 256];
+        // Flat chunk: nothing is steep.
+        assert!(!steep_column(&surface_ys, 8, 8));
+
+        // A 3-block step up to the west makes the eastern column steep.
+        surface_ys[7 * 16 + 8] = 67;
+        assert!(steep_column(&surface_ys, 8, 8));
+        assert!(!steep_column(&surface_ys, 7, 8));
+        surface_ys[7 * 16 + 8] = 66;
+        assert!(!steep_column(&surface_ys, 8, 8));
+
+        // A 3-block step up to the south makes the northern column steep.
+        surface_ys[8 * 16 + 9] = 67;
+        assert!(steep_column(&surface_ys, 8, 8));
+
+        // At the west/south border the neighbour is clamped to the column itself.
+        surface_ys[15 * 16 + 15] = 64;
+        assert!(!steep_column(&surface_ys, 0, 15));
     }
 
     #[test]
