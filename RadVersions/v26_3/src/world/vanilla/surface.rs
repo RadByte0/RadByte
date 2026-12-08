@@ -327,8 +327,9 @@ impl SurfaceCondition {
                 } else {
                     0
                 };
-                ctx.y + stone + surface_depth_multiplier * ctx.surface_depth
+                ctx.y + stone
                     >= anchor.resolve(ctx.min_y, ctx.height)
+                        + surface_depth_multiplier * ctx.surface_depth
             }
         }
     }
@@ -1032,13 +1033,18 @@ mod tests {
         )
         .unwrap();
         let mut ctx = context(-59, "minecraft:plains", &noises);
+        // Anchor is inclusive: y == anchor passes.
         assert!(y_above.test(&ctx));
         ctx.y = -60;
         assert!(!y_above.test(&ctx));
+        // The multiplier is applied to the anchor side.
         ctx.surface_depth = 1;
+        assert!(!y_above.test(&ctx));
+        ctx.surface_depth = -1;
         assert!(y_above.test(&ctx));
-        ctx.stone_depth_above = 1;
         ctx.surface_depth = 0;
+        // Stone depth is added to the position side.
+        ctx.stone_depth_above = 1;
         assert!(y_above.test(&ctx));
     }
 
