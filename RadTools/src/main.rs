@@ -11,7 +11,7 @@ fn usage() -> &'static str {
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
-     rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>] [--datapack <jar-or-dir>] [--biome-parameters <report.json>]\n\
+     rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>] [--datapack <jar-or-dir>] [--biome-parameters <report.json>] [--data-driven-features]\n\
      rad-tools convert-reports <reports-directory> <data-output-directory>"
 }
 

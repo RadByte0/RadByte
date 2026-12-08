@@ -129,6 +129,12 @@ pub struct BiomeDef {
     pub downfall: f32,
     #[serde(default = "default_true")]
     pub has_precipitation: bool,
+    /// Per-generation-step placed-feature lists (`features`).
+    ///
+    /// Indexed by the vanilla decoration step (`underground_ores` is step 6);
+    /// each entry is a `minecraft:<path>` placed-feature reference.
+    #[serde(default)]
+    pub features: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +142,30 @@ pub struct PlacedFeatureDef {
     pub feature: serde_json::Value,
     #[serde(default)]
     pub placement: Vec<serde_json::Value>,
+}
+
+/// One `tags/block/**/*.json` file.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct BlockTagDef {
+    #[serde(default)]
+    values: Vec<serde_json::Value>,
+}
+
+impl BlockTagDef {
+    /// Member identifiers, keeping `#` tag references for recursive resolution.
+    ///
+    /// Plain strings and `{id, required}` objects are accepted; an entry whose
+    /// `required` is `false` simply resolves to nothing when the id is absent.
+    fn member_ids(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .filter_map(|value| match value {
+                serde_json::Value::String(id) => Some(id.clone()),
+                serde_json::Value::Object(map) => map.get("id")?.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +447,13 @@ pub struct VanillaDatapack {
     pub material_rules: BTreeMap<String, serde_json::Value>,
     /// `worldgen/material_condition/**/*.json` keyed by `minecraft:<path>`.
     pub material_conditions: BTreeMap<String, serde_json::Value>,
+    /// `worldgen/feature/**/*.json` keyed by `minecraft:<path>`.
+    pub features: BTreeMap<String, serde_json::Value>,
+    /// `tags/block/**/*.json` keyed by `minecraft:<path>`.
+    ///
+    /// Values are block names or `#tag` references; nested references are
+    /// resolved (with cycle protection) by the feature pipeline.
+    pub block_tags: BTreeMap<String, Vec<String>>,
 }
 
 impl VanillaDatapack {
@@ -450,6 +487,12 @@ impl VanillaDatapack {
                 && let Ok(def) = serde_json::from_slice::<PlacedFeatureDef>(&bytes)
             {
                 pack.placed_features.insert(key.to_owned(), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/feature/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                pack.features.insert(format!("minecraft:{key}"), def);
             } else if let Some(key) = name
                 .strip_prefix("data/minecraft/structure/")
                 .and_then(|s| s.strip_suffix(".nbt"))
@@ -488,6 +531,13 @@ impl VanillaDatapack {
             {
                 pack.material_conditions
                     .insert(format!("minecraft:{key}"), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/tags/block/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<BlockTagDef>(&bytes)
+            {
+                pack.block_tags
+                    .insert(format!("minecraft:{key}"), def.member_ids());
             }
         }
         pack
@@ -571,6 +621,8 @@ impl VanillaDatapack {
             density_functions: BTreeMap::new(),
             material_rules: BTreeMap::new(),
             material_conditions: BTreeMap::new(),
+            features: BTreeMap::new(),
+            block_tags: BTreeMap::new(),
         }
     }
 }
@@ -778,6 +830,67 @@ mod tests {
         assert!(
             !pack.structures.contains_key("empty_box"),
             "empty templates must not suppress the legacy placeholder"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datapack_loads_feature_json_and_biome_feature_lists() {
+        let dir =
+            std::env::temp_dir().join(format!("rad-datapack-features-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("server-26.3.jar");
+
+        let mut zip = Vec::new();
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/biome/plains.json",
+            br#"{"temperature": 0.8, "downfall": 0.4, "has_precipitation": true,
+                  "features": [[], [], [], [], [], [], ["minecraft:ore_test"], []]}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/feature/ore_test.json",
+            br#"{"type": "minecraft:ore", "size": 3, "targets": []}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/placed_feature/ore_test.json",
+            br#"{"feature": "minecraft:ore_test", "placement": [{"type": "minecraft:count", "count": 1}]}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/tags/block/ore_test.json",
+            br##"{"values": ["minecraft:stone", "#minecraft:nested/ore_test_nested",
+                              {"id": "minecraft:deepslate", "required": false}]}"##,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/tags/block/nested/ore_test_nested.json",
+            br#"{"values": ["minecraft:granite"]}"#,
+        );
+        std::fs::write(&jar, &zip).unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
+        let biome = pack.biomes.get("plains").expect("plains biome");
+        assert_eq!(biome.features.len(), 8);
+        assert_eq!(biome.features[6], vec!["minecraft:ore_test".to_owned()]);
+        assert!(biome.features[0].is_empty());
+        assert!(pack.features.contains_key("minecraft:ore_test"));
+        assert!(pack.placed_features.contains_key("ore_test"));
+        assert_eq!(
+            pack.block_tags["minecraft:ore_test"],
+            vec![
+                "minecraft:stone".to_owned(),
+                "#minecraft:nested/ore_test_nested".to_owned(),
+                "minecraft:deepslate".to_owned(),
+            ]
+        );
+        assert_eq!(
+            pack.block_tags["minecraft:nested/ore_test_nested"],
+            vec!["minecraft:granite".to_owned()]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

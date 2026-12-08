@@ -219,6 +219,12 @@ pub struct VanillaOverworldGenerator {
     biome_temperatures: std::collections::BTreeMap<String, f32>,
     /// Structure templates resolved to block state IDs, keyed by template path.
     structure_templates: std::collections::BTreeMap<String, structures::ResolvedStructureTemplate>,
+    /// Data-driven placed ore features per biome (empty without datapack support).
+    feature_set: features::VanillaFeatureSet,
+    /// Whether the data-driven placed-feature ore pass replaces the heuristic
+    /// ore path. Off by default; the pass currently regresses the oracle until
+    /// exact vanilla RNG parity is implemented.
+    data_driven_features: bool,
 }
 
 impl VanillaOverworldGenerator {
@@ -329,7 +335,20 @@ impl VanillaOverworldGenerator {
             surface_noises: std::collections::BTreeMap::new(),
             biome_temperatures: std::collections::BTreeMap::new(),
             structure_templates: std::collections::BTreeMap::new(),
+            feature_set: features::VanillaFeatureSet::default(),
+            data_driven_features: false,
         }
+    }
+
+    /// Enables or disables the data-driven placed-feature ore pass.
+    ///
+    /// When enabled and the datapack resolved any ore feature, the pass runs
+    /// after terrain/surface generation and the heuristic ore path is skipped.
+    /// When disabled (the default) generation keeps the heuristic ore path.
+    #[must_use]
+    pub fn with_data_driven_features(mut self, enabled: bool) -> Self {
+        self.data_driven_features = enabled;
+        self
     }
 
     /// Replaces the hand-built biome table with one parsed from a Mojang
@@ -496,6 +515,7 @@ impl VanillaOverworldGenerator {
             })
             .collect();
         let structure_templates = structures::resolve_structure_templates(pack, provider);
+        let feature_set = features::VanillaFeatureSet::resolve(pack, provider);
 
         Ok(Self {
             seed,
@@ -522,6 +542,8 @@ impl VanillaOverworldGenerator {
             surface_noises,
             biome_temperatures,
             structure_templates,
+            feature_set,
+            data_driven_features: false,
         })
     }
 
@@ -684,6 +706,10 @@ impl VanillaOverworldGenerator {
         let mut biome_names = ["minecraft:plains"; 256];
         let base_x = cx * 16;
         let base_z = cz * 16;
+        // The data-driven ore pass is opt-in and only replaces the heuristic
+        // ore noise when it resolved features; trees/flora heuristics always run.
+        let data_driven_ores = self.data_driven_features && !self.feature_set.by_biome.is_empty();
+        let heuristic_ores = !data_driven_ores;
 
         let table = &self.biome_table;
         let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
@@ -785,6 +811,7 @@ impl VanillaOverworldGenerator {
                                     surface_y,
                                     surface_biome,
                                     palette,
+                                    heuristic_ores,
                                 )
                             }
                         };
@@ -907,7 +934,9 @@ impl VanillaOverworldGenerator {
                         self.surface_rule
                             .as_ref()
                             .and_then(|rule| rule.apply(&ctx))
-                            .unwrap_or_else(|| self.ore_or_base(wx, wy, wz, surface_biome, palette))
+                            .unwrap_or_else(|| {
+                                self.ore_or_base(wx, wy, wz, surface_biome, palette, heuristic_ores)
+                            })
                     } else {
                         blocks[index]
                     };
@@ -931,6 +960,16 @@ impl VanillaOverworldGenerator {
             }
         }
 
+        if data_driven_ores {
+            features::place_ore_features(
+                self.seed,
+                cx,
+                cz,
+                &mut col,
+                &biome_names,
+                &self.feature_set,
+            );
+        }
         features::decorate_chunk_named(
             self.seed,
             cx,
@@ -986,6 +1025,7 @@ impl VanillaOverworldGenerator {
         cheese || spaghetti || noodle
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_surface_and_ores(
         &self,
         wx: i32,
@@ -994,6 +1034,7 @@ impl VanillaOverworldGenerator {
         surface_y: i32,
         biome: VanillaBiome,
         palette: &VanillaBlockPalette,
+        with_ores: bool,
     ) -> u16 {
         if wy == surface_y {
             if wy > 115 {
@@ -1035,7 +1076,7 @@ impl VanillaOverworldGenerator {
             };
         }
 
-        self.ore_or_base(wx, wy, wz, biome, palette)
+        self.ore_or_base(wx, wy, wz, biome, palette, with_ores)
     }
 
     /// Surface depth for a column: `floor(surface(X,0,Z) * 2.75 + 3.0 + rand * 0.25)`.
@@ -1076,8 +1117,12 @@ impl VanillaOverworldGenerator {
         wz: i32,
         biome: VanillaBiome,
         palette: &VanillaBlockPalette,
+        with_ores: bool,
     ) -> u16 {
         let base = Self::base_terrain_state(wx, wy, wz, palette);
+        if !with_ores {
+            return base;
+        }
         let ore_v = self.ore_noise.sample(
             f64::from(wx) * 0.2,
             f64::from(wy) * 0.2,
@@ -1290,6 +1335,18 @@ mod tests {
         assert_eq!(center.get_block(0, 64, 0), pal.bedrock);
         assert_eq!(generator.biome_at(0, 0), end::EndBiome::TheEnd);
         assert_ne!(generator.biome_at(1500, 1500), end::EndBiome::TheEnd);
+    }
+
+    #[test]
+    fn data_driven_features_are_opt_in() {
+        let generator = VanillaOverworldGenerator::new(1);
+        assert!(!generator.data_driven_features);
+        assert!(generator.feature_set.is_empty());
+        assert!(
+            generator
+                .with_data_driven_features(true)
+                .data_driven_features
+        );
     }
 
     #[test]

@@ -1,11 +1,20 @@
-//! Vanilla Overworld vegetation (`PlacedFeature`) and cave-biome decoration pipeline.
+//! Vanilla Overworld vegetation (`PlacedFeature`), data-driven ore, and cave-biome decoration pipeline.
+
+use std::collections::BTreeMap;
+
+use rad_core::registry_provider::RegistryProvider;
+use serde_json::Value;
 
 use super::biome::VanillaBiome;
+use super::datapack::{BlockStateRef, PlacedFeatureDef, VanillaDatapack};
 use super::random::Xoroshiro128PlusPlus;
 use crate::world::anvil::{ChunkColumn, MIN_WORLD_Y};
 
 /// Exclusive upper bound for placeable feature blocks (matching the world height).
 const MAX_FEATURE_Y: i32 = 320;
+
+/// Ordinal of the `underground_ores` decoration step in vanilla generation order.
+const ORE_STEP: u32 = 6;
 
 /// Block-state palette used by the vegetation decorators.
 #[derive(Debug, Clone, Copy)]
@@ -586,11 +595,790 @@ pub fn decorate_chunk(
     decorate_chunk_named(seed, cx, cz, col, surface_ys, biomes, &biome_names, palette);
 }
 
+/// A block-state predicate used by an ore target (`target` of `minecraft:ore`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockPredicate {
+    /// Matches states belonging to a block tag (`minecraft:tag_match`).
+    TagMatch {
+        /// Tag resource name.
+        tag: String,
+        /// Sorted block state IDs resolved from the tag.
+        states: Vec<u16>,
+    },
+    /// Matches an inclusive Y range (`minecraft:height_match`).
+    HeightMatch {
+        /// Inclusive minimum Y.
+        min_inclusive: i32,
+        /// Inclusive maximum Y.
+        max_inclusive: i32,
+    },
+    /// Matches every state of a named block (`minecraft:block_match`).
+    BlockMatch {
+        /// Block resource name.
+        block: String,
+        /// Sorted block state IDs resolved from the block.
+        states: Vec<u16>,
+    },
+    /// Matches when every child matches (`minecraft:all_of`).
+    AllOf(Vec<Self>),
+    /// Matches when any child matches (`minecraft:any_of`).
+    AnyOf(Vec<Self>),
+    /// Inverts the child (`minecraft:not`).
+    Not(Box<Self>),
+}
+
+impl BlockPredicate {
+    /// Evaluates the predicate against block state `state` at height `y`.
+    #[must_use]
+    pub fn matches(&self, state: u16, y: i32) -> bool {
+        match self {
+            Self::TagMatch { states, .. } | Self::BlockMatch { states, .. } => {
+                states.binary_search(&state).is_ok()
+            }
+            Self::HeightMatch {
+                min_inclusive,
+                max_inclusive,
+            } => (*min_inclusive..=*max_inclusive).contains(&y),
+            Self::AllOf(children) => children.iter().all(|child| child.matches(state, y)),
+            Self::AnyOf(children) => children.iter().any(|child| child.matches(state, y)),
+            Self::Not(child) => !child.matches(state, y),
+        }
+    }
+}
+
+/// One `targets` entry of a `minecraft:ore` configured feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OreTarget {
+    /// Replacement block state ID.
+    pub state: u16,
+    /// Predicate tested against the block being replaced.
+    pub predicate: BlockPredicate,
+}
+
+/// A resolved `minecraft:ore` configured feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OreFeature {
+    /// Number of blocks of the ore blob (`size`).
+    pub size: i32,
+    /// Chance to discard a block exposed to air (`discard_chance_on_air_exposure`).
+    pub discard_chance_on_air_exposure: f32,
+    /// Ordered replacement rules (`targets`).
+    pub targets: Vec<OreTarget>,
+}
+
+impl OreFeature {
+    /// First target state whose predicate matches `state` at `y`.
+    fn target_state(&self, state: u16, y: i32) -> Option<u16> {
+        self.targets
+            .iter()
+            .find(|target| target.predicate.matches(state, y))
+            .map(|target| target.state)
+    }
+}
+
+/// A constant or uniform integer provider (`count` and similar modifiers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntProvider {
+    /// Always yields the same value.
+    Constant(i32),
+    /// Uniform inclusive range.
+    Uniform {
+        /// Inclusive minimum.
+        min_inclusive: i32,
+        /// Inclusive maximum.
+        max_inclusive: i32,
+    },
+}
+
+impl IntProvider {
+    /// Samples a value from `rng`.
+    #[must_use]
+    pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Uniform {
+                min_inclusive,
+                max_inclusive,
+            } => {
+                if max_inclusive <= min_inclusive {
+                    min_inclusive
+                } else {
+                    let span = (max_inclusive - min_inclusive) as u32;
+                    min_inclusive + rng.next_int_bounded(span.saturating_add(1)) as i32
+                }
+            }
+        }
+    }
+}
+
+/// A Y anchor resolved against the world height (`absolute`, `above_bottom`, `below_top`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAnchor {
+    /// Absolute world Y.
+    Absolute(i32),
+    /// Offset from the world bottom (`MIN_WORLD_Y`).
+    AboveBottom(i32),
+    /// Offset below the top block of the world (`0` is the topmost block).
+    BelowTop(i32),
+}
+
+impl VerticalAnchor {
+    /// Resolves the anchor to an absolute Y in the 384-block Overworld column.
+    #[must_use]
+    pub fn resolve(self) -> i32 {
+        match self {
+            Self::Absolute(y) => y,
+            Self::AboveBottom(offset) => MIN_WORLD_Y + offset,
+            Self::BelowTop(offset) => MAX_FEATURE_Y - 1 - offset,
+        }
+    }
+}
+
+/// Height distribution of a `height_range` placement modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeightProvider {
+    /// Uniform between two anchors.
+    Uniform {
+        /// Inclusive minimum anchor.
+        min_inclusive: VerticalAnchor,
+        /// Inclusive maximum anchor.
+        max_inclusive: VerticalAnchor,
+    },
+    /// Trapezoid between two anchors.
+    ///
+    /// The distribution is approximated by the mean of two uniform draws
+    /// (triangular); exact vanilla trapezoid parity is a later refinement.
+    Trapezoid {
+        /// Inclusive minimum anchor.
+        min_inclusive: VerticalAnchor,
+        /// Inclusive maximum anchor.
+        max_inclusive: VerticalAnchor,
+        /// Parsed `plateau` width (not modelled by the approximation).
+        plateau: Option<i32>,
+    },
+    /// A single anchor (`minecraft:constant`).
+    Constant(VerticalAnchor),
+}
+
+impl HeightProvider {
+    /// Samples a Y from `rng`.
+    #[must_use]
+    pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        let (min, max) = match *self {
+            Self::Constant(anchor) => return anchor.resolve(),
+            Self::Uniform {
+                min_inclusive,
+                max_inclusive,
+            }
+            | Self::Trapezoid {
+                min_inclusive,
+                max_inclusive,
+                ..
+            } => (min_inclusive.resolve(), max_inclusive.resolve()),
+        };
+        if max <= min {
+            return min;
+        }
+        let span = (max - min) as u32;
+        match self {
+            Self::Trapezoid { .. } => {
+                let a = rng.next_int_bounded(span.saturating_add(1)) as i32;
+                let b = rng.next_int_bounded(span.saturating_add(1)) as i32;
+                min + (a + b) / 2
+            }
+            _ => min + rng.next_int_bounded(span.saturating_add(1)) as i32,
+        }
+    }
+}
+
+/// One resolved placement modifier of a placed ore feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlacementModifier {
+    /// Emits `count` copies of each position.
+    Count(IntProvider),
+    /// Offsets each position by a random `0..16` X/Z inside the chunk.
+    InSquare,
+    /// Sets the Y of each position from a height distribution.
+    HeightRange(HeightProvider),
+    /// Biome filter marker; ore placement already runs per biome, so it is a no-op.
+    Biome,
+    /// Keeps each position with probability `1 / chance`.
+    RarityFilter(u32),
+    /// Keeps positions whose block satisfies the predicate.
+    BlockPredicateFilter(BlockPredicate),
+}
+
+/// A placed ore feature resolved to block state IDs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedOreFeature {
+    /// Configured ore feature.
+    pub feature: OreFeature,
+    /// Ordered placement modifiers.
+    pub placement: Vec<PlacementModifier>,
+}
+
+/// Data-driven placed ore features resolved per biome.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VanillaFeatureSet {
+    /// Ordered resolved ore features keyed by `minecraft:<biome>` name.
+    pub by_biome: BTreeMap<String, Vec<ResolvedOreFeature>>,
+}
+
+impl VanillaFeatureSet {
+    /// Resolves the biome feature lists of `pack` against `provider`.
+    ///
+    /// Only `minecraft:ore` configured features are resolved for now; every
+    /// other placed feature stays on the heuristic path. Block tags come from
+    /// the provider when it exposes any, otherwise from the datapack's
+    /// `tags/block` JSON. Returns an empty set when neither source has tags or
+    /// the pack has no biome feature lists, so the heuristic ore decoration
+    /// stays active.
+    #[must_use]
+    pub fn resolve(pack: &VanillaDatapack, provider: &dyn RegistryProvider) -> Self {
+        let provider_tags: BTreeMap<String, Vec<String>> = provider
+            .block_tags()
+            .map(|tags| {
+                tags.into_iter()
+                    .map(|tag| (tag.name, tag.members))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_tags = if provider_tags.is_empty() {
+            pack.block_tags.clone()
+        } else {
+            provider_tags
+        };
+        if raw_tags.is_empty() {
+            return Self::default();
+        }
+        let tags = resolve_block_tags(&raw_tags, provider);
+        if tags.is_empty() {
+            return Self::default();
+        }
+        let mut by_biome = BTreeMap::new();
+        for (name, biome) in &pack.biomes {
+            let mut resolved = Vec::new();
+            for step in &biome.features {
+                for reference in step {
+                    let Some(placed) = lookup_placed_feature(pack, reference) else {
+                        continue;
+                    };
+                    if let Some(feature) = resolve_placed_feature(pack, placed, &tags, provider) {
+                        resolved.push(feature);
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                by_biome.insert(resource_name(name), resolved);
+            }
+        }
+        Self { by_biome }
+    }
+
+    /// Whether no biome has a resolved ore feature.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_biome.is_empty()
+    }
+
+    /// Number of biomes with at least one resolved ore feature.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_biome.len()
+    }
+}
+
+/// Returns `name` with a `minecraft:` namespace added when it has none.
+fn resource_name(name: &str) -> String {
+    if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    }
+}
+
+/// Strips a `minecraft:` namespace prefix, if present.
+fn bare_name(name: &str) -> &str {
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+/// Looks up a placed feature by `minecraft:<path>` reference.
+fn lookup_placed_feature<'a>(
+    pack: &'a VanillaDatapack,
+    reference: &str,
+) -> Option<&'a PlacedFeatureDef> {
+    let bare = bare_name(reference);
+    pack.placed_features
+        .get(bare)
+        .or_else(|| pack.placed_features.get(reference))
+}
+
+/// Maximum nesting depth followed through `#tag` references.
+const MAX_TAG_DEPTH: usize = 64;
+
+/// Recursively resolves one block tag (`name -> members`, `#` references allowed)
+/// to sorted, deduplicated block state IDs.
+///
+/// Results are memoized in `cache`. A tag already on the current resolution
+/// stack, or a chain deeper than [`MAX_TAG_DEPTH`], resolves to nothing so
+/// cyclic or malformed tag data cannot loop.
+fn resolve_tag_states(
+    name: &str,
+    raw: &BTreeMap<String, Vec<String>>,
+    provider: &dyn RegistryProvider,
+    cache: &mut BTreeMap<String, Vec<u16>>,
+    visiting: &mut Vec<String>,
+) -> Vec<u16> {
+    if let Some(states) = cache.get(name) {
+        return states.clone();
+    }
+    if visiting.len() >= MAX_TAG_DEPTH || visiting.iter().any(|entry| entry == name) {
+        return Vec::new();
+    }
+    let Some(members) = raw.get(name) else {
+        return Vec::new();
+    };
+    visiting.push(name.to_owned());
+    let mut states = Vec::new();
+    for member in members {
+        if let Some(reference) = member.strip_prefix('#') {
+            states.extend(resolve_tag_states(
+                reference, raw, provider, cache, visiting,
+            ));
+        } else if let Some(entry) = provider.block_by_name(member) {
+            states.extend(entry.min_state..=entry.max_state);
+        }
+    }
+    visiting.pop();
+    states.sort_unstable();
+    states.dedup();
+    cache.insert(name.to_owned(), states.clone());
+    states
+}
+
+/// Resolves a raw block tag map to sorted, deduplicated block state IDs per tag.
+fn resolve_block_tags(
+    raw: &BTreeMap<String, Vec<String>>,
+    provider: &dyn RegistryProvider,
+) -> BTreeMap<String, Vec<u16>> {
+    let mut cache = BTreeMap::new();
+    let names: Vec<String> = raw.keys().cloned().collect();
+    for name in &names {
+        let mut visiting = Vec::new();
+        resolve_tag_states(name, raw, provider, &mut cache, &mut visiting);
+    }
+    cache
+}
+
+/// Resolves one placed feature into an [`ResolvedOreFeature`], skipping non-ore features.
+fn resolve_placed_feature(
+    pack: &VanillaDatapack,
+    placed: &PlacedFeatureDef,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+) -> Option<ResolvedOreFeature> {
+    let feature_json = match &placed.feature {
+        Value::String(reference) => pack.features.get(&resource_name(reference))?,
+        Value::Object(_) => &placed.feature,
+        _ => return None,
+    };
+    let feature = parse_ore_feature(feature_json, tags, provider)?;
+    let mut placement = Vec::with_capacity(placed.placement.len());
+    for modifier in &placed.placement {
+        placement.push(parse_placement_modifier(modifier, tags, provider)?);
+    }
+    Some(ResolvedOreFeature { feature, placement })
+}
+
+/// Parses a `minecraft:ore` configured feature JSON.
+fn parse_ore_feature(
+    json: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+) -> Option<OreFeature> {
+    if bare_name(json.get("type")?.as_str()?) != "ore" {
+        return None;
+    }
+    let size = json
+        .get("size")
+        .and_then(Value::as_i64)
+        .and_then(|size| i32::try_from(size).ok())
+        .unwrap_or(1);
+    let discard_chance_on_air_exposure = json
+        .get("discard_chance_on_air_exposure")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as f32;
+    let mut targets = Vec::new();
+    for target in json.get("targets")?.as_array()? {
+        let Ok(state_ref) = serde_json::from_value::<BlockStateRef>(target.get("state")?.clone())
+        else {
+            continue;
+        };
+        let Some(entry) = provider.block_by_name(&state_ref.name) else {
+            continue;
+        };
+        let Some(predicate) = parse_block_predicate(target.get("target")?, tags, provider) else {
+            continue;
+        };
+        targets.push(OreTarget {
+            state: entry.default_state,
+            predicate,
+        });
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    Some(OreFeature {
+        size,
+        discard_chance_on_air_exposure,
+        targets,
+    })
+}
+
+/// Parses a block predicate JSON used by ore targets and `block_predicate_filter`.
+fn parse_block_predicate(
+    json: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+) -> Option<BlockPredicate> {
+    let kind = json.get("predicate_type")?.as_str()?;
+    match bare_name(kind) {
+        "tag_match" => {
+            let tag = json.get("tag")?.as_str()?.to_owned();
+            let states = tags.get(&tag)?.clone();
+            if states.is_empty() {
+                return None;
+            }
+            Some(BlockPredicate::TagMatch { tag, states })
+        }
+        "height_match" => Some(BlockPredicate::HeightMatch {
+            min_inclusive: i32::try_from(json.get("min_inclusive")?.as_i64()?).ok()?,
+            max_inclusive: i32::try_from(json.get("max_inclusive")?.as_i64()?).ok()?,
+        }),
+        "block_match" => {
+            let block = json.get("block")?.as_str()?.to_owned();
+            let entry = provider.block_by_name(&block)?;
+            let states: Vec<u16> = (entry.min_state..=entry.max_state).collect();
+            Some(BlockPredicate::BlockMatch { block, states })
+        }
+        "all_of" => Some(BlockPredicate::AllOf(parse_predicate_list(
+            json, tags, provider,
+        )?)),
+        "any_of" => Some(BlockPredicate::AnyOf(parse_predicate_list(
+            json, tags, provider,
+        )?)),
+        "not" => Some(BlockPredicate::Not(Box::new(parse_block_predicate(
+            json.get("rule")?,
+            tags,
+            provider,
+        )?))),
+        _ => None,
+    }
+}
+
+/// Parses the `rules` list of an `all_of`/`any_of` predicate.
+fn parse_predicate_list(
+    json: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+) -> Option<Vec<BlockPredicate>> {
+    let mut rules = Vec::new();
+    for rule in json.get("rules")?.as_array()? {
+        rules.push(parse_block_predicate(rule, tags, provider)?);
+    }
+    if rules.is_empty() { None } else { Some(rules) }
+}
+
+/// Parses an integer provider (`count`).
+fn parse_int_provider(json: &Value) -> Option<IntProvider> {
+    match json {
+        Value::Number(number) => Some(IntProvider::Constant(i32::try_from(number.as_i64()?).ok()?)),
+        Value::Object(map) => match bare_name(map.get("type")?.as_str()?) {
+            "constant" => Some(IntProvider::Constant(
+                i32::try_from(map.get("value")?.as_i64()?).ok()?,
+            )),
+            "uniform" => Some(IntProvider::Uniform {
+                min_inclusive: i32::try_from(map.get("min_inclusive")?.as_i64()?).ok()?,
+                max_inclusive: i32::try_from(map.get("max_inclusive")?.as_i64()?).ok()?,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parses a vertical anchor (`absolute`, `above_bottom`, `below_top` or a plain number).
+fn parse_vertical_anchor(value: &Value) -> Option<VerticalAnchor> {
+    match value {
+        Value::Number(number) => Some(VerticalAnchor::Absolute(
+            i32::try_from(number.as_i64()?).ok()?,
+        )),
+        Value::Object(map) => {
+            let offset = |key: &str| -> Option<i32> { i32::try_from(map.get(key)?.as_i64()?).ok() };
+            if let Some(offset) = offset("absolute") {
+                Some(VerticalAnchor::Absolute(offset))
+            } else if let Some(offset) = offset("above_bottom") {
+                Some(VerticalAnchor::AboveBottom(offset))
+            } else {
+                offset("below_top").map(VerticalAnchor::BelowTop)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parses a `height_range` height provider.
+fn parse_height_provider(json: &Value) -> Option<HeightProvider> {
+    match bare_name(json.get("type")?.as_str()?) {
+        "constant" => Some(HeightProvider::Constant(parse_vertical_anchor(
+            json.get("value")?,
+        )?)),
+        "uniform" => Some(HeightProvider::Uniform {
+            min_inclusive: parse_vertical_anchor(json.get("min_inclusive")?)?,
+            max_inclusive: parse_vertical_anchor(json.get("max_inclusive")?)?,
+        }),
+        "trapezoid" => Some(HeightProvider::Trapezoid {
+            min_inclusive: parse_vertical_anchor(json.get("min_inclusive")?)?,
+            max_inclusive: parse_vertical_anchor(json.get("max_inclusive")?)?,
+            plateau: json
+                .get("plateau")
+                .and_then(Value::as_i64)
+                .and_then(|plateau| i32::try_from(plateau).ok()),
+        }),
+        _ => None,
+    }
+}
+
+/// Parses one placement modifier; unknown modifiers make the feature skip.
+fn parse_placement_modifier(
+    json: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+) -> Option<PlacementModifier> {
+    match bare_name(json.get("type")?.as_str()?) {
+        "count" => Some(PlacementModifier::Count(parse_int_provider(
+            json.get("count")?,
+        )?)),
+        "in_square" => Some(PlacementModifier::InSquare),
+        "height_range" => Some(PlacementModifier::HeightRange(parse_height_provider(
+            json.get("height")?,
+        )?)),
+        "biome" => Some(PlacementModifier::Biome),
+        "rarity_filter" => Some(PlacementModifier::RarityFilter(
+            u32::try_from(json.get("chance")?.as_i64()?).ok()?,
+        )),
+        "block_predicate_filter" => Some(PlacementModifier::BlockPredicateFilter(
+            parse_block_predicate(json.get("predicate")?, tags, provider)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Places the data-driven ore features of the biomes present in a chunk.
+///
+/// RNG chain: the chunk decoration seed is [`set_decoration_seed`]; each
+/// resolved feature consumes one [`set_feature_seed`] stream keyed by its
+/// running ordinal and the `underground_ores` step (6). Every placement
+/// modifier and the ore blob itself draw from that single stream in JSON
+/// order, so the result is deterministic for a given seed and chunk.
+///
+/// The per-chunk feature union is deduplicated by resolved value and applied in
+/// sorted biome-name order, then datapack list order. The `biome` placement
+/// modifier is a no-op because features are already selected per biome.
+pub fn place_ore_features(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    biome_names: &[&str; 256],
+    set: &VanillaFeatureSet,
+) {
+    if set.by_biome.is_empty() {
+        return;
+    }
+    let deco_seed = set_decoration_seed(seed, cx, cz);
+    let mut biomes: Vec<&str> = biome_names.to_vec();
+    biomes.sort_unstable();
+    biomes.dedup();
+    let mut attempted: Vec<&ResolvedOreFeature> = Vec::new();
+    let mut ordinal = 0_u32;
+    for biome_name in biomes {
+        let Some(features) = set.by_biome.get(biome_name) else {
+            continue;
+        };
+        for resolved in features {
+            let index = ordinal;
+            ordinal = ordinal.wrapping_add(1);
+            if attempted.contains(&resolved) {
+                continue;
+            }
+            attempted.push(resolved);
+            let mut rng = set_feature_seed(deco_seed, index, ORE_STEP);
+            place_resolved_ore(col, &mut rng, resolved);
+        }
+    }
+}
+
+/// Runs the placement modifier chain of one resolved feature and places each surviving ore blob.
+fn place_resolved_ore(
+    col: &mut ChunkColumn,
+    rng: &mut Xoroshiro128PlusPlus,
+    resolved: &ResolvedOreFeature,
+) {
+    // Positions start at the chunk origin `(0, 0, 0)` and are transformed in place.
+    let mut positions = vec![(0_i32, 0_i32, 0_i32)];
+    for modifier in &resolved.placement {
+        match modifier {
+            PlacementModifier::Count(count) => {
+                let total = count.sample(rng).max(0) as usize;
+                let mut expanded = Vec::with_capacity(positions.len().saturating_mul(total));
+                for _ in 0..total {
+                    expanded.extend_from_slice(&positions);
+                }
+                positions = expanded;
+            }
+            PlacementModifier::InSquare => {
+                for position in &mut positions {
+                    position.0 += rng.next_int_bounded(16) as i32;
+                    position.2 += rng.next_int_bounded(16) as i32;
+                }
+            }
+            PlacementModifier::HeightRange(height) => {
+                for position in &mut positions {
+                    position.1 = height.sample(rng);
+                }
+            }
+            PlacementModifier::Biome => {}
+            PlacementModifier::RarityFilter(chance) => {
+                let chance = *chance;
+                positions.retain(|_| {
+                    let roll = rng.next_float();
+                    chance > 0 && roll < 1.0 / chance as f32
+                });
+            }
+            PlacementModifier::BlockPredicateFilter(predicate) => {
+                positions.retain(|&(x, y, z)| {
+                    let (Ok(x), Ok(z)) = (usize::try_from(x), usize::try_from(z)) else {
+                        return false;
+                    };
+                    if x >= 16 || z >= 16 {
+                        return false;
+                    }
+                    // Vegetation-style filters check the block above the floor;
+                    // accept either the position itself or the position above.
+                    predicate.matches(col.get_block(x, y, z), y)
+                        || predicate.matches(col.get_block(x, y + 1, z), y + 1)
+                });
+            }
+        }
+        if positions.is_empty() {
+            break;
+        }
+    }
+    for (x, y, z) in positions {
+        place_ore_blob(col, rng, &resolved.feature, x, y, z);
+    }
+}
+
+/// Places one `minecraft:ore` blob at `(ox, oy, oz)` chunk-local coordinates.
+///
+/// The blob follows a line lerped between two random endpoints with a
+/// size-dependent jitter per step, so exactly `size` blocks are attempted.
+/// This approximates the vanilla ellipsoid walk; exact shape parity is a later
+/// refinement. Air exposure is detected against block state `0` (`minecraft:air`
+/// in the resolved registry) and spends `discard_chance_on_air_exposure`.
+fn place_ore_blob(
+    col: &mut ChunkColumn,
+    rng: &mut Xoroshiro128PlusPlus,
+    ore: &OreFeature,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+) {
+    if ore.size <= 0 || ore.targets.is_empty() {
+        return;
+    }
+    let size = ore.size;
+    let angle = rng.next_float() * std::f32::consts::PI;
+    let (sin, cos) = angle.sin_cos();
+    let spread = size as f32 / 8.0;
+    let start = (
+        ox as f32 + sin * spread,
+        oy as f32 + rng.next_int_bounded(3) as f32 - 1.0,
+        oz as f32 + cos * spread,
+    );
+    let end = (
+        ox as f32 - sin * spread,
+        oy as f32 + rng.next_int_bounded(3) as f32 - 1.0,
+        oz as f32 - cos * spread,
+    );
+    for step in 0..size {
+        let t = (step as f32 + 0.5) / size as f32;
+        let center_x = start.0 + (end.0 - start.0) * t;
+        let center_y = start.1 + (end.1 - start.1) * t;
+        let center_z = start.2 + (end.2 - start.2) * t;
+        let radius = ((std::f32::consts::PI * t).sin() + 1.0) * 0.5 * (size as f32 / 16.0) + 0.5;
+        let r = radius.ceil() as i32;
+        let bound = (2 * r + 1) as u32;
+        let x = center_x.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
+        let y = center_y.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
+        let z = center_z.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
+        if !(0..16).contains(&x)
+            || !(0..16).contains(&z)
+            || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
+        {
+            continue;
+        }
+        let (ux, uz) = (x as usize, z as usize);
+        let current = col.get_block(ux, y, uz);
+        let Some(state) = ore.target_state(current, y) else {
+            continue;
+        };
+        if ore.discard_chance_on_air_exposure > 0.0
+            && air_exposed(col, x, y, z)
+            && rng.next_float() < ore.discard_chance_on_air_exposure
+        {
+            continue;
+        }
+        col.set_block(ux, y, uz, state);
+    }
+}
+
+/// Whether any of the six neighbours of `(x, y, z)` is air.
+///
+/// Block state `0` is treated as air (the resolved registry's `minecraft:air`).
+/// Positions outside the chunk horizontally are treated as solid and positions
+/// outside the world vertically as air.
+fn air_exposed(col: &ChunkColumn, x: i32, y: i32, z: i32) -> bool {
+    let neighbours = [
+        (x + 1, y, z),
+        (x - 1, y, z),
+        (x, y + 1, z),
+        (x, y - 1, z),
+        (x, y, z + 1),
+        (x, y, z - 1),
+    ];
+    neighbours.into_iter().any(|(nx, ny, nz)| {
+        if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+            return false;
+        }
+        if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&ny) {
+            return true;
+        }
+        col.get_block(nx as usize, ny, nz as usize) == 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use rad_core::registry_provider::{
+        BlockRegistryEntry, RegistryProviderError, RegistryTagSet, TagDefinition, VersionMetadata,
+    };
+
     use super::*;
     use crate::world::OVERWORLD_SECTIONS;
     use crate::world::anvil::ChunkSection;
+    use crate::world::vanilla::datapack::BiomeDef;
 
     fn test_column(ground_y: i32) -> ChunkColumn {
         let palette = FeaturePalette::default();
@@ -829,6 +1617,482 @@ mod tests {
                         named.get_block(x, y, z),
                         "block mismatch at ({x}, {y}, {z})"
                     );
+                }
+            }
+        }
+    }
+
+    /// Synthetic provider with the blocks and tags used by the ore fixtures.
+    struct OreTestProvider {
+        blocks: Vec<BlockRegistryEntry>,
+        tags: Vec<TagDefinition>,
+        expose_tags: bool,
+    }
+
+    impl OreTestProvider {
+        fn new(expose_tags: bool) -> Self {
+            let entries = [
+                ("test:air", 0_u16),
+                ("test:stone", 1),
+                ("test:deepslate", 2),
+                ("test:iron_ore", 3),
+                ("test:deepslate_iron_ore", 4),
+                ("test:granite", 5),
+            ];
+            Self {
+                blocks: entries
+                    .into_iter()
+                    .map(|(name, state)| BlockRegistryEntry {
+                        block_id: state,
+                        name: name.to_owned(),
+                        default_state: state,
+                        min_state: state,
+                        max_state: state,
+                    })
+                    .collect(),
+                tags: vec![
+                    TagDefinition {
+                        name: "test:stone_ore_replaceables".to_owned(),
+                        members: vec!["test:stone".to_owned()],
+                    },
+                    TagDefinition {
+                        name: "test:deepslate_ore_replaceables".to_owned(),
+                        members: vec!["test:deepslate".to_owned()],
+                    },
+                    TagDefinition {
+                        name: "test:height_specific_ore_replaceables".to_owned(),
+                        members: vec!["test:granite".to_owned()],
+                    },
+                ],
+                expose_tags,
+            }
+        }
+    }
+
+    impl RegistryProvider for OreTestProvider {
+        fn metadata(&self) -> VersionMetadata {
+            VersionMetadata {
+                game_version: "0.0-synthetic".to_owned(),
+                protocol_version: 0,
+                world_data_version: 0,
+                source: "synthetic-unit-test-fixture".to_owned(),
+                is_synthetic_fixture: true,
+            }
+        }
+
+        fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
+            self.blocks.iter().find(|block| block.name == name).cloned()
+        }
+
+        fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+            self.blocks
+                .iter()
+                .find(|block| (block.min_state..=block.max_state).contains(&state))
+                .cloned()
+        }
+
+        fn item_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn item_name_by_id(&self, _id: i32) -> Option<&str> {
+            None
+        }
+
+        fn entity_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn menu_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
+            if self.expose_tags {
+                Ok(self.tags.clone())
+            } else {
+                Err(RegistryProviderError::MissingData("no tags".to_owned()))
+            }
+        }
+
+        fn item_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn core_registry_tags(&self) -> Result<Vec<RegistryTagSet>, RegistryProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Synthetic pack with one biome, one placed ore feature, and the shape of
+    /// the vanilla `ore_iron` configured feature (small).
+    fn ore_pack() -> VanillaDatapack {
+        let mut pack = VanillaDatapack::fallback();
+        pack.biomes.insert(
+            "plains".to_owned(),
+            BiomeDef {
+                temperature: 0.8,
+                downfall: 0.4,
+                has_precipitation: true,
+                features: vec![vec!["minecraft:ore_test_iron".to_owned()]],
+            },
+        );
+        pack.features.insert(
+            "minecraft:ore_test_iron".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:ore",
+                "discard_chance_on_air_exposure": 0.0,
+                "size": 9,
+                "targets": [
+                    {
+                        "state": "test:iron_ore",
+                        "target": {
+                            "predicate_type": "minecraft:any_of",
+                            "rules": [
+                                {
+                                    "predicate_type": "minecraft:all_of",
+                                    "rules": [
+                                        {
+                                            "predicate_type": "minecraft:tag_match",
+                                            "tag": "test:height_specific_ore_replaceables"
+                                        },
+                                        {
+                                            "predicate_type": "minecraft:height_match",
+                                            "min_inclusive": 0,
+                                            "max_inclusive": 64
+                                        }
+                                    ]
+                                },
+                                {
+                                    "predicate_type": "minecraft:all_of",
+                                    "rules": [
+                                        {
+                                            "predicate_type": "minecraft:not",
+                                            "rule": {
+                                                "predicate_type": "minecraft:tag_match",
+                                                "tag": "test:height_specific_ore_replaceables"
+                                            }
+                                        },
+                                        {
+                                            "predicate_type": "minecraft:tag_match",
+                                            "tag": "test:stone_ore_replaceables"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    },
+                    {
+                        "state": "test:deepslate_iron_ore",
+                        "target": {
+                            "predicate_type": "minecraft:any_of",
+                            "rules": [
+                                {
+                                    "predicate_type": "minecraft:all_of",
+                                    "rules": [
+                                        {
+                                            "predicate_type": "minecraft:tag_match",
+                                            "tag": "test:height_specific_ore_replaceables"
+                                        },
+                                        {
+                                            "predicate_type": "minecraft:height_match",
+                                            "min_inclusive": -64,
+                                            "max_inclusive": 8
+                                        }
+                                    ]
+                                },
+                                {
+                                    "predicate_type": "minecraft:all_of",
+                                    "rules": [
+                                        {
+                                            "predicate_type": "minecraft:not",
+                                            "rule": {
+                                                "predicate_type": "minecraft:tag_match",
+                                                "tag": "test:height_specific_ore_replaceables"
+                                            }
+                                        },
+                                        {
+                                            "predicate_type": "minecraft:tag_match",
+                                            "tag": "test:deepslate_ore_replaceables"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }),
+        );
+        pack.placed_features.insert(
+            "ore_test_iron".to_owned(),
+            PlacedFeatureDef {
+                feature: serde_json::json!("minecraft:ore_test_iron"),
+                placement: vec![
+                    serde_json::json!({"type": "minecraft:count", "count": 4}),
+                    serde_json::json!({"type": "minecraft:in_square"}),
+                    serde_json::json!({
+                        "type": "minecraft:height_range",
+                        "height": {
+                            "type": "minecraft:trapezoid",
+                            "min_inclusive": {"absolute": -32},
+                            "max_inclusive": {"absolute": 32}
+                        }
+                    }),
+                    serde_json::json!({"type": "minecraft:biome"}),
+                ],
+            },
+        );
+        pack
+    }
+
+    #[test]
+    fn ore_feature_resolves_realistic_json_with_tag_predicates() {
+        let provider = OreTestProvider::new(true);
+        let set = VanillaFeatureSet::resolve(&ore_pack(), &provider);
+        let list = set
+            .by_biome
+            .get("minecraft:plains")
+            .expect("plains feature list");
+        assert_eq!(list.len(), 1);
+        let resolved = &list[0];
+        assert_eq!(resolved.feature.size, 9);
+        assert_eq!(resolved.feature.discard_chance_on_air_exposure, 0.0);
+        assert_eq!(resolved.feature.targets.len(), 2);
+        assert_eq!(resolved.feature.targets[0].state, 3);
+        assert_eq!(resolved.feature.targets[1].state, 4);
+        assert_eq!(resolved.placement.len(), 4);
+        assert!(matches!(
+            resolved.placement[0],
+            PlacementModifier::Count(IntProvider::Constant(4))
+        ));
+        assert!(matches!(resolved.placement[1], PlacementModifier::InSquare));
+        assert!(matches!(
+            resolved.placement[2],
+            PlacementModifier::HeightRange(HeightProvider::Trapezoid { .. })
+        ));
+        assert!(matches!(resolved.placement[3], PlacementModifier::Biome));
+
+        let stone_target = &resolved.feature.targets[0];
+        // Plain stone matches at any height; deepslate does not.
+        assert!(stone_target.predicate.matches(1, 10));
+        assert!(stone_target.predicate.matches(1, 100));
+        assert!(!stone_target.predicate.matches(2, 10));
+        // Height-specific blocks only match inside the height window.
+        assert!(stone_target.predicate.matches(5, 10));
+        assert!(!stone_target.predicate.matches(5, 100));
+        let deepslate_target = &resolved.feature.targets[1];
+        assert!(deepslate_target.predicate.matches(2, -40));
+        assert!(!deepslate_target.predicate.matches(1, -40));
+    }
+
+    #[test]
+    fn placement_modifiers_parse_uniform_height_rarity_and_filter() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.placed_features.insert(
+            "ore_test_iron".to_owned(),
+            PlacedFeatureDef {
+                feature: serde_json::json!("minecraft:ore_test_iron"),
+                placement: vec![
+                    serde_json::json!({
+                        "type": "minecraft:count",
+                        "count": {"type": "minecraft:uniform", "min_inclusive": 2, "max_inclusive": 6}
+                    }),
+                    serde_json::json!({"type": "minecraft:in_square"}),
+                    serde_json::json!({
+                        "type": "minecraft:height_range",
+                        "height": {
+                            "type": "minecraft:uniform",
+                            "min_inclusive": {"above_bottom": 0},
+                            "max_inclusive": {"below_top": 0}
+                        }
+                    }),
+                    serde_json::json!({"type": "minecraft:rarity_filter", "chance": 6}),
+                    serde_json::json!({
+                        "type": "minecraft:block_predicate_filter",
+                        "predicate": {
+                            "predicate_type": "minecraft:tag_match",
+                            "tag": "test:stone_ore_replaceables"
+                        }
+                    }),
+                ],
+            },
+        );
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        let resolved = &set.by_biome["minecraft:plains"][0];
+        assert_eq!(resolved.placement.len(), 5);
+        assert_eq!(
+            resolved.placement[0],
+            PlacementModifier::Count(IntProvider::Uniform {
+                min_inclusive: 2,
+                max_inclusive: 6,
+            })
+        );
+        assert_eq!(
+            resolved.placement[2],
+            PlacementModifier::HeightRange(HeightProvider::Uniform {
+                min_inclusive: VerticalAnchor::AboveBottom(0),
+                max_inclusive: VerticalAnchor::BelowTop(0),
+            })
+        );
+        assert_eq!(resolved.placement[3], PlacementModifier::RarityFilter(6));
+        assert!(matches!(
+            resolved.placement[4],
+            PlacementModifier::BlockPredicateFilter(_)
+        ));
+        assert_eq!(VerticalAnchor::AboveBottom(0).resolve(), MIN_WORLD_Y);
+        assert_eq!(VerticalAnchor::BelowTop(0).resolve(), MAX_FEATURE_Y - 1);
+    }
+
+    #[test]
+    fn unsupported_placement_modifier_skips_feature() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.placed_features
+            .get_mut("ore_test_iron")
+            .unwrap()
+            .placement
+            .push(serde_json::json!({"type": "minecraft:unknown_modifier"}));
+        assert!(VanillaFeatureSet::resolve(&pack, &provider).is_empty());
+    }
+
+    #[test]
+    fn feature_set_is_empty_without_block_tags_so_heuristic_ores_stay() {
+        let provider = OreTestProvider::new(false);
+        assert!(VanillaFeatureSet::resolve(&ore_pack(), &provider).is_empty());
+    }
+
+    #[test]
+    fn feature_set_falls_back_to_datapack_tags_with_nested_references() {
+        // The provider exposes no tags, so the datapack `tags/block` JSON is used.
+        let provider = OreTestProvider::new(false);
+        let mut pack = ore_pack();
+        pack.block_tags.insert(
+            "test:stone_ore_replaceables".to_owned(),
+            vec!["#test:stone_like".to_owned(), "#test:cycle_a".to_owned()],
+        );
+        pack.block_tags
+            .insert("test:stone_like".to_owned(), vec!["test:stone".to_owned()]);
+        pack.block_tags.insert(
+            "test:deepslate_ore_replaceables".to_owned(),
+            vec!["test:deepslate".to_owned()],
+        );
+        pack.block_tags.insert(
+            "test:height_specific_ore_replaceables".to_owned(),
+            vec!["test:granite".to_owned()],
+        );
+        // A reference cycle must terminate instead of recursing forever.
+        pack.block_tags
+            .insert("test:cycle_a".to_owned(), vec!["#test:cycle_b".to_owned()]);
+        pack.block_tags
+            .insert("test:cycle_b".to_owned(), vec!["#test:cycle_a".to_owned()]);
+
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        let resolved = &set.by_biome["minecraft:plains"][0];
+        let stone_target = &resolved.feature.targets[0];
+        assert!(stone_target.predicate.matches(1, 10));
+        assert!(!stone_target.predicate.matches(2, 10));
+    }
+
+    #[test]
+    fn feature_set_is_empty_when_pack_has_no_features() {
+        let provider = OreTestProvider::new(true);
+        assert!(VanillaFeatureSet::resolve(&VanillaDatapack::fallback(), &provider).is_empty());
+    }
+
+    /// Column with deepslate below Y=0 and stone up to Y=64, air above.
+    fn ore_column() -> ChunkColumn {
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..0 {
+                    col.set_block(x, y, z, 2);
+                }
+                for y in 0..64 {
+                    col.set_block(x, y, z, 1);
+                }
+            }
+        }
+        col
+    }
+
+    #[test]
+    fn place_ore_features_is_deterministic_and_respects_ore_predicates() {
+        let provider = OreTestProvider::new(true);
+        let set = VanillaFeatureSet::resolve(&ore_pack(), &provider);
+        assert!(!set.is_empty());
+        let biome_names = ["minecraft:plains"; 256];
+        let mut first = ore_column();
+        let mut second = ore_column();
+        place_ore_features(42, 1, -2, &mut first, &biome_names, &set);
+        place_ore_features(42, 1, -2, &mut second, &biome_names, &set);
+        let mut placed = 0;
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    let state = first.get_block(x, y, z);
+                    assert_eq!(
+                        state,
+                        second.get_block(x, y, z),
+                        "non-deterministic at ({x}, {y}, {z})"
+                    );
+                    match state {
+                        3 => {
+                            assert!(
+                                (0..=64).contains(&y),
+                                "iron ore outside the stone layer at Y={y}"
+                            );
+                            placed += 1;
+                        }
+                        4 => {
+                            assert!(y < 0, "deepslate iron ore above the deepslate layer");
+                            placed += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(placed > 0, "no ore was placed");
+    }
+
+    #[test]
+    fn place_ore_features_skips_blocks_that_match_no_target() {
+        let provider = OreTestProvider::new(true);
+        let set = VanillaFeatureSet::resolve(&ore_pack(), &provider);
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        place_ore_features(7, 0, 0, &mut col, &["minecraft:plains"; 256], &set);
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    assert_eq!(
+                        col.get_block(x, y, z),
+                        0,
+                        "air was replaced at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn place_ore_features_with_empty_set_leaves_column_unchanged() {
+        let mut col = ore_column();
+        place_ore_features(
+            1,
+            0,
+            0,
+            &mut col,
+            &["minecraft:plains"; 256],
+            &VanillaFeatureSet::default(),
+        );
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..64 {
+                    let expected = if y < 0 { 2 } else { 1 };
+                    assert_eq!(col.get_block(x, y, z), expected);
                 }
             }
         }
