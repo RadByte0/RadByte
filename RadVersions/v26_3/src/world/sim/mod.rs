@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use rad_core::packet::play::SimpleSlot;
+use rad_core::registry_provider::TagDefinition;
 use serde::{Deserialize, Serialize};
 
 use crate::registries::Version26_3Registries;
@@ -156,8 +157,71 @@ fn is_replaceable_state(state: u16, regs: &Version26_3Registries) -> bool {
     regs.is_air_state(state) || regs.is_fluid_state(state)
 }
 
-/// Returns `true` when the block below `(x, y, z)` offers full top-face support.
-fn has_floor_support(
+/// Common vanilla soils that support vegetation, used when the provider does
+/// not ship the `minecraft:supports_vegetation` block tag.
+///
+/// Covers the `#minecraft:substrate_overworld` members (dirt, mud, moss and
+/// grass block families) plus farmland.
+const COMMON_VEGETATION_SOILS: &[&str] = &[
+    "minecraft:grass_block",
+    "minecraft:dirt",
+    "minecraft:coarse_dirt",
+    "minecraft:rooted_dirt",
+    "minecraft:podzol",
+    "minecraft:mycelium",
+    "minecraft:mud",
+    "minecraft:muddy_mangrove_roots",
+    "minecraft:moss_block",
+    "minecraft:pale_moss_block",
+    "minecraft:farmland",
+];
+
+/// Returns `true` when `block_name` is a member of block tag `tag_name`.
+///
+/// Members may be block names or nested `#tag` references. Returns `None` when
+/// `tag_name` is not present in `tags`.
+fn tag_contains(tags: &[TagDefinition], tag_name: &str, block_name: &str) -> Option<bool> {
+    fn visit(tags: &[TagDefinition], tag_name: &str, block_name: &str, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        let tag = tags.iter().find(|tag| tag.name == tag_name)?;
+        for member in &tag.members {
+            if member == block_name {
+                return Some(true);
+            }
+            if let Some(nested) = member.strip_prefix('#')
+                && visit(tags, nested, block_name, depth + 1) == Some(true)
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    visit(tags, tag_name, block_name, 0)
+}
+
+/// Returns `true` when the block `below` can support vegetation on top of it.
+///
+/// The provider's `minecraft:supports_vegetation` block tag is consulted when
+/// available; common soils are recognised without tag data. Unknown states are
+/// not supported.
+fn supports_vegetation(below: u16, regs: &Version26_3Registries) -> bool {
+    let Some(block) = regs.block_by_state(below) else {
+        return false;
+    };
+    if COMMON_VEGETATION_SOILS.contains(&block.name.as_str()) {
+        return true;
+    }
+    regs.provider()
+        .block_tags()
+        .ok()
+        .and_then(|tags| tag_contains(&tags, "minecraft:supports_vegetation", &block.name))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when the block below `(x, y, z)` supports vegetation.
+fn has_vegetation_support(
     world: &mut WorldState,
     dim: DimensionId,
     x: i32,
@@ -168,9 +232,7 @@ fn has_floor_support(
     if y <= MIN_WORLD_Y {
         return false;
     }
-    let below = world.get_block_in(dim, x, y - 1, z);
-    rad_version::shapes::block_supports_top_face_with(below, regs.provider().as_ref())
-        .unwrap_or(true)
+    supports_vegetation(world.get_block_in(dim, x, y - 1, z), regs)
 }
 
 /// Companion half resolved for a two-block block about to be placed.
@@ -227,7 +289,7 @@ pub(crate) fn two_block_companion(
         if !is_replaceable_state(existing, regs) {
             return TwoBlockPlacement::Blocked;
         }
-        if half != "upper" && !has_floor_support(world, dim, pos.0, pos.1, pos.2, regs) {
+        if half != "upper" && !has_vegetation_support(world, dim, pos.0, pos.1, pos.2, regs) {
             return TwoBlockPlacement::Blocked;
         }
         let companion_half = if half == "upper" { "lower" } else { "upper" };
@@ -304,7 +366,7 @@ fn two_block_orphaned(
         if !paired {
             return true;
         }
-        return half == "lower" && !has_floor_support(world, dim, x, y, z, regs);
+        return half == "lower" && !has_vegetation_support(world, dim, x, y, z, regs);
     }
     false
 }
@@ -1769,5 +1831,45 @@ mod tests {
         assert_eq!(tall_plant_companion_y(64, "lower"), 65);
         assert_eq!(tall_plant_companion_y(64, "upper"), 63);
         assert_eq!(tall_plant_companion_y(64, "unknown"), 65);
+    }
+
+    #[test]
+    fn tag_contains_resolves_nested_members() {
+        let tags = vec![
+            TagDefinition {
+                name: "minecraft:dirt".to_owned(),
+                members: vec![
+                    "minecraft:dirt".to_owned(),
+                    "minecraft:coarse_dirt".to_owned(),
+                ],
+            },
+            TagDefinition {
+                name: "minecraft:supports_vegetation".to_owned(),
+                members: vec![
+                    "#minecraft:dirt".to_owned(),
+                    "minecraft:farmland".to_owned(),
+                ],
+            },
+        ];
+        assert_eq!(
+            tag_contains(
+                &tags,
+                "minecraft:supports_vegetation",
+                "minecraft:coarse_dirt"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            tag_contains(&tags, "minecraft:supports_vegetation", "minecraft:farmland"),
+            Some(true)
+        );
+        assert_eq!(
+            tag_contains(&tags, "minecraft:supports_vegetation", "minecraft:stone"),
+            Some(false)
+        );
+        assert_eq!(
+            tag_contains(&tags, "minecraft:missing", "minecraft:dirt"),
+            None
+        );
     }
 }

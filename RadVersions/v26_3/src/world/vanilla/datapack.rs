@@ -144,9 +144,10 @@ pub struct StructureTemplate {
     pub size: [i32; 3],
     /// Palette block names, indexed by the `state` values of [`Self::blocks`].
     pub palette: Vec<String>,
-    /// NBT `Properties` of each palette entry, aligned with [`Self::palette`].
+    /// NBT block-state properties of each palette entry, aligned with [`Self::palette`].
     ///
-    /// Entries without a `Properties` compound get an empty map.
+    /// 26.3 templates spell these `id`/`properties`; older templates use
+    /// `Name`/`Properties`. Entries without a properties compound get an empty map.
     pub palette_properties: Vec<BTreeMap<String, String>>,
     /// Blocks as `([x, y, z], palette index)` relative to the template origin.
     pub blocks: Vec<([i32; 3], usize)>,
@@ -178,12 +179,16 @@ impl StructureTemplate {
         let mut palette_properties = Vec::new();
         if let Some(NbtTag::List(pal)) = map.get("palette") {
             for entry in pal {
+                // 26.3 structure NBT uses `id`/`properties`; accept the legacy
+                // `Name`/`Properties` spelling as well.
                 if let NbtTag::Compound(p) = entry
-                    && let Some(NbtTag::String(name)) = p.get("Name")
+                    && let Some(NbtTag::String(name)) = p.get("id").or_else(|| p.get("Name"))
                 {
                     palette.push(name.clone());
                     let mut properties = BTreeMap::new();
-                    if let Some(NbtTag::Compound(props)) = p.get("Properties") {
+                    if let Some(NbtTag::Compound(props)) =
+                        p.get("properties").or_else(|| p.get("Properties"))
+                    {
                         for (key, value) in props {
                             if let NbtTag::String(value) = value {
                                 properties.insert(key.clone(), value.clone());
@@ -449,6 +454,12 @@ impl VanillaDatapack {
                 .strip_prefix("data/minecraft/structure/")
                 .and_then(|s| s.strip_suffix(".nbt"))
                 && let Some(tmpl) = StructureTemplate::from_gzipped_nbt(&bytes)
+                // Templates without any placeable block would match their
+                // structure kind and silently suppress the legacy placeholder
+                // in `structures::place_structures_in_chunk_with_templates`,
+                // so they are not registered at all.
+                && !tmpl.palette.is_empty()
+                && !tmpl.blocks.is_empty()
             {
                 pack.structures.insert(key.to_owned(), tmpl);
             } else if let Some(key) = name
@@ -651,11 +662,11 @@ mod tests {
                 "palette".to_owned(),
                 NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([
                     (
-                        "Name".to_owned(),
+                        "id".to_owned(),
                         NbtTag::String("minecraft:oak_stairs".to_owned()),
                     ),
                     (
-                        "Properties".to_owned(),
+                        "properties".to_owned(),
                         NbtTag::Compound(BTreeMap::from([
                             ("facing".to_owned(), NbtTag::String("north".to_owned())),
                             ("half".to_owned(), NbtTag::String("bottom".to_owned())),
@@ -674,12 +685,65 @@ mod tests {
                 ]))]),
             ),
         ]));
-        let mut raw_nbt = Vec::new();
-        encode_named_nbt("", &nbt_root, &mut raw_nbt).unwrap();
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&raw_nbt).unwrap();
-        let gz_bytes = gz.finish().unwrap();
-        write_stored_zip_entry(&mut zip, "data/minecraft/structure/test_box.nbt", &gz_bytes);
+        let legacy_root = NbtTag::Compound(BTreeMap::from([
+            (
+                "size".to_owned(),
+                NbtTag::List(vec![NbtTag::Int(1), NbtTag::Int(2), NbtTag::Int(1)]),
+            ),
+            (
+                "palette".to_owned(),
+                NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([
+                    (
+                        "Name".to_owned(),
+                        NbtTag::String("minecraft:oak_planks".to_owned()),
+                    ),
+                    (
+                        "Properties".to_owned(),
+                        NbtTag::Compound(BTreeMap::from([(
+                            "axis".to_owned(),
+                            NbtTag::String("y".to_owned()),
+                        )])),
+                    ),
+                ]))]),
+            ),
+            (
+                "blocks".to_owned(),
+                NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([
+                    (
+                        "pos".to_owned(),
+                        NbtTag::List(vec![NbtTag::Int(0), NbtTag::Int(1), NbtTag::Int(0)]),
+                    ),
+                    ("state".to_owned(), NbtTag::Int(0)),
+                ]))]),
+            ),
+        ]));
+        let empty_root = NbtTag::Compound(BTreeMap::from([(
+            "size".to_owned(),
+            NbtTag::List(vec![NbtTag::Int(0), NbtTag::Int(0), NbtTag::Int(0)]),
+        )]));
+        let gzipped = |root: &NbtTag| {
+            let mut raw_nbt = Vec::new();
+            encode_named_nbt("", root, &mut raw_nbt).unwrap();
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(&raw_nbt).unwrap();
+            gz.finish().unwrap()
+        };
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/structure/test_box.nbt",
+            &gzipped(&nbt_root),
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/structure/legacy_box.nbt",
+            &gzipped(&legacy_root),
+        );
+        // A template with no palette/blocks must not shadow the legacy placeholder.
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/structure/empty_box.nbt",
+            &gzipped(&empty_root),
+        );
 
         std::fs::write(&jar, &zip).unwrap();
 
@@ -701,6 +765,20 @@ mod tests {
             ])]
         );
         assert_eq!(tmpl.blocks, vec![([0, 0, 0], 0)]);
+
+        let legacy = pack.structures.get("legacy_box").expect("legacy_box.nbt");
+        assert_eq!(legacy.size, [1, 2, 1]);
+        assert_eq!(legacy.palette, vec!["minecraft:oak_planks"]);
+        assert_eq!(
+            legacy.palette_properties,
+            vec![BTreeMap::from([("axis".to_owned(), "y".to_owned())])]
+        );
+        assert_eq!(legacy.blocks, vec![([0, 1, 0], 0)]);
+
+        assert!(
+            !pack.structures.contains_key("empty_box"),
+            "empty templates must not suppress the legacy placeholder"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

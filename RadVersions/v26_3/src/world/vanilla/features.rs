@@ -217,6 +217,8 @@ fn tree_candidates_for_biome(name: &str) -> &'static [TreeKind] {
         "birch_forest" | "old_growth_birch_forest" => BIRCH_ONLY,
         "taiga"
         | "snowy_taiga"
+        | "snowy_plains"
+        | "ice_spikes"
         | "old_growth_pine_taiga"
         | "old_growth_spruce_taiga"
         | "grove"
@@ -611,6 +613,8 @@ mod tests {
             ("minecraft:old_growth_birch_forest", BIRCH_ONLY),
             ("minecraft:taiga", SPRUCE_ONLY),
             ("minecraft:snowy_taiga", SPRUCE_ONLY),
+            ("minecraft:snowy_plains", SPRUCE_ONLY),
+            ("minecraft:ice_spikes", SPRUCE_ONLY),
             ("minecraft:grove", SPRUCE_ONLY),
             ("minecraft:jungle", JUNGLE_TREES),
             ("minecraft:sparse_jungle", JUNGLE_TREES),

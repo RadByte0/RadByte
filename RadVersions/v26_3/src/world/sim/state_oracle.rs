@@ -517,6 +517,7 @@ mod tests {
                 ),
                 ("minecraft:stone", 1, Vec::new()),
                 ("minecraft:snow", 1, Vec::new()),
+                ("minecraft:dirt", 1, Vec::new()),
             ];
 
             let base = synthetic_26_3_test_provider();
@@ -618,7 +619,13 @@ mod tests {
         }
 
         fn block_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
-            Ok(Vec::new())
+            Ok(vec![TagDefinition {
+                name: "minecraft:supports_vegetation".to_owned(),
+                members: vec![
+                    "minecraft:dirt".to_owned(),
+                    "minecraft:grass_block".to_owned(),
+                ],
+            }])
         }
 
         fn item_tags(&self) -> Result<Vec<TagDefinition>, RegistryProviderError> {
