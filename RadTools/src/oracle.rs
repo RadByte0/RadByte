@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rad_core::version_package::LoadedVersionPackage;
 use rad_version_26_3::registries::{ArcPackageRegistryProvider, Version26_3Registries};
 use rad_version_26_3::world::vanilla::VanillaOverworldGenerator;
+use rad_version_26_3::world::vanilla::biome::OverworldBiomeTable;
 use rad_version_26_3::world::vanilla::datapack::VanillaDatapack;
 use rad_version_26_3::world::vanilla::oracle::compare_vanilla_region_dir_with_generator;
 
@@ -23,6 +24,8 @@ pub struct WorldgenOracleArgs {
     pub radius: i32,
     /// Optional vanilla datapack (server jar or extracted `data/minecraft/worldgen`).
     pub datapack: Option<PathBuf>,
+    /// Optional `biome_parameters` report used for the real multi-noise parameter list.
+    pub biome_parameters: Option<PathBuf>,
 }
 
 impl WorldgenOracleArgs {
@@ -33,6 +36,7 @@ impl WorldgenOracleArgs {
         let mut package = None;
         let mut radius = 2_i32;
         let mut datapack = None;
+        let mut biome_parameters = None;
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             let value = iter
@@ -55,6 +59,7 @@ impl WorldgenOracleArgs {
                         .map_err(|e| format!("invalid --radius '{value}': {e}"))?;
                 }
                 Some("--datapack") => datapack = Some(PathBuf::from(value)),
+                Some("--biome-parameters") => biome_parameters = Some(PathBuf::from(value)),
                 other => return Err(format!("unknown flag {other:?}")),
             }
         }
@@ -64,6 +69,7 @@ impl WorldgenOracleArgs {
             package: package.ok_or("--package is required")?,
             radius: radius.clamp(0, 32),
             datapack,
+            biome_parameters,
         })
     }
 
@@ -90,9 +96,24 @@ pub fn run(args: &WorldgenOracleArgs) -> Result<String, String> {
     let generator = match &args.datapack {
         Some(path) => {
             let pack = VanillaDatapack::load_from_jar_or_fallback(Some(path));
-            VanillaOverworldGenerator::from_datapack_checked(args.seed, &pack)?
+            VanillaOverworldGenerator::from_datapack_checked(
+                args.seed,
+                &pack,
+                regs.provider().as_ref(),
+            )?
         }
         None => VanillaOverworldGenerator::new(args.seed),
+    };
+    let generator = match &args.biome_parameters {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let json: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid biome parameters JSON: {e}"))?;
+            let table = OverworldBiomeTable::from_report_json(&json)?;
+            generator.with_biome_parameters(table)
+        }
+        None => generator,
     };
     let report = compare_vanilla_region_dir_with_generator(
         &args.world_dir,

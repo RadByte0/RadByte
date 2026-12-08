@@ -114,6 +114,9 @@ pub struct NoiseSettingsDef {
     /// Named density functions of the noise router (`final_density`, `continents`, ...).
     #[serde(default)]
     pub noise_router: BTreeMap<String, serde_json::Value>,
+    /// Reference to the `worldgen/material_rule` used for surface generation.
+    #[serde(default)]
+    pub material_rule: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -387,6 +390,10 @@ pub struct VanillaDatapack {
     pub noises: BTreeMap<String, NoiseDef>,
     /// `worldgen/density_function/**/*.json` keyed by `minecraft:<path>`.
     pub density_functions: BTreeMap<String, serde_json::Value>,
+    /// `worldgen/material_rule/**/*.json` keyed by `minecraft:<path>`.
+    pub material_rules: BTreeMap<String, serde_json::Value>,
+    /// `worldgen/material_condition/**/*.json` keyed by `minecraft:<path>`.
+    pub material_conditions: BTreeMap<String, serde_json::Value>,
 }
 
 impl VanillaDatapack {
@@ -439,6 +446,19 @@ impl VanillaDatapack {
             {
                 pack.density_functions
                     .insert(format!("minecraft:{key}"), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/material_rule/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                pack.material_rules.insert(format!("minecraft:{key}"), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/material_condition/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                pack.material_conditions
+                    .insert(format!("minecraft:{key}"), def);
             }
         }
         pack
@@ -466,6 +486,7 @@ impl VanillaDatapack {
                     name: "minecraft:water".to_owned(),
                 },
                 noise_router: BTreeMap::new(),
+                material_rule: None,
             },
         );
         noise_settings.insert(
@@ -487,6 +508,7 @@ impl VanillaDatapack {
                     name: "minecraft:lava".to_owned(),
                 },
                 noise_router: BTreeMap::new(),
+                material_rule: None,
             },
         );
         noise_settings.insert(
@@ -508,6 +530,7 @@ impl VanillaDatapack {
                     name: "minecraft:air".to_owned(),
                 },
                 noise_router: BTreeMap::new(),
+                material_rule: None,
             },
         );
         Self {
@@ -517,6 +540,8 @@ impl VanillaDatapack {
             structures: BTreeMap::new(),
             noises: BTreeMap::new(),
             density_functions: BTreeMap::new(),
+            material_rules: BTreeMap::new(),
+            material_conditions: BTreeMap::new(),
         }
     }
 }
@@ -588,6 +613,16 @@ mod tests {
             "data/minecraft/worldgen/biome/plains.json",
             biome_json,
         );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/material_rule/overworld/surface.json",
+            br#"{"type": "minecraft:block", "result_state": "minecraft:stone"}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/material_condition/on_floor.json",
+            br#"{"type": "minecraft:stone_depth", "surface_type": "floor", "offset": 0, "add_surface_depth": false, "secondary_depth_range": 0}"#,
+        );
 
         let nbt_root = NbtTag::Compound(BTreeMap::from([
             (
@@ -623,6 +658,11 @@ mod tests {
 
         let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
         assert!(pack.biomes.contains_key("plains"));
+        assert!(
+            pack.material_rules
+                .contains_key("minecraft:overworld/surface")
+        );
+        assert!(pack.material_conditions.contains_key("minecraft:on_floor"));
         let tmpl = pack.structures.get("test_box").expect("test_box.nbt");
         assert_eq!(tmpl.size, [1, 1, 1]);
         assert_eq!(tmpl.palette, vec!["minecraft:stone"]);

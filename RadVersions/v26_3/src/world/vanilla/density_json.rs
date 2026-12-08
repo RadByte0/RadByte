@@ -152,6 +152,10 @@ impl<'a> DensityResolver<'a> {
                 Box::new(child(self, "left")?),
                 Box::new(child(self, "right")?),
             ),
+            "minecraft:div" => DensityFunction::Div(
+                Box::new(child(self, "left")?),
+                Box::new(child(self, "right")?),
+            ),
             "minecraft:min" => DensityFunction::Min(
                 Box::new(child(self, "left")?),
                 Box::new(child(self, "right")?),
@@ -306,9 +310,19 @@ impl<'a> DensityResolver<'a> {
                 DensityFunction::SplineTree(Box::new(self.parse_spline(field("spline")?)?))
             }
             "minecraft:find_top_surface" => {
-                let input = child(self, "input")?;
-                let lower_bound = number("lower_bound")? as i32;
-                let upper_bound = number("upper_bound")? as i32;
+                // 26.3 names the child `density`; older packs used `input`.
+                let density = map
+                    .get("density")
+                    .or_else(|| map.get("input"))
+                    .cloned()
+                    .ok_or_else(|| {
+                        "'minecraft:find_top_surface' is missing 'density'".to_string()
+                    })?;
+                let input = self.resolve(&density)?;
+                let lower = field("lower_bound")?.clone();
+                let upper = field("upper_bound")?.clone();
+                let lower_bound = self.resolve(&lower)?;
+                let upper_bound = self.resolve(&upper)?;
                 let cell_height = map
                     .get("cell_height")
                     .and_then(Value::as_f64)
@@ -316,8 +330,8 @@ impl<'a> DensityResolver<'a> {
                     .max(1);
                 DensityFunction::FindTopSurface {
                     input: Box::new(input),
-                    lower_bound,
-                    upper_bound,
+                    lower_bound: Box::new(lower_bound),
+                    upper_bound: Box::new(upper_bound),
                     cell_height,
                 }
             }

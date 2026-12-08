@@ -13,6 +13,7 @@ pub mod noise;
 pub mod oracle;
 pub mod random;
 pub mod structures;
+pub mod surface;
 
 use biome::{ClimatePoint, OverworldBiomeTable, VanillaBiome, lookup_biome};
 use density::{CubicSpline, DensityFunction, NoiseChunk};
@@ -24,6 +25,9 @@ use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
 
 /// Vanilla Overworld sea level for Minecraft 26.3.
 pub const SEA_LEVEL: i32 = 63;
+
+/// Number of vertical blocks in an Overworld column (`height`).
+const COLUMN_HEIGHT: usize = OVERWORLD_SECTIONS * 16;
 
 /// Evaluates a piecewise-linear spline over sorted `(x, y)` control points.
 #[must_use]
@@ -204,6 +208,12 @@ pub struct VanillaOverworldGenerator {
     preliminary_surface_level: Option<DensityFunction>,
     /// Resolved 6D climate functions from the datapack noise router.
     climate_router: Option<ClimateRouter>,
+    /// Biome parameter table (a real report when configured, hand-built otherwise).
+    biome_table: OverworldBiomeTable,
+    /// Resolved surface rule tree (`material_rule`), when the datapack provides it.
+    surface_rule: Option<surface::SurfaceRule>,
+    /// Noise fields referenced by the surface rule.
+    surface_noises: std::collections::BTreeMap<String, NormalNoise>,
 }
 
 impl VanillaOverworldGenerator {
@@ -309,7 +319,18 @@ impl VanillaOverworldGenerator {
             datapack_density: false,
             preliminary_surface_level: None,
             climate_router: None,
+            biome_table: OverworldBiomeTable::overworld().clone(),
+            surface_rule: None,
+            surface_noises: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Replaces the hand-built biome table with one parsed from a Mojang
+    /// `biome_parameters` report (`reports/biome_parameters/minecraft/overworld.json`).
+    #[must_use]
+    pub fn with_biome_parameters(mut self, table: OverworldBiomeTable) -> Self {
+        self.biome_table = table;
+        self
     }
 
     /// Builds a generator whose `final_density` is the real vanilla noise router
@@ -319,14 +340,19 @@ impl VanillaOverworldGenerator {
     /// Returns `None` when the datapack lacks the required registries, so callers
     /// can fall back to [`Self::new`].
     #[must_use]
-    pub fn from_datapack(seed: i64, pack: &datapack::VanillaDatapack) -> Option<Self> {
-        Self::from_datapack_checked(seed, pack).ok()
+    pub fn from_datapack(
+        seed: i64,
+        pack: &datapack::VanillaDatapack,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+    ) -> Option<Self> {
+        Self::from_datapack_checked(seed, pack, provider).ok()
     }
 
     /// Like [`Self::from_datapack`] but reports why resolution failed.
     pub fn from_datapack_checked(
         seed: i64,
         pack: &datapack::VanillaDatapack,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
     ) -> Result<Self, String> {
         let settings = pack
             .noise_settings
@@ -429,6 +455,26 @@ impl VanillaOverworldGenerator {
             _ => None,
         };
 
+        let surface_rule = settings.material_rule.as_ref().and_then(|reference| {
+            let key = if reference.contains(':') {
+                reference.clone()
+            } else {
+                format!("minecraft:{reference}")
+            };
+            let json = pack.material_rules.get(&key)?;
+            let mut parser = surface::SurfaceRuleParser::new(
+                &pack.material_rules,
+                &pack.material_conditions,
+                provider,
+            );
+            parser.parse(json).ok()
+        });
+        let surface_noises: std::collections::BTreeMap<String, NormalNoise> = pack
+            .noises
+            .keys()
+            .filter_map(|name| noise(name).map(|noise| (name.clone(), noise)))
+            .collect();
+
         Ok(Self {
             seed,
             temperature,
@@ -449,6 +495,9 @@ impl VanillaOverworldGenerator {
             datapack_density: true,
             preliminary_surface_level,
             climate_router,
+            biome_table: OverworldBiomeTable::overworld().clone(),
+            surface_rule,
+            surface_noises,
         })
     }
 
@@ -588,7 +637,8 @@ impl VanillaOverworldGenerator {
         let base_x = cx * 16;
         let base_z = cz * 16;
 
-        let table = OverworldBiomeTable::overworld();
+        let table = &self.biome_table;
+        let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
@@ -609,14 +659,15 @@ impl VanillaOverworldGenerator {
                     }
                 }
                 surface_ys[lx * 16 + lz] = surface_y;
-                let surface_biome = if self.climate_router.is_some() {
-                    let name = table.lookup_name(self.sample_climate(wx, surface_y, wz));
-                    VanillaBiome::from_biome_name(name)
-                } else {
-                    let b = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
-                    col.set_biome_column(lx, lz, palette.biomes.overworld(b));
-                    b
-                };
+                let (surface_biome, surface_biome_name): (VanillaBiome, &'static str) =
+                    if self.climate_router.is_some() {
+                        let name = table.lookup_name(self.sample_climate(wx, surface_y, wz));
+                        (VanillaBiome::from_biome_name(name), name)
+                    } else {
+                        let biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
+                        col.set_biome_column(lx, lz, palette.biomes.overworld(biome));
+                        (biome, biome.biome_name())
+                    };
                 biomes[lx * 16 + lz] = surface_biome;
                 let preliminary_surface = if self.datapack_density {
                     self.preliminary_surface_level
@@ -626,7 +677,84 @@ impl VanillaOverworldGenerator {
                     f64::from(surface_y)
                 };
 
-                for wy in MIN_WORLD_Y..320 {
+                if self.surface_rule.is_none() {
+                    for wy in MIN_WORLD_Y..320 {
+                        let block = if wy == MIN_WORLD_Y {
+                            palette.bedrock
+                        } else if wy < MIN_WORLD_Y + 4 {
+                            let mut cell_rng = Xoroshiro128PlusPlus::from_seed(self.seed)
+                                .fork_positional(wx, wy, wz);
+                            if cell_rng.next_double() < f64::from(MIN_WORLD_Y + 5 - wy) / 5.0 {
+                                palette.bedrock
+                            } else {
+                                palette.deepslate
+                            }
+                        } else {
+                            let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
+                                + if self.datapack_density {
+                                    0.0
+                                } else {
+                                    self.compute_3d_density_offset(wx, wy, wz)
+                                };
+                            if density <= 0.0 {
+                                if self.datapack_density {
+                                    let (px, py, pz) =
+                                        (f64::from(wx), f64::from(wy), f64::from(wz));
+                                    if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
+                                        palette.water
+                                    } else if f64::from(wy) <= preliminary_surface {
+                                        if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
+                                            palette.lava
+                                        } else if self.aquifer_is_water(px, py, pz) {
+                                            palette.water
+                                        } else {
+                                            palette.air
+                                        }
+                                    } else {
+                                        palette.air
+                                    }
+                                } else if wy <= SEA_LEVEL {
+                                    palette.water
+                                } else {
+                                    palette.air
+                                }
+                            } else if !self.datapack_density && self.is_cave(wx, wy, wz) {
+                                // Aquifer approximation using all four vanilla aquifer noises.
+                                let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
+                                let barrier = self.aquifer_barrier.sample(px, py, pz);
+                                let flooded =
+                                    self.aquifer_fluid_level_floodedness.sample(px, py, pz);
+                                let spread = self.aquifer_fluid_level_spread.sample(px, py, pz);
+                                let lava = self.aquifer_lava.sample(px, py, pz);
+                                if wy < -54 && lava > -0.3 {
+                                    palette.lava
+                                } else if barrier > 0.35 && flooded + spread > 0.0 && wy <= 48 {
+                                    palette.water
+                                } else {
+                                    palette.air
+                                }
+                            } else {
+                                self.apply_surface_and_ores(
+                                    wx,
+                                    wy,
+                                    wz,
+                                    surface_y,
+                                    surface_biome,
+                                    palette,
+                                )
+                            }
+                        };
+
+                        col.set_block(lx, wy, lz, block);
+                    }
+                    continue;
+                }
+
+                // Datapack path: build the base column first, so the material rule sees
+                // the same solid runs and water surface as vanilla, then apply it.
+                let mut blocks = [palette.air; COLUMN_HEIGHT];
+                let mut solid = [false; COLUMN_HEIGHT];
+                for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
                     let block = if wy == MIN_WORLD_Y {
                         palette.bedrock
                     } else if wy < MIN_WORLD_Y + 4 {
@@ -645,52 +773,83 @@ impl VanillaOverworldGenerator {
                                 self.compute_3d_density_offset(wx, wy, wz)
                             };
                         if density <= 0.0 {
-                            if self.datapack_density {
-                                let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
-                                if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
+                            let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
+                            if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
+                                palette.water
+                            } else if f64::from(wy) <= preliminary_surface {
+                                if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
+                                    palette.lava
+                                } else if self.aquifer_is_water(px, py, pz) {
                                     palette.water
-                                } else if f64::from(wy) <= preliminary_surface {
-                                    if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
-                                        palette.lava
-                                    } else if self.aquifer_is_water(px, py, pz) {
-                                        palette.water
-                                    } else {
-                                        palette.air
-                                    }
                                 } else {
                                     palette.air
                                 }
-                            } else if wy <= SEA_LEVEL {
-                                palette.water
-                            } else {
-                                palette.air
-                            }
-                        } else if !self.datapack_density && self.is_cave(wx, wy, wz) {
-                            // Aquifer approximation using all four vanilla aquifer noises.
-                            let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
-                            let barrier = self.aquifer_barrier.sample(px, py, pz);
-                            let flooded = self.aquifer_fluid_level_floodedness.sample(px, py, pz);
-                            let spread = self.aquifer_fluid_level_spread.sample(px, py, pz);
-                            let lava = self.aquifer_lava.sample(px, py, pz);
-                            if wy < -54 && lava > -0.3 {
-                                palette.lava
-                            } else if barrier > 0.35 && flooded + spread > 0.0 && wy <= 48 {
-                                palette.water
                             } else {
                                 palette.air
                             }
                         } else {
-                            self.apply_surface_and_ores(
-                                wx,
-                                wy,
-                                wz,
-                                surface_y,
-                                surface_biome,
-                                palette,
-                            )
+                            palette.stone
                         }
                     };
+                    blocks[index] = block;
+                    solid[index] =
+                        block != palette.air && block != palette.water && block != palette.lava;
+                }
 
+                let water_height = (MIN_WORLD_Y..320)
+                    .rev()
+                    .find(|&wy| blocks[(wy - MIN_WORLD_Y) as usize] == palette.water)
+                    .unwrap_or(i32::MIN);
+
+                let mut stone_depth_above = [0_i32; COLUMN_HEIGHT];
+                let mut depth = 0;
+                for index in (0..COLUMN_HEIGHT).rev() {
+                    stone_depth_above[index] = depth;
+                    depth = if solid[index] { depth + 1 } else { 0 };
+                }
+                let mut stone_depth_below = [0_i32; COLUMN_HEIGHT];
+                depth = 0;
+                for index in 0..COLUMN_HEIGHT {
+                    stone_depth_below[index] = depth;
+                    depth = if solid[index] { depth + 1 } else { 0 };
+                }
+
+                let surface_depth = self.column_surface_depth(wx, wz);
+                let secondary_surface_depth = self.column_secondary_surface_depth(wx, wz);
+                let mut biome_cache: [Option<&'static str>; COLUMN_HEIGHT / 4] =
+                    [None; COLUMN_HEIGHT / 4];
+                for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
+                    let block = if solid[index] {
+                        let biome = if self.climate_router.is_some() {
+                            *biome_cache[index / 4].get_or_insert_with(|| {
+                                table.lookup_name(self.sample_climate(wx, wy, wz))
+                            })
+                        } else {
+                            surface_biome_name
+                        };
+                        let ctx = surface::SurfaceContext {
+                            x: wx,
+                            y: wy,
+                            z: wz,
+                            surface_depth,
+                            stone_depth_above: stone_depth_above[index],
+                            stone_depth_below: stone_depth_below[index],
+                            secondary_surface_depth,
+                            water_height,
+                            min_surface_level: preliminary_surface.floor() as i32,
+                            biome,
+                            min_y: MIN_WORLD_Y,
+                            height: COLUMN_HEIGHT as i32,
+                            noises: &self.surface_noises,
+                            random_factory: surface_random,
+                        };
+                        self.surface_rule
+                            .as_ref()
+                            .and_then(|rule| rule.apply(&ctx))
+                            .unwrap_or_else(|| self.ore_or_base(wx, wy, wz, surface_biome, palette))
+                    } else {
+                        blocks[index]
+                    };
                     col.set_block(lx, wy, lz, block);
                 }
             }
@@ -806,18 +965,54 @@ impl VanillaOverworldGenerator {
             };
         }
 
-        let base = if wy < 0 || (wy < 8 && ((wx + wy + wz) & 1) == 0) {
+        self.ore_or_base(wx, wy, wz, biome, palette)
+    }
+
+    /// Surface depth for a column: `floor(surface(X,0,Z) * 2.75 + 3.0 + rand * 0.25)`.
+    fn column_surface_depth(&self, wx: i32, wz: i32) -> i32 {
+        let Some(noise) = self.surface_noises.get("minecraft:surface") else {
+            return 0;
+        };
+        let value = noise.sample(f64::from(wx), 0.0, f64::from(wz));
+        let random = Xoroshiro128PlusPlus::from_seed(self.seed)
+            .fork_positional_factory()
+            .fork_with_name("minecraft:surface")
+            .fork_positional(wx, 0, wz)
+            .next_float() as f64;
+        (value * 2.75 + 3.0 + random * 0.25).floor() as i32
+    }
+
+    /// Secondary surface depth for a column (`minecraft:surface_secondary`, `-1..1`).
+    fn column_secondary_surface_depth(&self, wx: i32, wz: i32) -> f64 {
+        self.surface_noises
+            .get("minecraft:surface_secondary")
+            .map_or(0.0, |noise| noise.sample(f64::from(wx), 0.0, f64::from(wz)))
+    }
+
+    /// Base stone/deepslate at `(wx, wy, wz)` with the deepslate transition band.
+    fn base_terrain_state(wx: i32, wy: i32, wz: i32, palette: &VanillaBlockPalette) -> u16 {
+        if wy < 0 || (wy < 8 && ((wx + wy + wz) & 1) == 0) {
             palette.deepslate
         } else {
             palette.stone
-        };
+        }
+    }
 
+    /// Ore replacement (or plain base terrain) for a solid voxel.
+    fn ore_or_base(
+        &self,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        biome: VanillaBiome,
+        palette: &VanillaBlockPalette,
+    ) -> u16 {
+        let base = Self::base_terrain_state(wx, wy, wz, palette);
         let ore_v = self.ore_noise.sample(
             f64::from(wx) * 0.2,
             f64::from(wy) * 0.2,
             f64::from(wz) * 0.2,
         );
-        // Vanilla ores are ~1-3% of stone; the old 0.68 threshold produced ~10%+.
         if ore_v > 0.90 {
             let mountain = matches!(biome, VanillaBiome::StonyPeaks | VanillaBiome::SnowyPeaks);
             return ore_state_for(wy, base == palette.deepslate, mountain, palette);
@@ -858,8 +1053,12 @@ mod tests {
         };
         let pack =
             datapack::VanillaDatapack::load_from_jar_or_fallback(Some(std::path::Path::new(&dir)));
-        let generator = VanillaOverworldGenerator::from_datapack_checked(5, &pack)
-            .expect("resolved datapack generator");
+        let generator = VanillaOverworldGenerator::from_datapack_checked(
+            5,
+            &pack,
+            &rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid(),
+        )
+        .expect("resolved datapack generator");
         // Deep underground is solid, high sky is empty.
         assert!(generator.final_density.compute(0, -60, 0) > 0.0);
         assert!(generator.final_density.compute(37, -40, -21) > 0.0);

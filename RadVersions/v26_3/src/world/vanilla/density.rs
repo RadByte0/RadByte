@@ -183,6 +183,8 @@ pub enum DensityFunction {
     Sub(Box<DensityFunction>, Box<DensityFunction>),
     /// Multiplication.
     Mul(Box<DensityFunction>, Box<DensityFunction>),
+    /// Division of the left input by the right input.
+    Div(Box<DensityFunction>, Box<DensityFunction>),
     /// Minimum.
     Min(Box<DensityFunction>, Box<DensityFunction>),
     /// Maximum.
@@ -238,8 +240,8 @@ pub enum DensityFunction {
     /// Vanilla `find_top_surface`: highest Y where the input is positive.
     FindTopSurface {
         input: Box<DensityFunction>,
-        lower_bound: i32,
-        upper_bound: i32,
+        lower_bound: Box<DensityFunction>,
+        upper_bound: Box<DensityFunction>,
         cell_height: i32,
     },
 }
@@ -284,6 +286,7 @@ impl DensityFunction {
             Self::Add(a, b) => a.compute(x, y, z) + b.compute(x, y, z),
             Self::Sub(a, b) => a.compute(x, y, z) - b.compute(x, y, z),
             Self::Mul(a, b) => a.compute(x, y, z) * b.compute(x, y, z),
+            Self::Div(a, b) => a.compute(x, y, z) / b.compute(x, y, z),
             Self::Min(a, b) => a.compute(x, y, z).min(b.compute(x, y, z)),
             Self::Max(a, b) => a.compute(x, y, z).max(b.compute(x, y, z)),
             Self::Abs(a) => a.compute(x, y, z).abs(),
@@ -386,14 +389,15 @@ impl DensityFunction {
                 cell_height,
             } => {
                 let step = (*cell_height).max(1);
-                let mut top_y = *upper_bound;
-                while top_y >= *lower_bound {
+                let lower = lower_bound.compute(x, y, z).floor() as i32;
+                let mut top_y = upper_bound.compute(x, y, z).floor() as i32;
+                while top_y >= lower {
                     if input.compute(x, top_y, z) > 0.0 {
                         return f64::from(top_y);
                     }
                     top_y -= step;
                 }
-                f64::from(*lower_bound)
+                f64::from(lower)
             }
         }
     }
