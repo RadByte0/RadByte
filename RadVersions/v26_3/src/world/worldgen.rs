@@ -223,6 +223,30 @@ pub struct WorldgenPalette {
     pub spruce_log: u16,
     /// Spruce leaves state ID.
     pub spruce_leaves: u16,
+    /// Jungle log state ID.
+    pub jungle_log: u16,
+    /// Jungle leaves state ID (`persistent = false`).
+    pub jungle_leaves: u16,
+    /// Acacia log state ID.
+    pub acacia_log: u16,
+    /// Acacia leaves state ID (`persistent = false`).
+    pub acacia_leaves: u16,
+    /// Dark oak log state ID.
+    pub dark_oak_log: u16,
+    /// Dark oak leaves state ID (`persistent = false`).
+    pub dark_oak_leaves: u16,
+    /// Cherry log state ID.
+    pub cherry_log: u16,
+    /// Cherry leaves state ID (`persistent = false`).
+    pub cherry_leaves: u16,
+    /// Mangrove log state ID.
+    pub mangrove_log: u16,
+    /// Mangrove leaves state ID (`persistent = false`).
+    pub mangrove_leaves: u16,
+    /// Pale oak log state ID.
+    pub pale_oak_log: u16,
+    /// Pale oak leaves state ID (`persistent = false`).
+    pub pale_oak_leaves: u16,
     /// Oak planks state ID.
     pub oak_planks: u16,
     /// Cobblestone state ID.
@@ -323,6 +347,13 @@ impl WorldgenPalette {
                 .block_by_name(name)
                 .map_or(fallback, |b| b.default_state)
         };
+        // Leaves must not be persistent when generated as worldgen decoration.
+        let leaves = |name: &str, fallback: u16| -> u16 {
+            let state = opt(name, fallback);
+            provider
+                .state_with_properties(state, &[("persistent", "false")])
+                .unwrap_or(state)
+        };
         let air = req("minecraft:air")?;
         let bedrock = req("minecraft:bedrock")?;
         let stone = req("minecraft:stone")?;
@@ -395,11 +426,23 @@ impl WorldgenPalette {
                 opt("minecraft:lapis_ore", coal_ore),
             ),
             oak_log,
-            oak_leaves,
+            oak_leaves: leaves("minecraft:oak_leaves", oak_leaves),
             birch_log: opt("minecraft:birch_log", oak_log),
-            birch_leaves: opt("minecraft:birch_leaves", oak_leaves),
+            birch_leaves: leaves("minecraft:birch_leaves", oak_leaves),
             spruce_log: opt("minecraft:spruce_log", oak_log),
-            spruce_leaves: opt("minecraft:spruce_leaves", oak_leaves),
+            spruce_leaves: leaves("minecraft:spruce_leaves", oak_leaves),
+            jungle_log: opt("minecraft:jungle_log", oak_log),
+            jungle_leaves: leaves("minecraft:jungle_leaves", oak_leaves),
+            acacia_log: opt("minecraft:acacia_log", oak_log),
+            acacia_leaves: leaves("minecraft:acacia_leaves", oak_leaves),
+            dark_oak_log: opt("minecraft:dark_oak_log", oak_log),
+            dark_oak_leaves: leaves("minecraft:dark_oak_leaves", oak_leaves),
+            cherry_log: opt("minecraft:cherry_log", oak_log),
+            cherry_leaves: leaves("minecraft:cherry_leaves", oak_leaves),
+            mangrove_log: opt("minecraft:mangrove_log", oak_log),
+            mangrove_leaves: leaves("minecraft:mangrove_leaves", oak_leaves),
+            pale_oak_log: opt("minecraft:pale_oak_log", oak_log),
+            pale_oak_leaves: leaves("minecraft:pale_oak_leaves", oak_leaves),
             oak_planks: opt("minecraft:oak_planks", oak_log),
             cobblestone,
             mossy_cobblestone,
@@ -1113,6 +1156,18 @@ mod tests {
             birch_leaves: 11,
             spruce_log: 10,
             spruce_leaves: 11,
+            jungle_log: 10,
+            jungle_leaves: 11,
+            acacia_log: 10,
+            acacia_leaves: 11,
+            dark_oak_log: 10,
+            dark_oak_leaves: 11,
+            cherry_log: 10,
+            cherry_leaves: 11,
+            mangrove_log: 10,
+            mangrove_leaves: 11,
+            pale_oak_log: 10,
+            pale_oak_leaves: 11,
             oak_planks: 10,
             cobblestone: 2,
             mossy_cobblestone: 2,
@@ -1207,6 +1262,18 @@ mod tests {
             birch_leaves: 11,
             spruce_log: 10,
             spruce_leaves: 11,
+            jungle_log: 10,
+            jungle_leaves: 11,
+            acacia_log: 10,
+            acacia_leaves: 11,
+            dark_oak_log: 10,
+            dark_oak_leaves: 11,
+            cherry_log: 10,
+            cherry_leaves: 11,
+            mangrove_log: 10,
+            mangrove_leaves: 11,
+            pale_oak_log: 10,
+            pale_oak_leaves: 11,
             oak_planks: 10,
             cobblestone: 2,
             mossy_cobblestone: 2,

@@ -140,8 +140,15 @@ pub struct PlacedFeatureDef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructureTemplate {
+    /// Template size `[x, y, z]` in blocks.
     pub size: [i32; 3],
+    /// Palette block names, indexed by the `state` values of [`Self::blocks`].
     pub palette: Vec<String>,
+    /// NBT `Properties` of each palette entry, aligned with [`Self::palette`].
+    ///
+    /// Entries without a `Properties` compound get an empty map.
+    pub palette_properties: Vec<BTreeMap<String, String>>,
+    /// Blocks as `([x, y, z], palette index)` relative to the template origin.
     pub blocks: Vec<([i32; 3], usize)>,
 }
 
@@ -168,12 +175,22 @@ impl StructureTemplate {
             }
         }
         let mut palette = Vec::new();
+        let mut palette_properties = Vec::new();
         if let Some(NbtTag::List(pal)) = map.get("palette") {
             for entry in pal {
                 if let NbtTag::Compound(p) = entry
                     && let Some(NbtTag::String(name)) = p.get("Name")
                 {
                     palette.push(name.clone());
+                    let mut properties = BTreeMap::new();
+                    if let Some(NbtTag::Compound(props)) = p.get("Properties") {
+                        for (key, value) in props {
+                            if let NbtTag::String(value) = value {
+                                properties.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
+                    palette_properties.push(properties);
                 }
             }
         }
@@ -198,6 +215,7 @@ impl StructureTemplate {
         Some(Self {
             size,
             palette,
+            palette_properties,
             blocks,
         })
     }
@@ -631,10 +649,19 @@ mod tests {
             ),
             (
                 "palette".to_owned(),
-                NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([(
-                    "Name".to_owned(),
-                    NbtTag::String("minecraft:stone".to_owned()),
-                )]))]),
+                NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([
+                    (
+                        "Name".to_owned(),
+                        NbtTag::String("minecraft:oak_stairs".to_owned()),
+                    ),
+                    (
+                        "Properties".to_owned(),
+                        NbtTag::Compound(BTreeMap::from([
+                            ("facing".to_owned(), NbtTag::String("north".to_owned())),
+                            ("half".to_owned(), NbtTag::String("bottom".to_owned())),
+                        ])),
+                    ),
+                ]))]),
             ),
             (
                 "blocks".to_owned(),
@@ -665,7 +692,14 @@ mod tests {
         assert!(pack.material_conditions.contains_key("minecraft:on_floor"));
         let tmpl = pack.structures.get("test_box").expect("test_box.nbt");
         assert_eq!(tmpl.size, [1, 1, 1]);
-        assert_eq!(tmpl.palette, vec!["minecraft:stone"]);
+        assert_eq!(tmpl.palette, vec!["minecraft:oak_stairs"]);
+        assert_eq!(
+            tmpl.palette_properties,
+            vec![BTreeMap::from([
+                ("facing".to_owned(), "north".to_owned()),
+                ("half".to_owned(), "bottom".to_owned()),
+            ])]
+        );
         assert_eq!(tmpl.blocks, vec![([0, 0, 0], 0)]);
 
         let _ = std::fs::remove_dir_all(&dir);

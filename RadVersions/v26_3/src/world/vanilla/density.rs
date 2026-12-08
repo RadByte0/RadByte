@@ -185,6 +185,8 @@ pub enum DensityFunction {
     Mul(Box<DensityFunction>, Box<DensityFunction>),
     /// Division of the left input by the right input.
     Div(Box<DensityFunction>, Box<DensityFunction>),
+    /// Sign flip of the input.
+    Negate(Box<DensityFunction>),
     /// Minimum.
     Min(Box<DensityFunction>, Box<DensityFunction>),
     /// Maximum.
@@ -287,6 +289,7 @@ impl DensityFunction {
             Self::Sub(a, b) => a.compute(x, y, z) - b.compute(x, y, z),
             Self::Mul(a, b) => a.compute(x, y, z) * b.compute(x, y, z),
             Self::Div(a, b) => a.compute(x, y, z) / b.compute(x, y, z),
+            Self::Negate(inner) => -inner.compute(x, y, z),
             Self::Min(a, b) => a.compute(x, y, z).min(b.compute(x, y, z)),
             Self::Max(a, b) => a.compute(x, y, z).max(b.compute(x, y, z)),
             Self::Abs(a) => a.compute(x, y, z).abs(),

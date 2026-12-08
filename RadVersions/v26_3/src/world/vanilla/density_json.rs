@@ -156,6 +156,7 @@ impl<'a> DensityResolver<'a> {
                 Box::new(child(self, "left")?),
                 Box::new(child(self, "right")?),
             ),
+            "minecraft:negate" => DensityFunction::Negate(Box::new(child(self, "input")?)),
             "minecraft:min" => DensityFunction::Min(
                 Box::new(child(self, "left")?),
                 Box::new(child(self, "right")?),

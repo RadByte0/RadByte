@@ -214,6 +214,8 @@ pub struct VanillaOverworldGenerator {
     surface_rule: Option<surface::SurfaceRule>,
     /// Noise fields referenced by the surface rule.
     surface_noises: std::collections::BTreeMap<String, NormalNoise>,
+    /// Structure templates resolved to block state IDs, keyed by template path.
+    structure_templates: std::collections::BTreeMap<String, structures::ResolvedStructureTemplate>,
 }
 
 impl VanillaOverworldGenerator {
@@ -322,6 +324,7 @@ impl VanillaOverworldGenerator {
             biome_table: OverworldBiomeTable::overworld().clone(),
             surface_rule: None,
             surface_noises: std::collections::BTreeMap::new(),
+            structure_templates: std::collections::BTreeMap::new(),
         }
     }
 
@@ -474,6 +477,7 @@ impl VanillaOverworldGenerator {
             .keys()
             .filter_map(|name| noise(name).map(|noise| (name.clone(), noise)))
             .collect();
+        let structure_templates = structures::resolve_structure_templates(pack, provider);
 
         Ok(Self {
             seed,
@@ -498,6 +502,7 @@ impl VanillaOverworldGenerator {
             biome_table: OverworldBiomeTable::overworld().clone(),
             surface_rule,
             surface_noises,
+            structure_templates,
         })
     }
 
@@ -634,6 +639,7 @@ impl VanillaOverworldGenerator {
             ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
         let mut surface_ys = [MIN_WORLD_Y; 256];
         let mut biomes = [VanillaBiome::Plains; 256];
+        let mut biome_names = ["minecraft:plains"; 256];
         let base_x = cx * 16;
         let base_z = cz * 16;
 
@@ -669,6 +675,7 @@ impl VanillaOverworldGenerator {
                         (biome, biome.biome_name())
                     };
                 biomes[lx * 16 + lz] = surface_biome;
+                biome_names[lx * 16 + lz] = surface_biome_name;
                 let preliminary_surface = if self.datapack_density {
                     self.preliminary_surface_level
                         .as_ref()
@@ -870,16 +877,24 @@ impl VanillaOverworldGenerator {
             }
         }
 
-        features::decorate_chunk(
+        features::decorate_chunk_named(
             self.seed,
             cx,
             cz,
             &mut col,
             &surface_ys,
             &biomes,
+            &biome_names,
             &palette.features,
         );
-        structures::place_structures_in_chunk(self.seed, cx, cz, &mut col, &palette.structures);
+        structures::place_structures_in_chunk_with_templates(
+            self.seed,
+            cx,
+            cz,
+            &mut col,
+            &palette.structures,
+            &self.structure_templates,
+        );
 
         col
     }
