@@ -145,10 +145,11 @@ pub enum SurfaceCondition {
     },
     /// Water depth test.
     ///
-    /// PROVISIONAL: the exact vanilla formula has not been confirmed by
-    /// black-box experiments yet. Without water (`water_height == i32::MIN`)
-    /// this is always true; otherwise it compares the adjusted Y against the
-    /// water height plus `offset`.
+    /// Without water above (`water_height == i32::MIN`) this always passes.
+    /// Otherwise it passes when `water_height - y - (add_stone_depth ?
+    /// stone_depth_above : 0) + offset + surface_depth_multiplier *
+    /// surface_depth < 0`, i.e. when the position is within the reach of the
+    /// water surface adjusted by the configured terms.
     Water {
         /// Offset added to the water height.
         offset: i32,
@@ -184,7 +185,8 @@ pub struct SurfaceContext<'a> {
     pub stone_depth_below: i32,
     /// Secondary surface depth in `[-1, 1]`, consumed by stone-depth conditions.
     pub secondary_surface_depth: f64,
-    /// Water surface height at this column, or `i32::MIN` when there is no water.
+    /// Top of the contiguous water body above this position, or `i32::MIN`
+    /// when there is no water above it.
     pub water_height: i32,
     /// Preliminary surface level at this column.
     pub min_surface_level: i32,
@@ -310,8 +312,10 @@ impl SurfaceCondition {
                 } else {
                     0
                 };
-                ctx.y + ctx.surface_depth * surface_depth_multiplier - stone
-                    >= ctx.water_height + offset
+                ctx.water_height - ctx.y - stone
+                    + offset
+                    + ctx.surface_depth * surface_depth_multiplier
+                    < 0
             }
             Self::YAbove {
                 anchor,
@@ -964,27 +968,58 @@ mod tests {
     }
 
     #[test]
-    fn water_is_provisional_but_handles_missing_water() {
+    fn water_uses_depth_offset_multiplier_and_stone_depth() {
         let none = BTreeMap::new();
         let noises = BTreeMap::new();
-        let water = parse_condition_json(
-            r#"{ "type": "minecraft:water", "offset": 0, "surface_depth_multiplier": 1, "add_stone_depth": false }"#,
+        let not_underwater = parse_condition_json(
+            r#"{ "type": "minecraft:water", "offset": -1, "surface_depth_multiplier": 0, "add_stone_depth": false }"#,
             &none,
         )
         .unwrap();
         let mut ctx = context(59, "minecraft:plains", &noises);
-        assert!(water.test(&ctx));
+        // No water above always passes.
+        assert!(not_underwater.test(&ctx));
         ctx.water_height = 60;
-        assert!(!water.test(&ctx));
-        ctx.surface_depth = 1;
-        assert!(water.test(&ctx));
-        ctx.surface_depth = 0;
+        // One block below the water surface is underwater; at the surface it is not.
+        assert!(!not_underwater.test(&ctx));
         ctx.y = 60;
-        assert!(water.test(&ctx));
-        ctx.y = 61;
-        assert!(water.test(&ctx));
+        assert!(not_underwater.test(&ctx));
         ctx.y = 59;
-        assert!(!water.test(&ctx));
+
+        let two_below_ok = parse_condition_json(
+            r#"{ "type": "minecraft:water", "offset": -2, "surface_depth_multiplier": 0, "add_stone_depth": false }"#,
+            &none,
+        )
+        .unwrap();
+        assert!(two_below_ok.test(&ctx));
+        ctx.y = 58;
+        assert!(!two_below_ok.test(&ctx));
+        ctx.y = 59;
+
+        let surface_scaled = parse_condition_json(
+            r#"{ "type": "minecraft:water", "offset": 0, "surface_depth_multiplier": 1, "add_stone_depth": false }"#,
+            &none,
+        )
+        .unwrap();
+        ctx.surface_depth = 0;
+        assert!(!surface_scaled.test(&ctx));
+        ctx.surface_depth = -1;
+        assert!(!surface_scaled.test(&ctx));
+        ctx.surface_depth = -2;
+        assert!(surface_scaled.test(&ctx));
+        ctx.surface_depth = 0;
+
+        let with_stone = parse_condition_json(
+            r#"{ "type": "minecraft:water", "offset": 0, "surface_depth_multiplier": 0, "add_stone_depth": true }"#,
+            &none,
+        )
+        .unwrap();
+        ctx.stone_depth_above = 0;
+        assert!(!with_stone.test(&ctx));
+        ctx.stone_depth_above = 1;
+        assert!(!with_stone.test(&ctx));
+        ctx.stone_depth_above = 2;
+        assert!(with_stone.test(&ctx));
     }
 
     #[test]

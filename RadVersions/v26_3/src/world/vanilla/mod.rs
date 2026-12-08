@@ -803,10 +803,21 @@ impl VanillaOverworldGenerator {
                         block != palette.air && block != palette.water && block != palette.lava;
                 }
 
-                let water_height = (MIN_WORLD_Y..320)
-                    .rev()
-                    .find(|&wy| blocks[(wy - MIN_WORLD_Y) as usize] == palette.water)
-                    .unwrap_or(i32::MIN);
+                // Water height per position: the top of the contiguous water body
+                // above it, reset by air (vanilla tracks `waterHeight` top-down).
+                let mut water_heights = [i32::MIN; COLUMN_HEIGHT];
+                let mut current_water = i32::MIN;
+                for index in (0..COLUMN_HEIGHT).rev() {
+                    let block = blocks[index];
+                    if block == palette.water {
+                        if current_water == i32::MIN {
+                            current_water = MIN_WORLD_Y + index as i32;
+                        }
+                    } else if block == palette.air {
+                        current_water = i32::MIN;
+                    }
+                    water_heights[index] = current_water;
+                }
 
                 let mut stone_depth_above = [0_i32; COLUMN_HEIGHT];
                 let mut depth = 0;
@@ -842,7 +853,7 @@ impl VanillaOverworldGenerator {
                             stone_depth_above: stone_depth_above[index],
                             stone_depth_below: stone_depth_below[index],
                             secondary_surface_depth,
-                            water_height,
+                            water_height: water_heights[index],
                             min_surface_level: preliminary_surface.floor() as i32,
                             biome,
                             min_y: MIN_WORLD_Y,
