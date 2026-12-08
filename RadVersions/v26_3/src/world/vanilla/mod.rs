@@ -903,6 +903,7 @@ impl VanillaOverworldGenerator {
             cx,
             cz,
             &mut col,
+            &surface_ys,
             &palette.structures,
             &self.structure_templates,
         );

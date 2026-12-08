@@ -134,6 +134,8 @@ pub fn region_structure_chunk(
 const STRUCTURE_KIND_SALT: u64 = 0x5354_5255_4354_0001;
 /// Salt used to pick one template when several match the same kind.
 const STRUCTURE_TEMPLATE_SALT: u64 = 0x5354_5255_4354_0002;
+/// Salt used to draw the per-region template rotation and mirror.
+const STRUCTURE_TRANSFORM_SALT: u64 = 0x5354_5255_4354_0003;
 
 /// Deterministically chooses which [`StructureKind`] occupies region `(rx, rz)`.
 fn structure_kind_at(seed: i64, rx: i32, rz: i32) -> StructureKind {
@@ -162,6 +164,18 @@ fn template_for_kind(
     let index =
         (region_seed(seed, rx, rz, STRUCTURE_TEMPLATE_SALT) % matches.len() as u64) as usize;
     templates.get(matches[index])
+}
+
+/// Deterministically chooses the template rotation and mirror for region `(rx, rz)`.
+///
+/// Uses its own salt so adding transforms never disturbs structure positions,
+/// kinds, or template choices.
+fn structure_transform_at(seed: i64, rx: i32, rz: i32) -> (Rotation, Mirror) {
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, STRUCTURE_TRANSFORM_SALT) as i64);
+    let rotation = Rotation::ALL[rng.next_int_bounded(Rotation::ALL.len() as u32) as usize];
+    let mirror = Mirror::ALL[rng.next_int_bounded(Mirror::ALL.len() as u32) as usize];
+    (rotation, mirror)
 }
 
 #[must_use]
@@ -279,27 +293,123 @@ pub fn resolve_structure_templates(
     resolved
 }
 
-/// Places `template` with its origin at world `(origin_x, origin_y, origin_z)`.
+/// Rotation around the vertical axis applied to a structure template.
 ///
-/// Blocks outside chunk `(chunk_x, chunk_z)` or outside the valid world height
-/// range are ignored.
+/// Rotations act on template-local offsets `(x, y, z)` where `x` grows east
+/// and `z` grows south, and re-normalize the result into the rotated bounding
+/// box so blocks stay inside `0..rotated_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// No rotation.
+    None,
+    /// A quarter turn clockwise when seen from above.
+    Clockwise90,
+    /// A half turn.
+    Clockwise180,
+    /// A quarter turn counter-clockwise when seen from above.
+    CounterClockwise90,
+}
+
+impl Rotation {
+    /// Every rotation in quarter-turn order.
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Clockwise90,
+        Self::Clockwise180,
+        Self::CounterClockwise90,
+    ];
+
+    /// Bounding-box size after this rotation; quarter turns swap the X and Z extents.
+    #[must_use]
+    pub fn rotated_size(self, size: [i32; 3]) -> [i32; 3] {
+        match self {
+            Self::None | Self::Clockwise180 => size,
+            Self::Clockwise90 | Self::CounterClockwise90 => [size[2], size[1], size[0]],
+        }
+    }
+
+    /// Rotates `offset` around the template origin using the original `size`.
+    ///
+    /// The result lies in `0..self.rotated_size(size)`.
+    #[must_use]
+    pub fn apply(self, offset: [i32; 3], size: [i32; 3]) -> [i32; 3] {
+        let [x, y, z] = offset;
+        let [sx, _, sz] = size;
+        match self {
+            Self::None => [x, y, z],
+            // (x, z) -> (-z, x), re-normalized into 0..sz by adding sz - 1 to x.
+            Self::Clockwise90 => [sz - 1 - z, y, x],
+            Self::Clockwise180 => [sx - 1 - x, y, sz - 1 - z],
+            // (x, z) -> (z, -x), re-normalized into 0..sx by adding sx - 1 to z.
+            Self::CounterClockwise90 => [z, y, sx - 1 - x],
+        }
+    }
+}
+
+/// Mirror axis applied to a structure template before rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mirror {
+    /// No mirroring.
+    None,
+    /// Flips the X axis (east/west).
+    LeftRight,
+    /// Flips the Z axis (north/south).
+    FrontBack,
+}
+
+impl Mirror {
+    /// Every mirror in draw order.
+    pub const ALL: [Self; 3] = [Self::None, Self::LeftRight, Self::FrontBack];
+
+    /// Mirrors `offset` inside the original template `size`.
+    #[must_use]
+    pub fn apply(self, offset: [i32; 3], size: [i32; 3]) -> [i32; 3] {
+        let [x, y, z] = offset;
+        match self {
+            Self::None => [x, y, z],
+            Self::LeftRight => [size[0] - 1 - x, y, z],
+            Self::FrontBack => [x, y, size[2] - 1 - z],
+        }
+    }
+}
+
+/// Applies `mirror` first, then `rotation`, to a template block offset.
+///
+/// `size` is the original template size. The returned offset lies inside
+/// [`Rotation::rotated_size`] of the rotated template.
+#[must_use]
+pub fn transform_template_offset(
+    offset: [i32; 3],
+    size: [i32; 3],
+    rotation: Rotation,
+    mirror: Mirror,
+) -> [i32; 3] {
+    rotation.apply(mirror.apply(offset, size), size)
+}
+
+/// Places `template` with its origin at world `(origin[0], origin[1], origin[2])`.
+///
+/// `rotation` and `mirror` transform every block offset first; blocks outside
+/// chunk `(chunk_x, chunk_z)` or outside the valid world height range are
+/// ignored afterwards.
 fn place_template_clipped(
     col: &mut ChunkColumn,
     chunk_x: i32,
     chunk_z: i32,
-    origin_x: i32,
-    origin_y: i32,
-    origin_z: i32,
+    origin: [i32; 3],
     template: &ResolvedStructureTemplate,
+    rotation: Rotation,
+    mirror: Mirror,
 ) {
     let min_wx = chunk_x * 16;
     let max_wx = min_wx + 15;
     let min_wz = chunk_z * 16;
     let max_wz = min_wz + 15;
     for &([dx, dy, dz], state) in &template.blocks {
-        let wx = origin_x.saturating_add(dx);
-        let wy = origin_y.saturating_add(dy);
-        let wz = origin_z.saturating_add(dz);
+        let [dx, dy, dz] = transform_template_offset([dx, dy, dz], template.size, rotation, mirror);
+        let wx = origin[0].saturating_add(dx);
+        let wy = origin[1].saturating_add(dy);
+        let wz = origin[2].saturating_add(dz);
         if wx < min_wx || wx > max_wx || wz < min_wz || wz > max_wz {
             continue;
         }
@@ -310,25 +420,46 @@ fn place_template_clipped(
     }
 }
 
-/// Y coordinate used as the origin when placing structure templates.
+/// Y coordinate used as the origin when no terrain height is available.
 ///
-/// Vanilla structures follow terrain height maps; until those are wired into the
-/// structure pass, templates are anchored at `y = 64` (the same origin as the
-/// legacy obsidian placeholder box) so they sit at sea-level-ish terrain.
+/// Vanilla structures follow terrain height maps; the generator passes its
+/// per-column surface heights to [`place_structures_in_chunk_with_templates`],
+/// while the legacy [`place_structures_in_chunk`] wrapper anchors templates at
+/// `y = 64` (the same origin as the legacy obsidian placeholder box).
 pub const STRUCTURE_TEMPLATE_ORIGIN_Y: i32 = 64;
+
+/// Terrain surface Y at the structure origin column `(wx, wz)`.
+///
+/// `surface_ys` holds this chunk's column heights indexed by `lx * 16 + lz`.
+/// An origin outside the chunk (structures may start in a neighbouring chunk)
+/// uses the nearest in-chunk column. The result is clamped to the world bounds.
+fn structure_origin_y(
+    surface_ys: &[i32; 256],
+    chunk_x: i32,
+    chunk_z: i32,
+    wx: i32,
+    wz: i32,
+) -> i32 {
+    let lx = (wx - chunk_x * 16).clamp(0, 15) as usize;
+    let lz = (wz - chunk_z * 16).clamp(0, 15) as usize;
+    surface_ys[lx * 16 + lz].clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1)
+}
 
 /// Places structures in chunk `(cx, cz)`, using datapack templates when available.
 ///
 /// Each deterministic structure position gets a [`StructureKind`] draw, and the
 /// matching template (a key containing [`StructureKind::template_keyword`]) is
-/// placed at `(wx, 64, wz)`, clipped to this chunk and the world bounds. When no
-/// template matches the kind, the legacy `5x5x5` obsidian placeholder box is
-/// placed instead.
+/// placed with its base on the terrain surface at the structure origin column
+/// (`surface_ys`, indexed by `lx * 16 + lz`), clipped to this chunk and the
+/// world bounds. Every region's template is also rotated and mirrored
+/// deterministically from the region seed. When no template matches the kind,
+/// the legacy `5x5x5` obsidian placeholder box is placed at `y = 64` instead.
 pub fn place_structures_in_chunk_with_templates(
     seed: i64,
     cx: i32,
     cz: i32,
     col: &mut ChunkColumn,
+    surface_ys: &[i32; 256],
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
 ) {
@@ -342,7 +473,9 @@ pub fn place_structures_in_chunk_with_templates(
             let wz = scz * 16 + 8;
             let kind = structure_kind_at(seed, rx + drx, rz + drz);
             if let Some(template) = template_for_kind(templates, kind, seed, rx + drx, rz + drz) {
-                place_template_clipped(col, cx, cz, wx, STRUCTURE_TEMPLATE_ORIGIN_Y, wz, template);
+                let (rotation, mirror) = structure_transform_at(seed, rx + drx, rz + drz);
+                let origin_y = structure_origin_y(surface_ys, cx, cz, wx, wz);
+                place_template_clipped(col, cx, cz, [wx, origin_y, wz], template, rotation, mirror);
                 continue;
             }
             let portal_box = BoundingBox {
@@ -366,7 +499,16 @@ pub fn place_structures_in_chunk(
     col: &mut ChunkColumn,
     palette: &StructurePalette,
 ) {
-    place_structures_in_chunk_with_templates(seed, cx, cz, col, palette, &BTreeMap::new());
+    let surface_ys = [STRUCTURE_TEMPLATE_ORIGIN_Y; 256];
+    place_structures_in_chunk_with_templates(
+        seed,
+        cx,
+        cz,
+        col,
+        &surface_ys,
+        palette,
+        &BTreeMap::new(),
+    );
 }
 
 #[cfg(test)]
@@ -400,7 +542,15 @@ mod tests {
                 ([0, MAX_WORLD_Y_MINUS_1 - 64, 0], 109),
             ],
         };
-        place_template_clipped(&mut col, 0, 0, 8, 64, 8, &template);
+        place_template_clipped(
+            &mut col,
+            0,
+            0,
+            [8, 64, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
         // Blocks inside the chunk are placed.
         assert_eq!(col.get_block(8, 64, 8), 100);
         assert_eq!(col.get_block(15, 64, 15), 101);
@@ -410,6 +560,132 @@ mod tests {
         // Exactly on the world Y limits is placed; one past the limits is ignored.
         assert_eq!(col.get_block(8, MIN_WORLD_Y, 8), 108);
         assert_eq!(col.get_block(8, MAX_WORLD_Y_MINUS_1, 8), 109);
+    }
+
+    #[test]
+    fn quarter_turns_swap_x_and_z_extents() {
+        assert_eq!(Rotation::None.rotated_size([3, 2, 5]), [3, 2, 5]);
+        assert_eq!(Rotation::Clockwise90.rotated_size([3, 2, 5]), [5, 2, 3]);
+        assert_eq!(Rotation::Clockwise180.rotated_size([3, 2, 5]), [3, 2, 5]);
+        assert_eq!(
+            Rotation::CounterClockwise90.rotated_size([3, 2, 5]),
+            [5, 2, 3]
+        );
+    }
+
+    #[test]
+    fn rotation_and_mirror_transform_asymmetric_blocks() {
+        let size = [2, 1, 2];
+        let blocks = [[0, 0, 0], [1, 0, 0], [0, 0, 1]];
+        let rotated = |rotation: Rotation| {
+            blocks
+                .iter()
+                .map(|&pos| rotation.apply(pos, size))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rotated(Rotation::None),
+            vec![[0, 0, 0], [1, 0, 0], [0, 0, 1]]
+        );
+        // Clockwise quarter turn: (x, z) -> (sz - 1 - z, x).
+        assert_eq!(
+            rotated(Rotation::Clockwise90),
+            vec![[1, 0, 0], [1, 0, 1], [0, 0, 0]]
+        );
+        assert_eq!(
+            rotated(Rotation::Clockwise180),
+            vec![[1, 0, 1], [0, 0, 1], [1, 0, 0]]
+        );
+        // Counter-clockwise quarter turn: (x, z) -> (z, sx - 1 - x).
+        assert_eq!(
+            rotated(Rotation::CounterClockwise90),
+            vec![[0, 0, 1], [0, 0, 0], [1, 0, 1]]
+        );
+
+        let mirrored = |mirror: Mirror| {
+            blocks
+                .iter()
+                .map(|&pos| mirror.apply(pos, size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            mirrored(Mirror::None),
+            vec![[0, 0, 0], [1, 0, 0], [0, 0, 1]]
+        );
+        assert_eq!(
+            mirrored(Mirror::LeftRight),
+            vec![[1, 0, 0], [0, 0, 0], [1, 0, 1]]
+        );
+        assert_eq!(
+            mirrored(Mirror::FrontBack),
+            vec![[0, 0, 1], [1, 0, 1], [0, 0, 0]]
+        );
+
+        // Mirror is applied before rotation.
+        assert_eq!(
+            transform_template_offset([0, 0, 0], size, Rotation::Clockwise90, Mirror::LeftRight),
+            [1, 0, 1]
+        );
+
+        // Every combination stays inside the rotated bounds and remains a bijection.
+        let full_size = [3, 1, 2];
+        for rotation in Rotation::ALL {
+            let rotated_size = rotation.rotated_size(full_size);
+            for mirror in Mirror::ALL {
+                let mut seen = std::collections::BTreeSet::new();
+                for x in 0..full_size[0] {
+                    for z in 0..full_size[2] {
+                        let pos = transform_template_offset([x, 0, z], full_size, rotation, mirror);
+                        assert!(
+                            (0..rotated_size[0]).contains(&pos[0])
+                                && (0..rotated_size[2]).contains(&pos[2]),
+                            "{rotation:?}/{mirror:?} produced {pos:?} outside {rotated_size:?}"
+                        );
+                        assert!(
+                            seen.insert(pos),
+                            "{rotation:?}/{mirror:?} is not a bijection"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_is_applied_after_rotation() {
+        let template = ResolvedStructureTemplate {
+            size: [1, 1, 4],
+            blocks: vec![([0, 0, 0], 200)],
+        };
+        // A clockwise quarter turn moves the block to x = sz - 1 = 3.
+        let mut inside = ChunkColumn::flat();
+        place_template_clipped(
+            &mut inside,
+            0,
+            0,
+            [12, 70, 5],
+            &template,
+            Rotation::Clockwise90,
+            Mirror::None,
+        );
+        assert_eq!(inside.get_block(15, 70, 5), 200);
+
+        let mut clipped = ChunkColumn::flat();
+        place_template_clipped(
+            &mut clipped,
+            0,
+            0,
+            [15, 70, 5],
+            &template,
+            Rotation::Clockwise90,
+            Mirror::None,
+        );
+        assert_eq!(
+            clipped.get_block(15, 70, 5),
+            0,
+            "rotated block past the chunk edge must be dropped"
+        );
     }
 
     #[test]
@@ -435,7 +711,15 @@ mod tests {
         let mut legacy = ChunkColumn::flat();
         place_structures_in_chunk(7, 0, 0, &mut legacy, &palette);
         let mut wrapped = ChunkColumn::flat();
-        place_structures_in_chunk_with_templates(7, 0, 0, &mut wrapped, &palette, &BTreeMap::new());
+        place_structures_in_chunk_with_templates(
+            7,
+            0,
+            0,
+            &mut wrapped,
+            &[STRUCTURE_TEMPLATE_ORIGIN_Y; 256],
+            &palette,
+            &BTreeMap::new(),
+        );
         for x in 0..16 {
             for z in 0..16 {
                 for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
@@ -450,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn templates_are_placed_at_structure_origins() {
+    fn templates_are_placed_on_the_terrain_surface() {
         let palette = StructurePalette::default();
         let state = 77;
         let template = ResolvedStructureTemplate {
@@ -468,13 +752,36 @@ mod tests {
         let seed = (0..10_000)
             .find(|&candidate| region_structure_chunk(candidate, 0, 0, 16, 6, 10387312) == (0, 0))
             .expect("a seed with a structure origin inside chunk (0, 0)");
+        let mut surface_ys = [MIN_WORLD_Y; 256];
+        surface_ys[8 * 16 + 8] = 70;
         let mut col = ChunkColumn::flat();
-        place_structures_in_chunk_with_templates(seed, 0, 0, &mut col, &palette, &templates);
-        assert_eq!(col.get_block(8, STRUCTURE_TEMPLATE_ORIGIN_Y, 8), state);
-        assert_ne!(
-            col.get_block(8, STRUCTURE_TEMPLATE_ORIGIN_Y, 8),
-            palette.obsidian
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut col,
+            &surface_ys,
+            &palette,
+            &templates,
         );
+        assert_eq!(col.get_block(8, 70, 8), state);
+        assert_eq!(col.get_block(8, STRUCTURE_TEMPLATE_ORIGIN_Y, 8), 0);
+        assert_ne!(col.get_block(8, 70, 8), palette.obsidian);
+
+        // Heights beyond the world bounds are clamped into the buildable range.
+        let mut clamped_ys = [MIN_WORLD_Y; 256];
+        clamped_ys[8 * 16 + 8] = MAX_WORLD_Y_MINUS_1 + 50;
+        let mut clamped = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut clamped,
+            &clamped_ys,
+            &palette,
+            &templates,
+        );
+        assert_eq!(clamped.get_block(8, MAX_WORLD_Y_MINUS_1, 8), state);
     }
 
     /// Synthetic provider extended with one property-carrying block.
