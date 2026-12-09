@@ -4,6 +4,7 @@ pub mod aquifer;
 pub mod biome;
 #[allow(missing_docs)]
 pub mod biome_ids;
+pub mod carver;
 pub mod datapack;
 pub mod density;
 pub mod density_json;
@@ -223,6 +224,9 @@ pub struct VanillaOverworldGenerator {
     structure_templates: std::collections::BTreeMap<String, structures::ResolvedStructureTemplate>,
     /// Data-driven placed ore features per biome (empty without datapack support).
     feature_set: features::VanillaFeatureSet,
+    /// Parsed configured carvers (`worldgen/carver/*.json`) keyed by
+    /// `minecraft:<path>`, ready for the carving stage.
+    configured_carvers: std::collections::BTreeMap<String, carver::ConfiguredCarver>,
     /// Whether the data-driven placed-feature ore pass replaces the heuristic
     /// ore path. Off by default; the pass currently regresses the oracle until
     /// exact vanilla RNG parity is implemented.
@@ -338,6 +342,7 @@ impl VanillaOverworldGenerator {
             biome_temperatures: std::collections::BTreeMap::new(),
             structure_templates: std::collections::BTreeMap::new(),
             feature_set: features::VanillaFeatureSet::default(),
+            configured_carvers: std::collections::BTreeMap::new(),
             data_driven_features: false,
         }
     }
@@ -518,6 +523,18 @@ impl VanillaOverworldGenerator {
             .collect();
         let structure_templates = structures::resolve_structure_templates(pack, provider);
         let feature_set = features::VanillaFeatureSet::resolve(pack, provider);
+        // Carver stage 0: parse every configured carver the datapack ships.
+        // Unparseable entries are skipped (the vanilla set all parse) and
+        // nothing here changes generation output yet.
+        let configured_carvers = pack
+            .configured_carvers
+            .iter()
+            .filter_map(|(name, json)| {
+                carver::parse_configured_carver(json)
+                    .ok()
+                    .map(|parsed| (name.clone(), parsed))
+            })
+            .collect();
 
         Ok(Self {
             seed,
@@ -545,8 +562,21 @@ impl VanillaOverworldGenerator {
             biome_temperatures,
             structure_templates,
             feature_set,
+            configured_carvers,
             data_driven_features: false,
         })
+    }
+
+    /// Configured carvers parsed from the datapack, keyed by `minecraft:<path>`.
+    ///
+    /// Empty on the hand-built path ([`Self::new`]); populated by
+    /// [`Self::from_datapack_checked`]. Carving itself is not implemented yet,
+    /// so these are only exposed for inspection and the upcoming carving stage.
+    #[must_use]
+    pub fn configured_carvers(
+        &self,
+    ) -> &std::collections::BTreeMap<String, carver::ConfiguredCarver> {
+        &self.configured_carvers
     }
 
     /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`)

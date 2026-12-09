@@ -1774,6 +1774,7 @@ mod tests {
                 downfall: 0.4,
                 has_precipitation: true,
                 features: vec![vec!["minecraft:ore_test_iron".to_owned()]],
+                carvers: Vec::new(),
             },
         );
         pack.features.insert(

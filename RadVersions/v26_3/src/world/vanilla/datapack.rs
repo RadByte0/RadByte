@@ -135,6 +135,30 @@ pub struct BiomeDef {
     /// each entry is a `minecraft:<path>` placed-feature reference.
     #[serde(default)]
     pub features: Vec<Vec<String>>,
+    /// Configured carvers applied to this biome (`carvers`).
+    ///
+    /// The vanilla JSON writes either a single `minecraft:<path>` string or an
+    /// array of them; both forms deserialize to this list.
+    #[serde(default, deserialize_with = "deserialize_string_or_string_list")]
+    pub carvers: Vec<String>,
+}
+
+/// Deserializes a field written either as one string or as an array of strings.
+fn deserialize_string_or_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrList {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    Ok(match StringOrList::deserialize(deserializer)? {
+        StringOrList::One(value) => vec![value],
+        StringOrList::Many(values) => values,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -449,6 +473,11 @@ pub struct VanillaDatapack {
     pub material_conditions: BTreeMap<String, serde_json::Value>,
     /// `worldgen/feature/**/*.json` keyed by `minecraft:<path>`.
     pub features: BTreeMap<String, serde_json::Value>,
+    /// `worldgen/carver/**/*.json` keyed by `minecraft:<path>`.
+    ///
+    /// Kept as raw JSON; [`crate::world::vanilla::carver::parse_configured_carver`]
+    /// turns each entry into a typed carver configuration.
+    pub configured_carvers: BTreeMap<String, serde_json::Value>,
     /// `tags/block/**/*.json` keyed by `minecraft:<path>`.
     ///
     /// Values are block names or `#tag` references; nested references are
@@ -530,6 +559,13 @@ impl VanillaDatapack {
                 && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
             {
                 pack.material_conditions
+                    .insert(format!("minecraft:{key}"), def);
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/carver/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Ok(def) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                pack.configured_carvers
                     .insert(format!("minecraft:{key}"), def);
             } else if let Some(key) = name
                 .strip_prefix("data/minecraft/tags/block/")
@@ -622,6 +658,7 @@ impl VanillaDatapack {
             material_rules: BTreeMap::new(),
             material_conditions: BTreeMap::new(),
             features: BTreeMap::new(),
+            configured_carvers: BTreeMap::new(),
             block_tags: BTreeMap::new(),
         }
     }
@@ -668,6 +705,7 @@ mod tests {
                 .contains_key("final_density"),
             "overworld noise router missing final_density"
         );
+        assert!(!pack.configured_carvers.is_empty(), "no carvers loaded");
     }
 
     #[test]
@@ -891,6 +929,67 @@ mod tests {
         assert_eq!(
             pack.block_tags["minecraft:nested/ore_test_nested"],
             vec!["minecraft:granite".to_owned()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biome_carvers_deserialize_from_string_and_array() {
+        let single: BiomeDef = serde_json::from_str(
+            r#"{"temperature": 2.0, "downfall": 0.0, "carvers": "minecraft:nether_cave"}"#,
+        )
+        .unwrap();
+        assert_eq!(single.carvers, vec!["minecraft:nether_cave".to_owned()]);
+
+        let many: BiomeDef = serde_json::from_str(
+            r#"{"temperature": 2.0, "downfall": 0.0,
+                "carvers": ["minecraft:cave", "minecraft:cave_extra_underground", "minecraft:canyon"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            many.carvers,
+            vec![
+                "minecraft:cave".to_owned(),
+                "minecraft:cave_extra_underground".to_owned(),
+                "minecraft:canyon".to_owned(),
+            ]
+        );
+
+        let absent: BiomeDef =
+            serde_json::from_str(r#"{"temperature": 0.8, "downfall": 0.4}"#).unwrap();
+        assert!(absent.carvers.is_empty());
+    }
+
+    #[test]
+    fn datapack_loads_configured_carvers_by_resource_path() {
+        let dir = std::env::temp_dir().join(format!("rad-datapack-carver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("server-26.3.jar");
+
+        let mut zip = Vec::new();
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/carver/cave.json",
+            br#"{"type": "minecraft:cave", "probability": 0.15}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/carver/overworld/cave_extra_underground.json",
+            br#"{"type": "minecraft:cave", "probability": 0.07}"#,
+        );
+        std::fs::write(&jar, &zip).unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
+        assert_eq!(pack.configured_carvers.len(), 2);
+        assert_eq!(
+            pack.configured_carvers["minecraft:cave"]["probability"],
+            serde_json::json!(0.15)
+        );
+        assert!(
+            pack.configured_carvers
+                .contains_key("minecraft:overworld/cave_extra_underground")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
