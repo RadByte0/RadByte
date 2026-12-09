@@ -324,11 +324,12 @@ pub(super) async fn sync_player_chunks(
             .collect();
         state.ensure_chunks_extras_loaded(dim, &to_load).await;
 
-        // Use parallel chunk generation instead of sequential groups of 16
-        let chunk_data = state
-            .world
-            .write()
-            .generate_chunks_parallel(dim, to_load.clone());
+        // Generate without holding the world lock: the handles borrow nothing
+        // from the world, so the tick loop and other players keep running while
+        // chunks build in parallel. The write lock is only taken to insert.
+        let generation = state.world.read().prepare_generation(dim);
+        let generated = generation.generate(to_load.clone());
+        let chunk_data = state.world.write().insert_generated_chunks(dim, generated);
 
         // Build a lookup map for neighbors
         let chunk_lookup: std::collections::HashMap<(i32, i32), &ChunkColumn> = chunk_data

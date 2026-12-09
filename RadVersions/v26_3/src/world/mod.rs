@@ -21,7 +21,7 @@ pub mod worldgen;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_chunks::generate_chunk_batch_parallel;
 use bytes::BytesMut;
@@ -296,6 +296,10 @@ pub struct WorldState {
     access_counter: u64,
     max_cached_chunks: usize,
     generator: worldgen::WorldGenerator,
+    /// Vanilla generators keyed by `(dimension, seed)` so parallel chunk
+    /// workers share one instance instead of rebuilding noise/density state
+    /// per chunk. Guarded by a short-lived mutex; never held during generation.
+    generator_cache: Mutex<GeneratorCache>,
 }
 
 impl WorldState {
@@ -425,6 +429,7 @@ impl WorldState {
             access_counter: 0,
             max_cached_chunks: DEFAULT_MAX_CACHED_CHUNKS,
             generator: worldgen::WorldGenerator::Flat,
+            generator_cache: Mutex::new(GeneratorCache::default()),
         }
     }
 
@@ -435,10 +440,18 @@ impl WorldState {
     }
 
     /// Configures the world generator used for unpersisted chunks.
+    ///
+    /// This also clears the cached vanilla generators: the cache is keyed by
+    /// `(dimension, seed)`, and a world is generated with exactly one seed for
+    /// its lifetime, so changing the generator must never reuse old state.
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn with_generator(mut self, generator: worldgen::WorldGenerator) -> Self {
         self.generator = generator;
+        match self.generator_cache.get_mut() {
+            Ok(cache) => cache.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
         self
     }
 
@@ -820,37 +833,51 @@ impl WorldState {
         Ok(saved)
     }
 
-    /// Generates multiple chunks in parallel using rayon's thread pool.
-    /// This is the key parallelism primitive for multi-core chunk generation.
-    /// The density computation is parallelized, but world state updates are sequential.
+    /// Prepares a chunk-generation batch that can run without holding the world lock.
+    ///
+    /// The returned [`GenerationHandles`] own cloned `Arc`s (the cached vanilla
+    /// generator and the registry provider) plus copies of the small palette and
+    /// seed values, so they stay valid while the world is mutated elsewhere.
+    ///
+    /// # Concurrency contract
+    ///
+    /// * This method takes `&self` and only holds the generator-cache mutex for
+    ///   the short lookup/creation below.
+    /// * Generation ([`GenerationHandles::generate`] and friends) never touches
+    ///   [`WorldState`], so callers should release any world lock before running
+    ///   it and re-acquire a write lock only for [`Self::insert_generated_chunks`].
+    /// * The generator cache is keyed by `(dimension, seed)`. A world uses one
+    ///   seed for its lifetime and [`Self::with_generator`] clears the cache, so
+    ///   handles can never mix generators from different seeds.
     #[must_use]
-    pub fn generate_chunks_parallel(
+    pub fn prepare_generation(&self, dim: worldgen::DimensionId) -> GenerationHandles {
+        let vanilla = self
+            .generator_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(self.generator, self.worldgen_palette, dim);
+        GenerationHandles {
+            dim,
+            world_dir: self.world_dir.clone(),
+            generator: self.generator,
+            palette: self.worldgen_palette,
+            provider: self.registries.provider().clone(),
+            vanilla,
+        }
+    }
+
+    /// Inserts a generated batch into the chunk store under the write lock.
+    ///
+    /// Applies the same bookkeeping as the original in-lock generation path:
+    /// columns are visited in input order, a coordinate that is not cached yet
+    /// triggers [`Self::evict_if_full`] first, protected columns are recorded,
+    /// and every insert advances the access counter.
+    pub fn insert_generated_chunks(
         &mut self,
         dim: worldgen::DimensionId,
-        coords: Vec<(i32, i32)>,
+        generated: Vec<(i32, i32, ChunkColumn, bool)>,
     ) -> Vec<(i32, i32, ChunkColumn)> {
-        let world_dir = self.world_dir.clone();
-        let generator = self.generator;
-        let provider = self.registries.provider().clone();
-        let palette = self.worldgen_palette;
-
-        // Parallel chunk generation using rayon
-        let generated: Vec<(i32, i32, ChunkColumn, bool)> =
-            generate_chunk_batch_parallel(coords.clone(), move |cx, cz| {
-                let (col, protected) = load_or_generate(
-                    world_dir.clone(),
-                    generator,
-                    palette,
-                    provider.clone(),
-                    dim,
-                    cx,
-                    cz,
-                );
-                (cx, cz, col, protected)
-            });
-
-        // Sequential world state update (fast, O(n) with eviction checks)
-        let mut results = Vec::with_capacity(coords.len());
+        let mut results = Vec::with_capacity(generated.len());
         for (cx, cz, col, protected) in generated {
             if !self.chunks.contains_key(&(dim, cx, cz)) {
                 self.evict_if_full();
@@ -866,7 +893,28 @@ impl WorldState {
         results
     }
 
+    /// Generates multiple chunks in parallel using rayon's thread pool.
+    ///
+    /// Convenience wrapper around [`Self::prepare_generation`],
+    /// [`GenerationHandles::generate`] and [`Self::insert_generated_chunks`].
+    /// Because it takes `&mut self`, a caller holding a write guard keeps that
+    /// guard for the whole generation; to let other threads use the world while
+    /// chunks generate, call the three steps separately and drop the guard in
+    /// between.
+    #[must_use]
+    pub fn generate_chunks_parallel(
+        &mut self,
+        dim: worldgen::DimensionId,
+        coords: Vec<(i32, i32)>,
+    ) -> Vec<(i32, i32, ChunkColumn)> {
+        let handles = self.prepare_generation(dim);
+        let generated = handles.generate(coords);
+        self.insert_generated_chunks(dim, generated)
+    }
+
     /// Generates chunks in parallel with configurable batch size for optimal work-stealing.
+    ///
+    /// Same lock contract as [`Self::generate_chunks_parallel`].
     #[must_use]
     pub fn generate_chunks_parallel_sized(
         &mut self,
@@ -877,45 +925,9 @@ impl WorldState {
         if batch_size == 0 || batch_size >= coords.len() {
             return self.generate_chunks_parallel(dim, coords);
         }
-        use async_chunks::generate_chunk_batch_parallel_sized;
-
-        let world_dir = self.world_dir.clone();
-        let generator = self.generator;
-        let provider = self.registries.provider().clone();
-        let palette = self.worldgen_palette;
-
-        // Parallel chunk generation with sized batches
-        let generated: Vec<(i32, i32, ChunkColumn, bool)> = generate_chunk_batch_parallel_sized(
-            coords.clone(),
-            move |cx, cz| {
-                let (col, protected) = load_or_generate(
-                    world_dir.clone(),
-                    generator,
-                    palette,
-                    provider.clone(),
-                    dim,
-                    cx,
-                    cz,
-                );
-                (cx, cz, col, protected)
-            },
-            batch_size,
-        );
-
-        let mut results = Vec::with_capacity(coords.len());
-        for (cx, cz, col, protected) in generated {
-            if !self.chunks.contains_key(&(dim, cx, cz)) {
-                self.evict_if_full();
-            }
-            if protected {
-                self.protected_chunks.insert((dim, cx, cz));
-            }
-            self.chunks.insert((dim, cx, cz), col.clone());
-            self.access_counter = self.access_counter.wrapping_add(1);
-            self.access_order.insert((dim, cx, cz), self.access_counter);
-            results.push((cx, cz, col));
-        }
-        results
+        let handles = self.prepare_generation(dim);
+        let generated = handles.generate_sized(coords, batch_size);
+        self.insert_generated_chunks(dim, generated)
     }
 
     fn get_or_load_mut(
@@ -929,15 +941,8 @@ impl WorldState {
 
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
-            let (col, protected) = load_or_generate(
-                self.world_dir.clone(),
-                self.generator,
-                self.worldgen_palette,
-                self.registries.provider().clone(),
-                dim,
-                cx,
-                cz,
-            );
+            let handles = self.prepare_generation(dim);
+            let (col, protected) = handles.load_or_generate(cx, cz);
             if protected {
                 self.protected_chunks.insert((dim, cx, cz));
             }
@@ -982,7 +987,182 @@ impl WorldState {
     }
 }
 
-fn default_chunk(
+/// One cached vanilla generator plus its resolved block palette for a dimension.
+///
+/// Held behind an `Arc` so chunk-generation workers share a single instance
+/// instead of rebuilding the noise/density state for every chunk.
+#[derive(Clone)]
+enum CachedVanillaGenerator {
+    Overworld(
+        Arc<vanilla::VanillaOverworldGenerator>,
+        vanilla::VanillaBlockPalette,
+    ),
+    Nether(
+        Arc<vanilla::nether::VanillaNetherGenerator>,
+        vanilla::nether::NetherBlockPalette,
+    ),
+    End(
+        Arc<vanilla::end::VanillaEndGenerator>,
+        vanilla::end::EndBlockPalette,
+    ),
+}
+
+impl CachedVanillaGenerator {
+    fn generate(&self, cx: i32, cz: i32) -> ChunkColumn {
+        match self {
+            Self::Overworld(generator, palette) => generator.generate_chunk(cx, cz, palette),
+            Self::Nether(generator, palette) => generator.generate_chunk(cx, cz, palette),
+            Self::End(generator, palette) => generator.generate_chunk(cx, cz, palette),
+        }
+    }
+}
+
+/// Per-[`WorldState`] cache of vanilla generators keyed by `(dimension, seed)`.
+///
+/// A world's seed is fixed for its lifetime: it is configured once through
+/// [`WorldState::with_generator`], which clears this cache. Entries for any
+/// other seed are dropped on every query, so a reconfigured world can never
+/// reuse stale generator state. The worldgen palette is likewise fixed when
+/// the world is constructed, so `(dimension, seed)` fully identifies an entry.
+#[derive(Default)]
+struct GeneratorCache {
+    entries: FxHashMap<(worldgen::DimensionId, i64), CachedVanillaGenerator>,
+}
+
+impl GeneratorCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn resolve(
+        &mut self,
+        generator: worldgen::WorldGenerator,
+        palette: Option<worldgen::WorldgenPalette>,
+        dim: worldgen::DimensionId,
+    ) -> Option<CachedVanillaGenerator> {
+        let worldgen::WorldGenerator::Seeded(seed) = generator else {
+            return None;
+        };
+        let palette = palette?;
+        self.entries.retain(|key, _| key.1 == seed);
+        if let Some(cached) = self.entries.get(&(dim, seed)) {
+            return Some(cached.clone());
+        }
+        let cached = match dim {
+            worldgen::DimensionId::Overworld => CachedVanillaGenerator::Overworld(
+                Arc::new(vanilla::VanillaOverworldGenerator::new(seed)),
+                vanilla::VanillaBlockPalette::from_worldgen(&palette),
+            ),
+            worldgen::DimensionId::Nether => CachedVanillaGenerator::Nether(
+                Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed)),
+                vanilla::nether::NetherBlockPalette::from_worldgen(&palette),
+            ),
+            worldgen::DimensionId::End => CachedVanillaGenerator::End(
+                Arc::new(vanilla::end::VanillaEndGenerator::new(seed)),
+                vanilla::end::EndBlockPalette::from_worldgen(&palette),
+            ),
+        };
+        self.entries.insert((dim, seed), cached.clone());
+        Some(cached)
+    }
+}
+
+/// Snapshot of everything needed to generate chunk columns without the world lock.
+///
+/// Obtain one with [`WorldState::prepare_generation`] under a short read lock,
+/// generate with [`Self::generate`] (rayon) or [`Self::load_or_generate`], then
+/// hand the columns back through [`WorldState::insert_generated_chunks`] under a
+/// short write lock. Handles are cheap to clone: they hold one `Arc` per cached
+/// vanilla generator plus the `Arc` registry provider, and copy the palette and
+/// seed values.
+#[derive(Clone)]
+pub struct GenerationHandles {
+    dim: worldgen::DimensionId,
+    world_dir: Option<PathBuf>,
+    generator: worldgen::WorldGenerator,
+    palette: Option<worldgen::WorldgenPalette>,
+    provider: Arc<dyn rad_core::registry_provider::RegistryProvider>,
+    vanilla: Option<CachedVanillaGenerator>,
+}
+
+impl GenerationHandles {
+    /// Generates one chunk column for these handles' dimension, reading Anvil
+    /// storage first when the world is persisted.
+    ///
+    /// Returns the column and whether it is protected from overwrite (the
+    /// on-disk payload was corrupt or foreign).
+    #[must_use]
+    pub fn load_or_generate(&self, cx: i32, cz: i32) -> (ChunkColumn, bool) {
+        let Some(base_dir) = self.world_dir.as_deref() else {
+            return (self.default_chunk(cx, cz), false);
+        };
+        let dir = dimension_dir_for(base_dir, self.dim);
+        let provider_ref = self.provider.as_ref();
+        match AnvilRegion::read_chunk_payload_checked(&dir, cx, cz) {
+            Ok(Some(payload)) => {
+                match ChunkColumn::decode_storage_bytes_checked_with(&payload, provider_ref) {
+                    Ok(col) => (col, false),
+                    Err(_) => {
+                        warn!(
+                            dim = ?self.dim,
+                            cx, cz, "chunk in .mca is foreign or corrupt; protecting from overwrite"
+                        );
+                        (self.default_chunk(cx, cz), true)
+                    }
+                }
+            }
+            Ok(None) => (self.default_chunk(cx, cz), false),
+            Err(_) => {
+                warn!(
+                    dim = ?self.dim,
+                    cx, cz, "chunk header/sector in .mca is corrupt; protecting from overwrite"
+                );
+                (self.default_chunk(cx, cz), true)
+            }
+        }
+    }
+
+    /// Generates `coords` in parallel on rayon's pool, preserving input order.
+    ///
+    /// Every worker shares the cached generator through an `Arc`; no world lock
+    /// is needed or taken.
+    #[must_use]
+    pub fn generate(&self, coords: Vec<(i32, i32)>) -> Vec<(i32, i32, ChunkColumn, bool)> {
+        let handles = self.clone();
+        generate_chunk_batch_parallel(coords, move |cx, cz| {
+            let (col, protected) = handles.load_or_generate(cx, cz);
+            (cx, cz, col, protected)
+        })
+    }
+
+    /// Batched variant of [`Self::generate`] for better rayon work-stealing.
+    #[must_use]
+    pub fn generate_sized(
+        &self,
+        coords: Vec<(i32, i32)>,
+        batch_size: usize,
+    ) -> Vec<(i32, i32, ChunkColumn, bool)> {
+        let handles = self.clone();
+        async_chunks::generate_chunk_batch_parallel_sized(
+            coords,
+            move |cx, cz| {
+                let (col, protected) = handles.load_or_generate(cx, cz);
+                (cx, cz, col, protected)
+            },
+            batch_size,
+        )
+    }
+
+    fn default_chunk(&self, cx: i32, cz: i32) -> ChunkColumn {
+        if let Some(cached) = &self.vanilla {
+            return cached.generate(cx, cz);
+        }
+        default_chunk_uncached(self.generator, self.palette, self.dim, cx, cz)
+    }
+}
+
+/// Builds a chunk without a cached generator, matching the pre-cache behavior.
+fn default_chunk_uncached(
     generator: worldgen::WorldGenerator,
     palette: Option<worldgen::WorldgenPalette>,
     dim: worldgen::DimensionId,
@@ -1009,44 +1189,6 @@ fn default_chunk(
             vanilla::end::VanillaEndGenerator::new(seed).generate_chunk(cx, cz, &epal)
         }
         (_, _, None) => ChunkColumn::flat(),
-    }
-}
-
-fn load_or_generate(
-    world_dir: Option<PathBuf>,
-    generator: worldgen::WorldGenerator,
-    palette: Option<worldgen::WorldgenPalette>,
-    provider: Arc<dyn rad_core::registry_provider::RegistryProvider>,
-    dim: worldgen::DimensionId,
-    cx: i32,
-    cz: i32,
-) -> (ChunkColumn, bool) {
-    let Some(base_dir) = world_dir else {
-        return (default_chunk(generator, palette, dim, cx, cz), false);
-    };
-    let dir = dimension_dir_for(&base_dir, dim);
-    let provider_ref = provider.as_ref();
-    match AnvilRegion::read_chunk_payload_checked(&dir, cx, cz) {
-        Ok(Some(payload)) => {
-            match ChunkColumn::decode_storage_bytes_checked_with(&payload, provider_ref) {
-                Ok(col) => (col, false),
-                Err(_) => {
-                    warn!(
-                        ?dim,
-                        cx, cz, "chunk in .mca is foreign or corrupt; protecting from overwrite"
-                    );
-                    (default_chunk(generator, palette, dim, cx, cz), true)
-                }
-            }
-        }
-        Ok(None) => (default_chunk(generator, palette, dim, cx, cz), false),
-        Err(_) => {
-            warn!(
-                ?dim,
-                cx, cz, "chunk header/sector in .mca is corrupt; protecting from overwrite"
-            );
-            (default_chunk(generator, palette, dim, cx, cz), true)
-        }
     }
 }
 
@@ -1212,6 +1354,304 @@ mod tests {
         assert!(
             pkt_after.block_lights.is_empty(),
             "removing glowstone should clear emitted block light"
+        );
+    }
+
+    fn test_registries() -> Arc<Version26_3Registries> {
+        Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Minimal complete worldgen palette: the synthetic provider only knows a
+    /// handful of blocks, so tests that need the vanilla generator install this.
+    fn test_worldgen_palette() -> worldgen::WorldgenPalette {
+        worldgen::WorldgenPalette {
+            air: 0,
+            bedrock: 1,
+            stone: 2,
+            deepslate: 2,
+            dirt: 3,
+            grass_block: 4,
+            sand: 5,
+            sandstone: 5,
+            snow_block: 5,
+            terracotta: 5,
+            emerald_ore: 9,
+            end_portal_frame: 2,
+            water: 6,
+            lava: 0,
+            coal_ore: 7,
+            iron_ore: 8,
+            copper_ore: 8,
+            gold_ore: 8,
+            redstone_ore: 7,
+            lapis_ore: 7,
+            diamond_ore: 9,
+            deepslate_diamond_ore: 9,
+            deepslate_coal_ore: 7,
+            deepslate_iron_ore: 8,
+            deepslate_copper_ore: 8,
+            deepslate_gold_ore: 8,
+            deepslate_redstone_ore: 7,
+            deepslate_emerald_ore: 9,
+            deepslate_lapis_ore: 7,
+            oak_log: 10,
+            oak_leaves: 11,
+            birch_log: 10,
+            birch_leaves: 11,
+            spruce_log: 10,
+            spruce_leaves: 11,
+            jungle_log: 10,
+            jungle_leaves: 11,
+            acacia_log: 10,
+            acacia_leaves: 11,
+            dark_oak_log: 10,
+            dark_oak_leaves: 11,
+            cherry_log: 10,
+            cherry_leaves: 11,
+            mangrove_log: 10,
+            mangrove_leaves: 11,
+            pale_oak_log: 10,
+            pale_oak_leaves: 11,
+            oak_planks: 10,
+            cobblestone: 2,
+            mossy_cobblestone: 2,
+            obsidian: 2,
+            crying_obsidian: 2,
+            gold_block: 2,
+            chest: 10,
+            spawner: 2,
+            short_grass: 0,
+            dandelion: 0,
+            poppy: 0,
+            cactus: 0,
+            tnt: 2,
+            orange_terracotta: 2,
+            blue_terracotta: 2,
+            crafting_table: 10,
+            furnace: 2,
+            glass: 0,
+            nether_bricks: 12,
+            stone_bricks: 2,
+            purpur_block: 13,
+            chorus_plant: 13,
+            nether_quartz_ore: 12,
+            nether_gold_ore: 12,
+            ancient_debris: 12,
+            soul_sand: 12,
+            basalt: 12,
+            blackstone: 12,
+            crimson_nylium: 12,
+            warped_nylium: 12,
+            glowstone: 12,
+            netherrack: 12,
+            end_stone: 13,
+            sugar_cane: 12,
+            kelp: 12,
+            moss_block: 12,
+            pointed_dripstone: 12,
+            sculk: 12,
+            biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
+        }
+    }
+
+    fn seeded_world(seed: i64) -> WorldState {
+        let mut world = WorldState::new_with_registries(None, test_registries());
+        world.worldgen_palette = Some(test_worldgen_palette());
+        world.with_generator(worldgen::WorldGenerator::Seeded(seed))
+    }
+
+    fn cached_generator(handles: &GenerationHandles) -> &CachedVanillaGenerator {
+        handles
+            .vanilla
+            .as_ref()
+            .expect("seeded world with a palette must cache a generator")
+    }
+
+    #[test]
+    fn vanilla_generator_is_reused_across_chunk_batches() {
+        let world = seeded_world(0x5EED);
+        assert!(
+            world.worldgen_palette.is_some(),
+            "synthetic provider must resolve the worldgen palette"
+        );
+
+        let first = world.prepare_generation(worldgen::DimensionId::Overworld);
+        let second = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match (cached_generator(&first), cached_generator(&second)) {
+            (CachedVanillaGenerator::Overworld(a, _), CachedVanillaGenerator::Overworld(b, _)) => {
+                assert!(
+                    Arc::ptr_eq(a, b),
+                    "same seed and dimension must share one generator Arc"
+                )
+            }
+            _ => panic!("expected two Overworld generators"),
+        }
+
+        // Each dimension gets its own cached generator.
+        let nether = world.prepare_generation(worldgen::DimensionId::Nether);
+        assert!(matches!(
+            cached_generator(&nether),
+            CachedVanillaGenerator::Nether(..)
+        ));
+        let end = world.prepare_generation(worldgen::DimensionId::End);
+        assert!(matches!(
+            cached_generator(&end),
+            CachedVanillaGenerator::End(..)
+        ));
+    }
+
+    #[test]
+    fn generator_cache_is_invalidated_when_seed_changes() {
+        let world = seeded_world(1);
+        let first = world.prepare_generation(worldgen::DimensionId::Overworld);
+        let world = world.with_generator(worldgen::WorldGenerator::Seeded(2));
+        let second = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match (cached_generator(&first), cached_generator(&second)) {
+            (CachedVanillaGenerator::Overworld(a, _), CachedVanillaGenerator::Overworld(b, _)) => {
+                assert!(
+                    !Arc::ptr_eq(a, b),
+                    "changing the seed must not reuse the old generator"
+                )
+            }
+            _ => panic!("expected two Overworld generators"),
+        }
+    }
+
+    #[test]
+    fn split_generation_preserves_chunk_bookkeeping() {
+        let mut wrapper_world = WorldState::new_with_registries(None, test_registries());
+        wrapper_world.set_max_cached_chunks(3);
+        let mut split_world = WorldState::new_with_registries(None, test_registries());
+        split_world.set_max_cached_chunks(3);
+
+        // Includes a duplicate to exercise re-insertion without eviction.
+        let coords = vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (2, 0)];
+        let wrapper_out = wrapper_world
+            .generate_chunks_parallel(worldgen::DimensionId::Overworld, coords.clone());
+
+        let handles = split_world.prepare_generation(worldgen::DimensionId::Overworld);
+        let generated = handles.generate(coords);
+        let split_out =
+            split_world.insert_generated_chunks(worldgen::DimensionId::Overworld, generated);
+
+        assert_eq!(wrapper_out.len(), split_out.len());
+        for ((ax, az, acol), (bx, bz, bcol)) in wrapper_out.iter().zip(&split_out) {
+            assert_eq!((ax, az), (bx, bz));
+            let mut encoded_a = Vec::new();
+            acol.encode_raw_checkpoint(&mut encoded_a);
+            let mut encoded_b = Vec::new();
+            bcol.encode_raw_checkpoint(&mut encoded_b);
+            assert_eq!(encoded_a, encoded_b);
+        }
+        assert_eq!(wrapper_world.access_counter, split_world.access_counter);
+        assert_eq!(wrapper_world.access_order, split_world.access_order);
+        assert_eq!(wrapper_world.protected_chunks, split_world.protected_chunks);
+        assert_eq!(wrapper_world.chunks.len(), split_world.chunks.len());
+        assert!(split_world.cached_chunk_count() <= 3);
+    }
+
+    #[test]
+    fn generation_handles_are_independent_of_the_world_lock() {
+        let world = Arc::new(std::sync::RwLock::new(WorldState::new_with_registries(
+            None,
+            test_registries(),
+        )));
+        // The read guard is dropped at the end of this statement: handles own
+        // everything they need and borrow nothing from the world.
+        let handles = world
+            .read()
+            .unwrap()
+            .prepare_generation(worldgen::DimensionId::Overworld);
+
+        // Another thread can take the write lock while `handles` are alive.
+        let wrote = std::thread::scope(|scope| {
+            let world = Arc::clone(&world);
+            scope
+                .spawn(move || world.write().unwrap().set_block(0, 64, 0, 1))
+                .join()
+                .unwrap()
+        });
+        assert!(wrote);
+
+        // Generation runs outside every lock, then the batch is inserted
+        // under one short write lock.
+        let generated = handles.generate(vec![(0, 0)]);
+        let inserted = world
+            .write()
+            .unwrap()
+            .insert_generated_chunks(worldgen::DimensionId::Overworld, generated);
+        assert_eq!(inserted.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "performance benchmark: vanilla generator cache"]
+    fn benchmark_generator_cache_25_chunks() {
+        let world = seeded_world(42);
+        let palette = world
+            .worldgen_palette
+            .expect("synthetic provider must resolve the worldgen palette");
+        let coords = chunks_in_radius(0, 0, 2);
+        assert_eq!(coords.len(), 25);
+
+        // Construction cost alone; `black_box` keeps the drop-only instances
+        // from being optimized away.
+        let construct_start = std::time::Instant::now();
+        for _ in 0..coords.len() {
+            std::hint::black_box(vanilla::VanillaOverworldGenerator::new(42));
+        }
+        let construct_elapsed = construct_start.elapsed();
+
+        let palette_start = std::time::Instant::now();
+        for _ in 0..coords.len() {
+            std::hint::black_box(vanilla::VanillaBlockPalette::from_worldgen(&palette));
+        }
+        let palette_elapsed = palette_start.elapsed();
+
+        let run_cached = || {
+            let start = std::time::Instant::now();
+            let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+            for &(cx, cz) in &coords {
+                let _ = handles.load_or_generate(cx, cz);
+            }
+            start.elapsed()
+        };
+        let run_uncached = || {
+            let start = std::time::Instant::now();
+            for &(cx, cz) in &coords {
+                let _ = default_chunk_uncached(
+                    worldgen::WorldGenerator::Seeded(42),
+                    Some(palette),
+                    worldgen::DimensionId::Overworld,
+                    cx,
+                    cz,
+                );
+            }
+            start.elapsed()
+        };
+
+        // Alternate the order between rounds so frequency drift cannot
+        // systematically favour one side.
+        let mut cached_total = std::time::Duration::ZERO;
+        let mut uncached_total = std::time::Duration::ZERO;
+        for round in 0..2 {
+            if round % 2 == 0 {
+                cached_total += run_cached();
+                uncached_total += run_uncached();
+            } else {
+                uncached_total += run_uncached();
+                cached_total += run_cached();
+            }
+        }
+
+        println!(
+            "GENERATOR_CACHE_BENCH: construct_25x={construct_elapsed:?} palette_25x={palette_elapsed:?} cached_2x25_chunks={cached_total:?} uncached_2x25_chunks={uncached_total:?} speedup={:.2}x",
+            uncached_total.as_secs_f64() / cached_total.as_secs_f64()
         );
     }
 }
