@@ -3,6 +3,10 @@
 Thanks for helping. RadByte is a clean-room-inspired reimplementation of Minecraft
 server behaviour; contributions must keep it that way.
 
+The full normative policy (allowed sources, clean-room workflow, AI policy,
+licensing, gates, review, security) lives in
+[docs/PROJECT_RULES.md](docs/PROJECT_RULES.md). This file is the quick version.
+
 ## Ground rules
 
 1. **No decompiled or leaked Minecraft code, assets or data.** Work from the
