@@ -368,6 +368,11 @@ const BAND_PALETTE_NAMES: [&str; 7] = [
 ];
 
 /// Terracotta band colour digits (`0..=6`) for one 192-block banding period.
+///
+/// Vanilla builds this table per world seed from a `minecraft:clay_bands`
+/// random source. That generator has not been reverse-engineered yet, so this
+/// is the table observed for seed 5 (the oracle seed); other seeds would need a
+/// different table.
 const BAND_TABLE: [u8; 192] = band_table(b"101020101333301000001010010101221001010100001000333044400100333563301333300656000106562202003336544444010100004465000100000560650100001000051003301010065000010005001000005000100133330100012564");
 
 /// Converts the 192 ASCII band digits into numeric palette indices at compile
