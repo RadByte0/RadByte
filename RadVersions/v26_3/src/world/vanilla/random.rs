@@ -200,15 +200,36 @@ impl Xoroshiro128PlusPlus {
         }
     }
     /// Forks a positional child RNG at `(x, y, z)`.
+    ///
+    /// Matches vanilla `XoroshiroPositionalRandomFactory.at`: the child state is
+    /// `(Mth.getSeed(x, y, z) ^ seedLo, seedHi)` - the positional hash is only
+    /// XOR-ed into the low word and the high word is left untouched.
     #[must_use]
     pub fn fork_positional(&mut self, x: i32, y: i32, z: i32) -> Self {
-        let pos_hash = (i64::from(x).wrapping_mul(3_129_871))
-            ^ (i64::from(z).wrapping_mul(116_129_781))
-            ^ i64::from(y);
-        let lo = mix_stafford_13((pos_hash as u64) ^ self.lo);
-        let hi = mix_stafford_13(self.hi ^ GOLDEN_GAMMA);
-        Self { lo, hi }
+        let pos_hash = mth_get_seed(x, y, z);
+        Self {
+            lo: pos_hash ^ self.lo,
+            hi: self.hi,
+        }
     }
+}
+
+/// Vanilla `Mth.getSeed(x, y, z)`: the positional hash mixed into the low word
+/// by [`Xoroshiro128PlusPlus::fork_positional`].
+///
+/// The `x` term is an `int` product (wrapping, then sign-extended), the `z` term
+/// a `long` product; the combined value is squared and shifted right
+/// arithmetically by 16 (`l * l * 42317861 + l * 11 >> 16`).
+#[inline]
+fn mth_get_seed(x: i32, y: i32, z: i32) -> u64 {
+    let base = i64::from(x.wrapping_mul(3_129_871))
+        ^ i64::from(z).wrapping_mul(116_129_781)
+        ^ i64::from(y);
+    let mixed = base
+        .wrapping_mul(base)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(base.wrapping_mul(11));
+    (mixed >> 16) as u64
 }
 
 /// Deterministic RNG for a named datapack noise following vanilla's
@@ -261,5 +282,84 @@ impl LegacyRandom {
         let hi = i64::from(self.next_bits(26)) << 27;
         let lo = i64::from(self.next_bits(27));
         ((hi + lo) as f64) / ((1_u64 << 53) as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positional_hash_matches_vanilla_get_seed() {
+        // Values observed through vanilla surface-rule probes (Mth.getSeed).
+        let cases = [
+            (0, 0, 0, 0x0000_0000_0000_0000_u64),
+            (1, 0, 0, 0x0000_7908_515f_475b),
+            (0, 1, 0, 0x0000_0000_0000_0285),
+            (3, 7, -5, 0xffff_b003_5dc9_1afa),
+            (-20, 4, 14, 0xffff_eff0_8019_ec5f),
+            (17, 2, 2, 0xffff_e988_b9d8_71ac),
+            (44, 2, 32, 0x0000_013c_fd65_e842),
+            (-13, 0, 46, 0x0000_613d_ef13_9d86),
+            (10, 5, 27, 0xffff_b9fe_1d4e_9744),
+            (-8, 6, 41, 0xffff_cd8d_07e6_14f3),
+            (33, 2, 5, 0x0000_36e5_54f4_3cf6),
+            (-21, 7, 17, 0xffff_c8ad_8d63_dd92),
+            // The x product is a wrapping `int` multiply (verified in-game at
+            // x ~ 700, beyond the 32-bit overflow point); z stays a long product.
+            (700, 0, 0, 0x0000_1bbf_16f0_3f23),
+            (700, 5, -700, 0xffff_8f12_ff5d_3dac),
+            (-700, 3, 700, 0xffff_d3c8_cfb4_cc5c),
+        ];
+        for (x, y, z, expected) in cases {
+            assert_eq!(mth_get_seed(x, y, z), expected, "getSeed({x}, {y}, {z})");
+        }
+        // The final shift is arithmetic (Java `>>`), so negative products keep
+        // their sign extension instead of becoming small positive values.
+        assert_eq!(mth_get_seed(3, 7, -5) >> 48, 0xffff);
+    }
+
+    #[test]
+    fn fork_positional_xors_hash_into_lo_and_keeps_hi() {
+        let mut parent = Xoroshiro128PlusPlus {
+            lo: 0x0123_4567_89ab_cdef,
+            hi: 0xfedc_ba98_7654_3210,
+        };
+        let child = parent.fork_positional(1, 2, 3);
+        assert_eq!(child.lo, parent.lo ^ mth_get_seed(1, 2, 3));
+        assert_eq!(child.hi, parent.hi);
+        assert_eq!(child, parent.fork_positional(1, 2, 3));
+        // getSeed(0, 0, 0) is zero, so forking at the origin is the identity.
+        let origin = parent.fork_positional(0, 0, 0);
+        assert_eq!(origin, parent);
+    }
+
+    #[test]
+    fn positional_next_float_matches_vanilla_surface_probe() {
+        // Factory state recovered from a vanilla surface-rule probe using
+        // random_name `probe:test` in a seed-5 world; the expected buckets were
+        // read from the generated world (32 buckets, i.e. `nextFloat() * 32`).
+        let mut parent = Xoroshiro128PlusPlus {
+            lo: 0xcf45_02c0_df24_0000,
+            hi: 0x0000_686c_53d8_0000,
+        };
+        let cases = [
+            (0, 0, 0, 20),
+            (1, 0, 0, 18),
+            (0, 1, 0, 20),
+            (3, 7, -5, 12),
+            (-20, 4, 14, 27),
+            (17, 2, 2, 27),
+            (44, 2, 32, 21),
+            (-13, 0, 46, 13),
+            (10, 5, 27, 15),
+            (-8, 6, 41, 20),
+            (33, 2, 5, 1),
+            (-21, 7, 17, 18),
+        ];
+        for (x, y, z, bucket) in cases {
+            let v = parent.fork_positional(x, y, z).next_float();
+            assert_eq!((f64::from(v) * 32.0) as u32, bucket, "at({x}, {y}, {z})");
+        }
     }
 }
