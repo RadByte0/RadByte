@@ -7,6 +7,8 @@
 
 ## Release-Mode Benchmark (`cargo test --release`)
 - **Test**: `abi::boundary_tests::release_hot_swap_continuity_under_2ms`
+  (the strict `2 ms` budget applies in release builds; debug/CI runs use a `25 ms`
+  bound, overridable with `RADBYTE_HOT_SWAP_BUDGET_US`)
 - **Workload**: 1 connected `Play`-state session streaming 20Hz `MovePlayerPos` / `SetCarriedItem` packets across a mid-stream `v26_3` `save_state` -> `restore_state` swap with 25 loaded chunks.
 - **Disconnects**: `0`
 - **Dropped / Reordered Packets**: `0`
