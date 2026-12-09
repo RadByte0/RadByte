@@ -31,8 +31,8 @@ jobs:
           <details>
           <summary>RadServer</summary>
 
-          - Windows x64: [Download](${BASE}/rad-server-x86_64-pc-windows-gnu.exe)
-          - Windows ARM64: [Download](${BASE}/rad-server-aarch64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-server-x86_64-pc-windows-msvc.exe)
+          - Windows ARM64: [Download](${BASE}/rad-server-aarch64-pc-windows-msvc.exe)
           - Linux x64: [Download](${BASE}/rad-server-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-server-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-server-x86_64-unknown-linux-musl)
@@ -45,8 +45,8 @@ jobs:
           <details>
           <summary>RadProxy</summary>
 
-          - Windows x64: [Download](${BASE}/rad-proxy-x86_64-pc-windows-gnu.exe)
-          - Windows ARM64: [Download](${BASE}/rad-proxy-aarch64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-proxy-x86_64-pc-windows-msvc.exe)
+          - Windows ARM64: [Download](${BASE}/rad-proxy-aarch64-pc-windows-msvc.exe)
           - Linux x64: [Download](${BASE}/rad-proxy-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-proxy-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-proxy-x86_64-unknown-linux-musl)
@@ -59,8 +59,8 @@ jobs:
           <details>
           <summary>RadLimbo</summary>
 
-          - Windows x64: [Download](${BASE}/rad-limbo-x86_64-pc-windows-gnu.exe)
-          - Windows ARM64: [Download](${BASE}/rad-limbo-aarch64-pc-windows-gnu.exe)
+          - Windows x64: [Download](${BASE}/rad-limbo-x86_64-pc-windows-msvc.exe)
+          - Windows ARM64: [Download](${BASE}/rad-limbo-aarch64-pc-windows-msvc.exe)
           - Linux x64: [Download](${BASE}/rad-limbo-x86_64-unknown-linux-gnu)
           - Linux ARM64: [Download](${BASE}/rad-limbo-aarch64-unknown-linux-gnu)
           - Linux x64 (musl): [Download](${BASE}/rad-limbo-x86_64-unknown-linux-musl)
@@ -73,7 +73,7 @@ jobs:
           <details>
           <summary>RadBridge</summary>
 
-          - Universal Plugin/Mod (Java 8–27, MC 1.7.2–latest): [Download](${BASE}/RadBridge-${GITHUB_REF_NAME}.jar)
+          - Universal Plugin/Mod (Java 8Ã¢â‚¬â€œ27, MC 1.7.2Ã¢â‚¬â€œlatest): [Download](${BASE}/RadBridge-${GITHUB_REF_NAME}.jar)
 
           </details>
           EOF
@@ -90,7 +90,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-gnu
+          - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
@@ -113,7 +113,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          toolchain: ${{ matrix.target == 'x86_64-pc-windows-gnu' && 'stable-gnu' || 'stable' }}
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
@@ -135,7 +135,7 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
           RADBYTE_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
-          RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-pc-windows-gnu' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-apple-darwin' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-unknown-linux-musl' && '-C target-cpu=x86-64-v3' || '' }}
+          RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-pc-windows-msvc' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-apple-darwin' && '-C target-cpu=x86-64-v3' || matrix.target == 'x86_64-unknown-linux-musl' && '-C target-cpu=x86-64-v3' || '' }}
         run: cargo build --workspace --release --locked --target ${{ matrix.target }}
       - name: Build workspace (zigbuild)
         if: matrix.zigbuild
