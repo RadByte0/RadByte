@@ -101,7 +101,7 @@ fn main() {
     let _console_ui = ConsoleUi::start(
         "RadProxy",
         env!("CARGO_PKG_VERSION"),
-        "reload, status, stop",
+        &rad_core::app::launcher::format_console_hint(rad_core::app::launcher::LauncherKind::Proxy),
     );
     tracing_subscriber::fmt()
         .with_target(false)
@@ -325,6 +325,7 @@ fn run_thread_per_core(
 
     let startup_started = std::time::Instant::now();
     let elapsed = startup_started.elapsed().as_secs_f64();
+    let ready_line = rad_core::app::launcher::format_ready_line(elapsed);
     info!(
         %bind_addr,
         workers,
@@ -332,9 +333,9 @@ fn run_thread_per_core(
         online_mode,
         radons = radon_count,
         servers = server_count,
-        "Done ({elapsed:.2}s)! For help, type \"help\""
+        "{ready_line}"
     );
-    println!("Done ({elapsed:.2}s)! For help, type \"help\"");
+    println!("{ready_line}");
 
     let adopted_sessions = adopted_upgrade
         .as_mut()
@@ -497,15 +498,16 @@ fn run_multi_thread(
         let elapsed = std::time::Instant::now()
             .duration_since(std::time::Instant::now())
             .as_secs_f64();
+        let ready_line = rad_core::app::launcher::format_ready_line(elapsed);
         info!(
             %bind_addr,
             mode = "multi-thread",
             online_mode,
             radons = radon_count,
             servers = server_count,
-            "Done ({elapsed:.2}s)! For help, type \"help\""
+            "{ready_line}"
         );
-        println!("Done ({elapsed:.2}s)! For help, type \"help\"");
+        println!("{ready_line}");
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let accept_state = Arc::clone(&state);
@@ -670,9 +672,11 @@ async fn run_control_loop(
                 ConsoleUi::echo_command(cmd);
                 if cmd.eq_ignore_ascii_case("rp update") || cmd.eq_ignore_ascii_case("update") {
                     info!(
-                        current = env!("CARGO_PKG_VERSION"),
-                        "Checking for RadProxy updates (current: v{})...",
-                        env!("CARGO_PKG_VERSION")
+                        "{}",
+                        rad_core::app::launcher::format_update_checking(
+                            "RadProxy",
+                            env!("CARGO_PKG_VERSION")
+                        )
                     );
                     let outcome = if rad_core::auto_update::has_staged_binary_update() {
                         let tag = rad_core::auto_update::staged_binary_update_tag()
@@ -685,30 +689,41 @@ async fn run_control_loop(
                     };
                     match outcome {
                         Ok(rad_core::auto_update::UpdateCheckOutcome::Staged { tag }) => {
-                            info!(%tag, "Found RadProxy {tag} — applying zero-disconnect hot upgrade...");
-                            state.notify_admins(&format!(
-                                "§a[RadProxy] Updating to {tag} seamlessly..."
-                            ));
+                            info!(
+                                "{}",
+                                rad_core::app::launcher::format_update_found("RadProxy", &tag)
+                            );
+                            state.notify_admins(
+                                &rad_core::app::launcher::format_update_chat("RadProxy", &tag),
+                            );
                             apply_proxy_update_and_restart(&state, &shutdown_tx, accept_handle.take()).await;
                             break;
                         }
                         Ok(rad_core::auto_update::UpdateCheckOutcome::Building { tag, asset }) => {
                             info!(
-                                %tag,
-                                %asset,
-                                "New version {tag} is available, but release asset '{asset}' is still building in CI — retry shortly."
+                                "{}",
+                                rad_core::app::launcher::format_update_building(
+                                    "RadProxy",
+                                    &tag,
+                                    &asset
+                                )
                             );
                             state.set_available_update(&tag);
                         }
                         Ok(rad_core::auto_update::UpdateCheckOutcome::UpToDate) => {
                             info!(
-                                current = env!("CARGO_PKG_VERSION"),
-                                "RadProxy is already up to date (v{})",
-                                env!("CARGO_PKG_VERSION")
+                                "{}",
+                                rad_core::app::launcher::format_update_up_to_date(
+                                    "RadProxy",
+                                    env!("CARGO_PKG_VERSION")
+                                )
                             );
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "failed to check or download RadProxy update");
+                            tracing::warn!(
+                                "{}",
+                                rad_core::app::launcher::format_update_failed("RadProxy", &e)
+                            );
                         }
                     }
                 } else if handle_console_command(cmd, &state) {
@@ -777,11 +792,43 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
         "" => false,
         "help" => {
             info!(
-                "commands: status, glist, servers, addserver <name> <ip:port>, delserver <name>, ban <player>, unban <player>, ban-ip <ip>, unban-ip <ip>, whitelist <on|off|add <player>|remove <player>|list>, radons, alert <msg>, send <player|all> <server>, kick <player> [reason], update, reload, stop"
+                "{}",
+                rad_core::app::launcher::format_console_help(
+                    rad_core::app::launcher::LauncherKind::Proxy,
+                    &[
+                        "glist",
+                        "servers",
+                        "addserver <name> <ip:port>",
+                        "delserver <name>",
+                        "ban <player>",
+                        "unban <player>",
+                        "ban-ip <ip>",
+                        "unban-ip <ip>",
+                        "whitelist <on|off|add <player>|remove <player>|list>",
+                        "radons",
+                        "alert <msg>",
+                        "send <player|all> <server>",
+                        "kick <player> [reason]",
+                        "maintenance <on|off>",
+                        "reload",
+                        "stats",
+                        "ping",
+                    ],
+                )
             );
             false
         }
-        "status" | "glist" => {
+        "version" | "rp version" | "radproxy version" => {
+            info!(
+                "{}",
+                rad_core::app::launcher::format_version_line(
+                    rad_core::app::launcher::LauncherKind::Proxy,
+                    env!("CARGO_PKG_VERSION")
+                )
+            );
+            false
+        }
+        "status" | "glist" | "tps" | "mspt" => {
             let snap = state.metrics.snapshot();
             let online = state.online_players.load(Ordering::Relaxed);
             info!(

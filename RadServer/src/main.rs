@@ -130,7 +130,13 @@ fn main() {
         &versions_dir,
     );
 
-    let _console_ui = ConsoleUi::start("RadServer", env!("CARGO_PKG_VERSION"), "help, op, stop");
+    let _console_ui = ConsoleUi::start(
+        "RadServer",
+        env!("CARGO_PKG_VERSION"),
+        &rad_core::app::launcher::format_console_hint(
+            rad_core::app::launcher::LauncherKind::Server,
+        ),
+    );
 
     let library = lib_path
         .as_ref()
@@ -210,7 +216,10 @@ fn main() {
             "rad-server",
             "RadByte0/Float",
         ) {
-            tracing::warn!(error = %e, "failed to check or download RadServer update");
+            tracing::warn!(
+                "{}",
+                rad_core::app::launcher::format_update_failed("RadServer", &e)
+            );
         }
     }
     if exit_code != 0 {

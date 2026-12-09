@@ -87,7 +87,11 @@ fn main() {
 
 async fn async_main() {
     let startup_started = std::time::Instant::now();
-    let _console_ui = ConsoleUi::start("RadLimbo", env!("CARGO_PKG_VERSION"), "status, stop");
+    let _console_ui = ConsoleUi::start(
+        "RadLimbo",
+        env!("CARGO_PKG_VERSION"),
+        &rad_core::app::launcher::format_console_hint(rad_core::app::launcher::LauncherKind::Limbo),
+    );
     tracing_subscriber::fmt()
         .with_target(false)
         .with_writer(make_log_writer)
@@ -176,13 +180,14 @@ async fn async_main() {
     };
 
     let elapsed = startup_started.elapsed().as_secs_f64();
+    let ready_line = rad_core::app::launcher::format_ready_line(elapsed);
     info!(
         %bind_addr,
         ?forwarding,
         config = %cfg_path.display(),
-        "Done ({elapsed:.2}s)! For help, type \"help\""
+        "{ready_line}"
     );
-    println!("Done ({elapsed:.2}s)! For help, type \"help\"");
+    println!("{ready_line}");
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     rad_core::console_ui::spawn_command_reader(move |line| cmd_tx.send(line).is_ok());
@@ -212,7 +217,7 @@ async fn async_main() {
                         info!("shutting down RadLimbo");
                         break;
                     }
-                    "status" => {
+                    "status" | "tps" | "mspt" => {
                         let online = state
                             .online_players
                             .load(std::sync::atomic::Ordering::Relaxed);
@@ -257,6 +262,15 @@ async fn async_main() {
                             }
                         }
                     }
+                    "version" | "rl version" | "radlimbo version" => {
+                        info!(
+                            "{}",
+                            rad_core::app::launcher::format_version_line(
+                                rad_core::app::launcher::LauncherKind::Limbo,
+                                env!("CARGO_PKG_VERSION")
+                            )
+                        );
+                    }
                     "rl update" | "update" => {
                         let ready = if rad_core::auto_update::has_staged_binary_update() {
                             Ok(true)
@@ -274,7 +288,10 @@ async fn async_main() {
                         };
                         match ready {
                             Ok(true) => {
-                                info!("applying update and restarting RadLimbo...");
+                                info!(
+                                    "{}",
+                                    rad_core::app::launcher::format_update_applying("RadLimbo")
+                                );
                                 drop(listener);
                                 if let Err(e) =
                                     rad_core::auto_update::apply_staged_binary_and_restart()
@@ -284,15 +301,33 @@ async fn async_main() {
                                 break;
                             }
                             Ok(false) => {
-                                info!("RadLimbo is already up to date");
+                                info!(
+                                    "{}",
+                                    rad_core::app::launcher::format_update_up_to_date(
+                                        "RadLimbo",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                );
                             }
                             Err(e) => {
-                                tracing::warn!(error = %e, "failed to check or download RadLimbo update");
+                                tracing::warn!(
+                                    "{}",
+                                    rad_core::app::launcher::format_update_failed("RadLimbo", &e)
+                                );
                             }
                         }
                     }
                     "help" | "?" => {
-                        info!("commands: status, reload (aliases: rl reload, radlimbo reload), radons, update, stop, help");
+                        info!(
+                            "{}",
+                            rad_core::app::launcher::format_console_help(
+                                rad_core::app::launcher::LauncherKind::Limbo,
+                                &[
+                                    "reload (aliases: rl reload, radlimbo reload)",
+                                    "radons",
+                                ],
+                            )
+                        );
                     }
                     "" => {}
                     other => {

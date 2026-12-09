@@ -6,6 +6,8 @@ mod version_package;
 
 use std::path::PathBuf;
 
+use rad_core::app::launcher::{LauncherKind, format_version_line, parse_launcher_cli_args};
+
 fn usage() -> &'static str {
     "Usage: rad-tools stage-release <target> [build-directory] [output-directory]\n\
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
@@ -24,6 +26,18 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let cli = parse_launcher_cli_args(args.iter().cloned());
+    if cli.version {
+        println!(
+            "{}",
+            format_version_line(LauncherKind::Tools, env!("CARGO_PKG_VERSION"))
+        );
+        return Ok(());
+    }
+    if cli.help {
+        println!("{}", usage());
+        return Ok(());
+    }
     let command = args
         .first()
         .and_then(|s| s.to_str())
@@ -72,5 +86,26 @@ fn run() -> Result<(), String> {
             &PathBuf::from(&args[2]),
         ),
         _ => Err(usage().into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_lists_every_supported_command() {
+        let usage = usage();
+        for command in [
+            "stage-release",
+            "release-notes",
+            "package-version",
+            "audit-provenance",
+            "oracle-worldgen",
+            "convert-reports",
+        ] {
+            assert!(usage.contains(command), "missing {command}");
+        }
+        assert!(usage.starts_with("Usage: rad-tools"));
     }
 }
