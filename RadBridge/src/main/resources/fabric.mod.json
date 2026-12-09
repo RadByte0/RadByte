@@ -3,6 +3,7 @@
   "id": "radbridge",
   "version": "${VERSION}",
   "name": "RadBridge",
+  "license": "MIT",
   "description": "Notifies RadProxy when the backend server is restarting.",
   "environment": "server",
   "entrypoints": {
