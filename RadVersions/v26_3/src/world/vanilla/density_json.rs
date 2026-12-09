@@ -239,15 +239,35 @@ impl<'a> DensityResolver<'a> {
                     )),
                 )
             }
-            "minecraft:noise" => DensityFunction::Noise(
-                self.noise_for(
+            "minecraft:noise" => {
+                let noise = self.noise_for(
                     field("noise")?
                         .as_str()
                         .ok_or("'minecraft:noise.noise' must be a string")?,
-                )?,
-                number("xz_scale")?,
-                number("y_scale")?,
-            ),
+                )?;
+                let xz_scale = number("xz_scale")?;
+                let y_scale = number("y_scale")?;
+                if map.contains_key("shift_x") || map.contains_key("shift_z") {
+                    // 26.3 attaches the terrain warp to plain `noise` nodes.
+                    let shift_x = child(self, "shift_x")?;
+                    let shift_y = if map.contains_key("shift_y") {
+                        child(self, "shift_y")?
+                    } else {
+                        DensityFunction::Constant(0.0)
+                    };
+                    let shift_z = child(self, "shift_z")?;
+                    DensityFunction::ShiftedNoise {
+                        noise,
+                        xz_scale,
+                        y_scale,
+                        shift_x: Box::new(shift_x),
+                        shift_y: Box::new(shift_y),
+                        shift_z: Box::new(shift_z),
+                    }
+                } else {
+                    DensityFunction::Noise(noise, xz_scale, y_scale)
+                }
+            }
             "minecraft:shifted_noise" => DensityFunction::ShiftedNoise {
                 noise: self.noise_for(
                     field("noise")?
