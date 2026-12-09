@@ -493,7 +493,7 @@ impl Packet for ContainerButtonClick {
     }
 }
 
-/// Serverbound `Rename Item` packet (`0x2D` in Play, protocol `777`).
+/// Serverbound `Rename Item` packet (`0x31` in Play, protocol `777`).
 ///
 /// Sent when a player types a new name in an Anvil screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,7 +503,7 @@ pub struct RenameItem {
 }
 
 impl Packet for RenameItem {
-    const ID: i32 = 0x2D;
+    const ID: i32 = 0x31;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Serverbound;
 
@@ -518,7 +518,7 @@ impl Packet for RenameItem {
     }
 }
 
-/// Clientbound `Open Screen` packet (`0x39` in Play, protocol `777`).
+/// Clientbound `Open Screen` packet (`0x3C` in Play, protocol `777`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenScreen {
     /// Assigned window ID (`>= 1`).
@@ -530,7 +530,7 @@ pub struct OpenScreen {
 }
 
 impl Packet for OpenScreen {
-    const ID: i32 = 0x39;
+    const ID: i32 = 0x3C;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 

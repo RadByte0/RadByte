@@ -597,7 +597,7 @@ impl Packet for PickItemFromBlock {
 pub struct ChunkBatchStart;
 
 impl Packet for ChunkBatchStart {
-    const ID: i32 = 0x62;
+    const ID: i32 = 0x0C;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
@@ -617,7 +617,7 @@ pub struct ChunkBatchFinished {
 }
 
 impl Packet for ChunkBatchFinished {
-    const ID: i32 = 0x63;
+    const ID: i32 = 0x0B;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
@@ -640,7 +640,7 @@ pub struct ChunkBatchReceived {
 }
 
 impl Packet for ChunkBatchReceived {
-    const ID: i32 = 0x01;
+    const ID: i32 = 0x0B;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Serverbound;
 
