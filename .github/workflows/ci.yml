@@ -10,7 +10,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
+  provenance-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject tracked Minecraft runtime data
+        shell: bash
+        run: |
+          tracked=$(git ls-files)
+          bad=$(printf '%s\n' "$tracked" | grep -E '(^|/)versions/|\.mca$|(^|/)server-[0-9.]+\.jar$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Minecraft runtime data must not be tracked in git:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          echo "No Minecraft runtime data is tracked."
+
     strategy:
       fail-fast: false
       matrix:
