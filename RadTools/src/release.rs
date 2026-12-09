@@ -109,6 +109,18 @@ pub fn stage(target: &str, build: &Path, out: &Path) -> Result<(), String> {
     for (src, dst) in files {
         std::fs::copy(build.join(src), out.join(dst)).map_err(|e| e.to_string())?;
     }
+    // Binary distributions must carry the project's license and notice files.
+    for name in [
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "NOTICE",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
+        let source = std::path::Path::new(name);
+        if source.is_file() {
+            std::fs::copy(source, out.join(name)).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 

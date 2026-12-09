@@ -10,7 +10,7 @@
 RadByte gives you a single-binary launcher experience for hosting a game server (**RadServer**), an L7 reverse proxy with WebAssembly plugins (**RadProxy**), and an ultra-lightweight waiting room (**RadLimbo**) — with version-agnostic host launchers, interactive terminal UI, live CPU/RAM metrics, automatic setup, and ready-to-import Pelican/Pterodactyl eggs.
 
 > [!NOTE]
-> **Project status:** Currently ships a native module for Minecraft Java **26.3** (with additional versions supported through loadable `rad-version` modules). Compatibility and gameplay mechanics are still in active development. Version data and some existing code have unresolved provenance — see the [provenance audit](docs/PROVENANCE_CLEAN_ROOM.md) before redistributing. RadByte is **not an official Minecraft product** and is not affiliated with Mojang or Microsoft.
+> **Project status:** Currently ships a native module for Minecraft Java **26.3** (with additional versions supported through loadable `rad-version` modules). Compatibility and gameplay mechanics are still in active development. Version data and some existing code have unresolved provenance — see the [provenance audit](docs/PROVENANCE_CLEAN_ROOM.md) before redistributing. **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
 
 ---
 
