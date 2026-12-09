@@ -324,45 +324,72 @@ pub(super) async fn sync_player_chunks(
             .collect();
         state.ensure_chunks_extras_loaded(dim, &to_load).await;
 
-        // Generate without holding the world lock: the handles borrow nothing
-        // from the world, so the tick loop and other players keep running while
-        // chunks build in parallel. The write lock is only taken to insert.
+        // Generate in nearest-first waves so the client receives the closest
+        // chunks while the rest still build. Generation never holds the world
+        // lock; each wave is inserted under a short write lock, and its
+        // packets are sent before the next wave starts.
         let generation = state.world.read().prepare_generation(dim);
-        let generated = generation.generate(to_load.clone());
-        let chunk_data = state.world.write().insert_generated_chunks(dim, generated);
+        let planned: HashSet<(i32, i32)> = to_load.iter().copied().collect();
+        let mut columns: std::collections::HashMap<(i32, i32), ChunkColumn> =
+            std::collections::HashMap::with_capacity(to_load.len());
+        let mut sent: HashSet<(i32, i32)> = HashSet::with_capacity(to_load.len());
 
-        // Build a lookup map for neighbors
-        let chunk_lookup: std::collections::HashMap<(i32, i32), &ChunkColumn> = chunk_data
-            .iter()
-            .map(|(cx, cz, col)| ((*cx, *cz), col))
-            .collect();
+        for wave in crate::world::async_chunks::chunk_waves(
+            &to_load,
+            crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
+        ) {
+            let generated = generation.generate(wave.to_vec());
+            let inserted = state.world.write().insert_generated_chunks(dim, generated);
+            for (cx, cz, col) in inserted {
+                columns.insert((cx, cz), col);
+            }
 
-        // Build and send chunk packets in batches using non-blocking flush
-        for group in to_load.chunks(16) {
-            let mut batch = BytesMut::with_capacity(16 * 4096);
-            {
-                for (cx, cz, col) in chunk_data
+            // Chunk packets seed border light from neighbour columns, so only
+            // send a chunk once all of its planned orthogonal neighbours have
+            // been generated. This keeps packet bytes identical to the old
+            // all-at-once lookup while letting nearest chunks go out early.
+            let mut packet_batch = BytesMut::with_capacity(16 * 4096);
+            let mut packets_in_batch = 0usize;
+            for &(cx, cz) in &to_load {
+                if sent.contains(&(cx, cz)) || !columns.contains_key(&(cx, cz)) {
+                    continue;
+                }
+                let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
+                if neighbors
                     .iter()
-                    .filter(|(x, z, _)| group.contains(&(*x, *z)))
+                    .any(|n| planned.contains(n) && !columns.contains_key(n))
                 {
-                    let cx_val = *cx;
-                    let cz_val = *cz;
-                    let neighbors: [Option<&ChunkColumn>; 4] = [
-                        chunk_lookup.get(&(cx_val - 1, cz_val)).copied(),
-                        chunk_lookup.get(&(cx_val + 1, cz_val)).copied(),
-                        chunk_lookup.get(&(cx_val, cz_val - 1)).copied(),
-                        chunk_lookup.get(&(cx_val, cz_val + 1)).copied(),
-                    ];
-                    let pkt = {
-                        let world = state.world.read();
-                        world.chunk_packet_from_column(col, dim, cx_val, cz_val, &neighbors)
-                    };
-                    let _ = encode_packet(&pkt, &mut batch);
+                    continue;
+                }
+                let col = &columns[&(cx, cz)];
+                let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| columns.get(&n));
+                let pkt = {
+                    let world = state.world.read();
+                    world.chunk_packet_from_column(col, dim, cx, cz, &neighbor_cols)
+                };
+                let _ = encode_packet(&pkt, &mut packet_batch);
+                sent.insert((cx, cz));
+                packets_in_batch += 1;
+                if packets_in_batch == 16 {
+                    if !tx
+                        .send_wait(std::mem::take(&mut packet_batch).freeze())
+                        .await
+                    {
+                        return;
+                    }
+                    packet_batch = BytesMut::with_capacity(16 * 4096);
+                    packets_in_batch = 0;
                 }
             }
-            if !tx.send_wait(batch.freeze()).await {
+            if packets_in_batch > 0
+                && !tx
+                    .send_wait(std::mem::take(&mut packet_batch).freeze())
+                    .await
+            {
                 return;
             }
+            // Yield so the tick loop and other sessions run between waves.
+            tokio::task::yield_now().await;
         }
         *loaded_chunks = desired;
     }

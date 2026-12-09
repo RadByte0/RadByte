@@ -23,6 +23,18 @@ pub fn prioritized_chunk_queue(center: (i32, i32), view_distance: i32) -> Vec<(i
     coords
 }
 
+/// Number of chunks generated per streaming wave when a player syncs chunk data.
+pub const CHUNK_STREAM_WAVE_SIZE: usize = 32;
+
+/// Splits a nearest-first chunk queue into contiguous generation waves.
+///
+/// Each returned slice preserves the queue's priority order and every input
+/// coordinate appears in exactly one wave. `wave_size` is clamped to at least
+/// one so a zero size still makes progress.
+pub fn chunk_waves(coords: &[(i32, i32)], wave_size: usize) -> std::slice::Chunks<'_, (i32, i32)> {
+    coords.chunks(wave_size.max(1))
+}
+
 /// Returns loaded chunk coordinates that fall outside `view_distance` of `center`.
 #[must_use]
 pub fn chunks_to_unload(
@@ -194,6 +206,32 @@ mod tests {
         let q = prioritized_chunk_queue((10, -5), 2);
         assert_eq!(q.len(), 25);
         assert_eq!(q[0], (10, -5));
+    }
+
+    #[test]
+    fn chunk_waves_partition_queue_in_priority_order() {
+        let queue = prioritized_chunk_queue((10, -5), 3);
+        let waves: Vec<Vec<(i32, i32)>> = chunk_waves(&queue, 7).map(<[_]>::to_vec).collect();
+        assert_eq!(waves.len(), 7);
+        assert!(waves.iter().all(|wave| wave.len() == 7));
+        let flattened: Vec<(i32, i32)> = waves.into_iter().flatten().collect();
+        assert_eq!(flattened, queue);
+    }
+
+    #[test]
+    fn chunk_waves_handle_small_lists_and_boundaries() {
+        assert_eq!(chunk_waves(&[], 8).count(), 0);
+
+        let single = [(0, 0)];
+        let waves: Vec<_> = chunk_waves(&single, 8).collect();
+        assert_eq!(waves, vec![&single[..]]);
+
+        let exact = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let sizes: Vec<usize> = chunk_waves(&exact, 2).map(|wave| wave.len()).collect();
+        assert_eq!(sizes, vec![2, 2]);
+
+        let sizes: Vec<usize> = chunk_waves(&exact, 0).map(|wave| wave.len()).collect();
+        assert_eq!(sizes, vec![1, 1, 1, 1]);
     }
 
     #[test]
