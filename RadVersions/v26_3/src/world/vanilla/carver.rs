@@ -1,8 +1,9 @@
 //! Data model for vanilla configured carvers (`worldgen/carver/*.json`).
 //!
-//! This is stage 0 of carver support: it only parses and models the datapack
-//! JSON (carver configuration, value providers and the carving mask). No
-//! carving is performed here, so world generation output is unchanged.
+//! This module parses and models the datapack JSON (carver configuration,
+//! value providers and the carving mask) and the candidate RNG chain that
+//! decides cave start positions ([`CarverRng`]). No carving is performed here,
+//! so world generation output is unchanged.
 //!
 //! The JSON shapes mirror the 26.3 vanilla datapack under
 //! `data/minecraft/worldgen/carver/` and the public Minecraft Wiki
@@ -11,7 +12,7 @@
 
 use serde_json::Value;
 
-use super::random::Xoroshiro128PlusPlus;
+use super::random::{LegacyRandom, Xoroshiro128PlusPlus};
 
 /// Horizontal size of a carving mask (one chunk column).
 pub const CARVING_MASK_WIDTH: usize = 16;
@@ -181,6 +182,12 @@ impl FloatProvider {
 
     /// Samples a value from `rng`, always inside the provider's bounds.
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> f32 {
+        self.sample_with(rng)
+    }
+
+    /// Samples a value from any [`CarverDraws`] RNG, always inside the
+    /// provider's bounds.
+    pub fn sample_with<D: CarverDraws>(&self, rng: &mut D) -> f32 {
         match *self {
             Self::Constant(value) => value,
             Self::Uniform {
@@ -268,6 +275,12 @@ impl IntProvider {
 
     /// Samples a value from `rng`, always inside the provider's bounds.
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        self.sample_with(rng)
+    }
+
+    /// Samples a value from any [`CarverDraws`] RNG, always inside the
+    /// provider's bounds.
+    pub fn sample_with<D: CarverDraws>(&self, rng: &mut D) -> i32 {
         match *self {
             Self::Constant(value) => value,
             Self::Uniform {
@@ -278,7 +291,7 @@ impl IntProvider {
                     min_inclusive
                 } else {
                     let span = (max_inclusive - min_inclusive) as u32;
-                    min_inclusive + rng.next_int_bounded(span.saturating_add(1)) as i32
+                    min_inclusive + rng.next_bounded(span.saturating_add(1)) as i32
                 }
             }
             Self::VeryBiasedToBottom {
@@ -291,8 +304,8 @@ impl IntProvider {
                     // Two nested bounded draws, like the vanilla
                     // very-biased-to-bottom distribution: small values dominate.
                     let span = (max_inclusive - min_inclusive) as u32;
-                    let bias = rng.next_int_bounded(span.saturating_add(1));
-                    min_inclusive + rng.next_int_bounded(bias.saturating_add(1)) as i32
+                    let bias = rng.next_bounded(span.saturating_add(1));
+                    min_inclusive + rng.next_bounded(bias.saturating_add(1)) as i32
                 }
             }
         }
@@ -433,6 +446,12 @@ impl HeightProvider {
     /// Samples a Y from `rng` for a world column of `height` blocks starting
     /// at `min_y`, always inside the provider's bounds.
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus, min_y: i32, height: i32) -> i32 {
+        self.sample_with(rng, min_y, height)
+    }
+
+    /// Samples a Y from any [`CarverDraws`] RNG for a world column of `height`
+    /// blocks starting at `min_y`, always inside the provider's bounds.
+    pub fn sample_with<D: CarverDraws>(&self, rng: &mut D, min_y: i32, height: i32) -> i32 {
         match *self {
             Self::Constant(anchor) => anchor.resolve(min_y, height),
             Self::Uniform {
@@ -445,7 +464,7 @@ impl HeightProvider {
                     min
                 } else {
                     let span = (max - min) as u32;
-                    min + rng.next_int_bounded(span.saturating_add(1)) as i32
+                    min + rng.next_bounded(span.saturating_add(1)) as i32
                 }
             }
             Self::Trapezoid {
@@ -465,8 +484,7 @@ impl HeightProvider {
                 let plateau = plateau.clamp(0, span);
                 let a = (span + plateau) / 2;
                 let b = span - a;
-                min + rng.next_int_bounded(a as u32 + 1) as i32
-                    + rng.next_int_bounded(b as u32 + 1) as i32
+                min + rng.next_bounded(a as u32 + 1) as i32 + rng.next_bounded(b as u32 + 1) as i32
             }
         }
     }
@@ -660,6 +678,427 @@ impl Default for CarvingMask {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Random draws shared by the carver RNG candidates.
+///
+/// The legacy chain uses `java.util.Random` draws and the modern chain uses
+/// `Xoroshiro128++` draws; both expose the same bounded-integer and float
+/// operations to the carver model, so the start-position logic is written once
+/// against this trait.
+pub trait CarverDraws {
+    /// Uniform integer in `0..bound` (`0` when `bound <= 1`).
+    fn next_bounded(&mut self, bound: u32) -> u32;
+    /// Uniform float in `[0.0, 1.0)`.
+    fn next_float(&mut self) -> f32;
+}
+
+impl CarverDraws for Xoroshiro128PlusPlus {
+    fn next_bounded(&mut self, bound: u32) -> u32 {
+        self.next_int_bounded(bound)
+    }
+
+    fn next_float(&mut self) -> f32 {
+        Self::next_float(self)
+    }
+}
+
+impl CarverDraws for LegacyRandom {
+    /// `java.util.Random.nextInt(bound)` (rejection loop over 31-bit draws).
+    fn next_bounded(&mut self, bound: u32) -> u32 {
+        if bound <= 1 {
+            return 0;
+        }
+        let mut r = self.next_bits(31) as u32;
+        let m = bound - 1;
+        if bound & m == 0 {
+            return ((u64::from(bound) * u64::from(r)) >> 31) as u32;
+        }
+        let mut u = r;
+        loop {
+            r = u % bound;
+            // Java: `u - (r = u % bound) + m < 0` keeps the draw.
+            if u.wrapping_sub(r).wrapping_add(m) as i32 >= 0 {
+                return r;
+            }
+            u = self.next_bits(31) as u32;
+        }
+    }
+
+    /// `java.util.Random.nextFloat()`: 24 random bits over `2^24`.
+    fn next_float(&mut self) -> f32 {
+        self.next_bits(24) as f32 / (1_u32 << 24) as f32
+    }
+}
+
+/// A carver starting position in world block coordinates.
+///
+/// This is the centre of the first carved ellipsoid of a cave system: the
+/// position vanilla draws from the chunk's carver RNG before walking the
+/// tunnel. The rest of the tunnel is not modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarverStart {
+    /// World X.
+    pub x: i32,
+    /// World Y.
+    pub y: i32,
+    /// World Z.
+    pub z: i32,
+}
+
+/// Order in which a cave start's coordinates are drawn from the carver RNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartDrawOrder {
+    /// `x`, then `y`, then `z` (the order of the pre-1.18 cave generator and of
+    /// the stage-2 probe plan).
+    #[default]
+    Xyz,
+    /// `x`, then `z`, then `y`.
+    Xzy,
+}
+
+/// Where the `probability` gate of a configured carver is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GatePlacement {
+    /// One gate before the `count` loop: a failing gate draws nothing else.
+    #[default]
+    BeforeCount,
+    /// One gate per start, before that start's position draws.
+    PerStart,
+    /// The `count` is drawn first, then one gate decides whether its starts
+    /// are drawn.
+    AfterCount,
+}
+
+/// X multiplier of the classic large-feature chunk-seed formula
+/// (`java.util.Random` chunk seeds used by structure and feature placement).
+pub const LEGACY_CHUNK_SEED_X: i64 = 341_873_128_712;
+
+/// Z multiplier of the classic large-feature chunk-seed formula.
+pub const LEGACY_CHUNK_SEED_Z: i64 = 132_897_987_541;
+
+/// Side length (in chunks) of the seed region used by the stride-4 chains.
+pub const SEED_REGION_CHUNKS: i32 = 4;
+
+/// Candidate seed-derivation chains for the per-chunk carver RNG.
+///
+/// None of these is confirmed against vanilla. They are the documented
+/// hypotheses the stage-2 tracer compares against the baseline world, so a
+/// failed chain can be corrected without touching the start-position model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CarverSeedChain {
+    /// One [`LegacyRandom`] per 4x4 chunk "seed region", consumed
+    /// sequentially by the 16 chunks of the region in row-major order
+    /// (`z` outer, `x` inner).
+    #[default]
+    SeedChunkStride4Rows,
+    /// Like [`Self::SeedChunkStride4Rows`] but column-major (`x` outer,
+    /// `z` inner).
+    SeedChunkStride4Columns,
+    /// One [`LegacyRandom`] per chunk, seeded with the classic large-feature
+    /// formula `worldSeed + chunkX * 341873128712 + chunkZ * 132897987541`.
+    PerChunkLargeFeature,
+    /// One [`LegacyRandom`] per chunk, seeded with
+    /// `worldSeed ^ ChunkPos.toLong(chunkX, chunkZ)`.
+    PerChunkXorPosition,
+    /// One [`Xoroshiro128PlusPlus`] per chunk from the positional factory
+    /// `from_seed(worldSeed).fork_positional_factory().fork_positional(cx, 0, cz)`.
+    XoroshiroPositional,
+    /// One [`Xoroshiro128PlusPlus`] per 4x4 chunk seed region
+    /// (`fork_positional(regionX, 0, regionZ)`), consumed sequentially by the
+    /// 16 chunks of the region in row-major order.
+    SeedChunkXoroshiro,
+    /// One [`LegacyRandom`] per 4x4 chunk seed region; every chunk of the
+    /// region gets a fresh `LegacyRandom` seeded with the region stream's next
+    /// `nextLong()`, in row-major order.
+    SeedChunkFork,
+}
+
+/// Pluggable model of the RNG that decides cave starts for one chunk.
+///
+/// The model is deliberately small and parameterised:
+///
+/// 1. Derive a random stream from the world seed and chunk coordinates
+///    according to [`CarverSeedChain`].
+/// 2. Draw `nextFloat() < probability` (see [`GatePlacement`]).
+/// 3. Draw the carver's `count` from its [`IntProvider`].
+/// 4. For every count, draw `x = nextInt(16)`, `y` from the [`HeightProvider`]
+///    and `z = nextInt(16)` in [`StartDrawOrder`].
+///
+/// Only `minecraft:cave` carvers are modelled. Canyons have no `count` field
+/// and their start logic is outside the stage-2 tracer, so [`Self::starts`]
+/// returns nothing for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarverRng {
+    world_seed: i64,
+    chain: CarverSeedChain,
+    draw_order: StartDrawOrder,
+    gate: GatePlacement,
+    carver_salt: i64,
+}
+
+impl CarverRng {
+    /// Creates the default candidate chain for `world_seed`.
+    #[must_use]
+    pub fn new(world_seed: i64) -> Self {
+        Self {
+            world_seed,
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the seed-derivation chain.
+    #[must_use]
+    pub fn with_chain(mut self, chain: CarverSeedChain) -> Self {
+        self.chain = chain;
+        self
+    }
+
+    /// Replaces the start draw order.
+    #[must_use]
+    pub fn with_draw_order(mut self, draw_order: StartDrawOrder) -> Self {
+        self.draw_order = draw_order;
+        self
+    }
+
+    /// Replaces the gate placement.
+    #[must_use]
+    pub fn with_gate(mut self, gate: GatePlacement) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// Adds a per-carver salt to the seed (the carver's index in the biome's
+    /// carver list is the natural candidate).
+    #[must_use]
+    pub fn with_carver_salt(mut self, carver_salt: i64) -> Self {
+        self.carver_salt = carver_salt;
+        self
+    }
+
+    /// Seed of the 4x4 seed region `(region_x, region_z)`.
+    fn region_seed(&self, region_x: i32, region_z: i32) -> i64 {
+        self.world_seed
+            .wrapping_add(i64::from(region_x).wrapping_mul(LEGACY_CHUNK_SEED_X))
+            .wrapping_add(i64::from(region_z).wrapping_mul(LEGACY_CHUNK_SEED_Z))
+            .wrapping_add(self.carver_salt)
+    }
+
+    /// Seed of one chunk for the per-chunk legacy chains.
+    fn chunk_seed(&self, chunk_x: i32, chunk_z: i32) -> i64 {
+        match self.chain {
+            CarverSeedChain::PerChunkXorPosition => {
+                let packed = (i64::from(chunk_x) & 0xFFFF_FFFF) | (i64::from(chunk_z) << 32);
+                self.world_seed ^ packed ^ self.carver_salt
+            }
+            _ => self
+                .world_seed
+                .wrapping_add(i64::from(chunk_x).wrapping_mul(LEGACY_CHUNK_SEED_X))
+                .wrapping_add(i64::from(chunk_z).wrapping_mul(LEGACY_CHUNK_SEED_Z))
+                .wrapping_add(self.carver_salt),
+        }
+    }
+
+    /// Predicted cave starts of chunk `(chunk_x, chunk_z)`.
+    ///
+    /// `min_y` and `height` are the world column bounds the [`HeightProvider`]
+    /// resolves its anchors against (`-64` and `384` for the Overworld).
+    #[must_use]
+    pub fn starts(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        carver: &ConfiguredCarver,
+        min_y: i32,
+        height: i32,
+    ) -> Vec<CarverStart> {
+        let ConfiguredCarver::Cave(cave) = carver else {
+            return Vec::new();
+        };
+        let mut starts = Vec::new();
+        match self.chain {
+            CarverSeedChain::SeedChunkStride4Rows
+            | CarverSeedChain::SeedChunkStride4Columns
+            | CarverSeedChain::SeedChunkXoroshiro
+            | CarverSeedChain::SeedChunkFork => {
+                let region_x = chunk_x.div_euclid(SEED_REGION_CHUNKS);
+                let region_z = chunk_z.div_euclid(SEED_REGION_CHUNKS);
+                let columns_first = self.chain == CarverSeedChain::SeedChunkStride4Columns;
+                if self.chain == CarverSeedChain::SeedChunkXoroshiro {
+                    let mut factory = Xoroshiro128PlusPlus::from_seed(
+                        self.world_seed.wrapping_add(self.carver_salt),
+                    )
+                    .fork_positional_factory();
+                    let mut rng = factory.fork_positional(region_x, 0, region_z);
+                    self.walk_region(
+                        &mut rng,
+                        region_x,
+                        region_z,
+                        columns_first,
+                        chunk_x,
+                        chunk_z,
+                        cave,
+                        min_y,
+                        height,
+                        &mut starts,
+                    );
+                } else if self.chain == CarverSeedChain::SeedChunkFork {
+                    let mut region_rng =
+                        LegacyRandom::from_seed(self.region_seed(region_x, region_z));
+                    for index in 0..SEED_REGION_CHUNKS * SEED_REGION_CHUNKS {
+                        let (cx, cz) = region_chunk(region_x, region_z, index, columns_first);
+                        let chunk_seed = next_legacy_long(&mut region_rng);
+                        let mut rng = LegacyRandom::from_seed(chunk_seed);
+                        let mut chunk_starts = Vec::new();
+                        self.attempt(&mut rng, cx, cz, cave, min_y, height, &mut chunk_starts);
+                        if cx == chunk_x && cz == chunk_z {
+                            starts = chunk_starts;
+                        }
+                    }
+                } else {
+                    let mut rng = LegacyRandom::from_seed(self.region_seed(region_x, region_z));
+                    self.walk_region(
+                        &mut rng,
+                        region_x,
+                        region_z,
+                        columns_first,
+                        chunk_x,
+                        chunk_z,
+                        cave,
+                        min_y,
+                        height,
+                        &mut starts,
+                    );
+                }
+            }
+            CarverSeedChain::PerChunkLargeFeature | CarverSeedChain::PerChunkXorPosition => {
+                let mut rng = LegacyRandom::from_seed(self.chunk_seed(chunk_x, chunk_z));
+                self.attempt(&mut rng, chunk_x, chunk_z, cave, min_y, height, &mut starts);
+            }
+            CarverSeedChain::XoroshiroPositional => {
+                let mut factory =
+                    Xoroshiro128PlusPlus::from_seed(self.world_seed.wrapping_add(self.carver_salt))
+                        .fork_positional_factory();
+                let mut rng = factory.fork_positional(chunk_x, 0, chunk_z);
+                self.attempt(&mut rng, chunk_x, chunk_z, cave, min_y, height, &mut starts);
+            }
+        }
+        starts
+    }
+
+    /// Replays a whole seed region on `rng`, keeping only the target chunk's
+    /// starts.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_region<D: CarverDraws>(
+        &self,
+        rng: &mut D,
+        region_x: i32,
+        region_z: i32,
+        columns_first: bool,
+        target_x: i32,
+        target_z: i32,
+        cave: &CaveCarverConfig,
+        min_y: i32,
+        height: i32,
+        out: &mut Vec<CarverStart>,
+    ) {
+        for index in 0..SEED_REGION_CHUNKS * SEED_REGION_CHUNKS {
+            let (cx, cz) = region_chunk(region_x, region_z, index, columns_first);
+            let mut chunk_starts = Vec::new();
+            self.attempt(rng, cx, cz, cave, min_y, height, &mut chunk_starts);
+            if cx == target_x && cz == target_z {
+                *out = chunk_starts;
+            }
+        }
+    }
+
+    /// Runs one configured-carver attempt on `rng`, appending starts to `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt<D: CarverDraws>(
+        &self,
+        rng: &mut D,
+        chunk_x: i32,
+        chunk_z: i32,
+        cave: &CaveCarverConfig,
+        min_y: i32,
+        height: i32,
+        out: &mut Vec<CarverStart>,
+    ) {
+        match self.gate {
+            GatePlacement::BeforeCount => {
+                if rng.next_float() < cave.probability {
+                    let count = cave.count.sample_with(rng);
+                    for _ in 0..count {
+                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
+                    }
+                }
+            }
+            GatePlacement::PerStart => {
+                let count = cave.count.sample_with(rng);
+                for _ in 0..count {
+                    if rng.next_float() < cave.probability {
+                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
+                    }
+                }
+            }
+            GatePlacement::AfterCount => {
+                let count = cave.count.sample_with(rng);
+                if rng.next_float() < cave.probability {
+                    for _ in 0..count {
+                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws one start position inside chunk `(chunk_x, chunk_z)`.
+    fn draw_start<D: CarverDraws>(
+        &self,
+        rng: &mut D,
+        chunk_x: i32,
+        chunk_z: i32,
+        y_provider: &HeightProvider,
+        min_y: i32,
+        height: i32,
+    ) -> CarverStart {
+        let local_x = rng.next_bounded(16) as i32;
+        let (local_z, y) = match self.draw_order {
+            StartDrawOrder::Xyz => {
+                let y = y_provider.sample_with(rng, min_y, height);
+                (rng.next_bounded(16) as i32, y)
+            }
+            StartDrawOrder::Xzy => {
+                let z = rng.next_bounded(16) as i32;
+                (z, y_provider.sample_with(rng, min_y, height))
+            }
+        };
+        CarverStart {
+            x: chunk_x * 16 + local_x,
+            y,
+            z: chunk_z * 16 + local_z,
+        }
+    }
+}
+
+/// Chunk coordinates of `index` inside a 4x4 seed region.
+fn region_chunk(region_x: i32, region_z: i32, index: i32, columns_first: bool) -> (i32, i32) {
+    let (dx, dz) = if columns_first {
+        (index / SEED_REGION_CHUNKS, index % SEED_REGION_CHUNKS)
+    } else {
+        (index % SEED_REGION_CHUNKS, index / SEED_REGION_CHUNKS)
+    };
+    (
+        region_x * SEED_REGION_CHUNKS + dx,
+        region_z * SEED_REGION_CHUNKS + dz,
+    )
+}
+
+/// `java.util.Random.nextLong()` composed from the available 32-bit draws.
+fn next_legacy_long(rng: &mut LegacyRandom) -> i64 {
+    let high = i64::from(rng.next_int());
+    let low = i64::from(rng.next_int() as u32);
+    (high << 32) | low
 }
 
 #[cfg(test)]
@@ -960,5 +1399,143 @@ mod tests {
             VerticalAnchor::Absolute(42)
         );
         assert!(parse_vertical_anchor(&json!({"nope": 1})).is_err());
+    }
+
+    /// Cave config with the given providers and every other field pinned.
+    fn test_cave(probability: f32, count: IntProvider, y: HeightProvider) -> CaveCarverConfig {
+        CaveCarverConfig {
+            probability,
+            y,
+            lava_level: None,
+            count,
+            floor_level: FloatProvider::Constant(0.0),
+            horizontal_radius_multiplier: FloatProvider::Constant(1.0),
+            vertical_radius_multiplier: FloatProvider::Constant(1.0),
+            room_vertical_radius_multiplier: FloatProvider::Constant(1.0),
+            thickness: FloatProvider::Constant(1.0),
+            weird_thickness_bias: false,
+            start_vertical_radius_multiplier: None,
+        }
+    }
+
+    #[test]
+    fn legacy_draws_follow_java_random_contract() {
+        // Two identically seeded streams stay in lockstep.
+        let mut a = LegacyRandom::from_seed(1234);
+        let mut b = LegacyRandom::from_seed(1234);
+        for _ in 0..256 {
+            assert_eq!(a.next_bounded(16), b.next_bounded(16));
+            assert_eq!(a.next_bounded(1), b.next_bounded(1));
+            assert_eq!(a.next_bounded(237), b.next_bounded(237));
+            assert_eq!(a.next_float().to_bits(), b.next_float().to_bits());
+        }
+        // Draws respect their bounds.
+        let mut rng = LegacyRandom::from_seed(-9);
+        for _ in 0..1_000 {
+            let float = rng.next_float();
+            assert!((0.0..1.0).contains(&float), "next_float: {float}");
+            assert!(rng.next_bounded(16) < 16);
+            assert!(rng.next_bounded(237) < 237);
+            assert_eq!(rng.next_bounded(1), 0);
+        }
+    }
+
+    #[test]
+    fn carver_rng_is_deterministic_and_chain_dependent() {
+        let carver = ConfiguredCarver::Cave(test_cave(
+            1.0,
+            IntProvider::Constant(1),
+            HeightProvider::Constant(VerticalAnchor::Absolute(100)),
+        ));
+        let rng = CarverRng::new(5);
+        let first = rng.starts(2, 1, &carver, -64, 384);
+        assert_eq!(first, rng.starts(2, 1, &carver, -64, 384));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].y, 100);
+
+        let other = rng
+            .with_chain(CarverSeedChain::PerChunkLargeFeature)
+            .starts(2, 1, &carver, -64, 384);
+        assert_eq!(other.len(), 1);
+        assert_ne!(first, other, "different chains must derive different seeds");
+    }
+
+    #[test]
+    fn carver_starts_stay_inside_chunk_and_height_range() {
+        let carver = ConfiguredCarver::Cave(test_cave(
+            1.0,
+            IntProvider::Constant(4),
+            HeightProvider::Uniform {
+                min_inclusive: VerticalAnchor::Absolute(-56),
+                max_inclusive: VerticalAnchor::Absolute(180),
+            },
+        ));
+        for chain in [
+            CarverSeedChain::SeedChunkStride4Rows,
+            CarverSeedChain::SeedChunkStride4Columns,
+            CarverSeedChain::PerChunkLargeFeature,
+            CarverSeedChain::PerChunkXorPosition,
+            CarverSeedChain::XoroshiroPositional,
+            CarverSeedChain::SeedChunkXoroshiro,
+            CarverSeedChain::SeedChunkFork,
+        ] {
+            let rng = CarverRng::new(99).with_chain(chain);
+            for chunk_x in -3..=3 {
+                for chunk_z in -3..=3 {
+                    let starts = rng.starts(chunk_x, chunk_z, &carver, -64, 384);
+                    assert_eq!(starts.len(), 4, "{chain:?} at ({chunk_x}, {chunk_z})");
+                    for start in starts {
+                        assert!(
+                            (chunk_x * 16..chunk_x * 16 + 16).contains(&start.x),
+                            "{chain:?} x {} outside chunk {chunk_x}",
+                            start.x
+                        );
+                        assert!(
+                            (chunk_z * 16..chunk_z * 16 + 16).contains(&start.z),
+                            "{chain:?} z {} outside chunk {chunk_z}",
+                            start.z
+                        );
+                        assert!(
+                            (-56..=180).contains(&start.y),
+                            "{chain:?} y {} outside the height provider range",
+                            start.y
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gate_placement_controls_the_number_of_starts() {
+        let y = HeightProvider::Constant(VerticalAnchor::Absolute(64));
+        let never = ConfiguredCarver::Cave(test_cave(0.0, IntProvider::Constant(3), y));
+        let always = ConfiguredCarver::Cave(test_cave(1.0, IntProvider::Constant(3), y));
+        for gate in [
+            GatePlacement::BeforeCount,
+            GatePlacement::PerStart,
+            GatePlacement::AfterCount,
+        ] {
+            let rng = CarverRng::new(7).with_gate(gate);
+            assert!(rng.starts(0, 0, &never, -64, 384).is_empty());
+            assert_eq!(rng.starts(0, 0, &always, -64, 384).len(), 3);
+        }
+        // Canyons are outside the stage-2 start model.
+        let canyon = ConfiguredCarver::Canyon(CanyonCarverConfig {
+            probability: 1.0,
+            y,
+            lava_level: None,
+            shape: CanyonShapeConfig {
+                distance_factor: FloatProvider::Constant(1.0),
+                horizontal_radius_factor: FloatProvider::Constant(1.0),
+                thickness: FloatProvider::Constant(1.0),
+                vertical_radius_center_factor: 0.0,
+                vertical_radius_default_factor: 1.0,
+                width_smoothness: 3,
+                y_scale: 3.0,
+            },
+            vertical_rotation: None,
+        });
+        assert!(CarverRng::new(7).starts(0, 0, &canyon, -64, 384).is_empty());
     }
 }
