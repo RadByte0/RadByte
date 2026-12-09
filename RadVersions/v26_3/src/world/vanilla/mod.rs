@@ -189,6 +189,8 @@ struct ClimateRouter {
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {
     seed: i64,
+    /// Pre-forked RNG for `minecraft:surface` positional draws (surface depth).
+    surface_depth_random: Xoroshiro128PlusPlus,
     temperature: NormalNoise,
     humidity: NormalNoise,
     continentalness: NormalNoise,
@@ -318,6 +320,9 @@ impl VanillaOverworldGenerator {
 
         Self {
             seed,
+            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed)
+                .fork_positional_factory()
+                .fork_with_name("minecraft:surface"),
             temperature,
             humidity,
             continentalness,
@@ -538,6 +543,9 @@ impl VanillaOverworldGenerator {
 
         Ok(Self {
             seed,
+            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed)
+                .fork_positional_factory()
+                .fork_with_name("minecraft:surface"),
             temperature,
             humidity,
             continentalness,
@@ -704,29 +712,6 @@ impl VanillaOverworldGenerator {
         }
     }
 
-    /// Top solid Y of one column: the highest Y whose refined density is positive.
-    fn column_surface_y(
-        &self,
-        noise_chunk: &NoiseChunk,
-        lx: usize,
-        lz: usize,
-        wx: i32,
-        wz: i32,
-    ) -> i32 {
-        for wy in (MIN_WORLD_Y..320).rev() {
-            let density = self.refined_density(noise_chunk, lx, wy, lz, wx, wz)
-                + if self.datapack_density {
-                    0.0
-                } else {
-                    self.compute_3d_density_offset(wx, wy, wz)
-                };
-            if density > 0.0 {
-                return wy;
-            }
-        }
-        MIN_WORLD_Y
-    }
-
     /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
@@ -750,17 +735,40 @@ impl VanillaOverworldGenerator {
         let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
         // Surface heights are needed for the whole chunk before the per-column
         // pass, because the steepness test reads the west and south neighbours.
+        // The refined density of every column is computed here once and reused
+        // by the block pass below instead of being evaluated a second time.
+        let mut column_densities = vec![0.0_f64; 256 * COLUMN_HEIGHT];
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
-                surface_ys[lx * 16 + lz] = self.column_surface_y(&noise_chunk, lx, lz, wx, wz);
+                let column = &mut column_densities
+                    [(lx * 16 + lz) * COLUMN_HEIGHT..(lx * 16 + lz + 1) * COLUMN_HEIGHT];
+                let mut surface_y = MIN_WORLD_Y;
+                let mut found_surface = false;
+                for wy in (MIN_WORLD_Y..320).rev() {
+                    let index = (wy - MIN_WORLD_Y) as usize;
+                    let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
+                        + if self.datapack_density {
+                            0.0
+                        } else {
+                            self.compute_3d_density_offset(wx, wy, wz)
+                        };
+                    column[index] = density;
+                    if !found_surface && density > 0.0 {
+                        surface_y = wy;
+                        found_surface = true;
+                    }
+                }
+                surface_ys[lx * 16 + lz] = surface_y;
             }
         }
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
                 let wz = base_z + (lz as i32);
+                let column = &column_densities
+                    [(lx * 16 + lz) * COLUMN_HEIGHT..(lx * 16 + lz + 1) * COLUMN_HEIGHT];
                 let surface_y = surface_ys[lx * 16 + lz];
                 let steep = steep_column(&surface_ys, lx, lz);
                 let (surface_biome, surface_biome_name): (VanillaBiome, &'static str) =
@@ -783,7 +791,7 @@ impl VanillaOverworldGenerator {
                 };
 
                 if self.surface_rule.is_none() {
-                    for wy in MIN_WORLD_Y..320 {
+                    for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
                         let block = if wy == MIN_WORLD_Y {
                             palette.bedrock
                         } else if wy < MIN_WORLD_Y + 4 {
@@ -795,12 +803,7 @@ impl VanillaOverworldGenerator {
                                 palette.deepslate
                             }
                         } else {
-                            let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
-                                + if self.datapack_density {
-                                    0.0
-                                } else {
-                                    self.compute_3d_density_offset(wx, wy, wz)
-                                };
+                            let density = column[index];
                             if density <= 0.0 {
                                 if self.datapack_density {
                                     let fluid = aquifer.as_mut().map_or_else(
@@ -862,12 +865,7 @@ impl VanillaOverworldGenerator {
                             palette.deepslate
                         }
                     } else {
-                        let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
-                            + if self.datapack_density {
-                                0.0
-                            } else {
-                                self.compute_3d_density_offset(wx, wy, wz)
-                            };
+                        let density = column[index];
                         if density <= 0.0 {
                             let fluid = aquifer.as_mut().map_or_else(
                                 || self.heuristic_fluid(wx, wy, wz, preliminary_surface),
@@ -914,16 +912,27 @@ impl VanillaOverworldGenerator {
 
                 let surface_depth = self.column_surface_depth(wx, wz);
                 let secondary_surface_depth = self.column_secondary_surface_depth(wx, wz);
-                let mut biome_cache: [Option<&'static str>; COLUMN_HEIGHT / 4] =
+                let min_surface_level = preliminary_surface.floor() as i32;
+                let flat_biome_temperature = self
+                    .biome_temperatures
+                    .get(surface_biome_name)
+                    .copied()
+                    .unwrap_or(0.5);
+                // (biome name, biome temperature) per 4-block Y band: the biome
+                // is sampled once per band and its temperature resolved with it.
+                let mut band_cache: [Option<(&'static str, f32)>; COLUMN_HEIGHT / 4] =
                     [None; COLUMN_HEIGHT / 4];
                 for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
                     let block = if solid[index] {
-                        let biome = if self.climate_router.is_some() {
-                            *biome_cache[index / 4].get_or_insert_with(|| {
-                                table.lookup_name(self.sample_climate(wx, wy, wz))
+                        let (biome, biome_temperature) = if self.climate_router.is_some() {
+                            *band_cache[index / 4].get_or_insert_with(|| {
+                                let name = table.lookup_name(self.sample_climate(wx, wy, wz));
+                                let temperature =
+                                    self.biome_temperatures.get(name).copied().unwrap_or(0.5);
+                                (name, temperature)
                             })
                         } else {
-                            surface_biome_name
+                            (surface_biome_name, flat_biome_temperature)
                         };
                         let ctx = surface::SurfaceContext {
                             x: wx,
@@ -934,13 +943,9 @@ impl VanillaOverworldGenerator {
                             stone_depth_below: stone_depth_below[index],
                             secondary_surface_depth,
                             water_height: water_heights[index],
-                            min_surface_level: preliminary_surface.floor() as i32,
+                            min_surface_level,
                             biome,
-                            biome_temperature: self
-                                .biome_temperatures
-                                .get(biome)
-                                .copied()
-                                .unwrap_or(0.5),
+                            biome_temperature,
                             steep,
                             min_y: MIN_WORLD_Y,
                             height: COLUMN_HEIGHT as i32,
@@ -1164,9 +1169,9 @@ impl VanillaOverworldGenerator {
             return 0;
         };
         let value = noise.sample(f64::from(wx), 0.0, f64::from(wz));
-        let random = Xoroshiro128PlusPlus::from_seed(self.seed)
-            .fork_positional_factory()
-            .fork_with_name("minecraft:surface")
+        let random = self
+            .surface_depth_random
+            .clone()
             .fork_positional(wx, 0, wz)
             .next_float() as f64;
         (value * 2.75 + 3.0 + random * 0.25).floor() as i32

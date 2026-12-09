@@ -165,6 +165,12 @@ pub struct Aquifer {
     surfaces: FxHashMap<(i32, i32), f64>,
     spread_levels: FxHashMap<(i32, i32, i32), i32>,
     lava_levels: FxHashMap<(i32, i32, i32), f64>,
+    /// Last `2 x 3 x 2` cell neighborhood keyed by its lowest cell coordinate.
+    ///
+    /// Generation walks one block column at a time, so consecutive blocks share
+    /// the same neighborhood for 12 blocks; caching it turns the 12 hash-map
+    /// probes per block into one comparison.
+    last_neighborhood: Option<((i32, i32, i32), [CellState; 12])>,
 }
 
 impl Aquifer {
@@ -196,6 +202,7 @@ impl Aquifer {
             surfaces: FxHashMap::default(),
             spread_levels: FxHashMap::default(),
             lava_levels: FxHashMap::default(),
+            last_neighborhood: None,
         }
     }
 
@@ -237,16 +244,36 @@ impl Aquifer {
         let cell_y = cell_coord(y, CELL_HEIGHT, CELL_Y_SHIFT);
         let cell_z = cell_coord(z, CELL_WIDTH, CELL_XZ_SHIFT);
 
-        let mut nearest: [Option<(f64, CellState)>; 4] = [None; 4];
-        for offset_x in 0..=1 {
-            for offset_z in 0..=1 {
-                for offset_y in -1..=1 {
-                    let cell = (cell_x + offset_x, cell_y + offset_y, cell_z + offset_z);
-                    let state = self.cell_state(cell);
-                    let distance = squared_distance(state.center, x, y, z);
-                    insert_nearest(&mut nearest, distance, state);
+        let key = (cell_x, cell_y, cell_z);
+        let states = match self.last_neighborhood {
+            Some((cached, states)) if cached == key => states,
+            _ => {
+                let mut states = [CellState {
+                    center: [0; 3],
+                    status: FluidStatus::Dry,
+                }; 12];
+                let mut next = 0;
+                for offset_x in 0..=1 {
+                    for offset_z in 0..=1 {
+                        for offset_y in -1..=1 {
+                            states[next] = self.cell_state((
+                                cell_x + offset_x,
+                                cell_y + offset_y,
+                                cell_z + offset_z,
+                            ));
+                            next += 1;
+                        }
+                    }
                 }
+                self.last_neighborhood = Some((key, states));
+                states
             }
+        };
+
+        let mut nearest: [Option<(f64, CellState)>; 4] = [None; 4];
+        for state in states {
+            let distance = squared_distance(state.center, x, y, z);
+            insert_nearest(&mut nearest, distance, state);
         }
         nearest
     }
