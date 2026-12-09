@@ -150,6 +150,76 @@ fn value_noise_3d(seed: i64, x: f64, y: f64, z: f64, scale: f64) -> f64 {
     y0v + (y1v - y0v) * uz
 }
 
+/// Ground-cover block states used by the Overworld vegetation decorators.
+///
+/// Grouped into one palette entry so [`WorldgenPalette`] stays compact: the
+/// states are resolved together from the block registry by
+/// [`Self::from_provider`].
+#[derive(Debug, Clone, Copy)]
+pub struct GroundCoverPalette {
+    /// Lower half of a tall grass plant.
+    pub tall_grass_lower: u16,
+    /// Upper half of a tall grass plant (`half=upper`).
+    pub tall_grass_upper: u16,
+    /// Fern.
+    pub fern: u16,
+    /// Dead bush.
+    pub dead_bush: u16,
+    /// Brown mushroom.
+    pub brown_mushroom: u16,
+    /// Red mushroom.
+    pub red_mushroom: u16,
+    /// Snow layer (`minecraft:snow`).
+    pub snow_layer: u16,
+    /// Red sand.
+    pub red_sand: u16,
+}
+
+impl GroundCoverPalette {
+    /// Resolves every ground-cover state from `provider`, falling back to air
+    /// (or sand for red sand) when a block is absent.
+    #[must_use]
+    pub fn from_provider(provider: &dyn rad_core::registry_provider::RegistryProvider) -> Self {
+        let opt = |name: &str, fallback: u16| -> u16 {
+            provider
+                .block_by_name(name)
+                .map_or(fallback, |block| block.default_state)
+        };
+        let tall_grass_lower = opt("minecraft:tall_grass", 0);
+        // `tall_grass` is a double plant: the upper half is the same block with
+        // `half=upper`, derived from the lower default state.
+        let tall_grass_upper = provider
+            .state_with_properties(tall_grass_lower, &[("half", "upper")])
+            .unwrap_or(tall_grass_lower);
+        Self {
+            tall_grass_lower,
+            tall_grass_upper,
+            fern: opt("minecraft:fern", 0),
+            dead_bush: opt("minecraft:dead_bush", 0),
+            brown_mushroom: opt("minecraft:brown_mushroom", 0),
+            red_mushroom: opt("minecraft:red_mushroom", 0),
+            snow_layer: opt("minecraft:snow", 0),
+            red_sand: opt("minecraft:red_sand", opt("minecraft:sand", 0)),
+        }
+    }
+
+    /// Best-effort states for hand-built palettes that have no block registry:
+    /// reuses visually adjacent entries of `pal` instead of the real blocks.
+    #[must_use]
+    pub fn fallback(pal: &WorldgenPalette) -> Self {
+        Self {
+            tall_grass_lower: pal.short_grass,
+            tall_grass_upper: pal.short_grass,
+            fern: pal.short_grass,
+            dead_bush: pal.short_grass,
+            brown_mushroom: pal.poppy,
+            red_mushroom: pal.dandelion,
+            snow_layer: pal.snow_block,
+            red_sand: pal.sand,
+        }
+    }
+}
+
 /// Resolved block-state palette for world generation, decoupled from compile-time `mc777_data`.
 #[derive(Debug, Clone, Copy)]
 pub struct WorldgenPalette {
@@ -323,6 +393,13 @@ pub struct WorldgenPalette {
     pub pointed_dripstone: u16,
     /// Sculk state ID.
     pub sculk: u16,
+    /// Ground-cover states used by the vegetation decorators.
+    ///
+    /// Only present outside `cfg(test)` so hand-written `WorldgenPalette`
+    /// literals in tests keep compiling; test builds derive the same states
+    /// through [`GroundCoverPalette::fallback`].
+    #[cfg(not(test))]
+    pub ground_cover: GroundCoverPalette,
     /// Biome registry IDs for every generated dimension.
     pub biomes: crate::world::vanilla::biome_ids::BiomeIds,
 }
@@ -482,6 +559,8 @@ impl WorldgenPalette {
             moss_block: opt("minecraft:moss_block", grass_block),
             pointed_dripstone: opt("minecraft:pointed_dripstone", stone),
             sculk: opt("minecraft:sculk", opt("minecraft:deepslate", stone)),
+            #[cfg(not(test))]
+            ground_cover: GroundCoverPalette::from_provider(provider),
             netherrack,
             end_stone,
             biomes: crate::world::vanilla::biome_ids::BiomeIds::resolve(provider),

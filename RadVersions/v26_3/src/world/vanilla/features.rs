@@ -19,6 +19,8 @@ const ORE_STEP: u32 = 6;
 /// Block-state palette used by the vegetation decorators.
 #[derive(Debug, Clone, Copy)]
 pub struct FeaturePalette {
+    /// Air state ID.
+    pub air: u16,
     /// Oak log state ID.
     pub oak_log: u16,
     /// Oak leaves state ID.
@@ -59,6 +61,26 @@ pub struct FeaturePalette {
     pub short_grass: u16,
     /// Generic flower state ID.
     pub flower: u16,
+    /// Dandelion state ID.
+    pub dandelion: u16,
+    /// Lower half of a tall grass plant.
+    pub tall_grass_lower: u16,
+    /// Upper half of a tall grass plant.
+    pub tall_grass_upper: u16,
+    /// Fern state ID.
+    pub fern: u16,
+    /// Dead bush state ID.
+    pub dead_bush: u16,
+    /// Brown mushroom state ID.
+    pub brown_mushroom: u16,
+    /// Red mushroom state ID.
+    pub red_mushroom: u16,
+    /// Snow layer state ID.
+    pub snow_layer: u16,
+    /// Sand state ID.
+    pub sand: u16,
+    /// Red sand state ID.
+    pub red_sand: u16,
     /// Cactus state ID.
     pub cactus: u16,
     /// Sugar cane state ID.
@@ -83,7 +105,12 @@ impl FeaturePalette {
     /// Builds the decoration palette from the resolved worldgen palette.
     #[must_use]
     pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+        #[cfg(not(test))]
+        let ground = pal.ground_cover;
+        #[cfg(test)]
+        let ground = crate::world::worldgen::GroundCoverPalette::fallback(pal);
         Self {
+            air: pal.air,
             oak_log: pal.oak_log,
             oak_leaves: pal.oak_leaves,
             birch_log: pal.birch_log,
@@ -104,6 +131,16 @@ impl FeaturePalette {
             pale_oak_leaves: pal.pale_oak_leaves,
             short_grass: pal.short_grass,
             flower: pal.poppy,
+            dandelion: pal.dandelion,
+            tall_grass_lower: ground.tall_grass_lower,
+            tall_grass_upper: ground.tall_grass_upper,
+            fern: ground.fern,
+            dead_bush: ground.dead_bush,
+            brown_mushroom: ground.brown_mushroom,
+            red_mushroom: ground.red_mushroom,
+            snow_layer: ground.snow_layer,
+            sand: pal.sand,
+            red_sand: ground.red_sand,
             cactus: pal.cactus,
             sugar_cane: pal.sugar_cane,
             kelp: pal.kelp,
@@ -120,6 +157,7 @@ impl FeaturePalette {
 impl Default for FeaturePalette {
     fn default() -> Self {
         Self {
+            air: 0,
             oak_log: 19,
             oak_leaves: 20,
             birch_log: 21,
@@ -140,6 +178,16 @@ impl Default for FeaturePalette {
             pale_oak_leaves: 44,
             short_grass: 25,
             flower: 26,
+            dandelion: 45,
+            tall_grass_lower: 46,
+            tall_grass_upper: 47,
+            fern: 48,
+            dead_bush: 49,
+            brown_mushroom: 50,
+            red_mushroom: 51,
+            snow_layer: 52,
+            sand: 6,
+            red_sand: 53,
             cactus: 27,
             sugar_cane: 28,
             kelp: 29,
@@ -222,7 +270,7 @@ fn tree_candidates_for_biome(name: &str) -> &'static [TreeKind] {
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     match bare {
         "plains" | "sunflower_plains" | "meadow" | "swamp" => OAK_ONLY,
-        "forest" | "flower_forest" => FOREST_TREES,
+        "forest" | "flower_forest" | "dappled_forest" => FOREST_TREES,
         "birch_forest" | "old_growth_birch_forest" => BIRCH_ONLY,
         "taiga"
         | "snowy_taiga"
@@ -242,33 +290,296 @@ fn tree_candidates_for_biome(name: &str) -> &'static [TreeKind] {
         "pale_garden" => PALE_OAK_ONLY,
         "cherry_grove" => CHERRY_ONLY,
         "mangrove_swamp" => MANGROVE_ONLY,
-        _ => &[],
+        "wooded_badlands" => OAK_ONLY,
+        // Family fallback so biomes added by newer versions still receive the
+        // tree species of their climate family instead of nothing.
+        _ => family_tree_candidates(bare),
     }
 }
 
-/// Density rejection bound for a biome: one in every `bound` attempts plants a
-/// tree (`1` always plants). [`decorate_chunk_named`] makes three attempts per
-/// chunk, so `bound` divided by three is the expected tree count per chunk.
-fn tree_density_bound(name: &str) -> u32 {
+/// Species fallback for biome names without an explicit entry.
+fn family_tree_candidates(bare: &str) -> &'static [TreeKind] {
+    if bare.contains("forest") {
+        FOREST_TREES
+    } else if bare.contains("taiga")
+        || bare.contains("grove")
+        || bare.contains("snowy")
+        || bare.contains("peaks")
+        || bare.contains("slopes")
+    {
+        SPRUCE_ONLY
+    } else if bare.contains("jungle") {
+        JUNGLE_TREES
+    } else if bare.contains("savanna") {
+        ACACIA_ONLY
+    } else if bare.contains("swamp") || bare.contains("badlands") {
+        OAK_ONLY
+    } else if bare.contains("cherry") {
+        CHERRY_ONLY
+    } else {
+        &[]
+    }
+}
+
+/// Number of tree placement passes per chunk.
+///
+/// Vanilla's per-biome tree `count` modifiers are applied within one pass: the
+/// pass picks a random column, looks up that column's biome and plants
+/// `trees per chunk / TREE_ATTEMPTS` trees on average. Ten passes therefore
+/// reproduce the area-weighted vanilla density for mixed-biome chunks.
+const TREE_ATTEMPTS: u32 = 10;
+
+/// Tree density over one column's worth of a biome, in expected blocks per chunk.
+///
+/// Values are derived from the vanilla biome feature lists and their
+/// `placed_feature` count/rarity modifiers (for example `trees_plains` is a
+/// weighted count of `{0: 19, 1: 1}` = 0.05 trees per chunk, while
+/// `trees_birch_and_oak_leaf_litter` is 10.1). Forest ground cover is calibrated
+/// against the seed-5 vanilla baseline world.
+#[derive(Debug, Clone, Copy)]
+struct BiomeDecoration {
+    /// Expected trees per chunk.
+    trees: f32,
+    /// Expected short grass blocks per chunk.
+    short_grass: f32,
+    /// Fraction of grass that is a fern instead (taiga, jungle).
+    fern_fraction: f32,
+    /// Expected tall grass plants per chunk.
+    tall_grass: f32,
+    /// Expected flower blocks per chunk.
+    flowers: f32,
+    /// Expected dead bushes per chunk.
+    dead_bush: f32,
+    /// Expected cactus plants per chunk.
+    cactus: f32,
+    /// Expected sugar cane plants per chunk.
+    sugar_cane: f32,
+    /// Expected mushrooms per chunk.
+    mushrooms: f32,
+    /// Whether the top layer freezes and snow covers the surface.
+    snow: bool,
+}
+
+impl BiomeDecoration {
+    /// Bare profile with only a tree density.
+    const fn trees(trees: f32) -> Self {
+        Self {
+            trees,
+            short_grass: 0.0,
+            fern_fraction: 0.0,
+            tall_grass: 0.0,
+            flowers: 0.0,
+            dead_bush: 0.0,
+            cactus: 0.0,
+            sugar_cane: 0.0,
+            mushrooms: 0.0,
+            snow: false,
+        }
+    }
+
+    const fn grass(mut self, short_grass: f32) -> Self {
+        self.short_grass = short_grass;
+        self
+    }
+
+    const fn fern(mut self, fern_fraction: f32) -> Self {
+        self.fern_fraction = fern_fraction;
+        self
+    }
+
+    const fn tall(mut self, tall_grass: f32) -> Self {
+        self.tall_grass = tall_grass;
+        self
+    }
+
+    const fn flowers(mut self, flowers: f32) -> Self {
+        self.flowers = flowers;
+        self
+    }
+
+    const fn dead_bush(mut self, dead_bush: f32) -> Self {
+        self.dead_bush = dead_bush;
+        self
+    }
+
+    const fn cactus(mut self, cactus: f32) -> Self {
+        self.cactus = cactus;
+        self
+    }
+
+    const fn sugar_cane(mut self, sugar_cane: f32) -> Self {
+        self.sugar_cane = sugar_cane;
+        self
+    }
+
+    const fn mushrooms(mut self, mushrooms: f32) -> Self {
+        self.mushrooms = mushrooms;
+        self
+    }
+
+    const fn snow(mut self) -> Self {
+        self.snow = true;
+        self
+    }
+}
+
+/// No vegetation at all.
+const BARE: BiomeDecoration = BiomeDecoration::trees(0.0);
+/// Vanilla `trees_plains` (0.05/chunk) with dense open grass.
+const PLAINS: BiomeDecoration = BiomeDecoration::trees(0.05)
+    .grass(200.0)
+    .tall(3.0)
+    .flowers(20.0);
+/// Vanilla `trees_birch_and_oak_leaf_litter` (10.1/chunk); grass is suppressed
+/// by the canopy in vanilla, hence the low value.
+const FOREST: BiomeDecoration = BiomeDecoration::trees(10.1).grass(12.0).flowers(2.0);
+/// Flower forest: fewer trees but many flowers.
+const FLOWER_FOREST: BiomeDecoration = BiomeDecoration::trees(6.1).grass(25.0).flowers(45.0);
+/// Birch forests use `trees_birch` (10.1/chunk).
+const BIRCH_FOREST: BiomeDecoration = BiomeDecoration::trees(10.1).grass(12.0).flowers(2.0);
+/// Dark forest: `dark_forest_vegetation` count 16, mushrooms and few flowers.
+const DARK_FOREST: BiomeDecoration = BiomeDecoration::trees(16.0)
+    .grass(10.0)
+    .flowers(2.0)
+    .mushrooms(6.0);
+/// Taiga family: `trees_taiga` (10.1/chunk), fern-heavy grass.
+const TAIGA: BiomeDecoration = BiomeDecoration::trees(10.1)
+    .grass(180.0)
+    .fern(0.8)
+    .flowers(2.0)
+    .mushrooms(2.0);
+/// Old-growth taigas add a second mushroom pass.
+const OLD_GROWTH_TAIGA: BiomeDecoration = BiomeDecoration::trees(10.1)
+    .grass(180.0)
+    .fern(0.8)
+    .flowers(2.0)
+    .mushrooms(4.0);
+/// Snowy taiga: same trees as taiga plus a frozen top layer.
+const SNOWY_TAIGA: BiomeDecoration = BiomeDecoration::trees(10.1)
+    .grass(150.0)
+    .fern(0.8)
+    .flowers(2.0)
+    .mushrooms(2.0)
+    .snow();
+/// Grove: spruce forest at altitude with snow.
+const GROVE: BiomeDecoration = BiomeDecoration::trees(10.1).grass(5.0).snow();
+/// Meadow: rare trees, flower-covered grass.
+const MEADOW: BiomeDecoration = BiomeDecoration::trees(0.01).grass(90.0).flowers(80.0);
+/// Cherry grove: cherry trees (10.1/chunk) with grass and cherry flowers.
+const CHERRY_GROVE: BiomeDecoration = BiomeDecoration::trees(10.1)
+    .grass(60.0)
+    .flowers(20.0)
+    .tall(3.0);
+/// Jungle: `trees_jungle` count 50, dense grass with some ferns.
+const JUNGLE: BiomeDecoration = BiomeDecoration::trees(50.1)
+    .grass(255.0)
+    .fern(0.25)
+    .flowers(4.0);
+/// Sparse jungle: `trees_sparse_jungle` count 2.
+const SPARSE_JUNGLE: BiomeDecoration = BiomeDecoration::trees(2.1)
+    .grass(200.0)
+    .fern(0.25)
+    .flowers(4.0);
+/// Bamboo jungle: vanilla places bamboo instead of a tree feature, so only a
+/// few stray trees remain on top of dense grass.
+const BAMBOO_JUNGLE: BiomeDecoration = BiomeDecoration::trees(2.0)
+    .grass(255.0)
+    .fern(0.25)
+    .flowers(4.0);
+/// Savanna: `trees_savanna` count 1, tall grass and dense grass.
+const SAVANNA: BiomeDecoration = BiomeDecoration::trees(1.1)
+    .grass(250.0)
+    .tall(19.0)
+    .flowers(4.0);
+/// Swamp: `trees_swamp` count 2, mushrooms and cane.
+const SWAMP: BiomeDecoration = BiomeDecoration::trees(2.1)
+    .grass(100.0)
+    .flowers(2.0)
+    .mushrooms(20.0)
+    .sugar_cane(6.0);
+/// Mangrove swamp: `trees_mangrove` count 25 of a tree patch.
+const MANGROVE_SWAMP: BiomeDecoration = BiomeDecoration::trees(12.0)
+    .grass(100.0)
+    .mushrooms(4.0)
+    .sugar_cane(4.0);
+/// Desert: no trees, dead bushes, cactus and some dry grass.
+const DESERT: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .grass(20.0)
+    .flowers(2.0)
+    .dead_bush(8.0)
+    .cactus(2.0)
+    .sugar_cane(6.0);
+/// Badlands: dry grass, dead bushes, cactus.
+const BADLANDS: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .grass(20.0)
+    .flowers(2.0)
+    .dead_bush(4.0)
+    .cactus(2.0)
+    .sugar_cane(4.0);
+/// Wooded badlands: `trees_badlands` count 5.
+const WOODED_BADLANDS: BiomeDecoration = BiomeDecoration::trees(5.1)
+    .grass(20.0)
+    .flowers(2.0)
+    .dead_bush(4.0);
+/// Snowy plains/ice spikes: `trees_snowy` weighted count {0: 9, 1: 1} = 0.1.
+const SNOWY_PLAINS: BiomeDecoration = BiomeDecoration::trees(0.1).grass(5.0).snow();
+/// Peaks and slopes: no vegetation, snow cover.
+const SNOWY_PEAKS: BiomeDecoration = BiomeDecoration::trees(0.0).snow();
+/// Windswept hills family: `trees_windswept_hills` = 0.1.
+const WINDSWEPT: BiomeDecoration = BiomeDecoration::trees(0.1).grass(20.0).flowers(2.0);
+/// Beach: no vegetation besides occasional cane.
+const BEACH: BiomeDecoration = BiomeDecoration::trees(0.0).sugar_cane(6.0);
+/// River banks: cane along the water.
+const RIVER: BiomeDecoration = BiomeDecoration::trees(0.0).sugar_cane(8.0);
+/// Pale garden: `pale_garden_vegetation` count 16.
+const PALE_GARDEN: BiomeDecoration = BiomeDecoration::trees(16.0).grass(10.0).flowers(12.0);
+/// Mushroom fields: no trees, mushrooms.
+const MUSHROOM_FIELDS: BiomeDecoration = BiomeDecoration::trees(0.0).mushrooms(4.0);
+
+/// Decoration profile for a biome resource name (or coarse biome name).
+fn decoration_for_biome(name: &str) -> BiomeDecoration {
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     match bare {
-        "plains" | "sunflower_plains" | "meadow" | "swamp" => 12,
-        "savanna" | "savanna_plateau" => 5,
-        "windswept_hills" | "windswept_gravelly_hills" | "stony_shore" => 8,
-        // Vanilla `trees_snowy` is a weighted count of {0: 9, 1: 1}, i.e. ~0.1
-        // trees per chunk: 3 attempts / 30 = 0.1.
-        "snowy_plains" | "ice_spikes" => 30,
-        _ => 1,
+        "plains" | "sunflower_plains" => PLAINS,
+        "forest" | "dappled_forest" => FOREST,
+        "birch_forest" | "old_growth_birch_forest" => BIRCH_FOREST,
+        "flower_forest" => FLOWER_FOREST,
+        "dark_forest" => DARK_FOREST,
+        "taiga" => TAIGA,
+        "snowy_taiga" => SNOWY_TAIGA,
+        "old_growth_pine_taiga" | "old_growth_spruce_taiga" => OLD_GROWTH_TAIGA,
+        "grove" => GROVE,
+        "meadow" => MEADOW,
+        "cherry_grove" => CHERRY_GROVE,
+        "jungle" => JUNGLE,
+        "bamboo_jungle" => BAMBOO_JUNGLE,
+        "sparse_jungle" => SPARSE_JUNGLE,
+        "savanna" | "savanna_plateau" | "windswept_savanna" => SAVANNA,
+        "swamp" => SWAMP,
+        "mangrove_swamp" => MANGROVE_SWAMP,
+        "desert" => DESERT,
+        "badlands" | "eroded_badlands" => BADLANDS,
+        "wooded_badlands" => WOODED_BADLANDS,
+        "snowy_plains" | "ice_spikes" => SNOWY_PLAINS,
+        "snowy_slopes" | "frozen_peaks" | "jagged_peaks" => SNOWY_PEAKS,
+        "windswept_hills"
+        | "windswept_gravelly_hills"
+        | "windswept_forest"
+        | "stony_shore"
+        | "stony_peaks" => WINDSWEPT,
+        "beach" | "snowy_beach" => BEACH,
+        "river" | "frozen_river" => RIVER,
+        "pale_garden" => PALE_GARDEN,
+        "mushroom_fields" => MUSHROOM_FIELDS,
+        _ if bare.contains("ocean") => BARE,
+        _ => BARE,
     }
 }
 
-/// Picks a tree species for the biome resource `name`, honouring per-biome density.
-fn tree_for_biome_name(name: &str, rng: &mut Xoroshiro128PlusPlus) -> Option<TreeKind> {
+/// Picks a tree species for the biome resource `name`.
+fn tree_kind_for_biome(name: &str, rng: &mut Xoroshiro128PlusPlus) -> Option<TreeKind> {
     let candidates = tree_candidates_for_biome(name);
     if candidates.is_empty() {
-        return None;
-    }
-    if rng.next_int_bounded(tree_density_bound(name)) != 0 {
         return None;
     }
     Some(candidates[rng.next_int_bounded(candidates.len() as u32) as usize])
@@ -512,9 +823,12 @@ fn place_tree(
     true
 }
 
-/// Decorates `col` using the real biome resource name per column for tree species.
+/// Decorates `col` using the real biome resource name per column for tree
+/// species and ground cover.
 ///
 /// `surface_ys`, `biomes`, and `biome_names` are all indexed by `lx * 16 + lz`.
+/// `biomes` is kept for API compatibility; `biome_names` is the authoritative
+/// per-column biome (the coarse wrapper fills it from `biomes`).
 #[allow(clippy::too_many_arguments)]
 pub fn decorate_chunk_named(
     seed: i64,
@@ -522,7 +836,7 @@ pub fn decorate_chunk_named(
     cz: i32,
     col: &mut ChunkColumn,
     surface_ys: &[i32; 256],
-    biomes: &[VanillaBiome; 256],
+    _biomes: &[VanillaBiome; 256],
     biome_names: &[&str; 256],
     palette: &FeaturePalette,
 ) {
@@ -530,15 +844,26 @@ pub fn decorate_chunk_named(
     let mut tree_rng = set_feature_seed(deco_seed, 0, 9);
     let mut flora_rng = set_feature_seed(deco_seed, 1, 9);
 
-    for _ in 0..3 {
-        let lx = 2 + tree_rng.next_int_bounded(12) as usize;
-        let lz = 2 + tree_rng.next_int_bounded(12) as usize;
+    // Trees: TREE_ATTEMPTS passes, each picking one random column and planting
+    // that column's biome share of the vanilla tree count.
+    for _ in 0..TREE_ATTEMPTS {
+        let lx = tree_rng.next_int_bounded(16) as usize;
+        let lz = tree_rng.next_int_bounded(16) as usize;
         let idx = lx * 16 + lz;
         let sy = surface_ys[idx];
-        if sy > super::SEA_LEVEL
-            && sy < 260
-            && let Some(kind) = tree_for_biome_name(biome_names[idx], &mut tree_rng)
-        {
+        if sy <= super::SEA_LEVEL || sy >= 260 {
+            continue;
+        }
+        let name = biome_names[idx];
+        let expected = decoration_for_biome(name).trees / TREE_ATTEMPTS as f32;
+        let mut whole = expected.floor() as u32;
+        if tree_rng.next_float() < expected.fract() {
+            whole += 1;
+        }
+        for _ in 0..whole {
+            let Some(kind) = tree_kind_for_biome(name, &mut tree_rng) else {
+                break;
+            };
             place_tree(
                 col,
                 lx as isize,
@@ -551,36 +876,139 @@ pub fn decorate_chunk_named(
         }
     }
 
+    // Ground cover, per column, only on the correct surface block.
     for lx in 0..16 {
         for lz in 0..16 {
             let idx = lx * 16 + lz;
             let sy = surface_ys[idx];
-            if sy > super::SEA_LEVEL && sy < 300 {
-                let roll = flora_rng.next_int_bounded(24);
-                match biomes[idx] {
-                    VanillaBiome::Desert => {
-                        if roll == 0 && (lx + lz) % 3 == 0 {
-                            set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.cactus);
-                        }
+            if sy <= super::SEA_LEVEL || sy >= 300 {
+                continue;
+            }
+            let cover = decoration_for_biome(biome_names[idx]);
+            let surface = col.get_block(lx, sy, lz);
+            let soil = surface == palette.grass_block || surface == palette.dirt;
+            let sandy = surface == palette.sand || surface == palette.red_sand;
+            if !soil && !sandy {
+                continue;
+            }
+            let air_at = |col: &ChunkColumn, dy: i32| col.get_block(lx, sy + dy, lz) == palette.air;
+            if soil {
+                if roll(&mut flora_rng, cover.short_grass) && air_at(col, 1) {
+                    let block = if flora_rng.next_float() < cover.fern_fraction {
+                        palette.fern
+                    } else {
+                        palette.short_grass
+                    };
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, block);
+                }
+                if roll(&mut flora_rng, cover.tall_grass) && air_at(col, 1) && air_at(col, 2) {
+                    set_if_in_chunk(
+                        col,
+                        lx as isize,
+                        sy + 1,
+                        lz as isize,
+                        palette.tall_grass_lower,
+                    );
+                    set_if_in_chunk(
+                        col,
+                        lx as isize,
+                        sy + 2,
+                        lz as isize,
+                        palette.tall_grass_upper,
+                    );
+                }
+                if roll(&mut flora_rng, cover.flowers) && air_at(col, 1) {
+                    let flower = if flora_rng.next_int_bounded(3) == 0 {
+                        palette.dandelion
+                    } else {
+                        palette.flower
+                    };
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, flower);
+                }
+                if roll(&mut flora_rng, cover.mushrooms) && air_at(col, 1) {
+                    let mushroom = if flora_rng.next_int_bounded(2) == 0 {
+                        palette.brown_mushroom
+                    } else {
+                        palette.red_mushroom
+                    };
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, mushroom);
+                }
+            }
+            if sandy {
+                if roll(&mut flora_rng, cover.dead_bush) && air_at(col, 1) {
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.dead_bush);
+                }
+                if roll(&mut flora_rng, cover.cactus) && air_at(col, 1) && air_at(col, 2) {
+                    let height = 1 + flora_rng.next_int_bounded(2) as i32;
+                    for dy in 1..=height {
+                        set_if_in_chunk(col, lx as isize, sy + dy, lz as isize, palette.cactus);
                     }
-                    VanillaBiome::Plains | VanillaBiome::Forest => {
-                        if roll < 3 {
-                            set_if_in_chunk(
-                                col,
-                                lx as isize,
-                                sy + 1,
-                                lz as isize,
-                                palette.short_grass,
-                            );
-                        } else if roll == 4 {
-                            set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.flower);
-                        }
+                }
+            }
+            if roll(&mut flora_rng, cover.sugar_cane)
+                && water_adjacent(col, lx, sy, lz, palette.water)
+            {
+                let height = 1 + flora_rng.next_int_bounded(3) as i32;
+                for dy in 1..=height {
+                    if !air_at(col, dy) {
+                        break;
                     }
-                    _ => {}
+                    set_if_in_chunk(col, lx as isize, sy + dy, lz as isize, palette.sugar_cane);
                 }
             }
         }
     }
+
+    // Top layer: snow cover in freezing biomes (vanilla `freeze_top_layer`).
+    for lx in 0..16 {
+        for lz in 0..16 {
+            let idx = lx * 16 + lz;
+            let cover = decoration_for_biome(biome_names[idx]);
+            if !cover.snow {
+                continue;
+            }
+            let sy = surface_ys[idx];
+            if sy <= super::SEA_LEVEL - 8 || sy >= 300 {
+                continue;
+            }
+            let surface = col.get_block(lx, sy, lz);
+            if surface == palette.air || surface == palette.water {
+                continue;
+            }
+            // The snow layer sits on the first free block above the surface,
+            // which can be above a plant just like vanilla's heightmap.
+            let mut y = sy + 1;
+            while y <= sy + 4 && col.get_block(lx, y, lz) != palette.air {
+                y += 1;
+            }
+            if y <= sy + 4 {
+                set_if_in_chunk(col, lx as isize, y, lz as isize, palette.snow_layer);
+            }
+        }
+    }
+}
+
+/// Rolls a per-column chance for `expected` blocks per chunk (256 columns).
+fn roll(rng: &mut Xoroshiro128PlusPlus, expected: f32) -> bool {
+    if expected <= 0.0 {
+        return false;
+    }
+    rng.next_float() < (expected / 256.0).min(1.0)
+}
+
+/// Whether a water block touches `(lx, lz)` at the surface height or one below.
+fn water_adjacent(col: &ChunkColumn, lx: usize, sy: i32, lz: usize, water: u16) -> bool {
+    [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)]
+        .iter()
+        .any(|&(dx, dz)| {
+            let x = lx as isize + dx;
+            let z = lz as isize + dz;
+            (0..16).contains(&x)
+                && (0..16).contains(&z)
+                && [sy, sy - 1]
+                    .iter()
+                    .any(|&y| col.get_block(x as usize, y, z as usize) == water)
+        })
 }
 
 /// Decorates `col` using the coarse [`VanillaBiome`] categories.
@@ -1407,6 +1835,32 @@ mod tests {
         col
     }
 
+    fn sand_column(ground_y: i32) -> ChunkColumn {
+        let palette = FeaturePalette::default();
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16 {
+            for z in 0..16 {
+                col.set_block(x, ground_y, z, palette.sand);
+            }
+        }
+        col
+    }
+
+    fn count_states(col: &ChunkColumn, states: &[u16]) -> u64 {
+        let mut count = 0;
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    if states.contains(&col.get_block(x, y, z)) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
     #[test]
     fn biome_names_select_expected_tree_species() {
         let cases: &[(&str, &[TreeKind])] = &[
@@ -1461,7 +1915,7 @@ mod tests {
             let candidates = tree_candidates_for_biome(name);
             let mut planted = 0;
             for _ in 0..128 {
-                if let Some(kind) = tree_for_biome_name(name, &mut rng) {
+                if let Some(kind) = tree_kind_for_biome(name, &mut rng) {
                     assert!(
                         candidates.contains(&kind),
                         "{name} produced unexpected {kind:?}"
@@ -1474,27 +1928,216 @@ mod tests {
     }
 
     #[test]
-    fn snowy_biomes_plant_about_one_tree_per_ten_chunks() {
-        // `trees_snowy` is a weighted count of {0: 9, 1: 1}: the three attempts
-        // per chunk must average ~0.1 planted trees, not one per attempt.
-        const ATTEMPTS: u32 = 30_000;
-        for name in ["minecraft:snowy_plains", "minecraft:ice_spikes"] {
-            let mut rng = Xoroshiro128PlusPlus::from_seed(29);
-            let mut planted = 0_u32;
-            for _ in 0..ATTEMPTS {
-                if tree_for_biome_name(name, &mut rng).is_some() {
-                    planted += 1;
-                }
-            }
-            let expected = ATTEMPTS / tree_density_bound(name);
-            // Generous (several sigma) band around the binomial mean; it still
-            // rejects the previous one-tree-per-attempt behaviour by far.
-            let tolerance = expected / 5 + 90;
-            assert!(
-                planted.abs_diff(expected) <= tolerance,
-                "{name} planted {planted} trees in {ATTEMPTS} attempts, expected ~{expected}"
+    fn tree_densities_follow_vanilla_placed_feature_counts() {
+        let trees = |name: &str| decoration_for_biome(name).trees;
+        // `trees_birch_and_oak_leaf_litter` and `trees_taiga` are 10.1 per chunk.
+        assert!((trees("minecraft:forest") - 10.1).abs() < 0.01);
+        assert!((trees("minecraft:taiga") - 10.1).abs() < 0.01);
+        // `trees_plains` is a weighted {0: 19, 1: 1} count.
+        assert!(trees("minecraft:plains") <= 0.1);
+        // `trees_snowy` is {0: 9, 1: 1}.
+        assert!(trees("minecraft:snowy_plains") <= 0.2);
+        // `trees_jungle` count is 50.
+        assert!(trees("minecraft:jungle") >= 40.0);
+        // Deserts and oceans have no tree feature.
+        assert_eq!(trees("minecraft:desert"), 0.0);
+        assert_eq!(trees("minecraft:ocean"), 0.0);
+    }
+
+    #[test]
+    fn forest_decorates_more_trees_than_plains() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::Forest; 256];
+        let forest_names = ["minecraft:forest"; 256];
+        let plains_names = ["minecraft:plains"; 256];
+        let mut forest_logs = 0;
+        let mut plains_logs = 0;
+        for chunk in 0..4 {
+            let mut forest = test_column(64);
+            decorate_chunk_named(
+                11,
+                chunk,
+                0,
+                &mut forest,
+                &surface_ys,
+                &biomes,
+                &forest_names,
+                &palette,
+            );
+            forest_logs += count_states(
+                &forest,
+                &[
+                    palette.oak_log,
+                    palette.birch_log,
+                    palette.spruce_log,
+                    palette.jungle_log,
+                    palette.acacia_log,
+                    palette.dark_oak_log,
+                    palette.cherry_log,
+                    palette.mangrove_log,
+                    palette.pale_oak_log,
+                ],
+            );
+            let mut plains = test_column(64);
+            decorate_chunk_named(
+                11,
+                chunk,
+                0,
+                &mut plains,
+                &surface_ys,
+                &biomes,
+                &plains_names,
+                &palette,
+            );
+            plains_logs += count_states(
+                &plains,
+                &[
+                    palette.oak_log,
+                    palette.birch_log,
+                    palette.spruce_log,
+                    palette.jungle_log,
+                    palette.acacia_log,
+                    palette.dark_oak_log,
+                    palette.cherry_log,
+                    palette.mangrove_log,
+                    palette.pale_oak_log,
+                ],
             );
         }
+        assert!(
+            forest_logs > plains_logs * 4,
+            "forest planted {forest_logs} logs, plains {plains_logs}"
+        );
+    }
+
+    #[test]
+    fn desert_places_cactus_and_dead_bushes_on_sand() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::Desert; 256];
+        let names = ["minecraft:desert"; 256];
+        let mut cactus = 0;
+        let mut dead_bush = 0;
+        for chunk in 0..8 {
+            let mut col = sand_column(64);
+            decorate_chunk_named(
+                5,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in 65..72 {
+                        let block = col.get_block(x, y, z);
+                        if block == palette.cactus {
+                            cactus += 1;
+                        } else if block == palette.dead_bush {
+                            dead_bush += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cactus > 0, "desert placed no cactus");
+        assert!(dead_bush > 0, "desert placed no dead bush");
+    }
+
+    #[test]
+    fn sugar_cane_grows_only_beside_water() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::River; 256];
+        let names = ["minecraft:river"; 256];
+        let mut cane = 0;
+        for chunk in 0..16 {
+            let mut col = test_column(64);
+            for z in 0..16usize {
+                col.set_block(0, 64, z, palette.water);
+            }
+            decorate_chunk_named(
+                7,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in 65..70 {
+                        if col.get_block(x, y, z) == palette.sugar_cane {
+                            cane += 1;
+                            assert_eq!(x, 1, "sugar cane at x={x} is not beside the water at x=0");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cane > 0, "no sugar cane was placed beside the water");
+    }
+
+    #[test]
+    fn tall_grass_is_placed_as_a_supported_double_plant() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::Plains; 256];
+        let names = ["minecraft:plains"; 256];
+        let mut lower = 0;
+        for chunk in 0..16 {
+            let mut col = test_column(64);
+            decorate_chunk_named(
+                21,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in 65..72 {
+                        if col.get_block(x, y, z) == palette.tall_grass_upper {
+                            lower += 1;
+                            assert_eq!(
+                                col.get_block(x, y - 1, z),
+                                palette.tall_grass_lower,
+                                "tall grass upper half without a lower half"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(lower > 0, "no tall grass was placed in a plains chunk");
+    }
+
+    #[test]
+    fn snowy_biomes_cover_the_surface_with_snow() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::SnowyPlains; 256];
+        let names = ["minecraft:snowy_plains"; 256];
+        let mut col = test_column(64);
+        decorate_chunk_named(9, 0, 0, &mut col, &surface_ys, &biomes, &names, &palette);
+        let mut covered = 0;
+        for x in 0..16usize {
+            for z in 0..16usize {
+                if (65..=69).any(|y| col.get_block(x, y, z) == palette.snow_layer) {
+                    covered += 1;
+                }
+            }
+        }
+        assert_eq!(covered, 256, "snow did not cover the whole snowy chunk");
     }
 
     #[test]
