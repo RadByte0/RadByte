@@ -1,5 +1,6 @@
 //! Vanilla Minecraft 26.3 Overworld terrain, biome, cave, aquifer, surface-rule, and ore generator.
 
+pub mod aquifer;
 pub mod biome;
 #[allow(missing_docs)]
 pub mod biome_ids;
@@ -204,7 +205,8 @@ pub struct VanillaOverworldGenerator {
     final_density: DensityFunction,
     /// `true` when `final_density` is the resolved vanilla noise router.
     datapack_density: bool,
-    /// Resolved `preliminary_surface_level` used to separate sky water from aquifers.
+    /// Resolved `chunk_surface_level`/`preliminary_surface_level` density
+    /// function: separates sky water from aquifers and feeds the aquifer.
     preliminary_surface_level: Option<DensityFunction>,
     /// Resolved 6D climate functions from the datapack noise router.
     climate_router: Option<ClimateRouter>,
@@ -699,6 +701,9 @@ impl VanillaOverworldGenerator {
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
         let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
+        // Noise-based aquifer for this chunk; `None` keeps the heuristic fluid
+        // selection as the documented fallback.
+        let mut aquifer = self.build_aquifer();
         let mut col =
             ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
         let mut surface_ys = [MIN_WORLD_Y; 256];
@@ -768,21 +773,11 @@ impl VanillaOverworldGenerator {
                                 };
                             if density <= 0.0 {
                                 if self.datapack_density {
-                                    let (px, py, pz) =
-                                        (f64::from(wx), f64::from(wy), f64::from(wz));
-                                    if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
-                                        palette.water
-                                    } else if f64::from(wy) <= preliminary_surface {
-                                        if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
-                                            palette.lava
-                                        } else if self.aquifer_is_water(px, py, pz) {
-                                            palette.water
-                                        } else {
-                                            palette.air
-                                        }
-                                    } else {
-                                        palette.air
-                                    }
+                                    let fluid = aquifer.as_mut().map_or_else(
+                                        || self.heuristic_fluid(wx, wy, wz, preliminary_surface),
+                                        |aquifer| aquifer.substance(wx, wy, wz, density),
+                                    );
+                                    Self::aquifer_block(fluid, palette)
                                 } else if wy <= SEA_LEVEL {
                                     palette.water
                                 } else {
@@ -844,20 +839,11 @@ impl VanillaOverworldGenerator {
                                 self.compute_3d_density_offset(wx, wy, wz)
                             };
                         if density <= 0.0 {
-                            let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
-                            if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
-                                palette.water
-                            } else if f64::from(wy) <= preliminary_surface {
-                                if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
-                                    palette.lava
-                                } else if self.aquifer_is_water(px, py, pz) {
-                                    palette.water
-                                } else {
-                                    palette.air
-                                }
-                            } else {
-                                palette.air
-                            }
+                            let fluid = aquifer.as_mut().map_or_else(
+                                || self.heuristic_fluid(wx, wy, wz, preliminary_surface),
+                                |aquifer| aquifer.substance(wx, wy, wz, density),
+                            );
+                            Self::aquifer_block(fluid, palette)
                         } else {
                             palette.stone
                         }
@@ -991,6 +977,69 @@ impl VanillaOverworldGenerator {
         );
 
         col
+    }
+
+    /// Builds the documented noise-based aquifer for one chunk.
+    ///
+    /// The aquifer is created from the resolved `preliminary_surface_level`
+    /// density function and the four aquifer noises; the erosion/depth router
+    /// functions provide the documented exclusion region. Returns `None` when
+    /// the surface level function is unavailable (for example on the legacy
+    /// no-datapack path), in which case generation keeps the heuristic fluid
+    /// selection of [`Self::aquifer_is_water`].
+    fn build_aquifer(&self) -> Option<aquifer::Aquifer> {
+        let surface_level = self.preliminary_surface_level.clone()?;
+        let exclusion = self
+            .climate_router
+            .as_ref()
+            .map(|router| (router.erosion.clone(), router.depth.clone()));
+        Some(aquifer::Aquifer::new(
+            SEA_LEVEL,
+            aquifer::AquiferNoises {
+                barrier: self.aquifer_barrier.clone(),
+                fluid_level_floodedness: self.aquifer_fluid_level_floodedness.clone(),
+                fluid_level_spread: self.aquifer_fluid_level_spread.clone(),
+                lava: self.aquifer_lava.clone(),
+            },
+            surface_level,
+            exclusion,
+            Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory(),
+        ))
+    }
+
+    /// Maps an aquifer substance decision to a block state.
+    fn aquifer_block(fluid: aquifer::AquiferFluid, palette: &VanillaBlockPalette) -> u16 {
+        match fluid {
+            aquifer::AquiferFluid::Air => palette.air,
+            aquifer::AquiferFluid::Water => palette.water,
+            aquifer::AquiferFluid::Lava => palette.lava,
+            aquifer::AquiferFluid::Solid => palette.stone,
+        }
+    }
+
+    /// Heuristic fluid selection used as the fallback when no aquifer can be
+    /// constructed (missing `preliminary_surface_level`).
+    fn heuristic_fluid(
+        &self,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        preliminary_surface: f64,
+    ) -> aquifer::AquiferFluid {
+        let (px, py, pz) = (f64::from(wx), f64::from(wy), f64::from(wz));
+        if wy <= SEA_LEVEL && f64::from(wy) > preliminary_surface {
+            aquifer::AquiferFluid::Water
+        } else if f64::from(wy) <= preliminary_surface {
+            if wy <= -54 && self.aquifer_lava.sample(px, py, pz) > 0.0 {
+                aquifer::AquiferFluid::Lava
+            } else if self.aquifer_is_water(px, py, pz) {
+                aquifer::AquiferFluid::Water
+            } else {
+                aquifer::AquiferFluid::Air
+            }
+        } else {
+            aquifer::AquiferFluid::Air
+        }
     }
 
     /// Approximates vanilla `NoiseBasedAquifer` substance selection: the barrier
@@ -1156,18 +1205,19 @@ fn ore_state_for(wy: i32, deep: bool, mountain: bool, palette: &VanillaBlockPale
     if deep { deepslate } else { normal }
 }
 
-/// Whether the column at `(lx, lz)` is steep: the column surface rises by at
-/// least 3 blocks to the west (`lx - 1`) or south (`lz + 1`) of it.
+/// Whether the column at `(lx, lz)` is steep: the surface drops by at least 4
+/// blocks from west (`lx - 1`) to east (`lx + 1`), or rises by at least 4 blocks
+/// from north (`lz - 1`) to south (`lz + 1`).
 ///
-/// At the west/south chunk edge the missing neighbour is clamped to the column
-/// itself, so the step test is `false` there. This is a deliberate
-/// approximation: vanilla 26.3 evaluates steepness per position and is known to
-/// be order-dependent at chunk borders.
+/// At chunk edges the missing neighbour is clamped to the column itself. This
+/// is a deliberate approximation: vanilla 26.3 evaluates steepness per position
+/// and is known to be order-dependent at chunk borders.
 fn steep_column(surface_ys: &[i32; 256], lx: usize, lz: usize) -> bool {
-    let here = surface_ys[lx * 16 + lz];
     let west = surface_ys[lx.saturating_sub(1) * 16 + lz];
+    let east = surface_ys[(lx + 1).min(15) * 16 + lz];
+    let north = surface_ys[lx * 16 + lz.saturating_sub(1)];
     let south = surface_ys[lx * 16 + (lz + 1).min(15)];
-    west - here >= 3 || south - here >= 3
+    east - west <= -4 || south - north >= 4
 }
 
 #[cfg(test)]
@@ -1221,25 +1271,27 @@ mod tests {
     }
 
     #[test]
-    fn steep_column_detects_west_and_south_flanks_and_clamps_edges() {
+    fn steep_column_uses_two_sided_gradients_and_clamps_edges() {
         let mut surface_ys = [64_i32; 256];
         // Flat chunk: nothing is steep.
         assert!(!steep_column(&surface_ys, 8, 8));
 
-        // A 3-block step up to the west makes the eastern column steep.
+        // A 4-block drop from west to east marks the column steep.
+        surface_ys[7 * 16 + 8] = 68;
+        assert!(steep_column(&surface_ys, 8, 8));
+        // A 3-block difference is below the threshold.
         surface_ys[7 * 16 + 8] = 67;
-        assert!(steep_column(&surface_ys, 8, 8));
-        assert!(!steep_column(&surface_ys, 7, 8));
-        surface_ys[7 * 16 + 8] = 66;
         assert!(!steep_column(&surface_ys, 8, 8));
+        surface_ys[7 * 16 + 8] = 64;
 
-        // A 3-block step up to the south makes the northern column steep.
-        surface_ys[8 * 16 + 9] = 67;
+        // A 4-block rise from north to south marks the column steep.
+        surface_ys[8 * 16 + 9] = 68;
         assert!(steep_column(&surface_ys, 8, 8));
 
-        // At the west/south border the neighbour is clamped to the column itself.
-        surface_ys[15 * 16 + 15] = 64;
-        assert!(!steep_column(&surface_ys, 0, 15));
+        // Flat chunk at the border: the clamped neighbours equal the column.
+        let flat = [64_i32; 256];
+        assert!(!steep_column(&flat, 0, 15));
+        assert!(!steep_column(&flat, 15, 0));
     }
 
     #[test]
