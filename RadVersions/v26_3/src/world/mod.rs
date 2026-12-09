@@ -296,6 +296,9 @@ pub struct WorldState {
     access_counter: u64,
     max_cached_chunks: usize,
     generator: worldgen::WorldGenerator,
+    /// Vanilla datapack (server jar or extracted datapack root) used to build
+    /// the seeded generators; `None` keeps the hand-written approximation.
+    datapack_path: Option<PathBuf>,
     /// Vanilla generators keyed by `(dimension, seed)` so parallel chunk
     /// workers share one instance instead of rebuilding noise/density state
     /// per chunk. Guarded by a short-lived mutex; never held during generation.
@@ -429,6 +432,7 @@ impl WorldState {
             access_counter: 0,
             max_cached_chunks: DEFAULT_MAX_CACHED_CHUNKS,
             generator: worldgen::WorldGenerator::Flat,
+            datapack_path: default_datapack_path(),
             generator_cache: Mutex::new(GeneratorCache::default()),
         }
     }
@@ -448,6 +452,26 @@ impl WorldState {
     #[must_use]
     pub fn with_generator(mut self, generator: worldgen::WorldGenerator) -> Self {
         self.generator = generator;
+        match self.generator_cache.get_mut() {
+            Ok(cache) => cache.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
+        self
+    }
+
+    /// Overrides the vanilla datapack used by seeded generation.
+    ///
+    /// `path` may be the vanilla server jar (`server-26.3.jar`), an extracted
+    /// datapack root containing `data/minecraft/worldgen`, or that `worldgen`
+    /// directory itself. Paths that do not exist or contain no datapack are
+    /// ignored, leaving the generator on the hand-written approximation.
+    ///
+    /// Like [`Self::with_generator`], this clears the generator cache because
+    /// every cached entry was built from the previous datapack.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn with_datapack_path(mut self, path: Option<PathBuf>) -> Self {
+        self.datapack_path = path.as_deref().and_then(datapack_root);
         match self.generator_cache.get_mut() {
             Ok(cache) => cache.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
@@ -855,7 +879,13 @@ impl WorldState {
             .generator_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resolve(self.generator, self.worldgen_palette, dim);
+            .resolve(
+                self.generator,
+                self.worldgen_palette,
+                self.datapack_path.as_deref(),
+                self.registries.provider().as_ref(),
+                dim,
+            );
         GenerationHandles {
             dim,
             world_dir: self.world_dir.clone(),
@@ -993,10 +1023,7 @@ impl WorldState {
 /// instead of rebuilding the noise/density state for every chunk.
 #[derive(Clone)]
 enum CachedVanillaGenerator {
-    Overworld(
-        Arc<vanilla::VanillaOverworldGenerator>,
-        vanilla::VanillaBlockPalette,
-    ),
+    Overworld(CachedOverworldGenerator),
     Nether(
         Arc<vanilla::nether::VanillaNetherGenerator>,
         vanilla::nether::NetherBlockPalette,
@@ -1007,10 +1034,31 @@ enum CachedVanillaGenerator {
     ),
 }
 
+/// A cached Overworld generator together with the palette it renders with and
+/// how it was constructed.
+#[derive(Clone)]
+struct CachedOverworldGenerator {
+    generator: Arc<vanilla::VanillaOverworldGenerator>,
+    palette: vanilla::VanillaBlockPalette,
+    /// Provenance of `generator`, inspected by tests to distinguish the
+    /// datapack-backed path from the approximation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    source: GeneratorSource,
+}
+
+/// How a cached Overworld generator was constructed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneratorSource {
+    /// Hand-written approximation ([`vanilla::VanillaOverworldGenerator::new`]).
+    Approximation,
+    /// Vanilla datapack ([`vanilla::VanillaOverworldGenerator::from_datapack_checked`]).
+    Datapack,
+}
+
 impl CachedVanillaGenerator {
     fn generate(&self, cx: i32, cz: i32) -> ChunkColumn {
         match self {
-            Self::Overworld(generator, palette) => generator.generate_chunk(cx, cz, palette),
+            Self::Overworld(cached) => cached.generator.generate_chunk(cx, cz, &cached.palette),
             Self::Nether(generator, palette) => generator.generate_chunk(cx, cz, palette),
             Self::End(generator, palette) => generator.generate_chunk(cx, cz, palette),
         }
@@ -1038,6 +1086,8 @@ impl GeneratorCache {
         &mut self,
         generator: worldgen::WorldGenerator,
         palette: Option<worldgen::WorldgenPalette>,
+        datapack_path: Option<&Path>,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
         dim: worldgen::DimensionId,
     ) -> Option<CachedVanillaGenerator> {
         let worldgen::WorldGenerator::Seeded(seed) = generator else {
@@ -1050,8 +1100,7 @@ impl GeneratorCache {
         }
         let cached = match dim {
             worldgen::DimensionId::Overworld => CachedVanillaGenerator::Overworld(
-                Arc::new(vanilla::VanillaOverworldGenerator::new(seed)),
-                vanilla::VanillaBlockPalette::from_worldgen(&palette),
+                cached_overworld_generator(seed, &palette, datapack_path, provider),
             ),
             worldgen::DimensionId::Nether => CachedVanillaGenerator::Nether(
                 Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed)),
@@ -1065,6 +1114,98 @@ impl GeneratorCache {
         self.entries.insert((dim, seed), cached.clone());
         Some(cached)
     }
+}
+
+/// Builds the Overworld generator for `seed`, preferring the vanilla datapack.
+///
+/// The datapack is parsed at most once per cached `(dimension, seed)` entry and
+/// the resulting generator is then shared through the cache; it is never
+/// rebuilt per chunk. When no datapack is available, or it cannot provide the
+/// required noise router, generation falls back to the hand-written
+/// approximation from [`vanilla::VanillaOverworldGenerator::new`].
+fn cached_overworld_generator(
+    seed: i64,
+    palette: &worldgen::WorldgenPalette,
+    datapack_path: Option<&Path>,
+    provider: &dyn rad_core::registry_provider::RegistryProvider,
+) -> CachedOverworldGenerator {
+    let palette = vanilla::VanillaBlockPalette::from_worldgen(palette);
+    let Some(path) = datapack_path else {
+        return CachedOverworldGenerator {
+            generator: Arc::new(vanilla::VanillaOverworldGenerator::new(seed)),
+            palette,
+            source: GeneratorSource::Approximation,
+        };
+    };
+    let pack = vanilla::datapack::VanillaDatapack::load_from_jar_or_fallback(Some(path));
+    match vanilla::VanillaOverworldGenerator::from_datapack_checked(seed, &pack, provider) {
+        Ok(generator) => CachedOverworldGenerator {
+            generator: Arc::new(generator),
+            palette,
+            source: GeneratorSource::Datapack,
+        },
+        Err(reason) => {
+            warn!(
+                datapack = %path.display(),
+                %reason,
+                "vanilla datapack generator unavailable; falling back to the hand-written approximation"
+            );
+            CachedOverworldGenerator {
+                generator: Arc::new(vanilla::VanillaOverworldGenerator::new(seed)),
+                palette,
+                source: GeneratorSource::Approximation,
+            }
+        }
+    }
+}
+
+/// Resolves the vanilla datapack used by the in-game generator.
+///
+/// The versions directory is provided at startup (`--versions-dir` or the
+/// config directory) and stored by the ABI layer, so it is already reachable
+/// here. The datapack is looked up under `<versions>/<minecraft_version>/`:
+///
+/// 1. `server-<version>.jar` (the vanilla server jar), if present;
+/// 2. the version directory itself when it contains an extracted
+///    `data/minecraft/worldgen` tree.
+///
+/// Returns `None` when neither exists, in which case seeded generation keeps
+/// using the hand-written approximation.
+fn default_datapack_path() -> Option<PathBuf> {
+    let versions_dir = crate::abi::runtime_versions_dir()?;
+    let version = rad_core::MINECRAFT_VERSION;
+    let version_dir = versions_dir.join(version);
+    let jar = version_dir.join(format!("server-{version}.jar"));
+    if jar.is_file() {
+        return Some(jar);
+    }
+    datapack_root(&version_dir)
+}
+
+/// Normalizes `path` to a root the datapack loader understands.
+///
+/// Accepts a jar file, a directory containing `data/minecraft/worldgen`, or
+/// the `data/minecraft/worldgen` directory itself (its ancestor root is
+/// returned, as the loader expects entries prefixed with `data/minecraft/`).
+fn datapack_root(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    if path
+        .join("data")
+        .join("minecraft")
+        .join("worldgen")
+        .is_dir()
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.ends_with(Path::new("data").join("minecraft").join("worldgen")) {
+        return path.ancestors().nth(3).map(Path::to_path_buf);
+    }
+    None
 }
 
 /// Snapshot of everything needed to generate chunk columns without the world lock.
@@ -1484,9 +1625,9 @@ mod tests {
         let first = world.prepare_generation(worldgen::DimensionId::Overworld);
         let second = world.prepare_generation(worldgen::DimensionId::Overworld);
         match (cached_generator(&first), cached_generator(&second)) {
-            (CachedVanillaGenerator::Overworld(a, _), CachedVanillaGenerator::Overworld(b, _)) => {
+            (CachedVanillaGenerator::Overworld(a), CachedVanillaGenerator::Overworld(b)) => {
                 assert!(
-                    Arc::ptr_eq(a, b),
+                    Arc::ptr_eq(&a.generator, &b.generator),
                     "same seed and dimension must share one generator Arc"
                 )
             }
@@ -1513,14 +1654,131 @@ mod tests {
         let world = world.with_generator(worldgen::WorldGenerator::Seeded(2));
         let second = world.prepare_generation(worldgen::DimensionId::Overworld);
         match (cached_generator(&first), cached_generator(&second)) {
-            (CachedVanillaGenerator::Overworld(a, _), CachedVanillaGenerator::Overworld(b, _)) => {
+            (CachedVanillaGenerator::Overworld(a), CachedVanillaGenerator::Overworld(b)) => {
                 assert!(
-                    !Arc::ptr_eq(a, b),
+                    !Arc::ptr_eq(&a.generator, &b.generator),
                     "changing the seed must not reuse the old generator"
                 )
             }
             _ => panic!("expected two Overworld generators"),
         }
+    }
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rad_datapack_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Writes a minimal extracted datapack that `from_datapack_checked` can
+    /// resolve: an overworld noise setting with a final-density router, the
+    /// five required climate noises, and one constant density function.
+    fn write_synthetic_datapack(root: &Path) {
+        let worldgen = root.join("data").join("minecraft").join("worldgen");
+        let write = |relative: &str, contents: &str| {
+            let path = worldgen.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "noise_settings/overworld.json",
+            r#"{
+                "sea_level": 63,
+                "noise": {"min_y": -64, "height": 384},
+                "default_block": "minecraft:stone",
+                "default_fluid": "minecraft:water",
+                "noise_router": {"final_density": "minecraft:test_density"}
+            }"#,
+        );
+        for noise in [
+            "temperature",
+            "vegetation",
+            "continentalness",
+            "erosion",
+            "ridge",
+        ] {
+            write(&format!("noise/{noise}.json"), "{}");
+        }
+        write(
+            "density_function/test_density.json",
+            r#"{"type": "minecraft:constant", "argument": 1.0}"#,
+        );
+    }
+
+    #[test]
+    fn datapack_path_resolves_a_cached_datapack_backed_generator() {
+        let dir = unique_temp_dir("backed");
+        write_synthetic_datapack(&dir);
+        let world = seeded_world(0xDA7A).with_datapack_path(Some(dir.clone()));
+
+        let first = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match cached_generator(&first) {
+            CachedVanillaGenerator::Overworld(cached) => {
+                assert_eq!(cached.source, GeneratorSource::Datapack);
+            }
+            _ => panic!("expected an Overworld generator"),
+        }
+
+        // The datapack-backed generator is cached, never rebuilt per batch.
+        let second = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match (cached_generator(&first), cached_generator(&second)) {
+            (CachedVanillaGenerator::Overworld(a), CachedVanillaGenerator::Overworld(b)) => {
+                assert!(
+                    Arc::ptr_eq(&a.generator, &b.generator),
+                    "datapack-backed generator must be reused from the cache"
+                );
+            }
+            _ => panic!("expected two Overworld generators"),
+        }
+
+        // A path pointing straight at `data/minecraft/worldgen` is accepted too.
+        let worldgen_dir = dir.join("data").join("minecraft").join("worldgen");
+        let direct = seeded_world(0xDA7A).with_datapack_path(Some(worldgen_dir));
+        let handles = direct.prepare_generation(worldgen::DimensionId::Overworld);
+        match cached_generator(&handles) {
+            CachedVanillaGenerator::Overworld(cached) => {
+                assert_eq!(cached.source, GeneratorSource::Datapack);
+            }
+            _ => panic!("expected an Overworld generator"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_datapack_path_falls_back_to_the_approximation() {
+        let dir = unique_temp_dir("missing");
+        let world = seeded_world(0xDA7A).with_datapack_path(Some(dir.join("server-26.3.jar")));
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match cached_generator(&handles) {
+            CachedVanillaGenerator::Overworld(cached) => {
+                assert_eq!(cached.source, GeneratorSource::Approximation);
+            }
+            _ => panic!("expected an Overworld generator"),
+        }
+    }
+
+    #[test]
+    fn unresolved_datapack_contents_fall_back_to_the_approximation() {
+        // A datapack root that exists but lacks the noise router the
+        // datapack-backed generator needs must not break generation.
+        let dir = unique_temp_dir("empty");
+        std::fs::create_dir_all(dir.join("data").join("minecraft").join("worldgen")).unwrap();
+        let world = seeded_world(0xDA7A).with_datapack_path(Some(dir.clone()));
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+        match cached_generator(&handles) {
+            CachedVanillaGenerator::Overworld(cached) => {
+                assert_eq!(cached.source, GeneratorSource::Approximation);
+            }
+            _ => panic!("expected an Overworld generator"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
