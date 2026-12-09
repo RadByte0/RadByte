@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::types::LpVec3;
-/// Serverbound `Set Carried Item` (hotbar slot change) packet (`0x33` in Play).
+/// Serverbound `Set Carried Item` (hotbar slot change) packet (`0x36` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetCarriedItem {
     /// Selected hotbar slot (`0..=8`).
@@ -697,7 +697,7 @@ mod phase3_tests {
     }
 }
 
-/// Clientbound `Set Health` packet (`0x66` in Play).
+/// Clientbound `Set Health` packet (`0x6A` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SetHealth {
     /// Health (`0.0..=20.0`, `<= 0.0` triggers death screen).
@@ -761,7 +761,7 @@ impl Packet for SetExperience {
     }
 }
 
-/// Serverbound `Client Command` packet (`0x0A` in Play).
+/// Serverbound `Client Command` packet (`0x0C` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCommand {
     /// Action (`0` = Perform Respawn, `1` = Request Stats).
@@ -784,7 +784,7 @@ impl Packet for ClientCommand {
     }
 }
 
-/// Clientbound `Respawn` packet (`0x50` in Play).
+/// Clientbound `Respawn` packet (`0x54` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Respawn {
     /// Dimension registry ID.
@@ -871,7 +871,7 @@ impl Packet for Respawn {
     }
 }
 
-/// Clientbound `Hurt Animation` packet (`0x26` in Play).
+/// Clientbound `Hurt Animation` packet (`0x2B` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HurtAnimation {
     /// Target entity ID.
@@ -899,7 +899,6 @@ impl Packet for HurtAnimation {
     }
 }
 
-/// Clientbound `Set Entity Motion` packet (`0x5F` in Play).
 /// Clientbound `Set Entity Motion` packet (`0x67` in Play, protocol `777`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SetEntityMotion {

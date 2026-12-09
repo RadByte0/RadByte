@@ -40,7 +40,7 @@ fn encode_game_mode(buf: &mut impl BufMut, value: i32, optional: bool) -> Result
     VarInt(value + i32::from(optional)).encode(buf)
 }
 
-/// Clientbound `Keep Alive` packet (`0x26` in Play).
+/// Clientbound `Keep Alive` packet (`0x2D` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeepAliveClientbound {
     /// Server-generated keep-alive token.
@@ -63,7 +63,7 @@ impl Packet for KeepAliveClientbound {
     }
 }
 
-/// Serverbound `Keep Alive` packet (`0x1A` in Play).
+/// Serverbound `Keep Alive` packet (`0x1C` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeepAliveServerbound {
     /// Echoed keep-alive token.
@@ -86,7 +86,7 @@ impl Packet for KeepAliveServerbound {
     }
 }
 
-/// Clientbound `Play Disconnect` packet (`0x1D` in Play).
+/// Clientbound `Play Disconnect` packet (`0x20` in Play).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayDisconnect {
     /// Disconnect reason as Network NBT text component.
@@ -109,7 +109,7 @@ impl Packet for PlayDisconnect {
     }
 }
 
-/// Clientbound `System Chat Message` packet (`0x72` in Play).
+/// Clientbound `System Chat Message` packet (`0x7C` in Play).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemChatMessage {
     /// Chat content as Network NBT text component.
@@ -136,7 +136,7 @@ impl Packet for SystemChatMessage {
     }
 }
 
-/// Clientbound `Synchronize Player Position` packet (`0x41` in Play).
+/// Clientbound `Synchronize Player Position` packet (`0x49` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SynchronizePlayerPosition {
     /// Teleport confirmation ID.
@@ -240,7 +240,7 @@ impl Packet for ConfirmTeleportation {
     }
 }
 
-/// Clientbound `Start Configuration` packet (`0x6F` in Play).
+/// Clientbound `Start Configuration` packet (`0x78` in Play).
 ///
 /// Requests the client to transition back from `Play` to `Configuration` (used for
 /// seamless server switching on `RadProxy`).
@@ -308,7 +308,7 @@ impl Packet for PlayTransfer {
     }
 }
 
-/// Serverbound `Chat Command` packet (`0x05` in Play).
+/// Serverbound `Chat Command` packet (`0x07` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatCommand {
     /// Command string without the leading `/` (e.g. `"server lobby"`).
@@ -331,7 +331,7 @@ impl Packet for ChatCommand {
     }
 }
 
-/// Clientbound `Game Event` packet (`0x22` in Play).
+/// Clientbound `Game Event` packet (`0x27` in Play).
 ///
 /// Event `13` (`StartWaitingForLevelChunks`) tells the client to exit the
 /// "Loading terrain..." screen once initial chunks are sent.
@@ -405,7 +405,7 @@ impl Packet for SetDefaultSpawnPosition {
     }
 }
 
-/// Serverbound `Plugin Message` (`CustomPayload`) packet (`0x14` in Play).
+/// Serverbound `Plugin Message` (`CustomPayload`) packet (`0x16` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayServerboundPluginMessage {
     /// Namespaced plugin channel (e.g., `"bungeecord:main"`).
@@ -434,7 +434,7 @@ impl Packet for PlayServerboundPluginMessage {
     }
 }
 
-/// Clientbound `Plugin Message` (`CustomPayload`) packet (`0x19` in Play).
+/// Clientbound `Plugin Message` (`CustomPayload`) packet (`0x18` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayClientboundPluginMessage {
     /// Namespaced plugin channel (e.g., `"bungeecord:main"`, `"minecraft:brand"`).
@@ -554,7 +554,7 @@ impl CommandNode {
     }
 }
 
-/// Clientbound `Commands` (`DeclareCommands`) packet (`0x11` in Play).
+/// Clientbound `Commands` (`DeclareCommands`) packet (`0x10` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclareCommands {
     /// Flat list of Brigadier command nodes.
@@ -888,8 +888,116 @@ mod tests {
     }
 }
 
-/// Clientbound `Play Login` (`JoinGame`) packet (`0x2B` in Play).
-/// Clientbound `Play Login` (`JoinGame`) packet (`0x2B` in Play).
+/// Regression table for Play packet IDs and directions.
+///
+/// Each row mirrors an entry of the generated 26.3 registry report
+/// (`gen/reports/packets.json`, `{"play":{"clientbound":...,"serverbound":...}}`),
+/// so any future drift in [`Packet::ID`] or [`Packet::DIRECTION`] fails loudly even
+/// when our Rust type name differs from the vanilla registry name.
+#[cfg(test)]
+mod registry_id_tests {
+    use super::*;
+
+    macro_rules! registry_rows {
+        ($dir:path; $($ty:ty => $id:literal, $vanilla:literal;)*) => {
+            $(
+                assert_eq!(
+                    <$ty>::ID,
+                    $id,
+                    concat!(stringify!($ty), " (", $vanilla, ") ID drifted")
+                );
+                assert_eq!(
+                    <$ty>::DIRECTION,
+                    $dir,
+                    concat!(stringify!($ty), " (", $vanilla, ") direction drifted")
+                );
+            )*
+        };
+    }
+
+    #[test]
+    fn play_packet_ids_match_26_3_registry() {
+        // Clientbound (`play.clientbound`), sorted by protocol ID.
+        registry_rows! {
+            PacketDirection::Clientbound;
+            SpawnEntity => 1, "minecraft:add_entity";
+            AcknowledgeBlockChange => 4, "minecraft:block_changed_ack";
+            BlockUpdate => 8, "minecraft:block_update";
+            BossBar => 9, "minecraft:boss_event";
+            ChunkBatchFinished => 11, "minecraft:chunk_batch_finished";
+            ChunkBatchStart => 12, "minecraft:chunk_batch_start";
+            CommandSuggestions => 15, "minecraft:command_suggestions";
+            DeclareCommands => 16, "minecraft:commands";
+            ContainerSetContent => 18, "minecraft:container_set_content";
+            ContainerSetContentStacks => 18, "minecraft:container_set_content";
+            ContainerSetData => 19, "minecraft:container_set_data";
+            ContainerSetSlot => 20, "minecraft:container_set_slot";
+            PlayClientboundPluginMessage => 24, "minecraft:custom_payload";
+            PlayDisconnect => 32, "minecraft:disconnect";
+            UnloadChunk => 38, "minecraft:forget_level_chunk";
+            GameEvent => 39, "minecraft:game_event";
+            HurtAnimation => 43, "minecraft:hurt_animation";
+            KeepAliveClientbound => 45, "minecraft:keep_alive";
+            LevelChunkWithLight => 46, "minecraft:level_chunk_with_light";
+            PlayLogin => 50, "minecraft:login";
+            MoveEntityPosRot => 55, "minecraft:move_entity_pos_rot";
+            OpenScreen => 60, "minecraft:open_screen";
+            PlayerAbilities => 65, "minecraft:player_abilities";
+            PlayerInfoRemove => 70, "minecraft:player_info_remove";
+            PlayerInfoUpdate => 71, "minecraft:player_info_update";
+            SynchronizePlayerPosition => 73, "minecraft:player_position";
+            RemoveEntities => 78, "minecraft:remove_entities";
+            Respawn => 84, "minecraft:respawn";
+            RotateHead => 85, "minecraft:rotate_head";
+            SetChunkCacheCenter => 96, "minecraft:set_chunk_cache_center";
+            SetChunkCacheRadius => 97, "minecraft:set_chunk_cache_radius";
+            SetDefaultSpawnPosition => 99, "minecraft:set_default_spawn_position";
+            SetEntityData => 101, "minecraft:set_entity_data";
+            SetEntityMotion => 103, "minecraft:set_entity_motion";
+            SetExperience => 105, "minecraft:set_experience";
+            SetHealth => 106, "minecraft:set_health";
+            SetHeldSlot => 107, "minecraft:set_held_slot";
+            SetTime => 115, "minecraft:set_time";
+            StartConfiguration => 120, "minecraft:start_configuration";
+            SystemChatMessage => 124, "minecraft:system_chat";
+            TakeItemEntity => 127, "minecraft:take_item_entity";
+            TeleportEntity => 128, "minecraft:teleport_entity";
+            PlayTransfer => 132, "minecraft:transfer";
+        }
+
+        // Serverbound (`play.serverbound`), sorted by protocol ID.
+        registry_rows! {
+            PacketDirection::Serverbound;
+            ConfirmTeleportation => 0, "minecraft:accept_teleportation";
+            Attack => 1, "minecraft:attack";
+            ChatCommand => 7, "minecraft:chat_command";
+            ServerboundChat => 9, "minecraft:chat";
+            ChunkBatchReceived => 11, "minecraft:chunk_batch_received";
+            ClientCommand => 12, "minecraft:client_command";
+            CommandSuggestionsRequest => 15, "minecraft:command_suggestion";
+            ConfigurationAcknowledged => 16, "minecraft:configuration_acknowledged";
+            ContainerButtonClick => 17, "minecraft:container_button_click";
+            ContainerClick => 18, "minecraft:container_click";
+            ContainerClose => 19, "minecraft:container_close";
+            PlayServerboundPluginMessage => 22, "minecraft:custom_payload";
+            Interact => 26, "minecraft:interact";
+            KeepAliveServerbound => 28, "minecraft:keep_alive";
+            MovePlayerPos => 30, "minecraft:move_player_pos";
+            MovePlayerPosRot => 31, "minecraft:move_player_pos_rot";
+            MovePlayerRot => 32, "minecraft:move_player_rot";
+            MovePlayerStatusOnly => 33, "minecraft:move_player_status_only";
+            PickItemFromBlock => 36, "minecraft:pick_item_from_block";
+            PlayerAction => 41, "minecraft:player_action";
+            RenameItem => 49, "minecraft:rename_item";
+            SetCarriedItem => 54, "minecraft:set_carried_item";
+            SetCreativeModeSlot => 57, "minecraft:set_creative_mode_slot";
+            UseItemOn => 66, "minecraft:use_item_on";
+            UseItem => 67, "minecraft:use_item";
+        }
+    }
+}
+
+/// Clientbound `Play Login` (`JoinGame`) packet (`0x32` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayLogin {
     /// Player entity ID.

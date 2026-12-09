@@ -1,7 +1,7 @@
 //! World chunks and block interaction Play packets.
 
 use super::*;
-/// Clientbound `Set Chunk Cache Center` packet (`0x57` in Play).
+/// Clientbound `Set Chunk Cache Center` packet (`0x60` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetChunkCacheCenter {
     /// Center chunk X coordinate.
@@ -29,7 +29,7 @@ impl Packet for SetChunkCacheCenter {
     }
 }
 
-/// Clientbound `Set Chunk Cache Radius` packet (`0x58` in Play).
+/// Clientbound `Set Chunk Cache Radius` packet (`0x61` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetChunkCacheRadius {
     /// Server view distance in chunks (`2..=32`).
@@ -52,7 +52,7 @@ impl Packet for SetChunkCacheRadius {
     }
 }
 
-/// Clientbound `Unload Chunk` (`ForgetLevelChunk`) packet (`0x21` in Play).
+/// Clientbound `Unload Chunk` (`ForgetLevelChunk`) packet (`0x26` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnloadChunk {
     /// Chunk X coordinate.
@@ -256,7 +256,7 @@ fn encode_light_arrays(arrays: &[Vec<u8>], buf: &mut impl BufMut) -> Result<()> 
     Ok(())
 }
 
-/// Clientbound `Block Update` packet (`0x09` in Play).
+/// Clientbound `Block Update` packet (`0x08` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockUpdate {
     /// Block coordinates.
@@ -307,7 +307,7 @@ impl Packet for AcknowledgeBlockChange {
     }
 }
 
-/// Serverbound `Player Action` packet (`0x28` in Play).
+/// Serverbound `Player Action` packet (`0x29` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlayerAction {
     /// Action status (`0`=started digging, `1`=cancelled, `2`=finished digging, etc.).
@@ -343,7 +343,7 @@ impl Packet for PlayerAction {
     }
 }
 
-/// Serverbound `Use Item On` (block placement / interaction) packet (`0x3B` in Play).
+/// Serverbound `Use Item On` (block placement / interaction) packet (`0x42` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UseItemOn {
     /// Hand (`0` = main hand, `1` = off hand).

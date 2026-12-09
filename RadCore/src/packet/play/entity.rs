@@ -20,7 +20,7 @@ pub struct PlayerInfoAddEntry {
     pub latency: VarInt,
 }
 
-/// Clientbound `Player Info Update` packet (`0x3E` in Play) supporting `AddPlayer | UpdateGameMode | UpdateListed | UpdateLatency`.
+/// Clientbound `Player Info Update` packet (`0x47` in Play) supporting `AddPlayer | UpdateGameMode | UpdateListed | UpdateLatency`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerInfoUpdate {
     /// Players to add/update in the tab list.
@@ -120,7 +120,7 @@ impl Packet for PlayerInfoUpdate {
     }
 }
 
-/// Clientbound `Player Info Remove` packet (`0x3D` in Play).
+/// Clientbound `Player Info Remove` packet (`0x46` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerInfoRemove {
     /// Player UUIDs to remove from the tab list.
@@ -216,7 +216,7 @@ impl Packet for SpawnEntity {
     }
 }
 
-/// Clientbound `Remove Entities` packet (`0x46` in Play).
+/// Clientbound `Remove Entities` packet (`0x4E` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoveEntities {
     /// Entity IDs to despawn.
@@ -564,7 +564,7 @@ impl Packet for TeleportEntity {
     }
 }
 
-/// Clientbound `Rotate Head` packet (`0x4C` in Play).
+/// Clientbound `Rotate Head` packet (`0x55` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotateHead {
     /// Entity ID.
@@ -592,7 +592,7 @@ impl Packet for RotateHead {
     }
 }
 
-/// Serverbound `Set Player Position` packet (`0x1C` in Play).
+/// Serverbound `Set Player Position` packet (`0x1E` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovePlayerPos {
     /// X coordinate.
@@ -628,7 +628,7 @@ impl Packet for MovePlayerPos {
     }
 }
 
-/// Serverbound `Set Player Position and Rotation` packet (`0x1D` in Play).
+/// Serverbound `Set Player Position and Rotation` packet (`0x1F` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovePlayerPosRot {
     /// X coordinate.
@@ -672,7 +672,7 @@ impl Packet for MovePlayerPosRot {
     }
 }
 
-/// Serverbound `Set Player Rotation` packet (`0x1E` in Play).
+/// Serverbound `Set Player Rotation` packet (`0x20` in Play).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovePlayerRot {
     /// Yaw in degrees.
@@ -704,7 +704,7 @@ impl Packet for MovePlayerRot {
     }
 }
 
-/// Serverbound `Chat Message` packet (`0x07` in Play).
+/// Serverbound `Chat Message` packet (`0x09` in Play).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerboundChat {
     /// Plain chat message text.
@@ -877,7 +877,7 @@ mod world_tests {
     }
 }
 
-/// Serverbound `Set Player Movement Flags` / `MovePlayerStatusOnly` packet (`0x1F` in Play).
+/// Serverbound `Set Player Movement Flags` / `MovePlayerStatusOnly` packet (`0x21` in Play).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MovePlayerStatusOnly {
     /// Movement flags (`0x01` = on ground, `0x02` = horizontal collision).
