@@ -101,3 +101,28 @@ and does not prove independent authorship. The status of the remaining code is U
 
 Do not automatically delete existing tables or the user's server: they are required
 for operation and first need a fully verified replacement.
+
+## Addendum 2026-12-09: current tracked-tree status
+
+This addendum records verifiable facts since the 2026-11-15 audit. It replaces
+neither the audit above nor a legal review.
+
+- The files named in the earlier section (`RadCore/data/mc777/{blocks,items,entities,menus}.json`
+  and `RadCore/src/packet/configuration_static_tags.rs`) are no longer present:
+  `git ls-files` matches none of them, and neither path exists in the working tree.
+- The server builds its version registries from the user-supplied version package
+  (`LoadedVersionPackage`, `rad_core::registry_provider`) at runtime, and world
+  generation reads the vanilla datapack from the user's own server jar when it is
+  available. The server jar and datapack are not distributed with this
+  repository (they live under the git-ignored `versions/` directory).
+
+What this does not change:
+
+- The project's provenance history has still not been independently verified, and
+  the project should not be described as a clean-room implementation without that
+  audit.
+- Minecraft EULA / Usage Guidelines questions about servers, derived data and
+  branding remain open and require legal counsel.
+
+Status: the specific data files named in the earlier audit are gone from the
+tracked tree; the legal and provenance review remains open.
