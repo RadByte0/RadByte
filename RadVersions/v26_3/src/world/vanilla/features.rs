@@ -246,13 +246,18 @@ fn tree_candidates_for_biome(name: &str) -> &'static [TreeKind] {
     }
 }
 
-/// Density rejection bound for a biome (`1` always plants a tree).
+/// Density rejection bound for a biome: one in every `bound` attempts plants a
+/// tree (`1` always plants). [`decorate_chunk_named`] makes three attempts per
+/// chunk, so `bound` divided by three is the expected tree count per chunk.
 fn tree_density_bound(name: &str) -> u32 {
     let bare = name.strip_prefix("minecraft:").unwrap_or(name);
     match bare {
         "plains" | "sunflower_plains" | "meadow" | "swamp" => 12,
         "savanna" | "savanna_plateau" => 5,
         "windswept_hills" | "windswept_gravelly_hills" | "stony_shore" => 8,
+        // Vanilla `trees_snowy` is a weighted count of {0: 9, 1: 1}, i.e. ~0.1
+        // trees per chunk: 3 attempts / 30 = 0.1.
+        "snowy_plains" | "ice_spikes" => 30,
         _ => 1,
     }
 }
@@ -655,7 +660,7 @@ pub struct OreTarget {
     pub predicate: BlockPredicate,
 }
 
-/// A resolved `minecraft:ore` configured feature.
+/// A resolved `minecraft:ore` or `minecraft:scattered_ore` configured feature.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OreFeature {
     /// Number of blocks of the ore blob (`size`).
@@ -827,8 +832,9 @@ pub struct VanillaFeatureSet {
 impl VanillaFeatureSet {
     /// Resolves the biome feature lists of `pack` against `provider`.
     ///
-    /// Only `minecraft:ore` configured features are resolved for now; every
-    /// other placed feature stays on the heuristic path. Block tags come from
+    /// Only `minecraft:ore` and `minecraft:scattered_ore` configured features
+    /// are resolved for now; every other placed feature stays on the heuristic
+    /// path. Block tags come from
     /// the provider when it exposes any, otherwise from the datapack's
     /// `tags/block` JSON. Returns an empty set when neither source has tags or
     /// the pack has no biome feature lists, so the heuristic ore decoration
@@ -990,13 +996,22 @@ fn resolve_placed_feature(
     Some(ResolvedOreFeature { feature, placement })
 }
 
-/// Parses a `minecraft:ore` configured feature JSON.
+/// Parses a `minecraft:ore` or `minecraft:scattered_ore` configured feature JSON.
+///
+/// Both types share the same config shape (`size`,
+/// `discard_chance_on_air_exposure`, `targets`); `scattered_ore` only spreads
+/// its blocks instead of growing one dense blob, which the approximate blob
+/// walk covers closely enough. Resolving it keeps large copper/diamond ores on
+/// the data-driven path instead of silently dropping them.
 fn parse_ore_feature(
     json: &Value,
     tags: &BTreeMap<String, Vec<u16>>,
     provider: &dyn RegistryProvider,
 ) -> Option<OreFeature> {
-    if bare_name(json.get("type")?.as_str()?) != "ore" {
+    if !matches!(
+        bare_name(json.get("type")?.as_str()?),
+        "ore" | "scattered_ore"
+    ) {
         return None;
     }
     let size = json
@@ -1459,6 +1474,30 @@ mod tests {
     }
 
     #[test]
+    fn snowy_biomes_plant_about_one_tree_per_ten_chunks() {
+        // `trees_snowy` is a weighted count of {0: 9, 1: 1}: the three attempts
+        // per chunk must average ~0.1 planted trees, not one per attempt.
+        const ATTEMPTS: u32 = 30_000;
+        for name in ["minecraft:snowy_plains", "minecraft:ice_spikes"] {
+            let mut rng = Xoroshiro128PlusPlus::from_seed(29);
+            let mut planted = 0_u32;
+            for _ in 0..ATTEMPTS {
+                if tree_for_biome_name(name, &mut rng).is_some() {
+                    planted += 1;
+                }
+            }
+            let expected = ATTEMPTS / tree_density_bound(name);
+            // Generous (several sigma) band around the binomial mean; it still
+            // rejects the previous one-tree-per-attempt behaviour by far.
+            let tolerance = expected / 5 + 90;
+            assert!(
+                planted.abs_diff(expected) <= tolerance,
+                "{name} planted {planted} trees in {ATTEMPTS} attempts, expected ~{expected}"
+            );
+        }
+    }
+
+    #[test]
     fn every_tree_kind_places_logs_and_leaves() {
         let palette = FeaturePalette::default();
         let kinds = [
@@ -1883,6 +1922,81 @@ mod tests {
         let deepslate_target = &resolved.feature.targets[1];
         assert!(deepslate_target.predicate.matches(2, -40));
         assert!(!deepslate_target.predicate.matches(1, -40));
+    }
+
+    #[test]
+    fn scattered_ore_feature_resolves_and_places_blocks() {
+        // Large copper/diamond ores use `minecraft:scattered_ore`; dropping
+        // them silently disabled the heuristic ore pass for whole chunks.
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.features.insert(
+            "minecraft:ore_test_large".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:scattered_ore",
+                "discard_chance_on_air_exposure": 0.0,
+                "size": 16,
+                "targets": [
+                    {
+                        "state": "test:granite",
+                        "target": {
+                            "predicate_type": "minecraft:tag_match",
+                            "tag": "test:stone_ore_replaceables"
+                        }
+                    }
+                ]
+            }),
+        );
+        pack.placed_features.insert(
+            "ore_test_large".to_owned(),
+            PlacedFeatureDef {
+                feature: serde_json::json!("minecraft:ore_test_large"),
+                placement: vec![
+                    serde_json::json!({"type": "minecraft:count", "count": 1}),
+                    serde_json::json!({"type": "minecraft:in_square"}),
+                    serde_json::json!({
+                        "type": "minecraft:height_range",
+                        "height": {
+                            "type": "minecraft:uniform",
+                            "min_inclusive": {"absolute": 0},
+                            "max_inclusive": {"absolute": 64}
+                        }
+                    }),
+                    serde_json::json!({"type": "minecraft:biome"}),
+                ],
+            },
+        );
+        pack.biomes
+            .get_mut("plains")
+            .expect("plains biome")
+            .features[0]
+            .push("minecraft:ore_test_large".to_owned());
+
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        let list = set
+            .by_biome
+            .get("minecraft:plains")
+            .expect("plains feature list");
+        assert_eq!(list.len(), 2, "scattered_ore must not be dropped");
+        let scattered = &list[1];
+        assert_eq!(scattered.feature.size, 16);
+        assert_eq!(scattered.feature.targets.len(), 1);
+        assert_eq!(scattered.feature.targets[0].state, 5);
+        assert!(scattered.feature.targets[0].predicate.matches(1, 10));
+
+        let mut col = ore_column();
+        place_ore_features(3, 0, 0, &mut col, &["minecraft:plains"; 256], &set);
+        let mut placed = 0;
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    if col.get_block(x, y, z) == 5 {
+                        placed += 1;
+                    }
+                }
+            }
+        }
+        assert!(placed > 0, "scattered_ore placed no blocks");
     }
 
     #[test]
