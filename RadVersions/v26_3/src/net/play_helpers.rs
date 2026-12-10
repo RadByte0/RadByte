@@ -1,5 +1,7 @@
 //! Play-state movement validation, chunk streaming sync, inventory sync, and pick-item helpers.
 
+use std::collections::HashMap;
+
 use super::*;
 
 use crate::world::anvil::ChunkColumn;
@@ -273,6 +275,142 @@ pub(super) async fn handle_player_move(
     .await;
 }
 
+/// Size of the first chunk wave sent right after login.
+///
+/// Nine chunks form the 3x3 around the spawn chunk: the player's chunk plus
+/// the four orthogonal neighbours its packet seeds border light from. A small
+/// first wave lets the client render the player's surroundings before the rest
+/// of the view distance has been generated.
+pub(super) const FIRST_CHUNK_WAVE_SIZE: usize = 9;
+
+/// Splits a nearest-first chunk queue into initial streaming waves.
+///
+/// The first wave is small ([`FIRST_CHUNK_WAVE_SIZE`]) so a joining player can
+/// appear quickly; the remaining coordinates are split into bounded
+/// [`crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE`] waves. Input order is
+/// preserved and every coordinate appears in exactly one wave.
+pub(super) fn initial_chunk_waves(coords: &[(i32, i32)]) -> impl Iterator<Item = &[(i32, i32)]> {
+    let first = FIRST_CHUNK_WAVE_SIZE.min(coords.len());
+    let (head, tail) = coords.split_at(first);
+    std::iter::once(head)
+        .chain(crate::world::async_chunks::chunk_waves(
+            tail,
+            crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
+        ))
+        .filter(|wave| !wave.is_empty())
+}
+
+/// Returns the coordinates in `order` that can be encoded now.
+///
+/// A coordinate is ready when it was not sent yet, its column is available,
+/// and every planned orthogonal neighbour is available too: chunk packets seed
+/// border light from neighbour columns.
+fn ready_chunk_coords(
+    order: &[(i32, i32)],
+    planned: &HashSet<(i32, i32)>,
+    columns: &HashMap<(i32, i32), ChunkColumn>,
+    sent: &HashSet<(i32, i32)>,
+) -> Vec<(i32, i32)> {
+    order
+        .iter()
+        .copied()
+        .filter(|&(cx, cz)| {
+            !sent.contains(&(cx, cz))
+                && columns.contains_key(&(cx, cz))
+                && [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)]
+                    .iter()
+                    .all(|n| !planned.contains(n) || columns.contains_key(n))
+        })
+        .collect()
+}
+
+/// Incremental nearest-first chunk-packet streamer that never generates under
+/// the world lock.
+///
+/// Columns are generated through [`crate::world::GenerationHandles`] on
+/// rayon's pool without holding the world lock, inserted under a short write
+/// lock, and encoded under a short read lock. A chunk is encoded at most once,
+/// and only when its planned orthogonal neighbours are available.
+pub(super) struct ChunkStream {
+    dim: crate::world::worldgen::DimensionId,
+    generation: crate::world::GenerationHandles,
+    order: Vec<(i32, i32)>,
+    planned: HashSet<(i32, i32)>,
+    columns: HashMap<(i32, i32), ChunkColumn>,
+    sent: HashSet<(i32, i32)>,
+}
+
+impl ChunkStream {
+    /// Creates a stream for `order` (nearest-first priority).
+    ///
+    /// Takes the world read lock only long enough to clone generation handles.
+    pub(super) fn new(
+        state: &ServerState,
+        dim: crate::world::worldgen::DimensionId,
+        order: &[(i32, i32)],
+    ) -> Self {
+        let generation = state.world.read().prepare_generation(dim);
+        Self {
+            dim,
+            generation,
+            order: order.to_vec(),
+            planned: order.iter().copied().collect(),
+            columns: HashMap::new(),
+            sent: HashSet::new(),
+        }
+    }
+
+    /// Generates one `wave` and appends every ready chunk packet to `packets`.
+    ///
+    /// Generation runs on rayon with no world lock held; the generated columns
+    /// are inserted under a short write lock, and each packet is built under a
+    /// short read lock. Returns how many packets were encoded.
+    pub(super) fn step(
+        &mut self,
+        state: &ServerState,
+        wave: &[(i32, i32)],
+        packets: &mut BytesMut,
+    ) -> usize {
+        let generated = self.generation.generate(wave.to_vec());
+        let inserted = state
+            .world
+            .write()
+            .insert_generated_chunks(self.dim, generated);
+        self.columns
+            .extend(inserted.into_iter().map(|(cx, cz, col)| ((cx, cz), col)));
+        self.encode_ready(state, packets)
+    }
+
+    fn encode_ready(&mut self, state: &ServerState, packets: &mut BytesMut) -> usize {
+        let ready = ready_chunk_coords(&self.order, &self.planned, &self.columns, &self.sent);
+        let mut encoded = 0;
+        for (cx, cz) in ready {
+            let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
+            let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| self.columns.get(&n));
+            let pkt = {
+                let world = state.world.read();
+                world.chunk_packet_from_column(
+                    &self.columns[&(cx, cz)],
+                    self.dim,
+                    cx,
+                    cz,
+                    &neighbor_cols,
+                )
+            };
+            if encode_packet(&pkt, packets).is_ok() {
+                self.sent.insert((cx, cz));
+                encoded += 1;
+            }
+        }
+        encoded
+    }
+
+    /// Coordinates whose packets were encoded successfully.
+    pub(super) fn sent_chunks(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.sent.iter().copied()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_player_chunks(
     state: &ServerState,
@@ -328,64 +466,14 @@ pub(super) async fn sync_player_chunks(
         // chunks while the rest still build. Generation never holds the world
         // lock; each wave is inserted under a short write lock, and its
         // packets are sent before the next wave starts.
-        let generation = state.world.read().prepare_generation(dim);
-        let planned: HashSet<(i32, i32)> = to_load.iter().copied().collect();
-        let mut columns: std::collections::HashMap<(i32, i32), ChunkColumn> =
-            std::collections::HashMap::with_capacity(to_load.len());
-        let mut sent: HashSet<(i32, i32)> = HashSet::with_capacity(to_load.len());
-
+        let mut stream = ChunkStream::new(state, dim, &to_load);
         for wave in crate::world::async_chunks::chunk_waves(
             &to_load,
             crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
         ) {
-            let generated = generation.generate(wave.to_vec());
-            let inserted = state.world.write().insert_generated_chunks(dim, generated);
-            for (cx, cz, col) in inserted {
-                columns.insert((cx, cz), col);
-            }
-
-            // Chunk packets seed border light from neighbour columns, so only
-            // send a chunk once all of its planned orthogonal neighbours have
-            // been generated. This keeps packet bytes identical to the old
-            // all-at-once lookup while letting nearest chunks go out early.
             let mut packet_batch = BytesMut::with_capacity(16 * 4096);
-            let mut packets_in_batch = 0usize;
-            for &(cx, cz) in &to_load {
-                if sent.contains(&(cx, cz)) || !columns.contains_key(&(cx, cz)) {
-                    continue;
-                }
-                let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
-                if neighbors
-                    .iter()
-                    .any(|n| planned.contains(n) && !columns.contains_key(n))
-                {
-                    continue;
-                }
-                let col = &columns[&(cx, cz)];
-                let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| columns.get(&n));
-                let pkt = {
-                    let world = state.world.read();
-                    world.chunk_packet_from_column(col, dim, cx, cz, &neighbor_cols)
-                };
-                let _ = encode_packet(&pkt, &mut packet_batch);
-                sent.insert((cx, cz));
-                packets_in_batch += 1;
-                if packets_in_batch == 16 {
-                    if !tx
-                        .send_wait(std::mem::take(&mut packet_batch).freeze())
-                        .await
-                    {
-                        return;
-                    }
-                    packet_batch = BytesMut::with_capacity(16 * 4096);
-                    packets_in_batch = 0;
-                }
-            }
-            if packets_in_batch > 0
-                && !tx
-                    .send_wait(std::mem::take(&mut packet_batch).freeze())
-                    .await
-            {
+            stream.step(state, wave, &mut packet_batch);
+            if !packet_batch.is_empty() && !tx.send_wait(packet_batch.freeze()).await {
                 return;
             }
             // Yield so the tick loop and other sessions run between waves.
@@ -426,4 +514,83 @@ pub(super) fn block_state_to_pick_item_id(
         other => other,
     };
     regs.item_by_name(item_name)
+}
+
+#[cfg(test)]
+mod chunk_stream_tests {
+    use super::*;
+
+    fn flat_columns(coords: &[(i32, i32)]) -> HashMap<(i32, i32), ChunkColumn> {
+        coords
+            .iter()
+            .copied()
+            .map(|coord| (coord, ChunkColumn::flat()))
+            .collect()
+    }
+
+    #[test]
+    fn initial_chunk_waves_start_small_then_use_stream_wave_size() {
+        let coords: Vec<(i32, i32)> = (0..100).map(|i| (i, -i)).collect();
+        let sizes: Vec<usize> = initial_chunk_waves(&coords).map(<[_]>::len).collect();
+        assert_eq!(sizes[0], FIRST_CHUNK_WAVE_SIZE);
+        let stream_wave = crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE;
+        assert!(
+            sizes[1..sizes.len() - 1]
+                .iter()
+                .all(|&size| size == stream_wave),
+            "all waves after the first are full stream waves: {sizes:?}"
+        );
+        assert_eq!(sizes.iter().sum::<usize>(), coords.len());
+        let flattened: Vec<(i32, i32)> = initial_chunk_waves(&coords).flatten().copied().collect();
+        assert_eq!(flattened, coords);
+    }
+
+    #[test]
+    fn initial_chunk_waves_handle_short_and_empty_queues() {
+        assert_eq!(initial_chunk_waves(&[]).count(), 0);
+
+        let short = [(0, 0), (1, 0), (0, 1)];
+        let waves: Vec<&[(i32, i32)]> = initial_chunk_waves(&short).collect();
+        assert_eq!(waves, vec![&short[..]]);
+    }
+
+    #[test]
+    fn ready_chunks_require_planned_neighbours() {
+        let planned: HashSet<(i32, i32)> = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .collect();
+        let order = [(0, 0), (1, 0)];
+        let sent = HashSet::new();
+
+        let partial = flat_columns(&[(0, 0), (1, 0)]);
+        assert_eq!(
+            ready_chunk_coords(&order, &planned, &partial, &sent),
+            vec![(1, 0)],
+            "a chunk with missing planned neighbours is blocked while one with all of them present is ready"
+        );
+
+        let full = flat_columns(&[(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]);
+        assert_eq!(
+            ready_chunk_coords(&order, &planned, &full, &sent),
+            vec![(0, 0), (1, 0)]
+        );
+
+        let sent: HashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
+        assert_eq!(
+            ready_chunk_coords(&order, &planned, &full, &sent),
+            vec![(1, 0)],
+            "already sent chunks are never encoded twice"
+        );
+    }
+
+    #[test]
+    fn ready_chunks_only_block_on_planned_neighbours() {
+        let planned: HashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
+        let columns = flat_columns(&[(0, 0)]);
+        assert_eq!(
+            ready_chunk_coords(&[(0, 0)], &planned, &columns, &HashSet::new()),
+            vec![(0, 0)],
+            "a neighbour outside the planned set never blocks a packet"
+        );
+    }
 }

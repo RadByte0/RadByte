@@ -5,9 +5,11 @@ mod mining;
 mod use_item_on;
 
 use super::play_helpers::{
-    block_state_to_pick_item_id, is_spawn_protected, sync_player_chunks, sync_player_inventory,
+    ChunkStream, block_state_to_pick_item_id, initial_chunk_waves, is_spawn_protected,
+    sync_player_chunks, sync_player_inventory,
 };
 use super::*;
+use crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_play(
@@ -253,24 +255,20 @@ pub(super) async fn run_play(
         state
             .ensure_chunks_extras_loaded(init_dim, &immediate_coords)
             .await;
-        for chunk_group in immediate_coords.chunks(16) {
-            let mut chunk_batch = BytesMut::with_capacity(16 * 4096);
-            {
-                let mut world = state.world.write();
-                for &(cx, cz) in chunk_group {
-                    let chunk_pkt = world.chunk_packet_in(init_dim, cx, cz);
-                    if encode_packet(&chunk_pkt, &mut chunk_batch).is_ok() {
-                        loaded_chunks.insert((cx, cz));
-                    }
-                }
-            } // world guard dropped here
-            if !chunk_batch.is_empty() {
+        // Generate in waves without the world lock: a small nearest-first
+        // first wave so the player can appear, then bounded waves. Packets are
+        // only encoded once their planned neighbours exist.
+        let mut stream = ChunkStream::new(&state, init_dim, &immediate_coords);
+        for wave in initial_chunk_waves(&immediate_coords) {
+            let mut chunk_batch = BytesMut::with_capacity(wave.len() * 4096);
+            let encoded = stream.step(&state, wave, &mut chunk_batch);
+            if encoded > 0 {
                 // ChunkBatch framing: wrap chunks with start/finish markers for client flow control.
                 // The client can now batch-apply chunks for instant join experience.
                 let _ = encode_packet(&rad_core::packet::play::ChunkBatchStart, &mut chunk_batch);
                 let _ = encode_packet(
                     &rad_core::packet::play::ChunkBatchFinished {
-                        batch_size: VarInt(chunk_group.len() as i32),
+                        batch_size: VarInt(encoded as i32),
                     },
                     &mut chunk_batch,
                 );
@@ -285,7 +283,9 @@ pub(super) async fn run_play(
                     return;
                 }
             }
+            tokio::task::yield_now().await;
         }
+        loaded_chunks.extend(stream.sent_chunks());
     }
 
     let post_batch = BytesMut::with_capacity(512);
@@ -503,8 +503,8 @@ pub(super) async fn run_play(
 
     loop {
         if !pending_outer_chunks.is_empty() {
-            let mut batch_coords = Vec::with_capacity(16);
-            while batch_coords.len() < 16 {
+            let mut batch_coords = Vec::with_capacity(CHUNK_STREAM_WAVE_SIZE);
+            while batch_coords.len() < CHUNK_STREAM_WAVE_SIZE {
                 let Some((cx, cz)) = pending_outer_chunks.pop_front() else {
                     break;
                 };
@@ -523,20 +523,17 @@ pub(super) async fn run_play(
                 state
                     .ensure_chunks_extras_loaded(active_dim, &batch_coords)
                     .await;
+                // Generate the batch off-lock, then insert and encode under
+                // short locks only.
+                let mut stream = ChunkStream::new(&state, active_dim, &batch_coords);
                 let mut chunk_batch = BytesMut::with_capacity(batch_coords.len() * 4096);
-                {
-                    let mut world = state.world.write();
-                    for &(cx, cz) in &batch_coords {
-                        let chunk_pkt = world.chunk_packet_in(active_dim, cx, cz);
-                        if encode_packet(&chunk_pkt, &mut chunk_batch).is_ok() {
-                            loaded_chunks.insert((cx, cz));
-                        }
-                    }
-                }
-                if !chunk_batch.is_empty() && !tx.send_wait(chunk_batch.freeze()).await {
+                let encoded = stream.step(&state, &batch_coords, &mut chunk_batch);
+                loaded_chunks.extend(stream.sent_chunks());
+                if encoded > 0 && !tx.send_wait(chunk_batch.freeze()).await {
                     disconnect_reason = "outbound_closed_during_outer_chunks";
                     break;
                 }
+                tokio::task::yield_now().await;
             }
         }
 
