@@ -16,7 +16,12 @@ pub use access::AccessControl;
 pub(crate) use commands::handle_console_command;
 use commands::*;
 use login::*;
-pub use outbound::{MAX_PLAYER_OUTBOUND_BYTES, OutboundReceiver, OutboundSender, outbound_channel};
+pub use outbound::{
+    DEFAULT_GLOBAL_OUTBOUND_BYTES, GlobalOutboundBudget, GlobalOutboundPermit,
+    MAX_PLAYER_OUTBOUND_BYTES, OutboundReceiver, OutboundSender,
+    configure_default_global_outbound_budget, default_global_outbound_budget, outbound_channel,
+    outbound_channel_with_global, set_default_global_outbound_budget,
+};
 pub(crate) use persistence::unique_tmp_suffix;
 pub use persistence::{PlayerStats, SavedPlayerData, SavedSlot};
 use persistence::{

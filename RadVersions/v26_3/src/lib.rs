@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use rad_core::version_package::LoadedVersionPackage;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::{SERVER_CONFIG_VERSION, ServerConfig};
 pub use crate::net::tick::{TickHook, TickPhase};
@@ -39,6 +39,47 @@ async fn shutdown_signal() {
     #[cfg(not(windows))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Bounded limiter for concurrent unfinished connections/logins.
+///
+/// Each accepted TCP connection must hold a permit for the whole duration of
+/// its [`crate::net::handle_connection`] task (login handshake, status ping,
+/// configuration, and play session). [`LoginLimiter::try_acquire`] never
+/// queues: when no permit is available the accept loop rejects the freshly
+/// accepted stream immediately, bounding slow-loris-style half-open logins
+/// without delaying the accept loop. Permit release is RAII (drop).
+#[derive(Clone, Debug)]
+pub struct LoginLimiter {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    limit: usize,
+}
+
+impl LoginLimiter {
+    /// Creates a limiter admitting at most `limit` concurrent holders.
+    /// `limit == 0` is treated as `1` (validated config rejects 0 anyway).
+    pub fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+            limit,
+        }
+    }
+
+    /// Maximum concurrent holders admitted by this limiter.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Permits currently available.
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Takes a permit if one is free, without waiting.
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
     }
 }
 
@@ -152,9 +193,26 @@ pub fn run_server_with_tick_hook(
         let tcp_fast_open = cfg.tcp_fast_open;
         let metrics_bind_addr = cfg.metrics_bind_addr;
         let forwarding = cfg.forwarding_mode;
+        let max_global_outbound_bytes = cfg.max_global_outbound_bytes;
+        let max_concurrent_logins = cfg.max_concurrent_logins;
         let tps = cfg.tps;
         let view_distance = cfg.view_distance;
         let simulation_distance = cfg.simulation_distance;
+        // Install the process-global outbound budget before any player
+        // channel exists. Set-once in `net::outbound`: a second server
+        // starting in the same process keeps the first budget (and logs).
+        if crate::net::configure_default_global_outbound_budget(max_global_outbound_bytes) {
+            info!(
+                max_global_outbound_bytes,
+                "installed process-global outbound byte budget"
+            );
+        } else {
+            warn!(
+                max_global_outbound_bytes,
+                "process-global outbound budget already installed; keeping existing budget"
+            );
+        }
+        let login_limiter = LoginLimiter::new(max_concurrent_logins);
         let world_dir = PathBuf::from(&cfg.level_name);
         let state = Arc::new(ServerState::new_with_world_dir_and_package(
             cfg,
@@ -182,6 +240,8 @@ pub fn run_server_with_tick_hook(
             tps,
             view_distance,
             simulation_distance,
+            max_global_outbound_bytes,
+            max_concurrent_logins,
             config = %cfg_path.display(),
             "Done ({elapsed:.2}s)! For help, type \"help\""
         );
@@ -240,8 +300,25 @@ pub fn run_server_with_tick_hook(
                             state
                                 .total_connections
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            // Fast, explicit rejection past the concurrent-login
+                            // cap: no queueing, the accepted stream is dropped
+                            // (client sees a disconnect) and the accept loop
+                            // never blocks on login progress.
+                            let Some(login_permit) = login_limiter.try_acquire() else {
+                                warn!(
+                                    %peer_addr,
+                                    limit = login_limiter.limit(),
+                                    available = login_limiter.available_permits(),
+                                    "rejecting connection: too many concurrent unfinished logins"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let st = Arc::clone(&state);
                             session_tasks.spawn(async move {
+                                // Held for the whole connection task; RAII
+                                // release admits the next login.
+                                let _login_permit = login_permit;
                                 handle_connection(stream, peer_addr, st).await;
                             });
                         }
@@ -367,6 +444,44 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
             });
         }
     });
+}
+
+#[cfg(test)]
+mod login_limiter_tests {
+    use super::LoginLimiter;
+
+    #[test]
+    fn login_limiter_admits_only_n_concurrent_holders() {
+        let limiter = LoginLimiter::new(2);
+        assert_eq!(limiter.limit(), 2);
+        assert_eq!(limiter.available_permits(), 2);
+
+        let first = limiter.try_acquire().expect("first holder admitted");
+        let _second = limiter.try_acquire().expect("second holder admitted");
+        assert_eq!(limiter.available_permits(), 0);
+        assert!(
+            limiter.try_acquire().is_none(),
+            "third concurrent holder must be rejected immediately"
+        );
+
+        // RAII release on drop admits exactly one more holder.
+        drop(first);
+        assert_eq!(limiter.available_permits(), 1);
+        let _third = limiter
+            .try_acquire()
+            .expect("holder admitted after release");
+        assert!(limiter.try_acquire().is_none());
+    }
+
+    #[test]
+    fn login_limiter_clamps_zero_to_one() {
+        let limiter = LoginLimiter::new(0);
+        assert_eq!(limiter.limit(), 1);
+        // Bind (do not use a temporary): the permit must stay held across
+        // the second assertion, since dropping it releases the slot.
+        let _permit = limiter.try_acquire().expect("single holder admitted");
+        assert!(limiter.try_acquire().is_none());
+    }
 }
 
 #[cfg(test)]

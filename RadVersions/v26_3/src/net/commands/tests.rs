@@ -27,6 +27,8 @@ fn test_server_state() -> ServerState {
         brand: "RadServer".into(),
         lobby_server: None,
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+        max_global_outbound_bytes: 256 * 1024 * 1024,
+        max_concurrent_logins: 64,
         login_timeout_secs: 10,
         forwarding_timeout_secs: 5,
         configuration_timeout_secs: 10,

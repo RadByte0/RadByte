@@ -8,6 +8,45 @@ use serde::{Deserialize, Serialize};
 /// Current RadServer configuration schema version.
 pub const SERVER_CONFIG_VERSION: u32 = 3;
 
+/// Hard maximum for `max_packet_size` (8 MiB), enforced at config load.
+///
+/// This equals `rad_core::codec::DEFAULT_MAX_UNCOMPRESSED_SIZE`: no single
+/// (decompressed) Minecraft packet may exceed 8 MiB, and the vanilla
+/// protocol's largest legitimate packets stay within the default 2 MiB.
+/// Allowing an arbitrary configured value would let a peer grow receive
+/// buffers up to that bound before a frame is rejected, so values above
+/// this ceiling fail validation with a clear error instead of being clamped.
+pub const HARD_MAX_PACKET_SIZE_BYTES: usize = rad_core::codec::DEFAULT_MAX_UNCOMPRESSED_SIZE;
+
+/// Minimum effective `max_packet_size`; smaller configured values are raised
+/// to this floor (preserving the historical `.max(4096)` behaviour).
+pub const MIN_PACKET_SIZE_BYTES: usize = 4096;
+
+/// Default process-global queued outbound byte budget (256 MiB).
+/// See `crate::net::DEFAULT_GLOBAL_OUTBOUND_BYTES` for rationale.
+pub const DEFAULT_MAX_GLOBAL_OUTBOUND_BYTES: usize = crate::net::DEFAULT_GLOBAL_OUTBOUND_BYTES;
+
+/// Minimum accepted `max_global_outbound_bytes`.
+pub const MIN_GLOBAL_OUTBOUND_BYTES: usize = 1024 * 1024;
+
+/// Hard maximum for `max_global_outbound_bytes` (16 GiB).
+///
+/// The budget is a cap on actually-queued memory, not an allocation, but a
+/// ceiling keeps a typo from silently disabling the bound entirely; 16 GiB
+/// still covers the theoretical per-player maximum for ~256 players.
+pub const HARD_MAX_GLOBAL_OUTBOUND_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Default cap on concurrent connections/logins (64).
+///
+/// Each accepted TCP connection holds one slot for the whole of its
+/// connection task (login, status, configuration, and play — there is no
+/// login-complete release hook), bounding slow-loris-style half-open login
+/// tasks as well as total concurrent sessions.
+pub const DEFAULT_MAX_CONCURRENT_LOGINS: usize = 64;
+
+/// Hard maximum for `max_concurrent_logins`.
+pub const HARD_MAX_CONCURRENT_LOGINS: usize = 1024;
+
 /// Forwarding mode expected from the upstream proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -75,8 +114,18 @@ pub struct ServerConfigFile {
     pub brand: String,
     /// Optional `bungeecord:main` `Connect` target for `/lobby` / `/hub`.
     pub lobby_server: Option<String>,
-    /// Maximum allowed uncompressed packet size in bytes.
+    /// Maximum allowed uncompressed packet size in bytes
+    /// (`4096..=8388608`; values above the 8 MiB hard ceiling are rejected).
     pub max_packet_size: usize,
+    /// Process-global queued outbound byte budget across all players
+    /// (`1048576..=17179869184`, and at least `max_packet_size`).
+    #[serde(default = "default_max_global_outbound_bytes")]
+    pub max_global_outbound_bytes: usize,
+    /// Maximum concurrent connections/logins (`1..=1024`); a slot is held
+    /// for the whole connection task. Connections beyond the cap are
+    /// rejected immediately.
+    #[serde(default = "default_max_concurrent_logins")]
+    pub max_concurrent_logins: usize,
     /// Timeout for each login packet, in seconds.
     pub login_timeout_secs: u64,
     /// Timeout for the proxy forwarding response, in seconds.
@@ -187,6 +236,14 @@ fn default_spawn_protection() -> i32 {
 
 fn default_max_world_size() -> i32 {
     29_999_984
+}
+
+fn default_max_global_outbound_bytes() -> usize {
+    DEFAULT_MAX_GLOBAL_OUTBOUND_BYTES
+}
+
+fn default_max_concurrent_logins() -> usize {
+    DEFAULT_MAX_CONCURRENT_LOGINS
 }
 
 fn default_favicon_path() -> String {
@@ -302,6 +359,8 @@ impl Default for ServerConfigFile {
             brand: "RadServer".into(),
             lobby_server: Some("limbo".into()),
             max_packet_size: 2 * 1024 * 1024,
+            max_global_outbound_bytes: default_max_global_outbound_bytes(),
+            max_concurrent_logins: default_max_concurrent_logins(),
             login_timeout_secs: 10,
             forwarding_timeout_secs: 5,
             allow_direct_lan: true,
@@ -384,8 +443,12 @@ pub struct ServerConfig {
     pub brand: String,
     /// Optional `bungeecord:main` target for `/lobby` / `/hub`.
     pub lobby_server: Option<String>,
-    /// Maximum uncompressed packet size.
+    /// Maximum uncompressed packet size (`4096..=8388608`).
     pub max_packet_size: usize,
+    /// Process-global queued outbound byte budget across all players.
+    pub max_global_outbound_bytes: usize,
+    /// Maximum concurrent connections/logins (slot held for the whole task).
+    pub max_concurrent_logins: usize,
     /// Login packet timeout in seconds.
     pub login_timeout_secs: u64,
     /// Proxy forwarding timeout in seconds.
@@ -512,6 +575,38 @@ impl ServerConfig {
                 return Err(format!("invalid {name}: expected 1..=300 seconds"));
             }
         }
+        if file.max_packet_size > HARD_MAX_PACKET_SIZE_BYTES {
+            return Err(format!(
+                "invalid max_packet_size {}: hard maximum is {} bytes (8 MiB); \
+                 larger packets are not accepted by the Minecraft protocol/codec bounds",
+                file.max_packet_size, HARD_MAX_PACKET_SIZE_BYTES
+            ));
+        }
+        let max_packet_size = file.max_packet_size.max(MIN_PACKET_SIZE_BYTES);
+        if !matches!(
+            file.max_global_outbound_bytes,
+            MIN_GLOBAL_OUTBOUND_BYTES..=HARD_MAX_GLOBAL_OUTBOUND_BYTES
+        ) {
+            return Err(format!(
+                "invalid max_global_outbound_bytes {}: expected {}..={} bytes",
+                file.max_global_outbound_bytes,
+                MIN_GLOBAL_OUTBOUND_BYTES,
+                HARD_MAX_GLOBAL_OUTBOUND_BYTES
+            ));
+        }
+        if file.max_global_outbound_bytes < max_packet_size {
+            return Err(format!(
+                "invalid max_global_outbound_bytes {}: must be at least max_packet_size ({}) \
+                 so that a single maximum-size packet can be queued",
+                file.max_global_outbound_bytes, max_packet_size
+            ));
+        }
+        if !(1..=HARD_MAX_CONCURRENT_LOGINS).contains(&file.max_concurrent_logins) {
+            return Err(format!(
+                "invalid max_concurrent_logins {}: expected 1..={}",
+                file.max_concurrent_logins, HARD_MAX_CONCURRENT_LOGINS
+            ));
+        }
         let view_distance = file.view_distance.clamp(2, 32);
         let simulation_distance = match file.simulation_distance {
             Some(val) => {
@@ -560,7 +655,9 @@ impl ServerConfig {
             spawn_z: file.spawn_z,
             brand: file.brand,
             lobby_server: file.lobby_server,
-            max_packet_size: file.max_packet_size.max(4096),
+            max_packet_size,
+            max_global_outbound_bytes: file.max_global_outbound_bytes,
+            max_concurrent_logins: file.max_concurrent_logins,
             login_timeout_secs: file.login_timeout_secs,
             forwarding_timeout_secs: file.forwarding_timeout_secs,
             allow_direct_lan: file.allow_direct_lan,
@@ -827,7 +924,12 @@ forwarding_mode = {forwarding:?}
 forwarding_secret = {forwarding_secret:?}
 
 [timeouts]
+# Maximum uncompressed packet size in bytes (hard maximum 8388608 = 8 MiB; larger values are rejected at startup).
 max_packet_size = {max_packet_size}
+# Process-global queued outbound byte budget across all players (1048576..=17179869184, at least max_packet_size).
+max_global_outbound_bytes = {max_global_outbound_bytes}
+# Maximum concurrent connections/logins (1..=1024, slot held for the whole connection); further connections are rejected immediately.
+max_concurrent_logins = {max_concurrent_logins}
 login_timeout_secs = {login_timeout}
 forwarding_timeout_secs = {forwarding_timeout}
 configuration_timeout_secs = {config_timeout}
@@ -866,6 +968,8 @@ play_read_timeout_secs = {play_timeout}
         idle_timeout = file.player_idle_timeout,
         brand = file.brand,
         max_packet_size = file.max_packet_size,
+        max_global_outbound_bytes = file.max_global_outbound_bytes,
+        max_concurrent_logins = file.max_concurrent_logins,
         login_timeout = file.login_timeout_secs,
         forwarding_timeout = file.forwarding_timeout_secs,
         config_timeout = file.configuration_timeout_secs,
@@ -991,6 +1095,8 @@ fn is_extra_property(key: &str) -> bool {
             | "welcome_message"
             | "lobby_server"
             | "max_packet_size"
+            | "max_global_outbound_bytes"
+            | "max_concurrent_logins"
             | "tcp_fast_open"
             | "metrics_bind_addr"
             | "login_timeout_secs"
@@ -1019,6 +1125,8 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 "Network limits and timeouts",
                 &[
                     "max_packet_size",
+                    "max_global_outbound_bytes",
+                    "max_concurrent_logins",
                     "tcp_fast_open",
                     "metrics_bind_addr",
                     "login_timeout_secs",
@@ -1715,5 +1823,150 @@ max-world-size=500
         assert_eq!(parse_vanilla_seed("  "), None);
         assert_eq!(parse_vanilla_seed("123456789"), Some(123_456_789));
         assert_eq!(parse_vanilla_seed("RadByte"), parse_vanilla_seed("RadByte"));
+    }
+
+    #[test]
+    fn packet_size_hard_ceiling_and_network_limits_validate() {
+        // Defaults are conservative and within every bound.
+        let cfg = ServerConfig::from_file_struct(ServerConfigFile::default()).unwrap();
+        assert_eq!(cfg.max_packet_size, 2 * 1024 * 1024);
+        assert_eq!(
+            cfg.max_global_outbound_bytes,
+            DEFAULT_MAX_GLOBAL_OUTBOUND_BYTES
+        );
+        assert_eq!(cfg.max_concurrent_logins, DEFAULT_MAX_CONCURRENT_LOGINS);
+        assert_eq!(
+            HARD_MAX_PACKET_SIZE_BYTES,
+            rad_core::codec::DEFAULT_MAX_UNCOMPRESSED_SIZE
+        );
+
+        // Exactly at the hard ceiling is accepted; one byte over is not,
+        // with an error naming the field and the ceiling.
+        let at_ceiling = ServerConfigFile {
+            max_packet_size: HARD_MAX_PACKET_SIZE_BYTES,
+            max_global_outbound_bytes: HARD_MAX_PACKET_SIZE_BYTES,
+            ..Default::default()
+        };
+        assert_eq!(
+            ServerConfig::from_file_struct(at_ceiling)
+                .unwrap()
+                .max_packet_size,
+            HARD_MAX_PACKET_SIZE_BYTES
+        );
+        let over_ceiling = ServerConfigFile {
+            max_packet_size: HARD_MAX_PACKET_SIZE_BYTES + 1,
+            ..Default::default()
+        };
+        let err = ServerConfig::from_file_struct(over_ceiling).unwrap_err();
+        assert!(err.contains("max_packet_size"), "{err}");
+        assert!(
+            err.contains(&HARD_MAX_PACKET_SIZE_BYTES.to_string()),
+            "{err}"
+        );
+        assert!(err.contains("hard maximum"), "{err}");
+
+        // The historical floor clamp is preserved for tiny values.
+        let tiny = ServerConfigFile {
+            max_packet_size: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            ServerConfig::from_file_struct(tiny)
+                .unwrap()
+                .max_packet_size,
+            MIN_PACKET_SIZE_BYTES
+        );
+
+        // Global outbound budget: range and at-least-one-packet rules.
+        for bad_global in [0, MIN_GLOBAL_OUTBOUND_BYTES - 1] {
+            let file = ServerConfigFile {
+                max_global_outbound_bytes: bad_global,
+                ..Default::default()
+            };
+            assert!(
+                ServerConfig::from_file_struct(file)
+                    .unwrap_err()
+                    .contains("max_global_outbound_bytes")
+            );
+        }
+        let huge_global = ServerConfigFile {
+            max_global_outbound_bytes: HARD_MAX_GLOBAL_OUTBOUND_BYTES + 1,
+            ..Default::default()
+        };
+        assert!(ServerConfig::from_file_struct(huge_global).is_err());
+        let smaller_than_packet = ServerConfigFile {
+            max_packet_size: HARD_MAX_PACKET_SIZE_BYTES,
+            max_global_outbound_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(
+            ServerConfig::from_file_struct(smaller_than_packet)
+                .unwrap_err()
+                .contains("at least max_packet_size")
+        );
+
+        // Concurrent login cap: 1..=1024 only.
+        for bad_logins in [0, HARD_MAX_CONCURRENT_LOGINS + 1] {
+            let file = ServerConfigFile {
+                max_concurrent_logins: bad_logins,
+                ..Default::default()
+            };
+            assert!(
+                ServerConfig::from_file_struct(file)
+                    .unwrap_err()
+                    .contains("max_concurrent_logins")
+            );
+        }
+        for ok_logins in [1, HARD_MAX_CONCURRENT_LOGINS] {
+            let file = ServerConfigFile {
+                max_concurrent_logins: ok_logins,
+                ..Default::default()
+            };
+            assert_eq!(
+                ServerConfig::from_file_struct(file)
+                    .unwrap()
+                    .max_concurrent_logins,
+                ok_logins
+            );
+        }
+    }
+
+    #[test]
+    fn network_limits_roundtrip_through_properties_and_toml() {
+        // Properties (rad.properties + extra file grouping).
+        let file = ServerConfigFile {
+            max_global_outbound_bytes: 64 * 1024 * 1024,
+            max_concurrent_logins: 7,
+            ..Default::default()
+        };
+        let extra = write_extra_properties(&file).unwrap();
+        assert!(
+            extra.contains("max-global-outbound-bytes=67108864"),
+            "{extra}"
+        );
+        assert!(extra.contains("max-concurrent-logins=7"), "{extra}");
+        let decoded = read_properties(&extra).unwrap();
+        assert_eq!(decoded.max_global_outbound_bytes, 64 * 1024 * 1024);
+        assert_eq!(decoded.max_concurrent_logins, 7);
+        let cfg = ServerConfig::from_file_struct(decoded).unwrap();
+        assert_eq!(cfg.max_global_outbound_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.max_concurrent_logins, 7);
+
+        // Over-ceiling values arriving via properties are rejected by
+        // validation (not clamped).
+        let bad = read_properties(&format!(
+            "max-packet-size={}\n",
+            HARD_MAX_PACKET_SIZE_BYTES + 1
+        ))
+        .unwrap();
+        assert!(ServerConfig::from_file_struct(bad).is_err());
+
+        // TOML writer emits the keys and they parse back.
+        let toml_text = write_server_toml(&file);
+        assert!(toml_text.contains("max_global_outbound_bytes = 67108864"));
+        assert!(toml_text.contains("max_concurrent_logins = 7"));
+        let parsed = parse_server_toml(&toml_text).unwrap();
+        assert_eq!(parsed.max_global_outbound_bytes, 64 * 1024 * 1024);
+        assert_eq!(parsed.max_concurrent_logins, 7);
     }
 }
