@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::biome::VanillaBiome;
 use super::datapack::{BlockStateRef, PlacedFeatureDef, VanillaDatapack};
 use super::random::Xoroshiro128PlusPlus;
-use crate::world::anvil::{ChunkColumn, MIN_WORLD_Y};
+use crate::world::anvil::{ChunkColumn, MAX_WORLD_Y, MIN_WORLD_Y};
 
 /// Exclusive upper bound for placeable feature blocks (matching the world height).
 const MAX_FEATURE_Y: i32 = 320;
@@ -1224,6 +1224,72 @@ impl HeightProvider {
     }
 }
 
+/// Heightmap sampled by a `minecraft:heightmap` placement modifier.
+///
+/// The names match the vanilla JSON values (`WORLD_SURFACE_WG`, ...). The `_WG`
+/// variants are the world-generation snapshots; the others are the
+/// post-generation heightmaps, which this pipeline samples from the current
+/// chunk column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeightmapKind {
+    /// `WORLD_SURFACE_WG`: first air above the highest non-air block.
+    WorldSurfaceWg,
+    /// `OCEAN_FLOOR_WG`: first air above the highest non-air, non-fluid block.
+    OceanFloorWg,
+    /// `MOTION_BLOCKING`: not modelled; needs the `blocks_motion_in_heightmap` tag.
+    MotionBlocking,
+    /// `MOTION_BLOCKING_NO_LEAVES`: not modelled; needs the motion-blocking tag minus leaves.
+    MotionBlockingNoLeaves,
+    /// `WORLD_SURFACE`: same predicate as [`Self::WorldSurfaceWg`].
+    WorldSurface,
+    /// `OCEAN_FLOOR`: same predicate as [`Self::OceanFloorWg`].
+    OceanFloor,
+}
+
+impl HeightmapKind {
+    /// Parses a vanilla `heightmap` value.
+    ///
+    /// Returns `None` for names that are not vanilla heightmaps; the enclosing
+    /// feature is then skipped like any unknown placement modifier.
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "WORLD_SURFACE_WG" => Some(Self::WorldSurfaceWg),
+            "OCEAN_FLOOR_WG" => Some(Self::OceanFloorWg),
+            "MOTION_BLOCKING" => Some(Self::MotionBlocking),
+            "MOTION_BLOCKING_NO_LEAVES" => Some(Self::MotionBlockingNoLeaves),
+            "WORLD_SURFACE" => Some(Self::WorldSurface),
+            "OCEAN_FLOOR" => Some(Self::OceanFloor),
+            _ => None,
+        }
+    }
+
+    /// Whether the heightmap can be computed from a [`ChunkColumn`].
+    ///
+    /// The motion-blocking variants need block tags (which blocks motion, which
+    /// blocks count as leaves) that this pipeline does not resolve, so they are
+    /// documented skips: the feature is not placed.
+    fn is_supported(self) -> bool {
+        matches!(
+            self,
+            Self::WorldSurfaceWg | Self::OceanFloorWg | Self::WorldSurface | Self::OceanFloor
+        )
+    }
+
+    /// Whether block `state` belongs to this heightmap's surface.
+    ///
+    /// `fluids` lists the block states treated as fluids by the ocean-floor
+    /// variants.
+    fn matches(self, state: u16, fluids: &[u16]) -> bool {
+        // Block state 0 is `minecraft:air` in the resolved registry.
+        let solid = state != 0;
+        match self {
+            Self::WorldSurfaceWg | Self::WorldSurface => solid,
+            Self::OceanFloorWg | Self::OceanFloor => solid && !fluids.contains(&state),
+            Self::MotionBlocking | Self::MotionBlockingNoLeaves => false,
+        }
+    }
+}
+
 /// One resolved placement modifier of a placed ore feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlacementModifier {
@@ -1239,6 +1305,14 @@ pub enum PlacementModifier {
     RarityFilter(u32),
     /// Keeps positions whose block satisfies the predicate.
     BlockPredicateFilter(BlockPredicate),
+    /// Sets the Y of each position to the first available block above the
+    /// heightmap surface at its `(x, z)`.
+    Heightmap {
+        /// Heightmap to sample.
+        kind: HeightmapKind,
+        /// Block states treated as fluids by the ocean-floor variants.
+        fluids: Vec<u16>,
+    },
 }
 
 /// A placed ore feature resolved to block state IDs.
@@ -1613,8 +1687,29 @@ fn parse_placement_modifier(
         "block_predicate_filter" => Some(PlacementModifier::BlockPredicateFilter(
             parse_block_predicate(json.get("predicate")?, tags, provider)?,
         )),
+        "heightmap" => Some(PlacementModifier::Heightmap {
+            kind: HeightmapKind::parse(json.get("heightmap")?.as_str()?)?,
+            fluids: resolve_fluid_states(provider),
+        }),
         _ => None,
     }
+}
+
+/// Block states that the ocean-floor heightmaps treat as fluids.
+///
+/// Resolved from the `minecraft:water` and `minecraft:lava` block entries. Fluid
+/// states carried by other blocks (for example waterlogged blocks) are not
+/// modelled, which is acceptable for the placement modifiers used here.
+fn resolve_fluid_states(provider: &dyn RegistryProvider) -> Vec<u16> {
+    let mut states = Vec::new();
+    for name in ["minecraft:water", "minecraft:lava"] {
+        if let Some(entry) = provider.block_by_name(name) {
+            states.extend(entry.min_state..=entry.max_state);
+        }
+    }
+    states.sort_unstable();
+    states.dedup();
+    states
 }
 
 /// Places the data-driven ore features of the biomes present in a chunk.
@@ -1668,9 +1763,24 @@ fn place_resolved_ore(
     rng: &mut Xoroshiro128PlusPlus,
     resolved: &ResolvedOreFeature,
 ) {
-    // Positions start at the chunk origin `(0, 0, 0)` and are transformed in place.
+    let positions = run_placement(col, rng, &resolved.placement);
+    for (x, y, z) in positions {
+        place_ore_blob(col, rng, &resolved.feature, x, y, z);
+    }
+}
+
+/// Applies `placement` in order to a single position at the chunk origin and
+/// returns the surviving positions.
+///
+/// Positions start at `(0, 0, 0)` and are transformed in place, drawing from
+/// `rng` in JSON order. The chain stops early once no position survives.
+fn run_placement(
+    col: &ChunkColumn,
+    rng: &mut Xoroshiro128PlusPlus,
+    placement: &[PlacementModifier],
+) -> Vec<(i32, i32, i32)> {
     let mut positions = vec![(0_i32, 0_i32, 0_i32)];
-    for modifier in &resolved.placement {
+    for modifier in placement {
         match modifier {
             PlacementModifier::Count(count) => {
                 let total = count.sample(rng).max(0) as usize;
@@ -1713,14 +1823,54 @@ fn place_resolved_ore(
                         || predicate.matches(col.get_block(x, y + 1, z), y + 1)
                 });
             }
+            PlacementModifier::Heightmap { kind, fluids } => {
+                let mut kept = Vec::with_capacity(positions.len());
+                for (x, _, z) in positions {
+                    let (Ok(ux), Ok(uz)) = (usize::try_from(x), usize::try_from(z)) else {
+                        continue;
+                    };
+                    if ux >= 16 || uz >= 16 {
+                        continue;
+                    }
+                    if let Some(y) = heightmap_y(col, ux, uz, *kind, fluids) {
+                        kept.push((x, y, z));
+                    }
+                }
+                positions = kept;
+            }
         }
         if positions.is_empty() {
             break;
         }
     }
-    for (x, y, z) in positions {
-        place_ore_blob(col, rng, &resolved.feature, x, y, z);
+    positions
+}
+
+/// First available Y above the heightmap surface of column `(x, z)`.
+///
+/// Offset convention: like vanilla heightmaps, the returned value is one above
+/// the highest matching block, i.e. the Y of the first block *above* the
+/// surface (where a feature is placed). A column without a matching block
+/// yields [`MIN_WORLD_Y`].
+///
+/// `fluids` lists the block states treated as fluids by the ocean-floor
+/// variants. Returns `None` for heightmap kinds this pipeline does not model.
+fn heightmap_y(
+    col: &ChunkColumn,
+    x: usize,
+    z: usize,
+    kind: HeightmapKind,
+    fluids: &[u16],
+) -> Option<i32> {
+    if !kind.is_supported() {
+        return None;
     }
+    Some(
+        (MIN_WORLD_Y..MAX_WORLD_Y)
+            .rev()
+            .find(|&y| kind.matches(col.get_block(x, y, z), fluids))
+            .map_or(MIN_WORLD_Y, |y| y + 1),
+    )
 }
 
 /// Places one `minecraft:ore` blob at `(ox, oy, oz)` chunk-local coordinates.
@@ -2854,5 +3004,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Column with grass at Y=64 and three water blocks above it.
+    fn water_column() -> ChunkColumn {
+        let palette = FeaturePalette::default();
+        let mut col = test_column(64);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 65..=67 {
+                    col.set_block(x, y, z, palette.water);
+                }
+            }
+        }
+        col
+    }
+
+    #[test]
+    fn heightmap_placement_distinguishes_world_surface_from_ocean_floor() {
+        let palette = FeaturePalette::default();
+        let col = water_column();
+        let fluids = vec![palette.water];
+        let mut rng = Xoroshiro128PlusPlus::from_seed(1);
+        let surface = run_placement(
+            &col,
+            &mut rng,
+            &[PlacementModifier::Heightmap {
+                kind: HeightmapKind::WorldSurfaceWg,
+                fluids: fluids.clone(),
+            }],
+        );
+        // The highest non-air block is the water at Y=67, so the first air is Y=68.
+        assert_eq!(surface, vec![(0, 68, 0)]);
+        let floor = run_placement(
+            &col,
+            &mut rng,
+            &[PlacementModifier::Heightmap {
+                kind: HeightmapKind::OceanFloorWg,
+                fluids,
+            }],
+        );
+        // Water is a fluid, so the ocean floor is one above the grass at Y=64.
+        assert_eq!(floor, vec![(0, 65, 0)]);
+        // Without fluid states both heightmaps agree.
+        let floor_without_fluids = run_placement(
+            &col,
+            &mut rng,
+            &[PlacementModifier::Heightmap {
+                kind: HeightmapKind::OceanFloorWg,
+                fluids: Vec::new(),
+            }],
+        );
+        assert_eq!(floor_without_fluids, vec![(0, 68, 0)]);
+    }
+
+    #[test]
+    fn heightmap_names_parse_and_motion_blocking_is_unsupported() {
+        for name in [
+            "WORLD_SURFACE_WG",
+            "OCEAN_FLOOR_WG",
+            "MOTION_BLOCKING",
+            "MOTION_BLOCKING_NO_LEAVES",
+            "WORLD_SURFACE",
+            "OCEAN_FLOOR",
+        ] {
+            assert!(HeightmapKind::parse(name).is_some(), "{name} did not parse");
+        }
+        assert!(HeightmapKind::parse("SUPERFLAT").is_none());
+        assert!(HeightmapKind::WorldSurfaceWg.is_supported());
+        assert!(HeightmapKind::OceanFloorWg.is_supported());
+        assert!(!HeightmapKind::MotionBlocking.is_supported());
+        assert!(!HeightmapKind::MotionBlockingNoLeaves.is_supported());
+    }
+
+    #[test]
+    fn heightmap_modifier_resolves_kind_and_fluids() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.placed_features
+            .get_mut("ore_test_iron")
+            .expect("ore placed feature")
+            .placement
+            .push(serde_json::json!({
+                "type": "minecraft:heightmap",
+                "heightmap": "OCEAN_FLOOR_WG"
+            }));
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        let resolved = &set.by_biome["minecraft:plains"][0];
+        assert!(matches!(
+            resolved.placement.last(),
+            Some(PlacementModifier::Heightmap {
+                kind: HeightmapKind::OceanFloorWg,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unsupported_heightmap_type_places_nothing() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.placed_features
+            .get_mut("ore_test_iron")
+            .expect("ore placed feature")
+            .placement
+            .push(serde_json::json!({
+                "type": "minecraft:heightmap",
+                "heightmap": "MOTION_BLOCKING"
+            }));
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        assert!(!set.is_empty(), "the feature still resolves");
+        let mut col = ore_column();
+        place_ore_features(5, 0, 0, &mut col, &["minecraft:plains"; 256], &set);
+        for x in 0..16usize {
+            for z in 0..16usize {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    let state = col.get_block(x, y, z);
+                    assert!(
+                        state != 3 && state != 4,
+                        "unsupported heightmap still placed ore at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_heightmap_type_skips_feature() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.placed_features
+            .get_mut("ore_test_iron")
+            .expect("ore placed feature")
+            .placement
+            .push(serde_json::json!({
+                "type": "minecraft:heightmap",
+                "heightmap": "SUPERFLAT"
+            }));
+        assert!(VanillaFeatureSet::resolve(&pack, &provider).is_empty());
     }
 }
