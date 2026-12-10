@@ -1213,6 +1213,7 @@ async fn survival_e2e_v12_36_tcp_restart_skin_recovery() {
         }],
     );
     res.expect("save profile_cache.json");
+    cache.flush().expect("flush profile_cache.json");
 
     let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1516,6 +1517,7 @@ fn survival_e2e_phase3_v12_42_profile_cache_and_player_info_textures() {
         }],
     );
     res.expect("persist profile_cache.json");
+    cache.flush().expect("flush profile_cache.json");
     assert_eq!(props.len(), 1);
 
     let reloaded = ProfileCache::load_from_dir(&dir);
