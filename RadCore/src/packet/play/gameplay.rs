@@ -615,6 +615,31 @@ impl Packet for ContainerSetSlot {
     }
 }
 
+/// Clientbound `Set Cursor Item` packet (`0x62` in Play, protocol `777`).
+///
+/// Replaces the item stack currently carried on the mouse cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetCursorItem {
+    /// Item stack carried on the cursor (`Slot`).
+    pub carried_item: ItemStack,
+}
+
+impl Packet for SetCursorItem {
+    const ID: i32 = 0x62;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            carried_item: ItemStack::decode_slot(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.carried_item.encode_slot(buf)
+    }
+}
+
 #[cfg(test)]
 mod phase3_tests {
     use super::*;
@@ -1457,5 +1482,43 @@ mod phase4_tests {
             .decode_as()
             .unwrap();
         assert_eq!(dec_rename, rename);
+    }
+
+    #[test]
+    fn set_cursor_item_roundtrip() {
+        assert_eq!(SetCursorItem::ID, 0x62);
+        let mut buf = BytesMut::new();
+
+        let empty = SetCursorItem {
+            carried_item: ItemStack::default(),
+        };
+        encode_packet(&empty, &mut buf).unwrap();
+        assert_eq!(&buf[..], &[2, 0x62, 0], "frame length, ID, empty Slot");
+        let dec_empty: SetCursorItem = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_empty, empty);
+
+        let held = SetCursorItem {
+            carried_item: ItemStack {
+                count: 3,
+                item_id: 54,
+                components: ItemComponentPatch {
+                    custom_name: Some("Cursor".into()),
+                    ..Default::default()
+                },
+            },
+        };
+        buf.clear();
+        encode_packet(&held, &mut buf).unwrap();
+        assert_eq!(buf[1], 0x62, "26.3 set_cursor_item wire ID");
+        let dec_held: SetCursorItem = decode_frame(&mut buf, 512)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(dec_held, held);
     }
 }

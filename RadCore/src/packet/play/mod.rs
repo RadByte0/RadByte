@@ -86,6 +86,32 @@ impl Packet for KeepAliveServerbound {
     }
 }
 
+/// Clientbound `Ping` packet (`0x3E` in Play, protocol `777`).
+///
+/// Play-state only (Configuration `ping` uses ID `0x05`); the client answers
+/// with a Pong echoing [`PingClientbound::id`]. Vanilla servers do not send it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingClientbound {
+    /// Ping identifier (`Int`) echoed back by the client.
+    pub id: i32,
+}
+
+impl Packet for PingClientbound {
+    const ID: i32 = 0x3E;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self {
+            id: i32::decode(buf)?,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.id.encode(buf)
+    }
+}
+
 /// Clientbound `Play Disconnect` packet (`0x20` in Play).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayDisconnect {
@@ -838,6 +864,44 @@ mod tests {
     }
 
     #[test]
+    fn play_ping_roundtrip_and_historical_id_collisions() {
+        // Regression: `PlayerAbilities` once used `0x3E` (ping), and its
+        // 9-byte body then failed on real clients (5 trailing bytes).
+        // `ChunkBatchStart`/`ChunkBatchFinished` once used `0x62`/`0x63`,
+        // colliding with `set_cursor_item`/`set_default_spawn_position`.
+        assert_eq!(PingClientbound::ID, 0x3E);
+        assert_eq!(SetCursorItem::ID, 0x62);
+        assert_ne!(PlayerAbilities::ID, PingClientbound::ID);
+        assert_ne!(ChunkBatchStart::ID, SetCursorItem::ID);
+        assert_ne!(ChunkBatchFinished::ID, SetCursorItem::ID);
+
+        let ping = PingClientbound { id: 0x1234_5678 };
+        let mut buf = BytesMut::new();
+        encode_packet(&ping, &mut buf).unwrap();
+        assert_eq!(buf.len(), 6, "length prefix + ID + 4-byte Int");
+        assert_eq!(buf[1], 0x3E, "26.3 ping wire ID");
+        let decoded: PingClientbound = decode_frame(&mut buf, 256)
+            .unwrap()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        assert_eq!(decoded, ping);
+
+        // A 9-byte body must not decode as Ping (trailing bytes remain).
+        let raw_wide = crate::codec::RawPacket {
+            id: PingClientbound::ID,
+            payload: bytes::Bytes::from_static(&[0u8; 9]),
+        };
+        assert!(raw_wide.decode_as::<PingClientbound>().is_err());
+        // An empty body must not decode as SetCursorItem (VarInt exhausted).
+        let raw_empty = crate::codec::RawPacket {
+            id: SetCursorItem::ID,
+            payload: bytes::Bytes::new(),
+        };
+        assert!(raw_empty.decode_as::<SetCursorItem>().is_err());
+    }
+
+    #[test]
     fn play_login_and_chunk_center_roundtrip() {
         let login = PlayLogin {
             entity_id: 1,
@@ -942,6 +1006,7 @@ mod registry_id_tests {
             PlayLogin => 50, "minecraft:login";
             MoveEntityPosRot => 55, "minecraft:move_entity_pos_rot";
             OpenScreen => 60, "minecraft:open_screen";
+            PingClientbound => 62, "minecraft:ping";
             PlayerAbilities => 65, "minecraft:player_abilities";
             PlayerInfoRemove => 70, "minecraft:player_info_remove";
             PlayerInfoUpdate => 71, "minecraft:player_info_update";
@@ -951,6 +1016,7 @@ mod registry_id_tests {
             RotateHead => 85, "minecraft:rotate_head";
             SetChunkCacheCenter => 96, "minecraft:set_chunk_cache_center";
             SetChunkCacheRadius => 97, "minecraft:set_chunk_cache_radius";
+            SetCursorItem => 98, "minecraft:set_cursor_item";
             SetDefaultSpawnPosition => 99, "minecraft:set_default_spawn_position";
             SetEntityData => 101, "minecraft:set_entity_data";
             SetEntityMotion => 103, "minecraft:set_entity_motion";
