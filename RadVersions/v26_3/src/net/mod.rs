@@ -1440,21 +1440,22 @@ impl ServerState {
             }
         }
 
-        let (item_snap, mob_snap): (
-            Vec<crate::gameplay::entity::DroppedItemEntity>,
-            Vec<crate::gameplay::entity::MobEntity>,
-        ) = {
+        let (item_snap, mob_snap, loaded_chunk_snap) = {
             let entities = self.entities.read();
-            (
-                entities.all_dropped_items().cloned().collect(),
-                entities.all_mobs().cloned().collect(),
-            )
+            let items: Vec<_> = entities.all_dropped_items().cloned().collect();
+            let mobs: Vec<_> = entities.all_mobs().cloned().collect();
+            let chunks = entities.session_chunks();
+            (items, mobs, chunks)
         };
         let idir = world_dir.clone();
         let regs = Arc::clone(&self.registries);
         tokio::task::spawn_blocking(move || {
             crate::gameplay::entity::write_entities_to_world_mca(
-                &idir, &item_snap, &mob_snap, &regs,
+                &idir,
+                &item_snap,
+                &mob_snap,
+                &loaded_chunk_snap,
+                &regs,
             )
         })
         .await

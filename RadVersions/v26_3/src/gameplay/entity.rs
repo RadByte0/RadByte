@@ -1,7 +1,8 @@
 //! Entity & basic mob AI simulation with chunk-bucket spatial indexing for `RadServer`.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use rad_core::nbt::NbtTag;
 use rad_core::packet::play::{ItemStack, MetadataEntry, MetadataValue, SetEntityData, SpawnEntity};
 use rad_core::types::{LpVec3, VarInt};
 use uuid::Uuid;
@@ -723,6 +724,9 @@ pub struct EntityManager {
     chunk_buckets: FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
     projectiles: FxHashMap<i32, ProjectileEntity>,
     dropped_items: FxHashMap<i32, DroppedItemEntity>,
+    /// Chunks that held entities at some point during this process. Saves use it to
+    /// distinguish "entities were removed" from "chunk was never loaded".
+    session_chunks: FxHashSet<(DimensionId, i32, i32)>,
 }
 
 impl EntityManager {
@@ -793,6 +797,7 @@ impl EntityManager {
             fire_ticks: 0,
         };
         let chunk = mob.chunk_coords();
+        self.session_chunks.insert(chunk);
         self.chunk_buckets.entry(chunk).or_default().push(entity_id);
         self.mobs.insert(entity_id, mob);
         &self.mobs[&entity_id]
@@ -1057,12 +1062,18 @@ impl EntityManager {
             on_ground: false,
         };
         self.dropped_items.insert(entity_id, item);
+        self.session_chunks.insert((
+            dimension,
+            (pos[0].floor() as i32).div_euclid(16),
+            (pos[2].floor() as i32).div_euclid(16),
+        ));
         self.dropped_items.get(&entity_id)
     }
 
     /// Inserts a pre-built/restored [`DroppedItemEntity`] (used on world load).
     pub fn insert_dropped_item(&mut self, item: DroppedItemEntity) {
         if item.stack.item_id > 0 && item.stack.count > 0 {
+            self.session_chunks.insert(item.chunk_coords());
             self.dropped_items.insert(item.entity_id, item);
         }
     }
@@ -1079,6 +1090,7 @@ impl EntityManager {
                 .entry(chunk)
                 .or_default()
                 .push(mob.entity_id);
+            self.session_chunks.insert(chunk);
             self.mobs.insert(mob.entity_id, mob);
         }
     }
@@ -1118,6 +1130,13 @@ impl EntityManager {
     /// Returns all active mobs.
     pub fn all_mobs(&self) -> impl Iterator<Item = &MobEntity> {
         self.mobs.values()
+    }
+
+    /// Returns the chunks that held entities during this process. Saves use this to
+    /// clean up records of removed entities without touching chunks never loaded.
+    #[must_use]
+    pub fn session_chunks(&self) -> Vec<(DimensionId, i32, i32)> {
+        self.session_chunks.iter().copied().collect()
     }
 
     /// Returns all active mobs in `dimension`.
@@ -1813,6 +1832,8 @@ impl EntityManager {
             if !self.mobs.contains_key(&eid) {
                 continue;
             }
+            self.session_chunks.insert(old_c);
+            self.session_chunks.insert(new_c);
             if let Some(bucket) = self.chunk_buckets.get_mut(&old_c) {
                 bucket.retain(|&id| id != eid);
                 if bucket.is_empty() {
@@ -1962,6 +1983,8 @@ impl EntityManager {
         let item_ids: Vec<i32> = self.dropped_items.keys().copied().collect();
         let mut expired_items = Vec::new();
         let mut merge_candidates: Vec<i32> = Vec::new();
+        type ItemChunkMove = ((DimensionId, i32, i32), (DimensionId, i32, i32));
+        let mut item_chunk_moves: Vec<ItemChunkMove> = Vec::new();
         for iid in item_ids {
             let Some(item) = self.dropped_items.get_mut(&iid) else {
                 continue;
@@ -2055,6 +2078,15 @@ impl EntityManager {
             let dx = ((item.x - old_x) * 4096.0).round() as i16;
             let dy = ((item.y - old_y) * 4096.0).round() as i16;
             let dz = ((item.z - old_z) * 4096.0).round() as i16;
+            let old_chunk = (
+                item.dimension,
+                (old_x.floor() as i32).div_euclid(16),
+                (old_z.floor() as i32).div_euclid(16),
+            );
+            let new_chunk = item.chunk_coords();
+            if old_chunk != new_chunk {
+                item_chunk_moves.push((old_chunk, new_chunk));
+            }
             if dx != 0 || dy != 0 || dz != 0 {
                 events.push(MobTickEvent::ItemMoved {
                     dimension: item.dimension,
@@ -2072,6 +2104,11 @@ impl EntityManager {
             if item.age_ticks % 10 == 0 && item.pickup_delay_ticks < u16::MAX {
                 merge_candidates.push(iid);
             }
+        }
+
+        for (old_chunk, new_chunk) in item_chunk_moves {
+            self.session_chunks.insert(old_chunk);
+            self.session_chunks.insert(new_chunk);
         }
 
         for (dim, iid) in expired_items {
@@ -2420,7 +2457,7 @@ fn decode_entities_chunk_payload(
     mobs: &mut Vec<MobEntity>,
 ) {
     use flate2::read::ZlibDecoder;
-    use rad_core::nbt::{NbtTag, decode_named_nbt};
+    use rad_core::nbt::decode_named_nbt;
     use std::io::Read;
 
     let mut dec = ZlibDecoder::new(compressed).take(1024 * 1024);
@@ -2569,29 +2606,183 @@ pub fn write_dropped_items_to_world_mca(
     items: &[DroppedItemEntity],
     registries: &crate::registries::Version26_3Registries,
 ) -> std::io::Result<()> {
-    write_entities_to_world_mca(world_dir, items, &[], registries)
+    write_entities_to_world_mca(world_dir, items, &[], &[], registries)
 }
 
-/// Persists dropped items and mobs to Vanilla Anvil `entities/*.mca` per dimension
-/// and removes legacy `<world_dir>/dropped_items.json` if present.
+/// Manifest file tracking which `entities/*.mca` chunk records `RadServer` wrote.
+const ENTITIES_MANIFEST_FILE: &str = "entities_manifest.json";
+/// Size of an Anvil region header (location + timestamp tables).
+const ANVIL_REGION_HEADER_BYTES: usize = 8192;
+/// `DataVersion` stamped into entity chunk records.
+const ENTITIES_DATA_VERSION: i32 = 5023;
+
+/// Identifies one entity chunk record across dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct EntityChunkKey {
+    dimension: DimensionId,
+    x: i32,
+    z: i32,
+}
+
+impl EntityChunkKey {
+    const fn new(dimension: DimensionId, x: i32, z: i32) -> Self {
+        Self { dimension, x, z }
+    }
+
+    /// `DimensionId` only derives `PartialEq`/`Eq`, so order by its discriminant.
+    const fn sort_key(self) -> (u8, i32, i32) {
+        (self.dimension as u8, self.x, self.z)
+    }
+}
+
+impl PartialOrd for EntityChunkKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EntityChunkKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+/// Persisted set of chunks whose `entities/*.mca` records were written by `RadServer`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct EntitiesManifest {
+    #[serde(default)]
+    chunks: Vec<EntityChunkKey>,
+}
+
+fn read_entities_manifest(
+    world_dir: &std::path::Path,
+) -> Option<std::collections::BTreeSet<EntityChunkKey>> {
+    let text = std::fs::read_to_string(world_dir.join(ENTITIES_MANIFEST_FILE)).ok()?;
+    let manifest: EntitiesManifest = serde_json::from_str(&text).ok()?;
+    Some(manifest.chunks.into_iter().collect())
+}
+
+fn write_entities_manifest_atomic(
+    world_dir: &std::path::Path,
+    chunks: &std::collections::BTreeSet<EntityChunkKey>,
+) -> std::io::Result<()> {
+    let manifest = EntitiesManifest {
+        chunks: chunks.iter().copied().collect(),
+    };
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| std::io::Error::other(format!("serialize entities manifest: {e}")))?;
+    std::fs::create_dir_all(world_dir)?;
+    let tmp = world_dir.join(format!("{ENTITIES_MANIFEST_FILE}.tmp"));
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, world_dir.join(ENTITIES_MANIFEST_FILE))
+}
+
+/// Enumerates chunks that already have an entity record in `entities/*.mca`.
+///
+/// Used once for worlds saved before the manifest existed, so their records are
+/// adopted instead of being forgotten.
+fn persisted_entity_chunks(
+    world_dir: &std::path::Path,
+) -> std::collections::BTreeSet<EntityChunkKey> {
+    use std::collections::BTreeSet;
+    use std::io::Read;
+
+    let mut chunks = BTreeSet::new();
+    for dim in [
+        DimensionId::Overworld,
+        DimensionId::Nether,
+        DimensionId::End,
+    ] {
+        let entities_dir = crate::world::dimension_dir_for(world_dir, dim).join("entities");
+        let Ok(entries) = std::fs::read_dir(&entities_dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name
+                .strip_prefix("r.")
+                .and_then(|name| name.strip_suffix(".mca"))
+            else {
+                continue;
+            };
+            let mut parts = stem.split('.');
+            let (Some(rx), Some(rz), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let (Ok(rx), Ok(rz)) = (rx.parse::<i32>(), rz.parse::<i32>()) else {
+                continue;
+            };
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let mut header = [0u8; ANVIL_REGION_HEADER_BYTES];
+            if file.read_exact(&mut header).is_err() {
+                continue;
+            }
+            for slot in 0..1024 {
+                let idx = slot * 4;
+                let offset = (u32::from(header[idx]) << 16)
+                    | (u32::from(header[idx + 1]) << 8)
+                    | u32::from(header[idx + 2]);
+                if offset < 2 || header[idx + 3] == 0 {
+                    continue;
+                }
+                let lx = (slot % 32) as i32;
+                let lz = (slot / 32) as i32;
+                chunks.insert(EntityChunkKey::new(dim, rx * 32 + lx, rz * 32 + lz));
+            }
+        }
+    }
+    chunks
+}
+
+/// Encodes a vanilla-compatible `entities` chunk record (zlib NBT) for `(cx, cz)`.
+fn encode_entities_chunk_payload(
+    cx: i32,
+    cz: i32,
+    nbt_entities: Vec<NbtTag>,
+) -> std::io::Result<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use rad_core::nbt::encode_named_nbt;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    let mut root = BTreeMap::new();
+    root.insert("DataVersion".to_owned(), NbtTag::Int(ENTITIES_DATA_VERSION));
+    root.insert("Position".to_owned(), NbtTag::IntArray(vec![cx, cz]));
+    root.insert("Entities".to_owned(), NbtTag::List(nbt_entities));
+
+    let mut nbt_bytes = bytes::BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(root), &mut nbt_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&nbt_bytes)?;
+    enc.finish()
+}
+
+/// Persists dropped items and mobs to Vanilla Anvil `entities/*.mca` per dimension,
+/// clears records of entities removed from already-loaded chunks, and removes legacy
+/// `<world_dir>/dropped_items.json` if present.
+///
+/// `loaded_chunks` are the chunks that held entities during this process (see
+/// [`EntityManager::session_chunks`]). Records for chunks outside that set are left
+/// untouched, because their entities may simply not have been loaded yet.
 pub fn write_entities_to_world_mca(
     world_dir: &std::path::Path,
     items: &[DroppedItemEntity],
     mobs: &[MobEntity],
+    loaded_chunks: &[(DimensionId, i32, i32)],
     registries: &crate::registries::Version26_3Registries,
 ) -> std::io::Result<()> {
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
-    use rad_core::nbt::{NbtTag, encode_named_nbt};
     use std::collections::BTreeMap;
-    use std::io::Write;
 
     let legacy = world_dir.join("dropped_items.json");
     if legacy.exists() {
         let _ = std::fs::remove_file(&legacy);
-    }
-    if items.is_empty() && mobs.is_empty() {
-        return Ok(());
     }
 
     let mut by_chunk: FxHashMap<(DimensionId, i32, i32), Vec<NbtTag>> = FxHashMap::default();
@@ -2687,24 +2878,46 @@ pub fn write_entities_to_world_mca(
             .push(NbtTag::Compound(ent));
     }
 
+    let current: std::collections::BTreeSet<EntityChunkKey> = by_chunk
+        .keys()
+        .map(|&(dimension, x, z)| EntityChunkKey::new(dimension, x, z))
+        .collect();
+    let loaded: std::collections::BTreeSet<EntityChunkKey> = loaded_chunks
+        .iter()
+        .map(|&(dimension, x, z)| EntityChunkKey::new(dimension, x, z))
+        .chain(current.iter().copied())
+        .collect();
+
+    // Adopt the previous manifest, or discover records written before it existed.
+    // Then clear every tracked chunk that was loaded this session but is now empty:
+    // leaving its old record would resurrect removed entities after a restart.
+    let mut tracked =
+        read_entities_manifest(world_dir).unwrap_or_else(|| persisted_entity_chunks(world_dir));
+    let stale: Vec<EntityChunkKey> = tracked
+        .iter()
+        .copied()
+        .filter(|key| loaded.contains(key) && !current.contains(key))
+        .collect();
+    for key in stale {
+        let dim_dir = crate::world::dimension_dir_for(world_dir, key.dimension);
+        let payload = encode_entities_chunk_payload(key.x, key.z, Vec::new())?;
+        crate::world::anvil::AnvilRegion::write_subdir_chunk_payload(
+            &dim_dir, "entities", key.x, key.z, &payload,
+        )?;
+        tracked.remove(&key);
+    }
+
     for ((dim, cx, cz), nbt_entities) in by_chunk {
-        let mut root = BTreeMap::new();
-        root.insert("DataVersion".to_owned(), NbtTag::Int(5023));
-        root.insert("Position".to_owned(), NbtTag::IntArray(vec![cx, cz]));
-        root.insert("Entities".to_owned(), NbtTag::List(nbt_entities));
-
-        let mut nbt_bytes = bytes::BytesMut::new();
-        encode_named_nbt("", &NbtTag::Compound(root), &mut nbt_bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(&nbt_bytes)?;
-        let zlib = enc.finish()?;
-
+        let zlib = encode_entities_chunk_payload(cx, cz, nbt_entities)?;
         let dim_dir = crate::world::dimension_dir_for(world_dir, dim);
         crate::world::anvil::AnvilRegion::write_subdir_chunk_payload(
             &dim_dir, "entities", cx, cz, &zlib,
         )?;
+    }
+
+    tracked.extend(current);
+    if !tracked.is_empty() || world_dir.join(ENTITIES_MANIFEST_FILE).exists() {
+        write_entities_manifest_atomic(world_dir, &tracked)?;
     }
 
     Ok(())
@@ -2992,6 +3205,154 @@ mod tests {
     }
 
     #[test]
+    fn removed_entities_do_not_resurrect_after_resave() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad-entities-stale-{}-{}",
+            std::process::id(),
+            crate::net::unique_tmp_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true)
+            .expect("synthetic registries");
+        let item_id = regs.item_by_name("minecraft:cobblestone").unwrap_or(1);
+
+        let item = DroppedItemEntity {
+            entity_id: 7,
+            uuid: Uuid::from_u128(7),
+            dimension: DimensionId::Overworld,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            stack: ItemStack {
+                count: 1,
+                item_id,
+                components: Default::default(),
+            },
+            pickup_delay_ticks: 0,
+            age_ticks: 0,
+            on_ground: false,
+        };
+
+        write_entities_to_world_mca(&dir, &[item], &[], &[(DimensionId::Overworld, 0, 0)], &regs)
+            .unwrap();
+        assert_eq!(load_dropped_items_from_world_mca(&dir, &regs).len(), 1);
+
+        // Entity was picked up/despawned: saving again must clear its old record.
+        write_entities_to_world_mca(&dir, &[], &[], &[(DimensionId::Overworld, 0, 0)], &regs)
+            .unwrap();
+        let reloaded = load_dropped_items_from_world_mca(&dir, &regs);
+        assert!(
+            reloaded.is_empty(),
+            "removed item resurrected from stale entities record"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_entities_in_unrelated_chunks() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad-entities-unrelated-{}-{}",
+            std::process::id(),
+            crate::net::unique_tmp_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true)
+            .expect("synthetic registries");
+        let item_id = regs.item_by_name("minecraft:cobblestone").unwrap_or(1);
+        let item_at = |entity_id: i32, x: f64, z: f64, count: i32| DroppedItemEntity {
+            entity_id,
+            uuid: Uuid::from_u128(entity_id as u128),
+            dimension: DimensionId::Overworld,
+            x,
+            y: 64.0,
+            z,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            stack: ItemStack {
+                count,
+                item_id,
+                components: Default::default(),
+            },
+            pickup_delay_ticks: 0,
+            age_ticks: 0,
+            on_ground: false,
+        };
+        let removed = item_at(8, 0.5, 0.5, 1); // chunk (0, 0)
+        let kept = item_at(9, 40.5, 40.5, 2); // chunk (2, 2)
+        let loaded = [
+            (DimensionId::Overworld, 0, 0),
+            (DimensionId::Overworld, 2, 2),
+        ];
+
+        write_entities_to_world_mca(&dir, &[removed, kept.clone()], &[], &loaded, &regs).unwrap();
+        assert_eq!(load_dropped_items_from_world_mca(&dir, &regs).len(), 2);
+
+        write_entities_to_world_mca(&dir, &[kept], &[], &loaded, &regs).unwrap();
+        let reloaded = load_dropped_items_from_world_mca(&dir, &regs);
+        assert_eq!(
+            reloaded.len(),
+            1,
+            "unrelated chunk's entity must still save"
+        );
+        assert_eq!(reloaded[0].stack.count, 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_leaves_records_of_unloaded_chunks_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad-entities-unloaded-{}-{}",
+            std::process::id(),
+            crate::net::unique_tmp_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true)
+            .expect("synthetic registries");
+        let item_id = regs.item_by_name("minecraft:cobblestone").unwrap_or(1);
+        let item = DroppedItemEntity {
+            entity_id: 11,
+            uuid: Uuid::from_u128(11),
+            dimension: DimensionId::Overworld,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            stack: ItemStack {
+                count: 1,
+                item_id,
+                components: Default::default(),
+            },
+            pickup_delay_ticks: 0,
+            age_ticks: 0,
+            on_ground: false,
+        };
+
+        write_entities_to_world_mca(&dir, &[item], &[], &[(DimensionId::Overworld, 0, 0)], &regs)
+            .unwrap();
+
+        // Chunk (0, 0) was never loaded in this session, so its record must survive.
+        write_entities_to_world_mca(&dir, &[], &[], &[(DimensionId::Overworld, 2, 2)], &regs)
+            .unwrap();
+        assert_eq!(load_dropped_items_from_world_mca(&dir, &regs).len(), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn mobs_and_items_vanilla_entities_mca_roundtrip() {
         let dir = std::env::temp_dir().join(format!("rad_mobs_mca_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3029,7 +3390,8 @@ mod tests {
             fire_ticks: 0,
         }];
 
-        write_entities_to_world_mca(&dir, &[], &mobs, &regs).unwrap();
+        write_entities_to_world_mca(&dir, &[], &mobs, &[(DimensionId::Overworld, 0, 0)], &regs)
+            .unwrap();
         assert!(dir.join("entities").join("r.0.0.mca").exists());
 
         let (loaded_items, loaded_mobs) = load_entities_from_world_mca(&dir, &regs);
