@@ -375,6 +375,7 @@ impl AnvilRegion {
 
     /// Writes a zlib-compressed chunk payload into `<world_dir>/region/r.<rx>.<rz>.mca`, reusing in-place
     /// sectors when large enough and rejecting payloads exceeding 255 sectors (`1020 KiB`).
+    /// Crash-durability ordering and limitations: see `write_subdir_chunk_payload_batch`.
     pub fn write_chunk_payload(
         world_dir: &Path,
         chunk_x: i32,
@@ -399,8 +400,43 @@ impl AnvilRegion {
         )
     }
 
+    /// Best-effort sync of directory entries in `dir`.
+    ///
+    /// The repo has no shared directory-sync helper. On Unix, opening the directory and
+    /// calling `sync_all` persists entries created inside it (a new `.mca` file, or the
+    /// region subdirectory itself in its parent). On Windows, `File::open` on a directory
+    /// generally fails / directory sync is unsupported in `std`, so this is a no-op there
+    /// and new-file creation durability is platform-dependent. Errors are ignored so
+    /// filesystems without directory-sync support do not break saves.
+    fn sync_dir_best_effort(dir: &Path) {
+        if let Ok(dir) = File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+
     /// Writes a batch of zlib-compressed chunk payloads into `<world_dir>/<subdir>/r.<rx>.<rz>.mca`,
-    /// grouping by region file so each `.mca` file and its 8 KiB header are opened and flushed once.
+    /// grouping by region file so each `.mca` file and its 8 KiB header are opened once per batch.
+    ///
+    /// Crash-durability ordering per region file (no on-disk format change):
+    /// payload sectors are written, then `sync_all()` makes them and any file
+    /// extension (new-file `set_len` header reservation / appended sectors)
+    /// durable, then the rewritten header image is written, then a second
+    /// `sync_all()` makes the header durable before returning. That is two
+    /// storage flushes per region file per batch call (grouped by region, not
+    /// per chunk); the flush latency is the accepted cost of crash safety.
+    /// New files/subdirectories additionally get the best-effort directory
+    /// sync described on `sync_dir_best_effort`.
+    ///
+    /// This is *not* full transactionality:
+    /// - In-place sector reuse overwrites a live chunk whose existing header
+    ///   entry already points at those sectors; power loss mid-payload-write
+    ///   can leave a torn old/new mix. The pre-header sync only protects the
+    ///   payload once that sync has completed.
+    /// - The single 8 KiB header rewrite is not atomic; power loss during it
+    ///   can mix old and new location entries. Any new entry that does land
+    ///   points at payload already synced by the first `sync_all()`.
+    /// - A batch spanning several region files commits file by file (each
+    ///   file fully synced before the next); there is no cross-file journal.
     pub fn write_subdir_chunk_payload_batch(
         world_dir: &Path,
         subdir: &str,
@@ -422,6 +458,7 @@ impl AnvilRegion {
         let zero_pad = [0u8; SECTOR_BYTES];
         for ((rx, rz), region_chunks) in by_region {
             let path = world_dir.join(subdir).join(format!("r.{rx}.{rz}.mca"));
+            let parent_preexisted = path.parent().is_none_or(|parent| parent.exists());
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -434,6 +471,9 @@ impl AnvilRegion {
                 .open(&path)?;
 
             let file_len = file.metadata()?.len() as usize;
+            // Empty right after create(true) (new file) or a pre-existing empty
+            // file: its directory entry may need syncing once content is durable.
+            let file_was_empty = file_len == 0;
             if file_len != 0 && file_len < HEADER_BYTES {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -505,9 +545,31 @@ impl AnvilRegion {
                 header[idx + 3] = needed_sectors;
             }
 
+            // Publish ordering: payloads (and the file extension from
+            // `set_len` on a new file / appending past EOF) must be durable
+            // before the header that points at them is written. For chunks
+            // relocated to fresh sectors the on-disk header does not point at
+            // them yet, so power loss before this header write keeps the old
+            // (absent/previous) entry. In-place reuse is the exception noted
+            // on `write_subdir_chunk_payload_batch`: its entry already points
+            // at the sectors just overwritten.
+            file.sync_all()?;
+
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header)?;
-            file.flush()?;
+            // `sync_all`, unlike the previous `flush()` (a no-op on an
+            // unbuffered `File`), makes the rewritten header durable before
+            // success is reported to callers that clear dirty flags.
+            file.sync_all()?;
+
+            if file_was_empty && let Some(parent) = path.parent() {
+                Self::sync_dir_best_effort(parent);
+            }
+            if !parent_preexisted
+                && let Some(grandparent) = path.parent().and_then(|parent| parent.parent())
+            {
+                Self::sync_dir_best_effort(grandparent);
+            }
         }
         Ok(())
     }
@@ -737,6 +799,86 @@ mod storage_boundary_tests {
                 .unwrap(),
             b"second"
         );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    // Behavioural coverage for the write paths that now sync before/after the
+    // header rewrite: fresh directory + file creation, growth relocation to
+    // appended sectors, and in-place sector reuse on shrink. Durability /
+    // fsync ordering itself has no unit-test seam and is deliberately not
+    // asserted here.
+    #[test]
+    fn write_path_covers_create_grow_and_in_place_reuse() {
+        // Unlike `temporary_world`, nothing exists yet: create_dir_all and
+        // new-file creation (plus best-effort directory sync) are exercised.
+        let world = std::env::temp_dir().join(format!(
+            "radbyte-region-fresh-{}-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = AnvilRegion::region_path(&world, 0, 0);
+
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"first").unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"first"
+        );
+
+        // Grow past the existing single sector: payload + 5-byte prefix needs
+        // 2 sectors, so the chunk relocates to appended sectors (header first,
+        // then 1 abandoned sector, then 2 new sectors = 5 sectors total).
+        let big = vec![b'x'; SECTOR_BYTES];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            HEADER_BYTES + 3 * SECTOR_BYTES
+        );
+
+        // Shrink back within the relocated allocation: sectors are reused in
+        // place and the file does not grow.
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"small").unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"small"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len() as usize,
+            HEADER_BYTES + 3 * SECTOR_BYTES
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn batch_write_spans_multiple_region_files() {
+        let world = temporary_world();
+        let batch: [(i32, i32, &[u8]); 3] = [
+            (0, 0, &b"alpha"[..]),
+            (1, 0, &b"beta"[..]),
+            (32, 0, &b"gamma"[..]),
+        ];
+        AnvilRegion::write_subdir_chunk_payload_batch(&world, "region", &batch).unwrap();
+        for (cx, cz, payload) in batch {
+            assert_eq!(
+                AnvilRegion::read_chunk_payload_checked(&world, cx, cz)
+                    .unwrap()
+                    .unwrap(),
+                payload
+            );
+        }
         std::fs::remove_dir_all(world).unwrap();
     }
 
