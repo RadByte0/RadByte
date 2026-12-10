@@ -26,6 +26,86 @@ pub enum PlayTickInput {
     SessionLeft { session_id: u64 },
 }
 
+/// Builds the tick input for an inbound Play frame that the tick loop
+/// usefully processes, or `None` when the frame must not be enqueued.
+///
+/// Only `ChunkBatchReceived` is consumed by the tick loop (chunk-batch flow
+/// control); every other inbound frame (keep-alive, movement, animation,
+/// chest-sync wakeups, ...) is already handled synchronously by the play
+/// loop, so enqueueing an empty [`PlayTickInput::InboundFrame`] for it only
+/// wastes capacity in the bounded tick-input queue and can stall the play
+/// loop when that queue is full. The forwarded payload is the wire payload
+/// (packet-id `VarInt` + body), matching what the tick handler decodes.
+pub(crate) fn inbound_frame_tick_input(
+    session_id: u64,
+    frame: &rad_core::codec::RawPacket,
+) -> Option<PlayTickInput> {
+    if frame.id != rad_core::packet::play::ChunkBatchReceived::ID {
+        return None;
+    }
+    use rad_core::types::Encode as _;
+    let mut payload = BytesMut::with_capacity(frame.payload.len() + 5);
+    rad_core::types::VarInt(frame.id)
+        .encode(&mut payload)
+        .ok()?;
+    payload.extend_from_slice(&frame.payload);
+    Some(PlayTickInput::InboundFrame {
+        session_id,
+        seq: 0,
+        payload: payload.freeze(),
+    })
+}
+
+/// Outcome of attempting to stream the front chunk in a player's pending queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingChunkAttempt {
+    /// The pending queue was empty; `send_front` was not called.
+    NoPendingChunk,
+    /// Chunk-batch credit or the unacknowledged-batch window is exhausted;
+    /// `send_front` was not called and the chunk stays at the front.
+    AwaitingCredit,
+    /// The chunk was enqueued outbound; it was popped and credit consumed.
+    Sent,
+    /// Enqueue failed; the chunk stays at the front and no credit was consumed.
+    SendFailedRetained,
+}
+
+/// Attempts to stream the front pending chunk via `send_front`.
+///
+/// The chunk is peeked, not popped, and chunk-batch credit is only consumed
+/// after `send_front` reports a successful enqueue, so a failed send retains
+/// the chunk at the head of the queue (FIFO order preserved) for a later
+/// retry instead of dropping it. The caller invokes this at most once per
+/// player per tick, so a full outbound queue cannot busy-spin the tick loop.
+/// A `false` result from `send_front` includes the disconnecting failures in
+/// `OutboundSender::try_send`; retaining the chunk does not suppress that
+/// disconnect, and the retained queue is dropped with the session once the
+/// play loop unregisters it.
+fn attempt_front_pending_chunk(
+    pending_chunks: &mut std::collections::VecDeque<(i32, i32)>,
+    chunk_batch_state: &mut ChunkBatchState,
+    send_front: impl FnOnce((i32, i32)) -> bool,
+) -> PendingChunkAttempt {
+    let Some(&(cx, cz)) = pending_chunks.front() else {
+        return PendingChunkAttempt::NoPendingChunk;
+    };
+    // Reuse `try_consume_credit`'s exact eligibility rule on a copy so a
+    // failed send neither consumes credit nor opens an unacknowledged slot.
+    let mut eligibility = *chunk_batch_state;
+    if !eligibility.try_consume_credit(1) {
+        return PendingChunkAttempt::AwaitingCredit;
+    }
+    if send_front((cx, cz)) {
+        pending_chunks.pop_front();
+        let consumed = chunk_batch_state.try_consume_credit(1);
+        debug_assert!(consumed, "credit eligibility was checked above");
+        let _ = consumed;
+        PendingChunkAttempt::Sent
+    } else {
+        PendingChunkAttempt::SendFailedRetained
+    }
+}
+
 /// Synchronous callback phases in the host tick loop.
 pub enum TickPhase {
     /// Run the active module's tick callback.
@@ -249,23 +329,32 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     player.chunk_batch_state.chunk_credit +=
                         player.chunk_batch_state.desired_chunks_per_tick / 20.0;
 
-                    if let Some((cx, cz)) = player.pending_chunks.pop_front() {
-                        let batch_size = 1;
-                        if player.chunk_batch_state.try_consume_credit(batch_size) {
-                            let mut chunk_batch = BytesMut::with_capacity(4096);
-                            let mut world = state.world.write();
-                            let chunk_pkt = world.chunk_packet_in(player.dimension, cx, cz);
-                            let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
-                            let _ = encode_packet(
-                                &rad_core::packet::play::ChunkBatchFinished {
-                                    batch_size: VarInt(batch_size as i32),
-                                },
-                                &mut chunk_batch,
-                            );
-                            let _ = player.tx.try_send(chunk_batch.freeze());
-                        } else {
-                            player.pending_chunks.push_front((cx, cz));
-                        }
+                    if !player.pending_chunks.is_empty() {
+                        let dimension = player.dimension;
+                        let tx = player.tx.clone();
+                        // Peek-and-retain: the front chunk is only removed
+                        // (and credit only consumed) after the outbound queue
+                        // accepts it; a failed `try_send` retains it at the
+                        // head for a later tick instead of dropping it.
+                        attempt_front_pending_chunk(
+                            &mut player.pending_chunks,
+                            &mut player.chunk_batch_state,
+                            |(cx, cz)| {
+                                let mut chunk_batch = BytesMut::with_capacity(4096);
+                                {
+                                    let mut world = state.world.write();
+                                    let chunk_pkt = world.chunk_packet_in(dimension, cx, cz);
+                                    let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
+                                }
+                                let _ = encode_packet(
+                                    &rad_core::packet::play::ChunkBatchFinished {
+                                        batch_size: VarInt(1),
+                                    },
+                                    &mut chunk_batch,
+                                );
+                                tx.try_send(chunk_batch.freeze())
+                            },
+                        );
                     }
                 }
             }
@@ -1550,6 +1639,169 @@ pub async fn step_player_portals(state: &ServerState) {
                     None,
                 )
                 .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    fn batch_state(chunk_credit: f32, unacknowledged_batches: u8) -> ChunkBatchState {
+        ChunkBatchState {
+            desired_chunks_per_tick: 0.0,
+            unacknowledged_batches,
+            chunk_credit,
+        }
+    }
+
+    fn pending(coords: &[(i32, i32)]) -> VecDeque<(i32, i32)> {
+        coords.iter().copied().collect()
+    }
+
+    #[test]
+    fn failed_send_retains_front_chunk_and_credit_in_order() {
+        let mut queue = pending(&[(0, 0), (1, 0), (2, 0)]);
+        let mut state = batch_state(10.0, 0);
+        let attempted = RefCell::new(Vec::new());
+
+        let outcome = attempt_front_pending_chunk(&mut queue, &mut state, |coord| {
+            attempted.borrow_mut().push(coord);
+            false
+        });
+
+        assert_eq!(outcome, PendingChunkAttempt::SendFailedRetained);
+        // Only the front chunk was attempted (no leapfrogging), exactly once.
+        assert_eq!(*attempted.borrow(), [(0, 0)]);
+        // The whole queue, including the failed chunk, is retained in order.
+        assert_eq!(queue, pending(&[(0, 0), (1, 0), (2, 0)]));
+        // No credit or unacknowledged-batch window was consumed.
+        assert_eq!(state.chunk_credit, 10.0);
+        assert_eq!(state.unacknowledged_batches, 0);
+    }
+
+    #[test]
+    fn retained_chunk_is_retried_first_and_sent_on_later_tick() {
+        let mut queue = pending(&[(0, 0), (1, 0)]);
+        let mut state = batch_state(10.0, 0);
+        let attempted = RefCell::new(Vec::new());
+
+        let first = attempt_front_pending_chunk(&mut queue, &mut state, |coord| {
+            attempted.borrow_mut().push(coord);
+            false
+        });
+        let second = attempt_front_pending_chunk(&mut queue, &mut state, |coord| {
+            attempted.borrow_mut().push(coord);
+            true
+        });
+
+        assert_eq!(first, PendingChunkAttempt::SendFailedRetained);
+        assert_eq!(second, PendingChunkAttempt::Sent);
+        // The failed chunk stayed at the head and was retried before (1, 0).
+        assert_eq!(*attempted.borrow(), [(0, 0), (0, 0)]);
+        assert_eq!(queue, pending(&[(1, 0)]));
+        // Credit was consumed exactly once, by the successful send.
+        assert_eq!(state.chunk_credit, 9.0);
+        assert_eq!(state.unacknowledged_batches, 1);
+    }
+
+    #[test]
+    fn successful_send_pops_front_and_consumes_credit() {
+        let mut queue = pending(&[(3, -1), (4, -1)]);
+        let mut state = batch_state(2.0, 1);
+
+        let outcome = attempt_front_pending_chunk(&mut queue, &mut state, |_| true);
+
+        assert_eq!(outcome, PendingChunkAttempt::Sent);
+        assert_eq!(queue, pending(&[(4, -1)]));
+        assert_eq!(state.chunk_credit, 1.0);
+        assert_eq!(state.unacknowledged_batches, 2);
+    }
+
+    #[test]
+    fn insufficient_credit_or_full_batch_window_never_attempts_send() {
+        for state in [batch_state(0.5, 0), batch_state(10.0, 3)] {
+            let mut queue = pending(&[(0, 0), (1, 0)]);
+            let (credit, unacknowledged) = (state.chunk_credit, state.unacknowledged_batches);
+            let mut state = state;
+            let called = Cell::new(false);
+
+            let outcome = attempt_front_pending_chunk(&mut queue, &mut state, |_| {
+                called.set(true);
+                true
+            });
+
+            assert_eq!(outcome, PendingChunkAttempt::AwaitingCredit);
+            assert!(!called.get());
+            assert_eq!(queue, pending(&[(0, 0), (1, 0)]));
+            assert_eq!(state.chunk_credit, credit);
+            assert_eq!(state.unacknowledged_batches, unacknowledged);
+        }
+    }
+
+    #[test]
+    fn empty_pending_queue_never_attempts_send() {
+        let mut queue = VecDeque::new();
+        let mut state = batch_state(10.0, 0);
+        let called = Cell::new(false);
+
+        let outcome = attempt_front_pending_chunk(&mut queue, &mut state, |_| {
+            called.set(true);
+            true
+        });
+
+        assert_eq!(outcome, PendingChunkAttempt::NoPendingChunk);
+        assert!(!called.get());
+        assert_eq!(state.chunk_credit, 10.0);
+        assert_eq!(state.unacknowledged_batches, 0);
+    }
+
+    fn raw_frame(id: i32, payload: &'static [u8]) -> rad_core::codec::RawPacket {
+        rad_core::codec::RawPacket {
+            id,
+            payload: Bytes::from_static(payload),
+        }
+    }
+
+    #[test]
+    fn only_chunk_batch_received_is_forwarded_to_tick() {
+        use rad_core::packet::Packet as _;
+
+        // Body is a single VarInt: chunks_received = 3.
+        let frame = raw_frame(rad_core::packet::play::ChunkBatchReceived::ID, &[0x03]);
+        let Some(PlayTickInput::InboundFrame {
+            session_id,
+            payload,
+            ..
+        }) = inbound_frame_tick_input(42, &frame)
+        else {
+            panic!("ChunkBatchReceived must be forwarded to the tick loop");
+        };
+        assert_eq!(session_id, 42);
+
+        // The forwarded payload must match the tick handler's decoding contract:
+        // VarInt packet id followed by the packet body.
+        let mut cursor = std::io::Cursor::new(payload);
+        let packet_id = rad_core::types::VarInt::decode(&mut cursor).expect("packet id VarInt");
+        assert_eq!(packet_id.0, rad_core::packet::play::ChunkBatchReceived::ID);
+        let batch = rad_core::packet::play::ChunkBatchReceived::decode_body(&mut cursor)
+            .expect("ChunkBatchReceived body");
+        assert_eq!(batch.chunks_received.0, 3);
+
+        // Traffic handled synchronously by the play loop must not be enqueued.
+        for id in [
+            rad_core::packet::play::KeepAliveServerbound::ID,
+            rad_core::packet::play::ConfirmTeleportation::ID,
+            rad_core::packet::play::MovePlayerPos::ID,
+            rad_core::packet::play::MovePlayerPosRot::ID,
+            0x7f,
+        ] {
+            assert!(
+                inbound_frame_tick_input(42, &raw_frame(id, &[0x01])).is_none(),
+                "packet id {id:#x} must not produce a tick input"
+            );
         }
     }
 }

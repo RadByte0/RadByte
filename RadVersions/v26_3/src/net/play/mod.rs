@@ -566,15 +566,15 @@ pub(super) async fn run_play(
                 continue;
             }
         };
-        if state
-            .play_dispatch
-            .send(super::tick::PlayTickInput::InboundFrame {
-                session_id: entity_id as u64,
-                seq: 0,
-                payload: bytes::Bytes::new(),
-            })
-            .await
-            .is_err()
+        // Only frames the tick loop actually processes (currently
+        // chunk-batch acknowledgements) are enqueued, with their real
+        // payload. All other inbound traffic -- keep-alive, movement,
+        // animation, chest-sync wakeups -- is handled synchronously below
+        // and must not consume bounded tick-input capacity or stall this
+        // loop when that queue is full.
+        if let Some(frame) = &frame_opt
+            && let Some(tick_input) = super::tick::inbound_frame_tick_input(entity_id as u64, frame)
+            && state.play_dispatch.send(tick_input).await.is_err()
         {
             disconnect_reason = "tick_dispatch_closed";
             break;
