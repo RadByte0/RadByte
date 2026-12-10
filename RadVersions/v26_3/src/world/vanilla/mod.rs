@@ -189,8 +189,11 @@ struct ClimateRouter {
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {
     seed: i64,
-    /// Pre-forked RNG for `minecraft:surface` positional draws (surface depth).
+    /// Base positional factory for the surface-depth random draw.
     surface_depth_random: Xoroshiro128PlusPlus,
+    /// Surface-depth noise: `minecraft:surface` seeded but with fixed unit
+    /// amplitudes (vanilla's surface system uses its own noise instance).
+    surface_depth_noise: Option<NormalNoise>,
     temperature: NormalNoise,
     humidity: NormalNoise,
     continentalness: NormalNoise,
@@ -320,9 +323,8 @@ impl VanillaOverworldGenerator {
 
         Self {
             seed,
-            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed)
-                .fork_positional_factory()
-                .fork_with_name("minecraft:surface"),
+            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed).fork_positional_factory(),
+            surface_depth_noise: None,
             temperature,
             humidity,
             continentalness,
@@ -542,11 +544,15 @@ impl VanillaOverworldGenerator {
             })
             .collect();
 
+        let surface_depth_noise = {
+            let mut rng = random::positional_named(seed, "minecraft:surface");
+            NormalNoise::new(&mut rng, -6, &[1.0, 1.0, 1.0])
+        };
+
         Ok(Self {
             seed,
-            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed)
-                .fork_positional_factory()
-                .fork_with_name("minecraft:surface"),
+            surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed).fork_positional_factory(),
+            surface_depth_noise: Some(surface_depth_noise),
             temperature,
             humidity,
             continentalness,
@@ -1166,7 +1172,7 @@ impl VanillaOverworldGenerator {
 
     /// Surface depth for a column: `floor(surface(X,0,Z) * 2.75 + 3.0 + rand * 0.25)`.
     fn column_surface_depth(&self, wx: i32, wz: i32) -> i32 {
-        let Some(noise) = self.surface_noises.get("minecraft:surface") else {
+        let Some(noise) = &self.surface_depth_noise else {
             return 0;
         };
         let value = noise.sample(f64::from(wx), 0.0, f64::from(wz));
