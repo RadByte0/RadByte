@@ -4,9 +4,7 @@ use super::*;
 async fn e2e_server_status_and_ping() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServerState::new(test_server_config(
-        ServerForwardingMode::None,
-    )));
+    let state = Arc::new(test_state(test_server_config(ServerForwardingMode::None)));
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         let (sock, peer) = listener.accept().await.unwrap();
@@ -45,9 +43,7 @@ async fn e2e_server_status_and_ping() {
 async fn e2e_server_empty_known_packs_sends_nbt_registries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServerState::new(test_server_config(
-        ServerForwardingMode::None,
-    )));
+    let state = Arc::new(test_state(test_server_config(ServerForwardingMode::None)));
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         let (sock, peer) = listener.accept().await.unwrap();
@@ -126,9 +122,9 @@ async fn outbound_channel_enforces_byte_budget_and_triggers_unified_cancel() {
 async fn step_keep_alive_sends_single_id_and_disconnects_timed_out_session() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.difficulty = 2; // Normal: starvation damages down to 1.0 HP
-    let state = ServerState::new(cfg);
+    let state = test_state(cfg);
     let (tx, mut rx, _cancel_rx) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
-    state.players.write().await.insert(
+    state.players.write().insert(
         1,
         PlayerSession {
             entity_id: 1,
@@ -156,6 +152,9 @@ async fn step_keep_alive_sends_single_id_and_disconnects_timed_out_session() {
             chest_sync_tx: None,
             pending_teleport_id: None,
             tx: tx.clone(),
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
 
@@ -174,7 +173,7 @@ async fn step_keep_alive_sends_single_id_and_disconnects_timed_out_session() {
     // After timeout elapses, player is removed and unified cancel is triggered.
     tokio::time::sleep(Duration::from_millis(50)).await;
     step_keep_alive(&state, 12, Duration::from_millis(40)).await;
-    assert!(state.players.read().await.is_empty());
+    assert!(state.players.read().is_empty());
     assert!(tx.is_cancelled());
 }
 
@@ -182,12 +181,12 @@ async fn step_keep_alive_sends_single_id_and_disconnects_timed_out_session() {
 async fn step_idle_timeouts_disconnects_only_idle_players() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.player_idle_timeout = 1;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let (tx_idle, mut rx_idle, _cancel_idle) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     let (tx_active, mut rx_active, _cancel_active) =
         outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
-    let mut players = state.players.write().await;
+    let mut players = state.players.write();
     players.insert(
         1,
         PlayerSession {
@@ -216,6 +215,9 @@ async fn step_idle_timeouts_disconnects_only_idle_players() {
             inventory: Vec::new(),
             selected_hotbar: 0,
             tx: tx_idle,
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
     players.insert(
@@ -246,21 +248,28 @@ async fn step_idle_timeouts_disconnects_only_idle_players() {
             inventory: Vec::new(),
             selected_hotbar: 0,
             tx: tx_active,
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
     drop(players);
 
     step_idle_timeouts(&state, Duration::from_secs(60)).await;
 
-    let players = state.players.read().await;
+    let players = state.players.read();
     assert!(!players.contains_key(&1), "idle player must be removed");
     assert!(players.contains_key(&2), "active player must remain");
     assert!(
-        rx_idle.rx.try_recv().is_ok(),
+        tokio::time::timeout(Duration::from_secs(2), rx_idle.recv())
+            .await
+            .is_ok_and(|frame| frame.is_some()),
         "idle player should receive PlayDisconnect"
     );
     assert!(
-        rx_active.rx.try_recv().is_err(),
+        tokio::time::timeout(Duration::from_millis(50), rx_active.recv())
+            .await
+            .is_err(),
         "active player should not receive disconnect"
     );
 }
@@ -272,7 +281,7 @@ async fn headless_client_status_play_and_unsupported_protocol_rejection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cfg = test_server_config(ServerForwardingMode::None);
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
     spawn_tick_loop(Arc::clone(&state));
 
     let accept_state = Arc::clone(&state);

@@ -901,7 +901,9 @@ impl WorldState {
     /// Applies the same bookkeeping as the original in-lock generation path:
     /// columns are visited in input order, a coordinate that is not cached yet
     /// triggers [`Self::evict_if_full`] first, protected columns are recorded,
-    /// and every insert advances the access counter.
+    /// and every insert advances the access counter. Coordinates that are
+    /// already cached are left untouched (never overwritten by generated
+    /// content); `results` returns the actual in-world column for each input.
     pub fn insert_generated_chunks(
         &mut self,
         dim: worldgen::DimensionId,
@@ -909,16 +911,23 @@ impl WorldState {
     ) -> Vec<(i32, i32, ChunkColumn)> {
         let mut results = Vec::with_capacity(generated.len());
         for (cx, cz, col, protected) in generated {
-            if !self.chunks.contains_key(&(dim, cx, cz)) {
+            let key = (dim, cx, cz);
+            if !self.chunks.contains_key(&key) {
                 self.evict_if_full();
             }
             if protected {
-                self.protected_chunks.insert((dim, cx, cz));
+                self.protected_chunks.insert(key);
             }
-            self.chunks.insert((dim, cx, cz), col.clone());
             self.access_counter = self.access_counter.wrapping_add(1);
-            self.access_order.insert((dim, cx, cz), self.access_counter);
-            results.push((cx, cz, col));
+            self.access_order.insert(key, self.access_counter);
+            if let Some(existing) = self.chunks.get(&key) {
+                // Never overwrite an already-cached column with freshly
+                // generated content; return the actual in-world column.
+                results.push((cx, cz, existing.clone()));
+            } else {
+                self.chunks.insert(key, col.clone());
+                results.push((cx, cz, col));
+            }
         }
         results
     }

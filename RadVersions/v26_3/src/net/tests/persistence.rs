@@ -5,13 +5,13 @@ async fn player_inventory_and_hotbar_persist_atomically_across_save_all() {
     let dir = std::env::temp_dir().join("rad_playerdata_atomic_test");
     let _ = std::fs::remove_dir_all(&dir);
 
-    let state = ServerState::new_with_world_dir(
+    let state = test_state_with_world_dir(
         test_server_config(ServerForwardingMode::None),
         Some(dir.clone()),
     );
     let (tx, _rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     let uuid = Uuid::from_u128(0xABCD);
-    state.players.write().await.insert(
+    state.players.write().insert(
         42,
         PlayerSession {
             entity_id: 42,
@@ -33,16 +33,25 @@ async fn player_inventory_and_hotbar_persist_atomically_across_save_all() {
             dimension: crate::world::worldgen::DimensionId::Overworld,
             pending_keep_alive: None,
             last_activity: Instant::now(),
-            inventory: vec![SavedSlot {
-                item_id: 1,
-                count: 42,
-                ..Default::default()
-            }],
+            // Slot 36 is the first hotbar slot in the persisted (vanilla
+            // `Slot 0`) layout; internal slot 0 has no vanilla mapping.
+            inventory: {
+                let mut inv = vec![SavedSlot::default(); 46];
+                inv[36] = SavedSlot {
+                    item_id: 1,
+                    count: 42,
+                    ..Default::default()
+                };
+                inv
+            },
             selected_hotbar: 4,
             open_chest: None,
             chest_sync_tx: None,
             pending_teleport_id: None,
             tx,
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
 
@@ -53,16 +62,22 @@ async fn player_inventory_and_hotbar_persist_atomically_across_save_all() {
     assert_eq!(loaded.z, -4.5);
     assert_eq!(loaded.hp, 16.5);
     assert_eq!(loaded.selected_hotbar, 4);
-    assert_eq!(loaded.inventory.len(), 1);
-    assert_eq!(loaded.inventory[0].item_id, 1);
-    assert_eq!(loaded.inventory[0].count, 42);
+    // Persistence pads the slot list to the full 46 slots on load; exactly
+    // one slot (hotbar slot 36) carries the saved stack.
+    assert_eq!(
+        loaded.inventory.iter().filter(|s| s.count > 0).count(),
+        1,
+        "exactly one persisted slot must be non-empty"
+    );
+    assert_eq!(loaded.inventory[36].item_id, 1);
+    assert_eq!(loaded.inventory[36].count, 42);
 
-    let restarted = ServerState::new_with_world_dir(
+    let restarted = test_state_with_world_dir(
         test_server_config(ServerForwardingMode::None),
         Some(dir.clone()),
     );
     let reloaded = restarted.load_player_data(uuid).await.unwrap();
-    assert_eq!(reloaded.inventory[0].count, 42);
+    assert_eq!(reloaded.inventory[36].count, 42);
     assert_eq!(reloaded.selected_hotbar, 4);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -79,15 +94,15 @@ async fn save_all_world_clock_does_not_inflate_without_ticks() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = test_server_config(ServerForwardingMode::Modern);
-    let state = ServerState::new_with_world_dir(cfg, Some(dir.clone()));
+    let state = test_state_with_world_dir(cfg, Some(dir.clone()));
 
-    let init_day_time = state.level_meta.read().await.day_time;
+    let init_day_time = state.level_meta.read().day_time;
     state.tick_count.store(40, Ordering::Relaxed);
     for _ in 0..100 {
         state.save_all().await.unwrap();
     }
     {
-        let meta = state.level_meta.read().await;
+        let meta = state.level_meta.read();
         assert_eq!(
             meta.time, 40,
             "repeated save_all without ticks must not inflate world clock"
@@ -98,18 +113,15 @@ async fn save_all_world_clock_does_not_inflate_without_ticks() {
     state.tick_count.store(55, Ordering::Relaxed);
     state.save_all().await.unwrap();
     {
-        let meta = state.level_meta.read().await;
+        let meta = state.level_meta.read();
         assert_eq!(meta.time, 55);
         assert_eq!(meta.day_time, (init_day_time + 55) % 24000);
     }
-    let restarted = ServerState::new_with_world_dir(
+    let restarted = test_state_with_world_dir(
         test_server_config(ServerForwardingMode::Modern),
         Some(dir.clone()),
     );
-    assert_eq!(
-        restarted.level_meta.read().await.day_time,
-        init_day_time + 55
-    );
+    assert_eq!(restarted.level_meta.read().day_time, init_day_time + 55);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -124,7 +136,7 @@ async fn concurrent_save_all_and_quit_write_stay_consistent() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = test_server_config(ServerForwardingMode::Modern);
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
     let uuid = Uuid::new_v3(&Uuid::NAMESPACE_OID, b"concurrent_test");
 
     let s1 = Arc::clone(&state);
@@ -137,6 +149,9 @@ async fn concurrent_save_all_and_quit_write_stay_consistent() {
     let t2 = tokio::spawn(async move {
         for i in 0..8 {
             let mut data = SavedPlayerData {
+                xp_level: 0,
+                xp_progress: 0.0,
+                total_xp: 0,
                 x: f64::from(i),
                 y: 64.0,
                 z: 0.0,
@@ -175,10 +190,7 @@ async fn e2e_world_time_sync_on_join_and_persists_across_rejoin_and_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let cfg = test_server_config(ServerForwardingMode::Modern);
-    let state = Arc::new(ServerState::new_with_world_dir(
-        cfg.clone(),
-        Some(dir.clone()),
-    ));
+    let state = Arc::new(test_state_with_world_dir(cfg.clone(), Some(dir.clone())));
     let (_game_time, day_time) = state.set_day_time(18_000).await;
     assert_eq!(day_time, 18_000);
 
@@ -200,7 +212,7 @@ async fn e2e_world_time_sync_on_join_and_persists_across_rejoin_and_restart() {
 
     // 2. Save & reload server from disk (simulates restart), then rejoin -> still 18000
     state.save_all().await.unwrap();
-    let reloaded = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let reloaded = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();
     let st2 = Arc::clone(&reloaded);
@@ -221,7 +233,8 @@ async fn e2e_world_time_sync_on_join_and_persists_across_rejoin_and_restart() {
 fn release_hot_swap_continuity_under_2ms() {
     use rad_core::logic_abi::{ByteView, HostContext, LOGIC_ABI_VERSION, LOGIC_OK, LogicVTable};
     use rad_core::packet::play::{MovePlayerPos, SetCarriedItem};
-    use rad_core::types::VarInt;
+    use rad_core::types::{Decode, VarInt};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::Mutex;
 
@@ -239,7 +252,10 @@ fn release_hot_swap_continuity_under_2ms() {
     ) -> bool {
         let host = unsafe { &*(ctx as *const TestHost) };
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        host.emitted.lock().unwrap().push((session_id, bytes.to_vec()));
+        host.emitted
+            .lock()
+            .unwrap()
+            .push((session_id, bytes.to_vec()));
         true
     }
 
@@ -289,7 +305,9 @@ fn release_hot_swap_continuity_under_2ms() {
         restore_state: None,
     };
     assert_eq!(
-        unsafe { crate::abi::rad_logic_get_vtable(&mut vtable, std::mem::size_of::<LogicVTable>()) },
+        unsafe {
+            crate::abi::rad_logic_get_vtable(&mut vtable, std::mem::size_of::<LogicVTable>())
+        },
         LOGIC_OK
     );
     assert_eq!(vtable.abi_version, LOGIC_ABI_VERSION);
@@ -308,18 +326,15 @@ fn release_hot_swap_continuity_under_2ms() {
     };
 
     // Initialize DllGameplayState via v26_3's WorldState/ContainerStore.
-    let reg = Arc::new(crate::registries::Version26_3Registries::from_provider(
-        Arc::new(crate::registries::SyntheticRegistryProvider),
-        true,
-    ).unwrap());
+    let reg = test_registries();
     let mut dll1 = crate::dll_gameplay::DllGameplayState::new(
         crate::world::WorldState::new_with_registries(None, Arc::clone(&reg)),
         crate::world::containers::ContainerStore::default(),
     );
-    let cfg = ServerConfig::default_for_tests();
+    let cfg = test_server_config(ServerForwardingMode::None);
     let player = crate::net::DllPlayerState::new_for_join(
         1,
-        Uuid::new_v4(),
+        Uuid::from_u128(0xBEEF),
         "BenchPlayer".into(),
         (0.0, 64.0, 0.0, 0.0, 0.0),
         crate::world::worldgen::DimensionId::Overworld,
@@ -364,7 +379,13 @@ fn release_hot_swap_continuity_under_2ms() {
     // Continue streaming after swap on dll2.
     for seq in 21..=40u64 {
         let mut buf = bytes::BytesMut::new();
-        rad_core::codec::encode_packet(&SetCarriedItem { slot: (seq % 9) as i16 }, &mut buf).unwrap();
+        rad_core::codec::encode_packet(
+            &SetCarriedItem {
+                slot: (seq % 9) as i16,
+            },
+            &mut buf,
+        )
+        .unwrap();
         let mut slice = &buf[..];
         let _len = VarInt::decode(&mut slice).unwrap();
         let id = VarInt::decode(&mut slice).unwrap();
@@ -376,5 +397,9 @@ fn release_hot_swap_continuity_under_2ms() {
     }
 
     assert!(host_state.disconnected.lock().unwrap().is_empty());
-    assert!(swap_elapsed < std::time::Duration::from_millis(2), "swap took {:?}", swap_elapsed);
+    assert!(
+        swap_elapsed < std::time::Duration::from_millis(2),
+        "swap took {:?}",
+        swap_elapsed
+    );
 }

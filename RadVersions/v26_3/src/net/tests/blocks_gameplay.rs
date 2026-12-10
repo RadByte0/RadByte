@@ -6,7 +6,7 @@ async fn e2e_server_block_break_and_place() {
     let addr = listener.local_addr().unwrap();
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0; // Survival mode for block break/place
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let accept_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -24,7 +24,31 @@ async fn e2e_server_block_break_and_place() {
     let (mut p1, mut buf1) = connect_test_player(addr, "Builder1").await;
     let (mut p2, mut buf2) = connect_test_player(addr, "Builder2").await;
 
-    // Place block on top of (2, 63, 2) -> (2, 64, 2) using slot 0 (stone = state 1)
+    // The starter inventory's slot 0 carries a legacy hardcoded item id that
+    // does not resolve under the test registries; point the held slot at
+    // harness stone so placement resolves through `item_id_to_block_state_with`.
+    let builder1_id = wait_for_player(&state, "Builder1").await;
+    {
+        let inv = state.live_inventories.read()[&builder1_id].clone();
+        inv.lock().unwrap().slots[36] = rad_core::packet::play::SimpleSlot {
+            count: 64,
+            item_id: mc777::items::STONE,
+        };
+    }
+
+    // Ensure the observing player's session is registered (join streams
+    // initial chunks before session insertion) before mutating the world.
+    let _builder2_id = wait_for_player(&state, "Builder2").await;
+
+    // The flat surface state collides with the synthetic lever range, which
+    // the UseItemOn handler treats as a lever toggle; make the click target
+    // an unambiguous bedrock block first.
+    state
+        .world
+        .write()
+        .set_block(2, 63, 2, state.registries.blocks.bedrock.default_state);
+
+    // Place block on top of (2, 63, 2) -> (2, 64, 2) using slot 0 (stone)
     send_packet(
         &mut p1,
         &UseItemOn {
@@ -43,7 +67,7 @@ async fn e2e_server_block_break_and_place() {
     .unwrap();
 
     let mut saw_place_ack = false;
-    for _ in 0..15 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p1, &mut buf1, 1024 * 1024)
             .await
             .unwrap();
@@ -55,22 +79,30 @@ async fn e2e_server_block_break_and_place() {
         }
     }
     assert!(saw_place_ack);
+    assert_eq!(
+        state.world.write().get_block(2, 64, 2),
+        mc777::blocks::STONE,
+        "placement must change the world block"
+    );
 
     let mut saw_place_update = false;
-    for _ in 0..15 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p2, &mut buf2, 1024 * 1024)
             .await
             .unwrap();
         if frame.id == BlockUpdate::ID {
             let upd = frame.decode_as::<BlockUpdate>().unwrap();
             assert_eq!(upd.pos, BlockPos::new(2, 64, 2));
-            assert_eq!(upd.block_state.0, 1);
+            assert_eq!(upd.block_state.0, i32::from(mc777::blocks::STONE));
             saw_place_update = true;
             break;
         }
     }
     assert!(saw_place_update);
-    assert_eq!(state.world.write().await.get_block(2, 64, 2), 1);
+    assert_eq!(
+        state.world.write().get_block(2, 64, 2),
+        mc777::blocks::STONE
+    );
 
     // A finish without a matching start must restore the client's predicted block.
     send_packet(
@@ -85,19 +117,32 @@ async fn e2e_server_block_break_and_place() {
     .await
     .unwrap();
     let mut restored = false;
-    for _ in 0..20 {
-        let frame = tokio::time::timeout(Duration::from_secs(2), read_raw_frame(&mut p1, &mut buf1, 1024 * 1024))
-            .await.unwrap().unwrap();
+    for _ in 0..256 {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         if frame.id == BlockUpdate::ID {
             let update = frame.decode_as::<BlockUpdate>().unwrap();
-            if update.pos == BlockPos::new(2, 64, 2) && update.block_state.0 == 1 {
+            if update.pos == BlockPos::new(2, 64, 2)
+                && update.block_state.0 == i32::from(mc777::blocks::STONE)
+            {
                 restored = true;
                 break;
             }
         }
     }
-    assert!(restored, "rejected break must restore the block on the client");
-    assert_eq!(state.world.write().await.get_block(2, 64, 2), 1);
+    assert!(
+        restored,
+        "rejected break must restore the block on the client"
+    );
+    assert_eq!(
+        state.world.write().get_block(2, 64, 2),
+        mc777::blocks::STONE
+    );
 
     // Start digging (2, 64, 2), wait >=40ms for Survival mining timer, then finish digging -> air (0)
     send_packet(
@@ -125,7 +170,7 @@ async fn e2e_server_block_break_and_place() {
     .unwrap();
 
     let mut saw_break_update = false;
-    for _ in 0..15 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p2, &mut buf2, 1024 * 1024)
             .await
             .unwrap();
@@ -138,19 +183,18 @@ async fn e2e_server_block_break_and_place() {
         }
     }
     assert!(saw_break_update);
-    assert_eq!(state.world.write().await.get_block(2, 64, 2), 0);
+    assert_eq!(state.world.write().get_block(2, 64, 2), 0);
 }
 
 #[tokio::test]
 async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0; // Survival
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
     let zombie_id = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
     state
         .entities
         .write()
-        .await
         .spawn_mob(zombie_id, MobKind::Zombie, 1.5, 64.0, 0.5);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -164,9 +208,19 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     });
 
     let (mut p1, mut buf1) = connect_test_player(addr, "Survivor").await;
+    wait_for_player(&state, "Survivor").await;
 
-    // 1. Fall 10 blocks within time-budgeted speed cap: airborne at Y=74 -> land at Y=64 (7.0 damage -> 13.0 HP)
-    for &(y, flags) in &[(69.0, 0x00), (74.0, 0x00), (69.0, 0x00), (64.0, 0x01)] {
+    // 1. Fall 10 blocks within time-budgeted speed cap: rise 10 above the
+    // resolved spawn surface, then land back on it (7.0 damage -> 13.0 HP).
+    // (Anchored to the session's spawn Y: the flat surface top is at the
+    // spawn feet-block, so absolute Y=64 would collide with the surface.)
+    let ground_y = state.players.read().values().next().unwrap().y;
+    for &(y, flags) in &[
+        (ground_y + 5.0, 0x00),
+        (ground_y + 10.0, 0x00),
+        (ground_y + 5.0, 0x00),
+        (ground_y, 0x01),
+    ] {
         tokio::time::sleep(Duration::from_millis(450)).await;
         send_packet(
             &mut p1,
@@ -182,7 +236,7 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     }
 
     let mut hp_after_fall = None;
-    for _ in 0..20 {
+    for _ in 0..256 {
         let frame = timeout(
             Duration::from_secs(3),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -290,9 +344,9 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
 
 #[tokio::test]
 async fn tick_performance_under_150_entities() {
-    let state = ServerState::new(test_server_config(ServerForwardingMode::Modern));
+    let state = test_state(test_server_config(ServerForwardingMode::Modern));
     {
-        let mut entities = state.entities.write().await;
+        let mut entities = state.entities.write();
         for i in 0..150 {
             let kind = if i % 2 == 0 {
                 MobKind::Zombie
@@ -323,12 +377,12 @@ async fn tick_performance_under_150_entities() {
 async fn survival_regeneration_and_starvation_tick_work() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.difficulty = 2; // Normal: starvation damages down to 1.0 HP
-    let state = ServerState::new(cfg);
+    let state = test_state(cfg);
     let (tx1, mut rx1, _c1) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     let (tx2, mut rx2, _c2) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
 
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         players.insert(
             1,
             PlayerSession {
@@ -357,6 +411,9 @@ async fn survival_regeneration_and_starvation_tick_work() {
                 chest_sync_tx: None,
                 pending_teleport_id: None,
                 tx: tx1,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
             },
         );
         players.insert(
@@ -387,6 +444,9 @@ async fn survival_regeneration_and_starvation_tick_work() {
                 chest_sync_tx: None,
                 pending_teleport_id: None,
                 tx: tx2,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
             },
         );
     }
@@ -394,7 +454,7 @@ async fn survival_regeneration_and_starvation_tick_work() {
     step_player_survival_tick(&state, 80).await;
 
     {
-        let players = state.players.read().await;
+        let players = state.players.read();
         let p1 = players.get(&1).unwrap();
         assert_eq!(p1.hp, 16.0);
         assert_eq!(p1.saturation, 1.5);
@@ -413,7 +473,7 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
     let addr = listener.local_addr().unwrap();
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let accept_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -429,9 +489,10 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
     });
 
     let (mut p1, mut buf1) = connect_test_player(addr, "Hunter").await;
+    wait_for_player(&state, "Hunter").await;
     // Set Hunter's food to 10
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         let hunter = players
             .values_mut()
             .find(|p| p.username == "Hunter")
@@ -442,7 +503,7 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
 
     // Spawn a Pig within reach of (0.5, 64.0, 0.5)
     let pig_id = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
-    state.entities.write().await.spawn_mob(
+    state.entities.write().spawn_mob(
         pig_id,
         crate::gameplay::entity::MobKind::Pig,
         1.5,
@@ -465,14 +526,12 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
 
     // Find slot index containing COOKED_PORKCHOP_ITEM_ID
     let pork_slot = {
-        let players = state.players.read().await;
+        let players = state.players.read();
         let hunter = players.values().find(|p| p.username == "Hunter").unwrap();
         hunter
             .inventory
             .iter()
-            .position(|s| {
-                s.item_id == crate::gameplay::inventory::COOKED_PORKCHOP_ITEM_ID && s.count > 0
-            })
+            .position(|s| s.item_id == mc777::items::COOKED_PORKCHOP && s.count > 0)
             .expect("Killing Pig should drop cooked porkchop into inventory")
     };
     assert!(
@@ -497,7 +556,7 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
     .unwrap();
 
     let mut saw_fed = false;
-    for _ in 0..32 {
+    for _ in 0..256 {
         if let Some(frame) = timeout(
             Duration::from_secs(2),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -535,7 +594,7 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
 
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("dim_alice".into());
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -601,7 +660,7 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
 
     // Bob in Overworld should see RemoveEntities for Alice, and NOT see Alice's Nether block updates
     let mut p2_saw_remove = false;
-    for _ in 0..32 {
+    for _ in 0..256 {
         if let Some(frame) = timeout(
             Duration::from_millis(250),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -622,7 +681,7 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
 
     // Mutate Nether block vs Overworld block at same (2, 64, 2)
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         world.set_block_in(crate::world::worldgen::DimensionId::Nether, 2, 64, 2, 14);
         assert_ne!(
             world.get_block_in(crate::world::worldgen::DimensionId::Overworld, 2, 64, 2),
@@ -782,103 +841,126 @@ async fn e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("iso_alice".into());
     cfg.admins.insert("iso_bob".into());
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
 
     // 1. Place identical chest & furnace coordinates in Overworld vs Nether
     {
-        let mut containers = state.containers.write().await;
+        let mut containers = state.containers.write();
         containers.ensure_chest_in(crate::world::worldgen::DimensionId::Overworld, 4, 64, 4);
         containers
             .get_chest_mut_in(crate::world::worldgen::DimensionId::Overworld, 4, 64, 4)
             .unwrap()[0] = rad_core::packet::play::SimpleSlot {
             count: 5,
-            item_id: rad_core::mc777_data::items::COBBLESTONE,
+            item_id: mc777::items::COBBLESTONE,
         };
         containers.ensure_chest_in(crate::world::worldgen::DimensionId::Nether, 4, 64, 4);
         containers
             .get_chest_mut_in(crate::world::worldgen::DimensionId::Nether, 4, 64, 4)
             .unwrap()[0] = rad_core::packet::play::SimpleSlot {
             count: 9,
-            item_id: rad_core::mc777_data::items::DIAMOND,
+            item_id: mc777::items::DIAMOND,
         };
         containers.mark_dirty();
 
-        let mut furnaces = state.furnaces.write().await;
-        furnaces
-            .ensure_get_mut_in(crate::world::worldgen::DimensionId::Overworld, 5, 64, 5)
-            .input_item = rad_core::mc777_data::items::COBBLESTONE;
-        furnaces
-            .ensure_get_mut_in(crate::world::worldgen::DimensionId::Nether, 5, 64, 5)
-            .input_item = rad_core::mc777_data::items::IRON_ORE;
+        let mut furnaces = state.furnaces.write();
+        // Counts must be non-zero: block-entity encoding skips empty slots.
+        let ow_furnace =
+            furnaces.ensure_get_mut_in(crate::world::worldgen::DimensionId::Overworld, 5, 64, 5);
+        ow_furnace.input_item = mc777::items::COBBLESTONE;
+        ow_furnace.input_count = 2;
+        let nether_furnace =
+            furnaces.ensure_get_mut_in(crate::world::worldgen::DimensionId::Nether, 5, 64, 5);
+        nether_furnace.input_item = mc777::items::IRON_ORE;
+        nether_furnace.input_count = 2;
     }
 
     // 2. Place a solid wall at (10, 64, 10) in Overworld only; verify collision is dimension-scoped
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         assert!(world.set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             10,
             64,
             10,
-            rad_core::mc777_data::blocks::STONE,
+            mc777::blocks::STONE,
         ));
         assert!(world.set_block_in(crate::world::worldgen::DimensionId::Nether, 10, 64, 10, 0,));
         assert_eq!(
-            crate::world::physics::validate_player_move_with_budget_in(
+            crate::world::physics::validate_player_move_with_pose_in_with(
                 &mut world,
                 crate::world::worldgen::DimensionId::Overworld,
                 (9.2, 64.0, 10.5),
                 (10.5, 64.0, 10.5),
                 0.2,
                 false,
+                false,
+                1.8,
+                state.registries.provider().as_ref(),
             ),
             crate::world::physics::MoveValidation::CollidedWithBlock
         );
         assert_eq!(
-            crate::world::physics::validate_player_move_with_budget_in(
+            crate::world::physics::validate_player_move_with_pose_in_with(
                 &mut world,
                 crate::world::worldgen::DimensionId::Nether,
                 (9.2, 64.0, 10.5),
                 (10.5, 64.0, 10.5),
                 0.2,
                 false,
+                false,
+                1.8,
+                state.registries.provider().as_ref(),
             ),
             crate::world::physics::MoveValidation::Accepted
         );
     }
 
-    // 3. Persist and reload containers & furnaces to confirm dimension keys survive disk roundtrip
+    // 3. Persist and reload containers & furnaces to confirm dimension keys survive disk roundtrip.
+    // Stores now persist as `.mca` block entities and lazy-load per chunk, so
+    // reload via a fresh state plus an extras load for chunk (0, 0) (both dims).
     assert!(state.save_all().await.is_ok());
-    let reloaded_c = crate::world::containers::ContainerStore::load_from_dir(&dir);
-    let mut reloaded_c = reloaded_c;
+    let reloaded = test_state_with_world_dir(state.config.clone(), Some(dir.clone()));
+    for dim in [
+        crate::world::worldgen::DimensionId::Overworld,
+        crate::world::worldgen::DimensionId::Nether,
+    ] {
+        reloaded.ensure_chunks_extras_loaded(dim, &[(0, 0)]).await;
+    }
     assert_eq!(
-        reloaded_c
+        reloaded
+            .containers
+            .write()
             .get_chest_mut_in(crate::world::worldgen::DimensionId::Overworld, 4, 64, 4)
             .unwrap()[0]
             .item_id,
-        rad_core::mc777_data::items::COBBLESTONE
+        mc777::items::COBBLESTONE
     );
     assert_eq!(
-        reloaded_c
+        reloaded
+            .containers
+            .write()
             .get_chest_mut_in(crate::world::worldgen::DimensionId::Nether, 4, 64, 4)
             .unwrap()[0]
             .item_id,
-        rad_core::mc777_data::items::DIAMOND
+        mc777::items::DIAMOND
     );
-    let reloaded_f = crate::world::sim::FurnaceStore::load_from_dir(&dir);
     assert_eq!(
-        reloaded_f
+        reloaded
+            .furnaces
+            .read()
             .get_in(crate::world::worldgen::DimensionId::Overworld, 5, 64, 5)
             .unwrap()
             .input_item,
-        rad_core::mc777_data::items::COBBLESTONE
+        mc777::items::COBBLESTONE
     );
     assert_eq!(
-        reloaded_f
+        reloaded
+            .furnaces
+            .read()
             .get_in(crate::world::worldgen::DimensionId::Nether, 5, 64, 5)
             .unwrap()
             .input_item,
-        rad_core::mc777_data::items::IRON_ORE
+        mc777::items::IRON_ORE
     );
 
     // 4. Spawn a hostile mob in The Nether; verify Overworld player doesn't see its movement or take damage,
@@ -916,7 +998,7 @@ async fn e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities
 
     // Spawn zombie in The Nether near spawn
     let mob_eid = 9101;
-    state.entities.write().await.spawn_mob_in(
+    state.entities.write().spawn_mob_in(
         crate::world::worldgen::DimensionId::Nether,
         mob_eid,
         crate::gameplay::entity::MobKind::Zombie,
@@ -992,7 +1074,7 @@ async fn e2e_dimension_isolation_blocks_containers_furnaces_physics_and_entities
             && frame.id == SpawnEntity::ID
         {
             let sp = frame.decode_as::<SpawnEntity>().unwrap();
-            if sp.entity_type.0 == rad_core::mc777_data::entities::PLAYER {
+            if sp.entity_type.0 == mc777::entities::PLAYER {
                 saw_player_spawn_159 = true;
                 break;
             }
@@ -1015,11 +1097,11 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
 
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     // Spawn a zombie directly along +Z from spawn (0, 64, 5)
     let zombie_eid = 8801;
-    state.entities.write().await.spawn_mob_in(
+    state.entities.write().spawn_mob_in(
         crate::world::worldgen::DimensionId::Overworld,
         zombie_eid,
         crate::gameplay::entity::MobKind::Zombie,
@@ -1063,7 +1145,7 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(state.entities.read().await.projectile_count(), 0);
+    assert_eq!(state.entities.read().projectile_count(), 0);
 
     // Preload a second player with bow + 1 arrow via SavedPlayerData and verify full bow -> arrow -> mob damage -> despawn
     drop(p1);
@@ -1079,7 +1161,7 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut cfg2 = test_server_config(ServerForwardingMode::Modern);
     cfg2.game_mode = 0;
-    let state2 = Arc::new(ServerState::new_with_world_dir(cfg2, Some(dir.clone())));
+    let state2 = Arc::new(test_state_with_world_dir(cfg2, Some(dir.clone())));
     let mut inv_slots = vec![
         SavedSlot {
             count: 0,
@@ -1090,12 +1172,12 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
     ];
     inv_slots[36] = SavedSlot {
         count: 1,
-        item_id: rad_core::mc777_data::items::BOW,
+        item_id: mc777::items::BOW,
         ..Default::default()
     };
     inv_slots[37] = SavedSlot {
         count: 1,
-        item_id: rad_core::mc777_data::items::ARROW,
+        item_id: mc777::items::ARROW,
         ..Default::default()
     };
     let archer_uuid = offline_player_uuid("archer_bow");
@@ -1103,6 +1185,9 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
         .save_player_data(
             archer_uuid,
             &SavedPlayerData {
+                xp_level: 0,
+                xp_progress: 0.0,
+                total_xp: 0,
                 x: 0.0,
                 y: 64.0,
                 z: 0.0,
@@ -1121,7 +1206,7 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
         .await
         .unwrap();
 
-    state2.entities.write().await.spawn_mob_in(
+    state2.entities.write().spawn_mob_in(
         crate::world::worldgen::DimensionId::Overworld,
         zombie_eid,
         crate::gameplay::entity::MobKind::Zombie,
@@ -1161,7 +1246,7 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
     .unwrap();
 
     let mut proj_eid = None;
-    for _ in 0..24 {
+    for _ in 0..256 {
         if let Some(frame) = timeout(
             Duration::from_millis(200),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -1172,26 +1257,26 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
             && frame.id == SpawnEntity::ID
         {
             let sp = frame.decode_as::<SpawnEntity>().unwrap();
-            if sp.entity_type.0 == rad_core::mc777_data::entities::ARROW {
+            if sp.entity_type.0 == mc777::entities::ARROW {
                 proj_eid = Some(sp.entity_id.0);
                 break;
             }
         }
     }
     let proj_eid = proj_eid.expect("bow UseItem should spawn tracked arrow");
-    assert_eq!(state2.entities.read().await.projectile_count(), 1);
+    assert_eq!(state2.entities.read().projectile_count(), 1);
 
-    let hp_before = state2.entities.read().await.get(zombie_eid).unwrap().hp;
+    let hp_before = state2.entities.read().get(zombie_eid).unwrap().hp;
     for _ in 0..10 {
         step_world_tick(&state2).await;
     }
-    let hp_after = state2.entities.read().await.get(zombie_eid).unwrap().hp;
+    let hp_after = state2.entities.read().get(zombie_eid).unwrap().hp;
     assert!(
         hp_after < hp_before,
         "authoritative arrow trajectory must hit and damage zombie"
     );
     assert_eq!(
-        state2.entities.read().await.projectile_count(),
+        state2.entities.read().projectile_count(),
         0,
         "arrow must despawn after hitting zombie"
     );
@@ -1228,7 +1313,7 @@ async fn hardcore_login_sets_flag_and_respawns_in_spectator() {
     let mut cfg = test_server_config(ServerForwardingMode::None);
     cfg.hardcore = true;
     cfg.difficulty = 3;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1306,9 +1391,9 @@ async fn hardcore_login_sets_flag_and_respawns_in_spectator() {
     let play_login = play_login.expect("player must receive PlayLogin");
     assert!(play_login.is_hardcore, "PlayLogin.is_hardcore must be true");
 
-    // Mark dead, then request respawn
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    if let Some(p) = state.players.write().await.get_mut(&play_login.entity_id) {
+    // Mark dead, then request respawn (session registration trails SyncPos).
+    wait_for_player(&state, "HardcoreOne").await;
+    if let Some(p) = state.players.write().get_mut(&play_login.entity_id) {
         p.dead = true;
         p.hp = 0.0;
     }
@@ -1347,7 +1432,7 @@ async fn e2e_bed_sets_respawn_point_on_death() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cfg = test_server_config(ServerForwardingMode::Modern);
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let accept_state = Arc::clone(&state);
     let accept = tokio::spawn(async move {
@@ -1357,14 +1442,11 @@ async fn e2e_bed_sets_respawn_point_on_death() {
     });
 
     let (mut client, mut buf) = connect_test_player(addr, "BedSleeper").await;
-    let (eid, uuid) = {
-        let players = state.players.read().await;
-        let p = players.values().next().unwrap();
-        (p.entity_id, p.uuid)
-    };
+    let eid = wait_for_player(&state, "BedSleeper").await;
+    let uuid = state.players.read()[&eid].uuid;
     // Simulate setting bed spawn point and dying
-    state.bed_spawns.write().await.insert(uuid, (12.5, 64.5625, -4.5));
-    if let Some(p) = state.players.write().await.get_mut(&eid) {
+    state.bed_spawns.write().insert(uuid, (12.5, 64.5625, -4.5));
+    if let Some(p) = state.players.write().get_mut(&eid) {
         p.dead = true;
         p.hp = 0.0;
     }

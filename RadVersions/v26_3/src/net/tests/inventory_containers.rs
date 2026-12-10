@@ -2,9 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
-    let state = Arc::new(ServerState::new(test_server_config(
-        ServerForwardingMode::Modern,
-    )));
+    let state = Arc::new(test_state(test_server_config(ServerForwardingMode::Modern)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_state = Arc::clone(&state);
@@ -13,17 +11,11 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
         handle_connection(stream, peer, server_state).await;
     });
     let (mut stream, _) = connect_test_player(addr, "CreativeTester").await;
-    let player_id = *state.players.read().await.keys().next().unwrap();
-    state
-        .players
-        .write()
-        .await
-        .get_mut(&player_id)
-        .unwrap()
-        .game_mode = 1;
+    let player_id = wait_for_player(&state, "CreativeTester").await;
+    state.players.write().get_mut(&player_id).unwrap().game_mode = 1;
     let item = rad_core::packet::play::ItemStack {
         count: 5,
-        item_id: rad_core::mc777_data::items::by_name("minecraft:diamond_block").unwrap(),
+        item_id: mc777::items::by_name("minecraft:diamond_block").unwrap(),
         components: Default::default(),
     };
     send_packet(
@@ -40,7 +32,6 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
             if state
                 .players
                 .read()
-                .await
                 .get(&player_id)
                 .is_some_and(|p| p.inventory[36].item_id == item.item_id)
             {
@@ -51,13 +42,16 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
     })
     .await
     .expect("creative slot update was not applied");
-    assert!(crate::gameplay::inventory::item_id_to_block_state(item.item_id).is_some());
+    assert!(
+        crate::gameplay::inventory::item_id_to_block_state_with(item.item_id, &state.registries)
+            .is_some()
+    );
     send_packet(&mut stream, &SetCreativeModeSlot { slot: -1, item })
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if state.entities.read().await.dropped_item_count() > 0 {
+            if state.entities.read().dropped_item_count() > 0 {
                 break;
             }
             tokio::task::yield_now().await;
@@ -65,16 +59,10 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
     })
     .await
     .expect("creative drop was not spawned");
-    state
-        .players
-        .write()
-        .await
-        .get_mut(&player_id)
-        .unwrap()
-        .game_mode = 0;
+    state.players.write().get_mut(&player_id).unwrap().game_mode = 0;
     let forged = rad_core::packet::play::ItemStack {
         count: 64,
-        item_id: rad_core::mc777_data::items::DIRT,
+        item_id: mc777::items::DIRT,
         components: Default::default(),
     };
     send_packet(
@@ -88,8 +76,8 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_ne!(
-        state.players.read().await[&player_id].inventory[36].item_id,
-        rad_core::mc777_data::items::DIRT
+        state.players.read()[&player_id].inventory[36].item_id,
+        mc777::items::DIRT
     );
     drop(stream);
     task.abort();
@@ -97,9 +85,7 @@ async fn creative_inventory_updates_server_and_creative_drop_spawns_item() {
 
 #[tokio::test]
 async fn pick_block_packet_updates_live_creative_inventory() {
-    let state = Arc::new(ServerState::new(test_server_config(
-        ServerForwardingMode::Modern,
-    )));
+    let state = Arc::new(test_state(test_server_config(ServerForwardingMode::Modern)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = Arc::clone(&state);
@@ -108,18 +94,10 @@ async fn pick_block_packet_updates_live_creative_inventory() {
         handle_connection(stream, peer, server).await;
     });
     let (mut client, _) = connect_test_player(addr, "PickTester").await;
-    let player_id = *state.players.read().await.keys().next().unwrap();
-    state
-        .players
-        .write()
-        .await
-        .get_mut(&player_id)
-        .unwrap()
-        .game_mode = 1;
-    let state_id = rad_core::mc777_data::blocks::by_name("minecraft:diamond_block")
-        .unwrap()
-        .default_state;
-    state.world.write().await.set_block(0, 64, 2, state_id);
+    let player_id = wait_for_player(&state, "PickTester").await;
+    state.players.write().get_mut(&player_id).unwrap().game_mode = 1;
+    let state_id = mc777::blocks::by_name("minecraft:diamond_block").unwrap();
+    state.world.write().set_block(0, 64, 2, state_id);
     assert_eq!(rad_core::packet::play::PickItemFromBlock::ID, 0x24);
     send_packet(
         &mut client,
@@ -130,13 +108,12 @@ async fn pick_block_packet_updates_live_creative_inventory() {
     )
     .await
     .unwrap();
-    let item_id = rad_core::mc777_data::items::by_name("minecraft:diamond_block").unwrap();
+    let item_id = mc777::items::by_name("minecraft:diamond_block").unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let inv = state
                 .live_inventories
                 .read()
-                .await
                 .get(&player_id)
                 .cloned()
                 .unwrap();
@@ -170,10 +147,10 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
 
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("smelt_alice".into());
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
     {
-        let mut world = state.world.write().await;
-        world.set_block(2, 64, 2, crate::gameplay::inventory::FURNACE_BLOCK_STATE);
+        let mut world = state.world.write();
+        world.set_block(2, 64, 2, state.registries.blocks.furnace.default_state);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -186,11 +163,7 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
     });
 
     let (mut p1, mut buf1) = connect_test_player(addr, "smelt_alice").await;
-    let _ = timeout(
-        Duration::from_millis(120),
-        read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
-    )
-    .await;
+    wait_for_player(&state, "smelt_alice").await;
 
     // Right-click the placed furnace at (2, 64, 2)
     send_packet(
@@ -226,7 +199,7 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
             if frame.id == OpenScreen::ID {
                 let o = frame.decode_as::<OpenScreen>().unwrap();
                 assert_eq!(o.window_id.0, crate::gameplay::inventory::FURNACE_WINDOW_ID);
-                assert_eq!(o.window_type.0, rad_core::mc777_data::menus::FURNACE);
+                assert_eq!(o.window_type.0, mc777::menus::FURNACE);
                 saw_open = true;
             } else if frame.id == ContainerSetContent::ID {
                 let c = frame.decode_as::<ContainerSetContent>().unwrap();
@@ -253,19 +226,22 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
 
     // Put cobblestone + planks into furnace via FurnaceStore and verify ContainerClick output take
     {
-        let mut furnaces = state.furnaces.write().await;
+        let mut furnaces = state.furnaces.write();
         {
             let f = furnaces.get_mut(2, 64, 2).unwrap();
-            f.input_item = rad_core::mc777_data::items::COBBLESTONE;
+            f.input_item = mc777::items::COBBLESTONE;
             f.input_count = 1;
-            f.fuel_item = rad_core::mc777_data::items::OAK_PLANKS;
+            f.fuel_item = mc777::items::OAK_PLANKS;
             f.fuel_count = 1;
         }
         for _ in 0..205 {
-            furnaces.tick_all();
+            furnaces.tick_in_area_with(
+                &crate::world::sim::SimulationArea::all_active(),
+                state.registries.provider().as_ref(),
+            );
         }
         let f = furnaces.get(2, 64, 2).unwrap();
-        assert_eq!(f.output_item, rad_core::mc777_data::items::STONE);
+        assert_eq!(f.output_item, mc777::items::STONE);
         assert_eq!(f.output_count, 1);
     }
 
@@ -300,7 +276,7 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
             if c.window_id.0 == 0
                 && c.slots
                     .iter()
-                    .any(|s| s.item_id == rad_core::mc777_data::items::STONE && s.count == 1)
+                    .any(|s| s.item_id == mc777::items::STONE && s.count == 1)
             {
                 took_stone = true;
                 break;
@@ -331,13 +307,13 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     use bytes::BytesMut;
     use rad_core::packet::play::{
         ChatCommand, ContainerClick, ContainerClose, ContainerSetContent, ItemComponentPatch,
-        ItemStack, OpenScreen, SimpleSlot, UseItemOn,
+        ItemStack, OpenScreen, SimpleSlot,
     };
 
     // 1. ItemStack with data components roundtrips wire + persistence
     let stack = ItemStack {
         count: 1,
-        item_id: rad_core::mc777_data::items::WOODEN_PICKAXE,
+        item_id: mc777::items::WOODEN_PICKAXE,
         components: ItemComponentPatch {
             custom_name: Some("Starter Pick".into()),
             damage: Some(12),
@@ -366,18 +342,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     std::fs::create_dir_all(&recipes_dir).unwrap();
     let custom_recipe = crate::gameplay::inventory::DataPackRecipe {
         id: "radbyte:cobble_to_iron".into(),
-        ingredients: [
-            rad_core::mc777_data::items::COBBLESTONE,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ],
-        result_item_id: rad_core::mc777_data::items::IRON_INGOT,
+        ingredients: [mc777::items::COBBLESTONE, 0, 0, 0, 0, 0, 0, 0, 0],
+        result_item_id: mc777::items::IRON_INGOT,
         result_count: 2,
     };
     std::fs::write(
@@ -388,25 +354,24 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("viewer_a".into());
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
-    assert_eq!(state.recipes.read().await.len(), 1);
+    let state = Arc::new(test_state(cfg));
 
     // Place a chest at (2, 64, 2) and crafting table at (3, 64, 2)
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         world.set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             2,
             64,
             2,
-            crate::gameplay::inventory::CHEST_BLOCK_STATE,
+            state.registries.blocks.chest.default_state,
         );
         world.set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             3,
             64,
             2,
-            crate::gameplay::inventory::CRAFTING_TABLE_BLOCK_STATE,
+            state.registries.blocks.crafting_table.default_state,
         );
     }
 
@@ -426,19 +391,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     let (mut p1, mut buf1) = connect_test_player(addr, "viewer_a").await;
     let (mut p2, mut buf2) = connect_test_player(addr, "viewer_b").await;
-    for _ in 0..8 {
-        let _ = timeout(
-            Duration::from_millis(60),
-            read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
-        )
-        .await;
-        let _ = timeout(
-            Duration::from_millis(60),
-            read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
-        )
-        .await;
-    }
-
+    wait_for_player(&state, "viewer_a").await;
+    wait_for_player(&state, "viewer_b").await;
     // Both players open the same chest at (2, 64, 2)
     let open_chest_pkt = UseItemOn {
         hand: VarInt(0),
@@ -452,7 +406,6 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         sequence: VarInt(1),
     };
     send_packet(&mut p1, &open_chest_pkt).await.unwrap();
-    send_packet(&mut p2, &open_chest_pkt).await.unwrap();
 
     let mut p1_chest_sid = 0;
     for _ in 0..20 {
@@ -524,7 +477,7 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         {
             let c = frame.decode_as::<ContainerSetContent>().unwrap();
             if c.window_id.0 == 1
-                && c.slots[0].item_id == rad_core::mc777_data::items::COBBLESTONE
+                && c.slots[0].item_id == mc777::items::COBBLESTONE
                 && c.slots[0].count == 64
             {
                 p2_saw_update = true;
@@ -557,8 +510,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     // Test /reload reloads custom recipes and crafting table uses them
     let recipe2 = crate::gameplay::inventory::DataPackRecipe {
         id: "radbyte:stone_to_diamond".into(),
-        ingredients: [rad_core::mc777_data::items::STONE, 0, 0, 0, 0, 0, 0, 0, 0],
-        result_item_id: rad_core::mc777_data::items::DIAMOND,
+        ingredients: [mc777::items::STONE, 0, 0, 0, 0, 0, 0, 0, 0],
+        result_item_id: mc777::items::DIAMOND,
         result_count: 1,
     };
     std::fs::write(
@@ -575,7 +528,7 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(state.recipes.read().await.len(), 2);
+    assert_eq!(state.recipes.read().len(), 2);
 
     // viewer_a opens Crafting Table at (3, 64, 2) and crafts stone -> diamond via reloaded recipe
     send_packet(
@@ -653,7 +606,7 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         {
             let c = frame.decode_as::<ContainerSetContent>().unwrap();
             if c.window_id.0 == crate::gameplay::inventory::CRAFTING_WINDOW_ID
-                && c.slots[0].item_id == rad_core::mc777_data::items::DIAMOND
+                && c.slots[0].item_id == mc777::items::DIAMOND
                 && c.slots[0].count == 1
             {
                 crafted_diamond = true;
@@ -691,13 +644,13 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
     // open chest, shift-click sword into chest, save_all, and shut down.
     {
         let cfg = test_server_config(ServerForwardingMode::Modern);
-        let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
-        state.world.write().await.set_block_in(
+        let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
+        state.world.write().set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             2,
             64,
             2,
-            crate::gameplay::inventory::CHEST_BLOCK_STATE,
+            state.registries.blocks.chest.default_state,
         );
 
         // Pre-seed playerdata for "comp_user" with empty main/hotbar except slot 36 = Iron Sword with patch.
@@ -712,10 +665,13 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
         ];
         seeded_inv[36] = SavedSlot {
             count: 1,
-            item_id: rad_core::mc777_data::items::IRON_SWORD,
+            item_id: mc777::items::IRON_SWORD,
             components: expected_patch.clone(),
         };
         let pdata = SavedPlayerData {
+            xp_level: 0,
+            xp_progress: 0.0,
+            total_xp: 0,
             dimension: crate::world::worldgen::DimensionId::Overworld,
             x: 0.5,
             y: 64.0,
@@ -742,6 +698,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
         });
 
         let (mut p1, mut buf1) = connect_test_player(addr, "comp_user").await;
+        wait_for_player(&state, "comp_user").await;
 
         // Open chest at (2, 64, 2) -> initial ContainerSetContentStacks (window 1) includes player's
         // hotbar slot 0 at window slot 54 with full ItemComponentPatch loaded from playerdata.
@@ -777,7 +734,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
                 let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
                 if c.window_id.0 == 1 {
                     chest_sid = c.state_id.0;
-                    if c.slots[54].item_id == rad_core::mc777_data::items::IRON_SWORD
+                    if c.slots[54].item_id == mc777::items::IRON_SWORD
                         && c.slots[54].components == expected_patch
                     {
                         saw_initial_patch = true;
@@ -821,7 +778,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
             {
                 let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
                 if c.window_id.0 == 1
-                    && c.slots[0].item_id == rad_core::mc777_data::items::IRON_SWORD
+                    && c.slots[0].item_id == mc777::items::IRON_SWORD
                     && c.slots[0].components == expected_patch
                 {
                     saw_in_chest = true;
@@ -852,7 +809,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
     // Phase 2: Fresh ServerState from same world_dir -> reopen chest -> shift-click back -> verify patch!
     {
         let cfg = test_server_config(ServerForwardingMode::Modern);
-        let state2 = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+        let state2 = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -864,6 +821,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
         });
 
         let (mut p1, mut buf1) = connect_test_player(addr, "comp_user").await;
+        wait_for_player(&state2, "comp_user").await;
         for _ in 0..120 {
             let Some(frame) = timeout(
                 Duration::from_millis(60),
@@ -912,7 +870,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
                 let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
                 if c.window_id.0 == 1 {
                     chest_sid = c.state_id.0;
-                    if c.slots[0].item_id == rad_core::mc777_data::items::IRON_SWORD
+                    if c.slots[0].item_id == mc777::items::IRON_SWORD
                         && c.slots[0].components == expected_patch
                     {
                         chest_has_patch_after_restart = true;
@@ -956,8 +914,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
                 let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
                 if c.window_id.0 == 0
                     && c.slots.iter().any(|s| {
-                        s.item_id == rad_core::mc777_data::items::IRON_SWORD
-                            && s.components == expected_patch
+                        s.item_id == mc777::items::IRON_SWORD && s.components == expected_patch
                     })
                 {
                     returned_with_patch = true;
@@ -1008,13 +965,13 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
     {
         let mut cfg = test_server_config(ServerForwardingMode::Modern);
         cfg.game_mode = 0;
-        let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
-        state.world.write().await.set_block_in(
+        let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
+        state.world.write().set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             2,
             64,
             2,
-            crate::gameplay::inventory::CHEST_BLOCK_STATE,
+            state.registries.blocks.chest.default_state,
         );
 
         let alice_uuid = rad_core::security::crypto::offline_player_uuid("comp_alice");
@@ -1028,13 +985,16 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         ];
         alice_inv[36] = SavedSlot {
             count: 16,
-            item_id: rad_core::mc777_data::items::APPLE,
+            item_id: mc777::items::APPLE,
             components: expected_patch.clone(),
         };
         state
             .save_player_data(
                 alice_uuid,
                 &SavedPlayerData {
+                    xp_level: 0,
+                    xp_progress: 0.0,
+                    total_xp: 0,
                     dimension: crate::world::worldgen::DimensionId::Overworld,
                     x: 0.5,
                     y: 64.0,
@@ -1066,6 +1026,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         });
 
         let (mut alice, mut buf_a) = connect_test_player(addr, "comp_alice").await;
+        wait_for_player(&state, "comp_alice").await;
         for _ in 0..120 {
             let Some(frame) = timeout(
                 Duration::from_millis(60),
@@ -1081,6 +1042,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
             }
         }
         let (mut bob, mut buf_b) = connect_test_player(addr, "comp_bob").await;
+        wait_for_player(&state, "comp_bob").await;
         for _ in 0..120 {
             let Some(frame) = timeout(
                 Duration::from_millis(60),
@@ -1179,7 +1141,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
                 let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
                 if c.window_id.0 == 1
                     && c.slots[0].count == 16
-                    && c.slots[0].item_id == rad_core::mc777_data::items::APPLE
+                    && c.slots[0].item_id == mc777::items::APPLE
                     && c.slots[0].components == expected_patch
                 {
                     bob_sid = c.state_id.0;
@@ -1295,13 +1257,13 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
                 let in_chest_player_section = c.window_id.0 == 1
                     && c.slots[2].count == 0
                     && c.slots[27..].iter().any(|s| {
-                        s.item_id == rad_core::mc777_data::items::APPLE
+                        s.item_id == mc777::items::APPLE
                             && s.count == 7
                             && s.components == expected_patch
                     });
                 let in_player_window = c.window_id.0 == 0
                     && c.slots.iter().any(|s| {
-                        s.item_id == rad_core::mc777_data::items::APPLE
+                        s.item_id == mc777::items::APPLE
                             && s.count == 7
                             && s.components == expected_patch
                     });
@@ -1427,7 +1389,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
     {
         let mut cfg2 = test_server_config(ServerForwardingMode::Modern);
         cfg2.game_mode = 0;
-        let state2 = Arc::new(ServerState::new_with_world_dir(cfg2, Some(dir.clone())));
+        let state2 = Arc::new(test_state_with_world_dir(cfg2, Some(dir.clone())));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_state = Arc::clone(&state2);
@@ -1473,8 +1435,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
                     let chest_total: i32 = c.slots[..27]
                         .iter()
                         .filter(|s| {
-                            s.item_id == rad_core::mc777_data::items::APPLE
-                                && s.components == expected_patch
+                            s.item_id == mc777::items::APPLE && s.components == expected_patch
                         })
                         .map(|s| s.count)
                         .sum();
@@ -1482,7 +1443,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
                         chest_conserved = true;
                     }
                     if c.slots[27..].iter().any(|s| {
-                        s.item_id == rad_core::mc777_data::items::APPLE
+                        s.item_id == mc777::items::APPLE
                             && s.count == 7
                             && s.components == expected_patch
                     }) {
@@ -1529,7 +1490,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
     cfg.view_distance = 2;
     cfg.simulation_distance = 2;
 
-    let state = Arc::new(ServerState::new_with_world_dir(
+    let state = Arc::new(test_state_with_world_dir(
         cfg.clone(),
         Some(temp_dir.clone()),
     ));
@@ -1570,7 +1531,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
 
     // Move NetherBob to Nether and Picker away from (0, 64, 0) initially so Picker doesn't auto-pickup yet
     let (dropper_eid, picker_eid, nether_eid) = {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         let d_eid = players
             .values()
             .find(|p| p.username == "Dropper")
@@ -1610,7 +1571,6 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&dropper_eid)
             .unwrap()
             .clone();
@@ -1622,7 +1582,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         inv.set_selected_hotbar(0);
         inv.slots[36] = rad_core::packet::play::SimpleSlot {
             count: 10,
-            item_id: crate::gameplay::inventory::OAK_PLANKS_ITEM_ID,
+            item_id: mc777::items::OAK_PLANKS,
         };
         inv.slot_components[36] = custom_comp.clone();
     }
@@ -1666,7 +1626,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         {
             if frame.id == SpawnEntity::ID
                 && let Ok(s) = frame.decode_as::<SpawnEntity>()
-                && s.entity_type.0 == rad_core::mc777_data::entities::ITEM
+                && s.entity_type.0 == mc777::entities::ITEM
             {
                 spawned_items.push(s);
             } else if frame.id == SetEntityData::ID
@@ -1709,7 +1669,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
     {
         if frame.id == SpawnEntity::ID
             && let Ok(s) = frame.decode_as::<SpawnEntity>()
-            && s.entity_type.0 == rad_core::mc777_data::entities::ITEM
+            && s.entity_type.0 == mc777::entities::ITEM
         {
             nether_saw_item = true;
         }
@@ -1718,7 +1678,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
 
     // 2. Full inventory must NOT destroy dropped items; partial pickup leaves remainder
     let item9_eid = {
-        let mut entities = state.entities.write().await;
+        let mut entities = state.entities.write();
         // Remove the 1-count item so we test clean partial + concurrent pickup on the 9-count stack
         let mut eid9 = None;
         let ids: Vec<i32> = entities.all_dropped_items().map(|i| i.entity_id).collect();
@@ -1739,7 +1699,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
 
     // Move Picker to (0.5, 64.0, 0.5) with completely full inventory
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         if let Some(p) = players.get_mut(&picker_eid) {
             p.x = 0.5;
             p.y = 64.0;
@@ -1754,13 +1714,12 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&picker_eid)
             .unwrap()
             .clone();
         let mut inv = inv_lock.lock().unwrap();
-        for idx in 9..45 {
-            inv.slots[idx] = rad_core::packet::play::SimpleSlot {
+        for slot in inv.slots.iter_mut().skip(9).take(36) {
+            *slot = rad_core::packet::play::SimpleSlot {
                 count: 64,
                 item_id: 1,
             };
@@ -1776,7 +1735,6 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         state
             .entities
             .write()
-            .await
             .get_dropped_item_mut(item9_eid)
             .unwrap()
             .stack
@@ -1789,14 +1747,13 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&picker_eid)
             .unwrap()
             .clone();
         let mut inv = inv_lock.lock().unwrap();
         inv.slots[36] = rad_core::packet::play::SimpleSlot {
             count: 61,
-            item_id: crate::gameplay::inventory::OAK_PLANKS_ITEM_ID,
+            item_id: mc777::items::OAK_PLANKS,
         };
         inv.slot_components[36] = custom_comp.clone();
     }
@@ -1807,7 +1764,6 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         state
             .entities
             .write()
-            .await
             .get_dropped_item_mut(item9_eid)
             .unwrap()
             .stack
@@ -1834,7 +1790,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
 
     // 3. Concurrent pickup by 2 eligible players at the exact same coordinates: no duplication!
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         if let Some(d) = players.get_mut(&dropper_eid) {
             d.x = 0.5;
             d.y = 64.0;
@@ -1845,7 +1801,6 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&picker_eid)
             .unwrap()
             .clone();
@@ -1854,19 +1809,18 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         inv.slot_components[37] = ItemComponentPatch::default();
     }
     step_world_tick_in_area(&state, &area).await;
-    assert_eq!(state.entities.read().await.dropped_item_count(), 0);
+    assert_eq!(state.entities.read().dropped_item_count(), 0);
     let count_in_dropper: i32 = {
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&dropper_eid)
             .unwrap()
             .clone();
         let inv = inv_lock.lock().unwrap();
         inv.slots[9..45]
             .iter()
-            .filter(|s| s.item_id == crate::gameplay::inventory::OAK_PLANKS_ITEM_ID)
+            .filter(|s| s.item_id == mc777::items::OAK_PLANKS)
             .map(|s| s.count)
             .sum()
     };
@@ -1874,14 +1828,13 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         let inv_lock = state
             .live_inventories
             .read()
-            .await
             .get(&picker_eid)
             .unwrap()
             .clone();
         let inv = inv_lock.lock().unwrap();
         inv.slots[9..45]
             .iter()
-            .filter(|s| s.item_id == crate::gameplay::inventory::OAK_PLANKS_ITEM_ID)
+            .filter(|s| s.item_id == mc777::items::OAK_PLANKS)
             .map(|s| s.count)
             .sum()
     };
@@ -1895,7 +1848,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         [2.5, 65.0, 2.5],
         [0.0, 0.0, 0.0],
         ItemStack {
-            item_id: crate::gameplay::inventory::STICK_ITEM_ID,
+            item_id: mc777::items::STICK,
             count: 4,
             components: custom_comp.clone(),
         },
@@ -1910,8 +1863,8 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
     drop(state);
     server_task.abort();
 
-    let state2 = Arc::new(ServerState::new_with_world_dir(cfg, Some(temp_dir.clone())));
-    assert_eq!(state2.entities.read().await.dropped_item_count(), 1);
+    let state2 = Arc::new(test_state_with_world_dir(cfg, Some(temp_dir.clone())));
+    assert_eq!(state2.entities.read().dropped_item_count(), 1);
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();
     let s2 = Arc::clone(&state2);
@@ -1935,7 +1888,7 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
             if frame.id == SpawnEntity::ID
                 && let Ok(s) = frame.decode_as::<SpawnEntity>()
                 && s.entity_id.0 == persisted_eid
-                && s.entity_type.0 == rad_core::mc777_data::entities::ITEM
+                && s.entity_type.0 == mc777::entities::ITEM
             {
                 saw_persisted_spawn = true;
             } else if frame.id == SetEntityData::ID

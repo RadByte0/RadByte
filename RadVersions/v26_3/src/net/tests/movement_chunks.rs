@@ -6,7 +6,7 @@ async fn e2e_server_two_players_spawn_move_and_chat() {
     let addr = listener.local_addr().unwrap();
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0; // Survival mode for block break/place
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
     spawn_tick_loop(Arc::clone(&state));
 
     let accept_state = Arc::clone(&state);
@@ -27,7 +27,7 @@ async fn e2e_server_two_players_spawn_move_and_chat() {
 
     // Alice should receive SpawnEntity for Bob
     let mut saw_bob_spawn = false;
-    for _ in 0..10 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p1, &mut buf1, 1024 * 1024)
             .await
             .unwrap();
@@ -54,7 +54,7 @@ async fn e2e_server_two_players_spawn_move_and_chat() {
     .unwrap();
 
     let mut saw_move = false;
-    for _ in 0..10 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p2, &mut buf2, 1024 * 1024)
             .await
             .unwrap();
@@ -78,7 +78,7 @@ async fn e2e_server_two_players_spawn_move_and_chat() {
     .unwrap();
 
     let mut saw_chat = false;
-    for _ in 0..10 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p2, &mut buf2, 1024 * 1024)
             .await
             .unwrap();
@@ -103,7 +103,7 @@ async fn e2e_server_two_players_spawn_move_and_chat() {
     .unwrap();
 
     let mut saw_tps = false;
-    for _ in 0..10 {
+    for _ in 0..256 {
         let frame = read_raw_frame(&mut p1, &mut buf1, 1024 * 1024)
             .await
             .unwrap();
@@ -145,7 +145,7 @@ async fn large_view_distance_completes_initial_join() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.view_distance = 12;
     cfg.simulation_distance = 8;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_state = Arc::clone(&state);
@@ -175,7 +175,7 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     cfg.view_distance = 6;
     cfg.simulation_distance = 2;
 
-    let state = Arc::new(ServerState::new_with_world_dir(cfg, Some(dir.clone())));
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_state = Arc::clone(&state);
@@ -189,9 +189,20 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     assert_eq!(play_login.view_distance.0, 6);
     assert_eq!(play_login.simulation_distance.0, 2);
 
+    // Session registration now trails the teleport confirmation (SyncPos is
+    // sent before the initial chunk waves); wait until the player is
+    // registered before sampling the simulation area.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.players.read().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("player session must register");
+
     // 2. Setup active furnace at (0, 64, 0) [chunk (0,0)] and inactive furnace+sand at (48, 64, 0) [chunk (3,0)]
     {
-        let mut furnaces = state.furnaces.write().await;
+        let mut furnaces = state.furnaces.write();
         for bx in [0, 48] {
             furnaces.insert_in(
                 crate::world::worldgen::DimensionId::Overworld,
@@ -199,9 +210,9 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
                 64,
                 0,
                 crate::world::sim::FurnaceEntity {
-                    input_item: rad_core::mc777_data::items::COBBLESTONE,
+                    input_item: mc777::items::COBBLESTONE,
                     input_count: 2,
-                    fuel_item: rad_core::mc777_data::items::COAL,
+                    fuel_item: mc777::items::COAL,
                     fuel_count: 1,
                     ..Default::default()
                 },
@@ -209,17 +220,17 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
         }
     }
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         world.set_block_in(
             crate::world::worldgen::DimensionId::Overworld,
             48,
             66,
             0,
-            crate::world::sim::SAND_BLOCK_STATE,
+            state.registries.blocks.sand.default_state,
         );
         world.set_block_in(crate::world::worldgen::DimensionId::Overworld, 48, 65, 0, 0);
         world.set_block_in(crate::world::worldgen::DimensionId::Overworld, 48, 64, 0, 1);
-        state.world_sim.write().await.on_block_changed_in(
+        state.world_sim.write().on_block_changed_in(
             &mut world,
             crate::world::worldgen::DimensionId::Overworld,
             48,
@@ -233,16 +244,15 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     for t in 1..=10 {
         let area = state.simulation_area().await;
         step_world_tick_in_area(&state, &area).await;
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
+        state.world_sim.write().step_in_area(&mut world, t, &area);
         state
-            .world_sim
+            .furnaces
             .write()
-            .await
-            .step_in_area(&mut world, t, &area);
-        state.furnaces.write().await.tick_in_area(&area);
+            .tick_in_area_with(&area, state.registries.provider().as_ref());
     }
     {
-        let furnaces = state.furnaces.read().await;
+        let furnaces = state.furnaces.read();
         assert_eq!(
             furnaces
                 .get_in(crate::world::worldgen::DimensionId::Overworld, 0, 64, 0)
@@ -257,16 +267,16 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
                 .cook_progress,
             0
         );
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         assert_eq!(
             world.get_block_in(crate::world::worldgen::DimensionId::Overworld, 48, 66, 0),
-            crate::world::sim::SAND_BLOCK_STATE
+            state.registries.blocks.sand.default_state
         );
     }
 
     // 4. Teleport player to (32.5, 64.0, 0.5) [chunk (2, 0)]: chunk (3, 0) is now within simulation-distance=2
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         for p in players.values_mut() {
             p.x = 32.5;
             p.z = 0.5;
@@ -274,16 +284,15 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     }
     for t in 11..=15 {
         let area = state.simulation_area().await;
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
+        state.world_sim.write().step_in_area(&mut world, t, &area);
         state
-            .world_sim
+            .furnaces
             .write()
-            .await
-            .step_in_area(&mut world, t, &area);
-        state.furnaces.write().await.tick_in_area(&area);
+            .tick_in_area_with(&area, state.registries.provider().as_ref());
     }
     {
-        let furnaces = state.furnaces.read().await;
+        let furnaces = state.furnaces.read();
         assert_eq!(
             furnaces
                 .get_in(crate::world::worldgen::DimensionId::Overworld, 48, 64, 0)
@@ -291,28 +300,31 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
                 .cook_progress,
             5
         );
-        let mut world = state.world.write().await;
-        let sim = state.world_sim.read().await;
+        let mut world = state.world.write();
+        let sim = state.world_sim.read();
         let landed = world.get_block_in(crate::world::worldgen::DimensionId::Overworld, 48, 65, 0)
-            == crate::world::sim::SAND_BLOCK_STATE;
+            == state.registries.blocks.sand.default_state;
         let falling = sim
             .falling_blocks
             .iter()
-            .any(|fb| fb.block_state == crate::world::sim::SAND_BLOCK_STATE);
+            .any(|fb| fb.block_state == state.registries.blocks.sand.default_state);
         assert!(landed || falling);
     }
 
     // 5. Switch player to Nether -> Overworld chunk (3, 0) pauses again
     {
-        let mut players = state.players.write().await;
+        let mut players = state.players.write();
         for p in players.values_mut() {
             p.dimension = crate::world::worldgen::DimensionId::Nether;
         }
     }
     {
         let area = state.simulation_area().await;
-        state.furnaces.write().await.tick_in_area(&area);
-        let furnaces = state.furnaces.read().await;
+        state
+            .furnaces
+            .write()
+            .tick_in_area_with(&area, state.registries.provider().as_ref());
+        let furnaces = state.furnaces.read();
         assert_eq!(
             furnaces
                 .get_in(crate::world::worldgen::DimensionId::Overworld, 48, 64, 0)
@@ -328,12 +340,17 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     assert!(state.simulation_area().await.is_empty());
     state.save_all().await.unwrap();
 
-    let reloaded = ServerState::new_with_world_dir(state.config.clone(), Some(dir.clone()));
+    let reloaded = test_state_with_world_dir(state.config.clone(), Some(dir.clone()));
+    // Furnaces now persist as `.mca` block entities and lazy-load per chunk
+    // (only the spawn area preloads at construction); pull chunk (3, 0)
+    // through the same extras-load seam the streamer uses.
+    reloaded
+        .ensure_chunks_extras_loaded(crate::world::worldgen::DimensionId::Overworld, &[(3, 0)])
+        .await;
     assert_eq!(
         reloaded
             .furnaces
             .read()
-            .await
             .get_in(crate::world::worldgen::DimensionId::Overworld, 48, 64, 0)
             .unwrap()
             .cook_progress,
@@ -347,10 +364,10 @@ async fn independent_simulation_distance_wire_lifecycle_and_restart() {
 async fn max_world_size_rejects_out_of_bounds_movement() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.max_world_size = 10;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let (tx, mut rx, _cancel_rx) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
-    state.players.write().await.insert(
+    state.players.write().insert(
         1,
         PlayerSession {
             entity_id: 1,
@@ -378,26 +395,40 @@ async fn max_world_size_rejects_out_of_bounds_movement() {
             inventory: Vec::new(),
             selected_hotbar: 0,
             tx: tx.clone(),
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
 
-    let mut loaded = HashSet::new();
     let (mut cx, mut cy, mut cz) = (9.0, 65.0, 0.0);
     let (mut cyaw, mut cpitch) = (0.0, 0.0);
-    let (mut ccx, mut ccz) = (0, 0);
+
+    // ChunkStreamerHandle owns loaded-chunk/cur-chunk tracking (d7eb8f4);
+    // the out-of-bounds move is rejected before any streamer request.
+    let streamer = ChunkStreamerHandle::spawn(
+        Arc::clone(&state),
+        tx.clone(),
+        ChunkSyncRequest {
+            dim: crate::world::worldgen::DimensionId::Overworld,
+            cx: 0,
+            cz: 0,
+            view_distance: state.config.view_distance,
+            force: false,
+        },
+        HashSet::new(),
+    );
 
     handle_player_move(
         &state,
         1,
         &tx,
-        &mut loaded,
+        &streamer,
         &mut cx,
         &mut cy,
         &mut cz,
         &mut cyaw,
         &mut cpitch,
-        &mut ccx,
-        &mut ccz,
         Some((11.5, 65.0, 0.0)),
         None,
         0.05,
@@ -407,7 +438,9 @@ async fn max_world_size_rejects_out_of_bounds_movement() {
 
     assert_eq!(cx, 9.0, "out-of-bounds X must be snapped back");
     assert!(
-        rx.rx.try_recv().is_ok(),
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .is_ok_and(|frame| frame.is_some()),
         "must send SynchronizePlayerPosition snap-back"
     );
 }
@@ -417,7 +450,7 @@ async fn view_distance_12_simulation_distance_8_streams_625_chunks_and_moves_cle
     let mut cfg = test_server_config(ServerForwardingMode::None);
     cfg.view_distance = 12;
     cfg.simulation_distance = 8;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -457,10 +490,22 @@ async fn view_distance_12_simulation_distance_8_streams_625_chunks_and_moves_cle
 
     let mut play_login = None;
     let mut initial_chunks = 0usize;
-    loop {
-        let frame = read_raw_frame(&mut client, &mut buf, 1024 * 1024)
-            .await
-            .unwrap();
+    // Join order changed with the background streamer (d7eb8f4):
+    // SynchronizePlayerPosition now precedes chunk streaming, and only the
+    // immediate neighbourhood streams synchronously before the streamer task
+    // delivers the rest. Confirm the teleport when seen, then keep counting
+    // chunks until the full 625 arrive (bounded by a deadline, not a hang).
+    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while initial_chunks < 625 && tokio::time::Instant::now() < join_deadline {
+        let Some(frame) = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_raw_frame(&mut client, &mut buf, 1024 * 1024),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            continue;
+        };
         if frame.id == ClientboundKnownPacks::ID {
             let known = frame.decode_as::<ClientboundKnownPacks>().unwrap();
             send_packet(
@@ -492,7 +537,6 @@ async fn view_distance_12_simulation_distance_8_streams_625_chunks_and_moves_cle
             )
             .await
             .unwrap();
-            break;
         }
     }
 
@@ -566,7 +610,7 @@ async fn view_distance_12_disconnect_mid_stream_does_not_hang_or_leak_world_lock
     let mut cfg = test_server_config(ServerForwardingMode::None);
     cfg.view_distance = 12;
     cfg.simulation_distance = 8;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -632,6 +676,6 @@ async fn view_distance_12_disconnect_mid_stream_does_not_hang_or_leak_world_lock
         .expect("server connection handler must exit promptly on mid-stream disconnect")
         .unwrap();
     // World lock must remain free and no lingering player session
-    assert!(state.world.try_write().is_ok());
-    assert!(state.players.read().await.is_empty());
+    assert!(state.world.try_write().is_some());
+    assert!(state.players.read().is_empty());
 }

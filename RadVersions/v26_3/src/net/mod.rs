@@ -8,6 +8,8 @@ mod outbound;
 mod persistence;
 mod play;
 mod play_helpers;
+#[cfg(test)]
+mod tests;
 pub(crate) mod tick;
 #[allow(missing_docs, dead_code)]
 pub mod vanilla_text;

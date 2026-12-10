@@ -5,7 +5,7 @@ async fn admin_commands_enforce_permissions_and_max_mobs_cap() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("adminuser".into());
     cfg.max_mobs = 1;
-    let state = ServerState::new(cfg);
+    let state = test_state(cfg);
     let (tx, mut rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
 
     // Non-admin cannot summon, heal, save, gamemode, tp, or give
@@ -15,22 +15,25 @@ async fn admin_commands_enforce_permissions_and_max_mobs_cap() {
     commands::handle_server_command(&state, &tx, "RegularPlayer", "gamemode creative", None).await;
     commands::handle_server_command(&state, &tx, "RegularPlayer", "tp 10 70 10", None).await;
     commands::handle_server_command(&state, &tx, "RegularPlayer", "give chest 2", None).await;
-    assert_eq!(state.entities.read().await.all_mobs().count(), 0);
+    assert_eq!(state.entities.read().all_mobs().count(), 0);
     for _ in 0..6 {
         assert!(rx.recv().await.is_some());
     }
 
     // Admin can summon up to max_mobs
     commands::handle_server_command(&state, &tx, "AdminUser", "summon zombie", None).await;
-    assert_eq!(state.entities.read().await.all_mobs().count(), 1);
+    assert_eq!(state.entities.read().all_mobs().count(), 1);
     commands::handle_server_command(&state, &tx, "AdminUser", "summon pig", None).await;
-    assert_eq!(state.entities.read().await.all_mobs().count(), 1);
-    while rx.rx.try_recv().is_ok() {}
+    assert_eq!(state.entities.read().all_mobs().count(), 1);
+    while tokio::time::timeout(Duration::from_millis(1), rx.recv())
+        .await
+        .is_ok_and(|frame| frame.is_some())
+    {}
 
     // Admin /gamemode, /tp, /give + DeclareCommands
-    let inv = PlayerInventory::default();
+    let inv = PlayerInventory::new_with_registries(Arc::clone(&state.registries));
     let uuid = Uuid::from_u128(0x9999);
-    state.players.write().await.insert(
+    state.players.write().insert(
         42,
         PlayerSession {
             entity_id: 42,
@@ -58,18 +61,21 @@ async fn admin_commands_enforce_permissions_and_max_mobs_cap() {
             pending_keep_alive: None,
             last_activity: Instant::now(),
             tx: tx.clone(),
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
 
     let inv = std::sync::Mutex::new(inv);
     commands::handle_server_command(&state, &tx, "AdminUser", "gamemode creative", Some(&inv))
         .await;
-    assert_eq!(state.players.read().await.get(&42).unwrap().game_mode, 1);
+    assert_eq!(state.players.read().get(&42).unwrap().game_mode, 1);
 
     commands::handle_server_command(&state, &tx, "AdminUser", "tp 32.5 80.0 -16.5", Some(&inv))
         .await;
     {
-        let p = state.players.read().await;
+        let p = state.players.read();
         let s = p.get(&42).unwrap();
         assert_eq!((s.x, s.y, s.z), (32.5, 80.0, -16.5));
         assert!(s.pending_teleport_id.is_some());
@@ -78,10 +84,7 @@ async fn admin_commands_enforce_permissions_and_max_mobs_cap() {
     commands::handle_server_command(&state, &tx, "AdminUser", "give chest 4", Some(&inv)).await;
     {
         let inv_guard = inv.lock().unwrap();
-        assert_eq!(
-            inv_guard.slots[41].item_id,
-            crate::gameplay::inventory::CHEST_ITEM_ID
-        );
+        assert_eq!(inv_guard.slots[41].item_id, mc777::items::CHEST);
         assert_eq!(inv_guard.slots[41].count, 4);
     }
 
@@ -104,11 +107,11 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 
-    let state = ServerState::new_with_world_dir(cfg.clone(), Some(dir.clone()));
+    let state = test_state_with_world_dir(cfg.clone(), Some(dir.clone()));
     let (admin_tx, mut admin_rx, _admin_cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     let (target_tx, mut target_rx, target_cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
 
-    state.players.write().await.insert(
+    state.players.write().insert(
         77,
         PlayerSession {
             entity_id: 77,
@@ -136,6 +139,9 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
             chest_sync_tx: None,
             pending_teleport_id: None,
             tx: target_tx,
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
         },
     );
 
@@ -149,9 +155,12 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
         commands::handle_server_command(&state, &admin_tx, "RegularPlayer", cmd, None).await;
     }
     assert!(!*target_cancel.borrow());
-    assert!(!state.access.read().await.is_banned("TargetUser"));
-    assert!(!state.access.read().await.whitelist_enabled);
-    while admin_rx.rx.try_recv().is_ok() {}
+    assert!(!state.access.read().is_banned("TargetUser"));
+    assert!(!state.access.read().whitelist_enabled);
+    while tokio::time::timeout(Duration::from_millis(1), admin_rx.recv())
+        .await
+        .is_ok_and(|frame| frame.is_some())
+    {}
 
     // Admin kick disconnects online session with PlayDisconnect
     commands::handle_server_command(&state, &admin_tx, "AdminUser", "kick TargetUser bye", None)
@@ -166,7 +175,7 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
         .await;
 
     {
-        let access = state.access.read().await;
+        let access = state.access.read();
         assert!(access.is_banned("griefer"));
         assert!(access.whitelist_enabled);
         assert!(access.is_allowed_by_whitelist("Friend", false));
@@ -183,9 +192,9 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
 
     let mut reload_cfg = cfg;
     reload_cfg.white_list = Some(true);
-    let reloaded = ServerState::new_with_world_dir(reload_cfg, Some(dir.clone()));
+    let reloaded = test_state_with_world_dir(reload_cfg, Some(dir.clone()));
     {
-        let access = reloaded.access.read().await;
+        let access = reloaded.access.read();
         assert!(access.is_banned("Griefer"));
         assert!(access.whitelist_enabled);
         assert!(access.is_allowed_by_whitelist("friend", false));
@@ -205,7 +214,7 @@ async fn access_control_ban_whitelist_kick_and_persistence() {
     commands::handle_server_command(&reloaded, &admin_tx, "AdminUser", "whitelist off", None).await;
 
     {
-        let access = reloaded.access.read().await;
+        let access = reloaded.access.read();
         assert!(!access.is_banned("Griefer"));
         assert!(!access.whitelist_enabled);
         assert!(access.is_allowed_by_whitelist("Stranger", false));
@@ -221,7 +230,7 @@ async fn m1_multiplayer_gamemode_creative_adventure_tp_and_reconnect() {
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.game_mode = 0;
     cfg.admins.insert("alice".into());
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let accept_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -264,9 +273,11 @@ async fn m1_multiplayer_gamemode_creative_adventure_tp_and_reconnect() {
     .await
     .unwrap();
 
-    // Bob receives PlayerInfoUpdate with Alice's game_mode == 1
+    // Bob receives PlayerInfoUpdate with Alice's game_mode == 1.
+    // (Bound must exceed Bob's queued post-SyncPos chunk frames, which now
+    // trail the teleport confirmation instead of preceding it.)
     let mut saw_creative_tab = false;
-    for _ in 0..16 {
+    for _ in 0..256 {
         if let Some(frame) = timeout(
             Duration::from_secs(2),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -306,7 +317,7 @@ async fn m1_multiplayer_gamemode_creative_adventure_tp_and_reconnect() {
     .unwrap();
 
     let mut broken_seen = false;
-    for _ in 0..32 {
+    for _ in 0..256 {
         if let Some(frame) = timeout(
             Duration::from_secs(2),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -379,7 +390,7 @@ async fn m1_multiplayer_gamemode_creative_adventure_tp_and_reconnect() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     {
-        let mut world = state.world.write().await;
+        let mut world = state.world.write();
         assert_ne!(
             world.get_block(3, 63, 2),
             0,
@@ -452,7 +463,7 @@ async fn m1_multiplayer_gamemode_creative_adventure_tp_and_reconnect() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     {
-        let players = state.players.read().await;
+        let players = state.players.read();
         let alice = players.values().find(|p| p.username == "Alice").unwrap();
         assert!(
             (alice.y - 66.0).abs() < 0.1,
@@ -519,12 +530,12 @@ async fn m11_ops_persistence_and_command_selectors() {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let state = ServerState::new_with_world_dir(cfg.clone(), Some(dir.clone()));
+        let state = test_state_with_world_dir(cfg.clone(), Some(dir.clone()));
         let (tx1, _rx1, _c1) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
         let (tx2, _rx2, _c2) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
 
         {
-            let mut players = state.players.write().await;
+            let mut players = state.players.write();
             players.insert(
                 1,
                 PlayerSession {
@@ -553,6 +564,9 @@ async fn m11_ops_persistence_and_command_selectors() {
                     chest_sync_tx: None,
                     pending_teleport_id: None,
                     tx: tx1.clone(),
+                    xp: crate::gameplay::xp::PlayerXpState::default(),
+                    chunk_batch_state: ChunkBatchState::default(),
+                    pending_chunks: std::collections::VecDeque::new(),
                 },
             );
             players.insert(
@@ -583,6 +597,9 @@ async fn m11_ops_persistence_and_command_selectors() {
                     chest_sync_tx: None,
                     pending_teleport_id: None,
                     tx: tx2.clone(),
+                    xp: crate::gameplay::xp::PlayerXpState::default(),
+                    chunk_batch_state: ChunkBatchState::default(),
+                    pending_chunks: std::collections::VecDeque::new(),
                 },
             );
         }
@@ -600,7 +617,6 @@ async fn m11_ops_persistence_and_command_selectors() {
             state
                 .access
                 .read()
-                .await
                 .op_entries
                 .iter()
                 .find(|entry| entry.name == "Helper")
@@ -616,7 +632,7 @@ async fn m11_ops_persistence_and_command_selectors() {
         commands::handle_server_command(&state, &tx2, "Helper", "gamemode creative @a", None).await;
         commands::handle_server_command(&state, &tx2, "Helper", "tp @a 20 70 20", None).await;
         {
-            let players = state.players.read().await;
+            let players = state.players.read();
             for p in players.values() {
                 assert_eq!(p.game_mode, 1);
                 assert_eq!(p.x, 20.0);
@@ -627,7 +643,7 @@ async fn m11_ops_persistence_and_command_selectors() {
 
         // Persist ops and verify reload + /deop
         state.save_all().await.unwrap();
-        let reloaded = ServerState::new_with_world_dir(cfg, Some(dir.clone()));
+        let reloaded = test_state_with_world_dir(cfg, Some(dir.clone()));
         assert_eq!(
             reloaded
                 .permission_level("Helper", Some(Uuid::from_u128(22)))
@@ -655,11 +671,11 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
     cfg.enforce_whitelist = true;
     cfg.max_players = 1;
     cfg.hide_online_players = true;
-    let state = Arc::new(ServerState::new(cfg));
+    let state = Arc::new(test_state(cfg));
 
     let alice_uuid = Uuid::from_u128(0xAA11_CCEE_0000_0001);
     {
-        let mut access = state.access.write().await;
+        let mut access = state.access.write();
         access.add_whitelist(Some(alice_uuid), "AliceOld".into());
         access.add_op(Some(alice_uuid), "AliceOld".into(), 3);
     }
@@ -806,7 +822,6 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
         state
             .access
             .read()
-            .await
             .whitelist_entries
             .iter()
             .any(|e| e.uuid == Some(alice_uuid) && e.name == "AliceNew")
@@ -839,7 +854,6 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
     state
         .access
         .write()
-        .await
         .add_whitelist(Some(bob_uuid), "Bob".into());
     let full_err = try_login_modern(addr, b"server-test-secret", bob_uuid, "Bob")
         .await
@@ -882,7 +896,7 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
     // Either PlayDisconnect packet bytes or immediate EOF (0) is valid; verify Bob is removed from players
     let _ = n;
     assert!(
-        state.players.read().await.is_empty(),
+        state.players.read().is_empty(),
         "enforce_whitelist must remove non-whitelisted online player Bob"
     );
 
@@ -894,11 +908,11 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
     let mut d_cfg = test_server_config(ServerForwardingMode::None);
     d_cfg.white_list = Some(true);
     d_cfg.enable_status = false;
-    let d_state = Arc::new(ServerState::new(d_cfg));
+    let d_state = Arc::new(test_state(d_cfg));
     let real_uuid = Uuid::from_u128(0x1111_2222);
     let spoof_uuid = Uuid::from_u128(0x9999_8888);
     {
-        let mut access = d_state.access.write().await;
+        let mut access = d_state.access.write();
         access.add_whitelist(Some(real_uuid), "TrustedUser".into());
         access.add_op(Some(real_uuid), "TrustedUser".into(), 4);
     }
@@ -977,10 +991,10 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
     g_cfg.pvp = false;
     g_cfg.spawn_protection = 5;
     g_cfg.difficulty = 0; // peaceful
-    let g_state = Arc::new(ServerState::new(g_cfg));
+    let g_state = Arc::new(test_state(g_cfg));
     let (ptx, _prx, _pc) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     {
-        let mut players = g_state.players.write().await;
+        let mut players = g_state.players.write();
         players.insert(
             1,
             PlayerSession {
@@ -1009,12 +1023,15 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
                 chest_sync_tx: None,
                 pending_teleport_id: None,
                 tx: ptx,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
             },
         );
     }
     step_player_survival_tick(&g_state, 1).await;
     {
-        let players = g_state.players.read().await;
+        let players = g_state.players.read();
         let p = players.get(&1).unwrap();
         assert_eq!(p.hp, 11.0, "peaceful difficulty must regenerate health");
         assert_eq!(p.food, 20, "peaceful difficulty must restore hunger");
@@ -1124,13 +1141,14 @@ fn paper_access_lists_migrate_legacy_and_roundtrip() {
 #[test]
 fn styled_notices_encode_vanilla_translations_and_colors() {
     use rad_core::packet::Packet;
-    let welcome = styled_text("Welcome to RadServer!", "aqua");
+    // `styled_text` was removed with the welcome-message config knob; the
+    // surviving notice helpers are the translated join/gamemode components.
     let join = translated_text(
         "multiplayer.player.joined",
         NbtTag::String("Alex".into()),
         "yellow",
     );
-    for content in [welcome.clone(), join.clone(), gamemode_notice(1).unwrap()] {
+    for content in [join.clone(), gamemode_notice(1).unwrap()] {
         let packet = SystemChatMessage {
             content: content.clone(),
             overlay: false,
@@ -1144,13 +1162,6 @@ fn styled_notices_encode_vanilla_translations_and_colors() {
             content
         );
     }
-    let NbtTag::Compound(welcome_fields) = welcome else {
-        panic!("welcome must be a component")
-    };
-    assert_eq!(
-        welcome_fields.get("color"),
-        Some(&NbtTag::String("aqua".into()))
-    );
     let NbtTag::Compound(join_fields) = join else {
         panic!("join must be a component")
     };
@@ -1224,14 +1235,15 @@ fn declare_commands_includes_subcommands_suggestions_and_filters_by_permission()
 #[tokio::test]
 async fn command_suggestions_are_filtered_by_permissions_and_suggest_arguments() {
     let dir = temp_test_dir("cmd-suggestions");
-    let cfg = test_server_config(&dir);
-    let mut state = ServerState::new(cfg, Arc::new(World::flat(2, 0)));
-    state.access = RwLock::new({
-        let mut ac = AccessControl::default();
+    let state = test_state_with_world_dir(
+        test_server_config(ServerForwardingMode::None),
+        Some(dir.clone()),
+    );
+    {
+        let mut ac = state.access.write();
         ac.add_op(None, "ModUser".into(), 2);
         ac.add_op(None, "AdminUser".into(), 3);
-        ac
-    });
+    }
 
     // Regular player (level 0): "/" only shows level 0 commands, "/gamemode " yields no suggestions
     let resp0 = commands::build_command_suggestions(
