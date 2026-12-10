@@ -236,6 +236,13 @@ pub struct VanillaOverworldGenerator {
     /// ore path. Off by default; the pass currently regresses the oracle until
     /// exact vanilla RNG parity is implemented.
     data_driven_features: bool,
+    /// Provider-resolved `minecraft:leaf_litter` state, used to override the
+    /// decoration palette's fallback when running from the datapack.
+    leaf_litter_state: Option<u16>,
+    /// Whether the statistical worm carver runs. Off by default until its
+    /// oracle A/B supports enabling it (the vanilla seed chain is unknown,
+    /// so starts are statistically distributed but misplaced).
+    statistical_carvers: bool,
 }
 
 impl VanillaOverworldGenerator {
@@ -351,6 +358,8 @@ impl VanillaOverworldGenerator {
             feature_set: features::VanillaFeatureSet::default(),
             configured_carvers: std::collections::BTreeMap::new(),
             data_driven_features: false,
+            leaf_litter_state: None,
+            statistical_carvers: false,
         }
     }
 
@@ -362,6 +371,15 @@ impl VanillaOverworldGenerator {
     #[must_use]
     pub fn with_data_driven_features(mut self, enabled: bool) -> Self {
         self.data_driven_features = enabled;
+        self
+    }
+
+    /// Enables or disables the statistical worm carver (see
+    /// [`carver::statistical_worm_mask`]). Off by default; only enable when
+    /// the oracle A/B supports it.
+    #[must_use]
+    pub fn with_statistical_carvers(mut self, enabled: bool) -> Self {
+        self.statistical_carvers = enabled;
         self
     }
 
@@ -579,6 +597,10 @@ impl VanillaOverworldGenerator {
             feature_set,
             configured_carvers,
             data_driven_features: false,
+            leaf_litter_state: provider
+                .block_by_name("minecraft:leaf_litter")
+                .map(|entry| entry.default_state),
+            statistical_carvers: false,
         })
     }
 
@@ -988,6 +1010,9 @@ impl VanillaOverworldGenerator {
             }
         }
 
+        if self.statistical_carvers && !self.configured_carvers.is_empty() {
+            self.apply_statistical_carvers(cx, cz, &mut col, palette);
+        }
         if data_driven_ores {
             features::place_ore_features(
                 self.seed,
@@ -998,6 +1023,10 @@ impl VanillaOverworldGenerator {
                 &self.feature_set,
             );
         }
+        let mut feature_palette = palette.features;
+        if let Some(state) = self.leaf_litter_state {
+            feature_palette.leaf_litter = state;
+        }
         features::decorate_chunk_named(
             self.seed,
             cx,
@@ -1006,7 +1035,7 @@ impl VanillaOverworldGenerator {
             &surface_ys,
             &biomes,
             &biome_names,
-            &palette.features,
+            &feature_palette,
         );
         structures::place_structures_in_chunk_with_templates(
             self.seed,
@@ -1019,6 +1048,54 @@ impl VanillaOverworldGenerator {
         );
 
         col
+    }
+
+    /// Applies the statistical worm-carver mask to a generated column.
+    ///
+    /// Carved cells become air unless they are bedrock or a fluid, mirroring
+    /// vanilla carvers cutting through stone, dirt and surface blocks (which
+    /// is what opens cave entrances). Gated behind
+    /// [`Self::with_statistical_carvers`] because start positions are
+    /// statistically distributed, not vanilla-exact.
+    fn apply_statistical_carvers(
+        &self,
+        cx: i32,
+        cz: i32,
+        col: &mut ChunkColumn,
+        palette: &VanillaBlockPalette,
+    ) {
+        // Only the Overworld biome carver list; `nether_cave` ships in the
+        // same datapack map but belongs to the Nether.
+        let carvers: Vec<carver::ConfiguredCarver> = self
+            .configured_carvers
+            .iter()
+            .filter(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "minecraft:cave" | "minecraft:cave_extra_underground" | "minecraft:canyon"
+                )
+            })
+            .map(|(_, parsed)| parsed.clone())
+            .collect();
+        let mask = carver::statistical_worm_mask(self.seed, cx, cz, &carvers);
+        for lx in 0..16 {
+            for lz in 0..16 {
+                for my in 0..carver::CARVING_MASK_HEIGHT {
+                    if !mask.get(lx, my, lz) {
+                        continue;
+                    }
+                    let wy = MIN_WORLD_Y + my as i32;
+                    let block = col.get_block(lx, wy, lz);
+                    if block != palette.bedrock
+                        && block != palette.water
+                        && block != palette.lava
+                        && block != palette.air
+                    {
+                        col.set_block(lx, wy, lz, palette.air);
+                    }
+                }
+            }
+        }
     }
 
     /// Builds the documented noise-based aquifer for one chunk.

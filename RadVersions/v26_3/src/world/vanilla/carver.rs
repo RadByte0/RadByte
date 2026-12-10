@@ -1094,6 +1094,173 @@ fn region_chunk(region_x: i32, region_z: i32, index: i32, columns_first: bool) -
     )
 }
 
+/// Steps per statistical worm system.
+///
+/// Black-box measurement of minimal carves (radius multipliers forced to
+/// zero in a probe datapack) leaves ~159 step-centre voxels per system, so
+/// the walk length is ~160 steps regardless of the sampled radii.
+pub const WORM_STEPS: u32 = 160;
+
+/// Base tunnel radius before the configured multipliers.
+///
+/// Calibrated statistically (see [`statistical_worm_mask`]): the configured
+/// horizontal multiplier for `minecraft:cave` is uniform `[0.7, 1.4)`, so a
+/// base radius of 1.3 blocks gives cross-sections of ~1-2 blocks radius,
+/// the volume scale of measured vanilla cave systems after the density
+/// caves that already exist in the terrain are accounted for.
+pub const WORM_BASE_RADIUS: f32 = 1.3;
+
+/// Chunk radius of start positions whose worms may reach the target chunk.
+///
+/// A 160-step wandering walk typically travels a few chunks from its start,
+/// and vanilla systems are continuous across borders: generating only the
+/// target chunk's own starts would clip almost every worm at the border
+/// (measured: ~15 of 160 steps stay in-chunk). Starts from the
+/// `(2R+1) x (2R+1)` neighbourhood are therefore walked in world
+/// coordinates and stamped into the target chunk.
+pub const WORM_NEIGHBOR_RADIUS: i32 = 4;
+
+/// Builds the carving mask of one chunk from a *statistical* worm model.
+///
+/// This is deliberately gated: the seed chain that decides vanilla start
+/// positions is still unknown (0/168 traced fixtures match), so starts are
+/// drawn with the correct distributions (per-chunk probability gate,
+/// `very_biased_to_bottom` count, configured Y range, both from
+/// [`CarverRng`]) but at wrong positions. The walk itself follows the
+/// black-box geometry laws: ~160 steps per system, effective radius growing
+/// as `r0 * (1 + 0.30 t)`, and the `floor_level` vertical cutoff
+/// (`y >= centre_y + floor_level * r_v`). Radius multipliers and
+/// `floor_level` are sampled per system from the configured providers.
+/// Room (cheese) widening and canyons are not modelled. Worm streams are
+/// seeded by the *start* chunk, so a system crossing into this chunk stamps
+/// the same cells as when the neighbouring chunk itself is generated.
+#[must_use]
+pub fn statistical_worm_mask(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+) -> CarvingMask {
+    let mut mask = CarvingMask::new();
+    let starts_model = CarverRng::new(world_seed);
+    for (carver_index, carver) in carvers.iter().enumerate() {
+        let ConfiguredCarver::Cave(cave) = carver else {
+            continue;
+        };
+        for dcx in -WORM_NEIGHBOR_RADIUS..=WORM_NEIGHBOR_RADIUS {
+            for dcz in -WORM_NEIGHBOR_RADIUS..=WORM_NEIGHBOR_RADIUS {
+                let (ncx, ncz) = (chunk_x + dcx, chunk_z + dcz);
+                let starts = starts_model.starts(ncx, ncz, carver, -64, 384);
+                for (system_index, start) in starts.iter().enumerate() {
+                    let seed = worm_system_seed(
+                        world_seed,
+                        ncx,
+                        ncz,
+                        carver_index as i64,
+                        system_index as i64,
+                    );
+                    let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+                    carve_worm_system(&mut mask, chunk_x, chunk_z, cave, start, &mut rng);
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Deterministic worm stream seed for one system starting in `(ncx, ncz)`.
+fn worm_system_seed(
+    world_seed: i64,
+    ncx: i32,
+    ncz: i32,
+    carver_index: i64,
+    system_index: i64,
+) -> i64 {
+    world_seed
+        .wrapping_add(i64::from(ncx).wrapping_mul(LEGACY_CHUNK_SEED_X))
+        .wrapping_add(i64::from(ncz).wrapping_mul(LEGACY_CHUNK_SEED_Z))
+        .wrapping_add(carver_index.wrapping_mul(0x9E37_79B9_u64 as i64))
+        .wrapping_add(system_index.wrapping_mul(0x85EB_CA6B_u64 as i64))
+}
+
+/// Walks one worm system from `start`, stamping ellipsoids into `mask`.
+fn carve_worm_system(
+    mask: &mut CarvingMask,
+    chunk_x: i32,
+    chunk_z: i32,
+    cave: &CaveCarverConfig,
+    start: &CarverStart,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let horizontal = cave.horizontal_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
+    let vertical = cave.vertical_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
+    let floor = cave.floor_level.sample_with(rng);
+    let _thickness = cave.thickness.sample_with(rng);
+    let mut yaw = rng.next_float() * std::f32::consts::TAU;
+    let mut pitch = (rng.next_float() - 0.5) * 0.2;
+    let (mut px, mut py, mut pz) = (start.x as f32, start.y as f32, start.z as f32);
+    for step in 0..WORM_STEPS {
+        let t = step as f32 / WORM_STEPS as f32;
+        // Effective radius grows along the walk: r_eff(t) ~ r0 (1 + 0.30 t).
+        let grow = 1.0 + 0.30 * t;
+        let (rh, rv) = (horizontal * grow, vertical * grow);
+        stamp_ellipsoid(mask, chunk_x, chunk_z, px, py, pz, rh, rv, floor);
+        // Advance one block along the heading, then jitter the heading:
+        // yaw wanders freely, pitch stays shallow and mean-reverts.
+        pitch = (pitch + (rng.next_float() - 0.5) * 0.25).clamp(-0.45, 0.45);
+        pitch *= 0.98;
+        yaw += (rng.next_float() - 0.5) * 0.7;
+        let (sy, cy) = pitch.sin_cos();
+        px += yaw.cos() * cy;
+        py += sy;
+        pz += yaw.sin() * cy;
+        py = py.clamp(-58.0, 240.0);
+    }
+}
+
+/// Stamps one ellipsoid step into the mask, honouring the floor cutoff.
+#[allow(clippy::too_many_arguments)]
+fn stamp_ellipsoid(
+    mask: &mut CarvingMask,
+    chunk_x: i32,
+    chunk_z: i32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    rh: f32,
+    rv: f32,
+    floor_level: f32,
+) {
+    let (rx, ry, rz) = (rh.ceil() as i32, rv.ceil() as i32, rh.ceil() as i32);
+    let (icx, icy, icz) = (cx.round() as i32, cy.round() as i32, cz.round() as i32);
+    // Vertical cutoff: only cells at or above centre + floor * r_v are carved.
+    let cutoff_y = cy + floor_level * rv;
+    for dx in -rx..=rx {
+        for dz in -rz..=rz {
+            for dy in -ry..=ry {
+                let ex = dx as f32 / rh.max(0.05);
+                let ey = dy as f32 / rv.max(0.05);
+                let ez = dz as f32 / rh.max(0.05);
+                if ex * ex + ey * ey + ez * ez > 1.0 {
+                    continue;
+                }
+                let (wx, wy, wz) = (icx + dx, icy + dy, icz + dz);
+                if (wy as f32) < cutoff_y {
+                    continue;
+                }
+                let (lx, lz) = (wx - chunk_x * 16, wz - chunk_z * 16);
+                if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+                    continue;
+                }
+                let my = wy + 64;
+                if (0..384).contains(&my) {
+                    mask.set(lx as usize, my as usize, lz as usize);
+                }
+            }
+        }
+    }
+}
+
 /// `java.util.Random.nextLong()` composed from the available 32-bit draws.
 fn next_legacy_long(rng: &mut LegacyRandom) -> i64 {
     let high = i64::from(rng.next_int());
@@ -1255,6 +1422,36 @@ mod tests {
         assert_eq!(canyon.shape.width_smoothness, 3);
         assert_eq!(canyon.shape.y_scale, 3.0);
         assert!(canyon.vertical_rotation.is_some());
+    }
+
+    #[test]
+    fn worm_mask_is_deterministic_and_crosses_chunk_borders() {
+        let cave_json = json!({
+            "type": "minecraft:cave",
+            "probability": 0.15,
+            "y": {"type": "minecraft:uniform",
+                  "min_inclusive": {"above_bottom": 8},
+                  "max_inclusive": {"absolute": 180}},
+            "count": {"type": "minecraft:very_biased_to_bottom", "min_inclusive": 0, "max_inclusive": 14},
+            "floor_level": {"type": "minecraft:uniform", "min_inclusive": -1.0, "max_exclusive": -0.4},
+            "horizontal_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.7, "max_exclusive": 1.4},
+            "vertical_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.8, "max_exclusive": 1.3},
+            "room_vertical_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.1, "max_exclusive": 0.9},
+            "thickness": {"type": "minecraft:trapezoid", "min": 0.0, "max": 3.0, "plateau": 1.0},
+            "weird_thickness_bias": true
+        });
+        let carver = parse_configured_carver(&cave_json).expect("cave");
+        // Chunk (1, 1) has no starts of its own under the model seed chain,
+        // but worms starting in neighbouring chunks cross into it: the mask
+        // must be non-empty there (border continuity), and reproducible.
+        let first = statistical_worm_mask(5, 1, 1, std::slice::from_ref(&carver));
+        let second = statistical_worm_mask(5, 1, 1, std::slice::from_ref(&carver));
+        assert_eq!(first, second, "worm mask must be deterministic");
+        assert!(
+            first.count() > 100,
+            "expected neighbour worms to stamp chunk (1,1), got {} cells",
+            first.count()
+        );
     }
 
     #[test]
