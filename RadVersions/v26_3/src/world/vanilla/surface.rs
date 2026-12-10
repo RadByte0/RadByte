@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::density::DensityFunction;
+use super::density_json::DensityResolver;
 use super::noise::NormalNoise;
 use super::random::Xoroshiro128PlusPlus;
 
@@ -72,10 +74,12 @@ pub enum SurfaceRule {
     },
     /// `ore_vein`: a density-driven vein of ore inside the terrain.
     ///
-    /// Evaluation is deliberately not implemented yet because it needs a
-    /// density-function evaluator, so [`SurfaceRule::apply`] conservatively
-    /// yields no block for this variant. The fields are parsed and kept for
-    /// when that evaluator is available.
+    /// [`SurfaceRule::apply`] evaluates `density` at the block position: a
+    /// non-positive value means no vein block. A positive `filler_gap` always
+    /// places the filler block. Otherwise a positional random draw decides
+    /// between ore and filler: `richness` is the chance of ore (with
+    /// `raw_ore_chance` selecting the raw ore block instead), and the filler
+    /// block is placed when the draw fails.
     OreVein {
         /// Resolved ore block state.
         ore_block: u16,
@@ -85,12 +89,12 @@ pub enum SurfaceRule {
         filler_block: u16,
         /// Chance that a vein position uses the raw ore block instead of the ore.
         raw_ore_chance: f64,
-        /// Density-function JSON controlling where the vein is dense.
-        density: Value,
-        /// Density-function JSON controlling the vein richness.
-        richness: Value,
-        /// Density-function JSON controlling the gap between vein and filler.
-        filler_gap: Value,
+        /// Density function controlling where the vein places blocks.
+        density: Box<DensityFunction>,
+        /// Density function controlling the vein richness (ore chance).
+        richness: Box<DensityFunction>,
+        /// Density function controlling the gap between vein and filler.
+        filler_gap: Box<DensityFunction>,
     },
 }
 
@@ -249,7 +253,35 @@ impl SurfaceRule {
                 let index = bandlands_index(ctx.y, offset_noise);
                 Some(palette[usize::from(BAND_TABLE[index])])
             }
-            Self::OreVein { .. } => None,
+            Self::OreVein {
+                ore_block,
+                raw_ore_block,
+                filler_block,
+                raw_ore_chance,
+                density,
+                richness,
+                filler_gap,
+            } => {
+                if density.compute(ctx.x, ctx.y, ctx.z) <= 0.0 {
+                    return None;
+                }
+                if filler_gap.compute(ctx.x, ctx.y, ctx.z) > 0.0 {
+                    return Some(*filler_block);
+                }
+                let mut rng = ctx
+                    .random_factory
+                    .fork_with_name(ORE_VEIN_RANDOM)
+                    .fork_positional(ctx.x, ctx.y, ctx.z);
+                if f64::from(rng.next_float()) < richness.compute(ctx.x, ctx.y, ctx.z) {
+                    if f64::from(rng.next_float()) < *raw_ore_chance {
+                        Some(*raw_ore_block)
+                    } else {
+                        Some(*ore_block)
+                    }
+                } else {
+                    Some(*filler_block)
+                }
+            }
         }
     }
 }
@@ -356,6 +388,11 @@ fn map_secondary_depth(secondary_surface_depth: f64, range: i32) -> i32 {
 /// Noise field sampled by the `bandlands` rule (2D: sampled at Y `0`).
 const BAND_OFFSET_NOISE: &str = "minecraft:clay_bands_offset";
 
+/// Positional random name used by the `ore_vein` rule. The context random is
+/// forked by this name and then at the block position, so every ore vein draws
+/// from its own stable sequence.
+const ORE_VEIN_RANDOM: &str = "minecraft:ore_vein";
+
 /// Block names for band colour digits `0..=6`, in palette order.
 const BAND_PALETTE_NAMES: [&str; 7] = [
     "minecraft:terracotta",
@@ -404,6 +441,7 @@ pub struct SurfaceRuleParser<'a> {
     rules: &'a BTreeMap<String, Value>,
     conditions: &'a BTreeMap<String, Value>,
     provider: &'a dyn rad_core::registry_provider::RegistryProvider,
+    density_resolver: Option<&'a mut DensityResolver<'a>>,
     resolving_rules: Vec<String>,
     resolving_conditions: Vec<String>,
 }
@@ -421,9 +459,18 @@ impl<'a> SurfaceRuleParser<'a> {
             rules,
             conditions,
             provider,
+            density_resolver: None,
             resolving_rules: Vec::new(),
             resolving_conditions: Vec::new(),
         }
+    }
+
+    /// Attaches the density-function resolver used to resolve `ore_vein`
+    /// density fields. Without it, parsing an `ore_vein` rule fails.
+    #[must_use]
+    pub fn with_density_resolver(mut self, resolver: &'a mut DensityResolver<'a>) -> Self {
+        self.density_resolver = Some(resolver);
+        self
     }
 
     /// Parses a rule node (object, or a named string reference).
@@ -465,18 +512,36 @@ impl<'a> SurfaceRuleParser<'a> {
                 }
                 Ok(SurfaceRule::Bandlands { palette })
             }
-            "minecraft:ore_vein" => Ok(SurfaceRule::OreVein {
-                ore_block: self.block_state(&json["ore_block"], "ore_vein 'ore_block'")?,
-                raw_ore_block: self
-                    .block_state(&json["raw_ore_block"], "ore_vein 'raw_ore_block'")?,
-                filler_block: self.block_state(&json["filler_block"], "ore_vein 'filler_block'")?,
-                raw_ore_chance: json["raw_ore_chance"]
+            "minecraft:ore_vein" => {
+                let ore_block = self.block_state(&json["ore_block"], "ore_vein 'ore_block'")?;
+                let raw_ore_block =
+                    self.block_state(&json["raw_ore_block"], "ore_vein 'raw_ore_block'")?;
+                let filler_block =
+                    self.block_state(&json["filler_block"], "ore_vein 'filler_block'")?;
+                let raw_ore_chance = json["raw_ore_chance"]
                     .as_f64()
-                    .ok_or("ore_vein is missing 'raw_ore_chance'")?,
-                density: density_function_json(&json["density"], "density")?,
-                richness: density_function_json(&json["richness"], "richness")?,
-                filler_gap: density_function_json(&json["filler_gap"], "filler_gap")?,
-            }),
+                    .ok_or("ore_vein is missing 'raw_ore_chance'")?;
+                let (density, richness, filler_gap) = {
+                    let resolver = self
+                        .density_resolver
+                        .as_deref_mut()
+                        .ok_or("ore_vein requires a density resolver")?;
+                    (
+                        resolve_density(resolver, &json["density"], "density")?,
+                        resolve_density(resolver, &json["richness"], "richness")?,
+                        resolve_density(resolver, &json["filler_gap"], "filler_gap")?,
+                    )
+                };
+                Ok(SurfaceRule::OreVein {
+                    ore_block,
+                    raw_ore_block,
+                    filler_block,
+                    raw_ore_chance,
+                    density: Box::new(density),
+                    richness: Box::new(richness),
+                    filler_gap: Box::new(filler_gap),
+                })
+            }
             other => Err(format!("unsupported surface rule type '{other}'")),
         }
     }
@@ -617,13 +682,18 @@ fn rule_type(json: &Value) -> Result<String, String> {
         .ok_or_else(|| format!("surface rule node without 'type': {json}"))
 }
 
-/// Clones a density-function JSON value, rejecting a missing field.
-fn density_function_json(json: &Value, field: &str) -> Result<Value, String> {
+/// Resolves one `ore_vein` density-function field, naming it in errors.
+fn resolve_density(
+    resolver: &mut DensityResolver<'_>,
+    json: &Value,
+    field: &str,
+) -> Result<DensityFunction, String> {
     if json.is_null() {
-        Err(format!("ore_vein is missing '{field}'"))
-    } else {
-        Ok(json.clone())
+        return Err(format!("ore_vein is missing '{field}'"));
     }
+    resolver
+        .resolve(json)
+        .map_err(|error| format!("ore_vein '{field}': {error}"))
 }
 
 fn parse_anchor(json: &Value) -> Result<Anchor, String> {
@@ -648,15 +718,15 @@ mod tests {
     };
 
     /// Synthetic fixture extended with the seven terracotta blocks used by the
-    /// `bandlands` palette.
+    /// `bandlands` palette and distinct ore/filler blocks for `ore_vein`.
     struct BandlandsProvider {
         inner: SyntheticFixtureRegistryProvider,
-        bands: Vec<BlockRegistryEntry>,
+        blocks: Vec<BlockRegistryEntry>,
     }
 
     impl BandlandsProvider {
         fn new() -> Self {
-            let bands = BAND_PALETTE_NAMES
+            let mut blocks: Vec<BlockRegistryEntry> = BAND_PALETTE_NAMES
                 .iter()
                 .enumerate()
                 .map(|(index, name)| BlockRegistryEntry {
@@ -667,9 +737,22 @@ mod tests {
                     max_state: 100 + index as u16,
                 })
                 .collect();
+            for (index, name) in ["test:filler", "test:ore", "test:raw_ore"]
+                .iter()
+                .enumerate()
+            {
+                let state = 200 + index as u16;
+                blocks.push(BlockRegistryEntry {
+                    block_id: state,
+                    name: (*name).to_owned(),
+                    default_state: state,
+                    min_state: state,
+                    max_state: state,
+                });
+            }
             Self {
                 inner: SyntheticFixtureRegistryProvider::minimal_valid(),
-                bands,
+                blocks,
             }
         }
     }
@@ -680,7 +763,7 @@ mod tests {
         }
 
         fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
-            self.bands
+            self.blocks
                 .iter()
                 .find(|block| block.name == name)
                 .cloned()
@@ -688,7 +771,7 @@ mod tests {
         }
 
         fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
-            self.bands
+            self.blocks
                 .iter()
                 .find(|block| state >= block.min_state && state <= block.max_state)
                 .cloned()
@@ -759,8 +842,13 @@ mod tests {
         conditions: &BTreeMap<String, Value>,
     ) -> Result<SurfaceRule, String> {
         let provider = provider();
+        let noises = BTreeMap::new();
+        let named = BTreeMap::new();
+        let mut resolver = DensityResolver::new(&noises, &named, 0);
         let value: Value = serde_json::from_str(json).unwrap();
-        SurfaceRuleParser::new(rules, conditions, &provider).parse(&value)
+        SurfaceRuleParser::new(rules, conditions, &provider)
+            .with_density_resolver(&mut resolver)
+            .parse(&value)
     }
 
     fn parse(json: &str) -> SurfaceRule {
@@ -810,9 +898,9 @@ mod tests {
         let ore_vein = parse(
             r#"{
                 "type": "minecraft:ore_vein",
-                "density": "minecraft:test/density",
+                "density": { "type": "minecraft:constant", "argument": 0.5 },
                 "richness": { "type": "minecraft:constant", "argument": 0.5 },
-                "filler_gap": "minecraft:test/gap",
+                "filler_gap": { "type": "minecraft:constant", "argument": -1.0 },
                 "ore_block": "test:stone",
                 "raw_ore_block": "test:stone",
                 "filler_block": "test:stone",
@@ -828,18 +916,22 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*raw_ore_chance, 0.02);
-                assert_eq!(density, &Value::String("minecraft:test/density".to_owned()));
-                assert!(richness.is_object());
-                assert_eq!(filler_gap, &Value::String("minecraft:test/gap".to_owned()));
+                assert!(matches!(
+                    density.as_ref(),
+                    DensityFunction::Constant(v) if *v == 0.5
+                ));
+                assert!(matches!(
+                    richness.as_ref(),
+                    DensityFunction::Constant(v) if *v == 0.5
+                ));
+                assert!(matches!(
+                    filler_gap.as_ref(),
+                    DensityFunction::Constant(v) if *v == -1.0
+                ));
             }
             other => panic!("expected ore vein, got {other:?}"),
         }
         let noises = BTreeMap::new();
-        assert!(
-            ore_vein
-                .apply(&context(64, "minecraft:plains", &noises))
-                .is_none()
-        );
         assert!(
             bandlands
                 .apply(&context(64, "minecraft:plains", &noises))
@@ -1432,5 +1524,113 @@ mod tests {
             a.fork_positional(1, 2, 3).next_float(),
             b.fork_positional(1, 2, 3).next_float()
         );
+    }
+
+    /// Constant density function JSON.
+    fn constant_density(value: f64) -> Value {
+        serde_json::json!({ "type": "minecraft:constant", "argument": value })
+    }
+
+    /// Parses an `ore_vein` rule with constant density fields.
+    fn ore_vein_rule(
+        density: f64,
+        richness: f64,
+        filler_gap: f64,
+        raw_ore_chance: f64,
+    ) -> SurfaceRule {
+        let json = serde_json::json!({
+            "type": "minecraft:ore_vein",
+            "density": constant_density(density),
+            "richness": constant_density(richness),
+            "filler_gap": constant_density(filler_gap),
+            "ore_block": "test:ore",
+            "raw_ore_block": "test:raw_ore",
+            "filler_block": "test:filler",
+            "raw_ore_chance": raw_ore_chance,
+        });
+        let provider = provider();
+        let noises = BTreeMap::new();
+        let named = BTreeMap::new();
+        let mut resolver = DensityResolver::new(&noises, &named, 0);
+        SurfaceRuleParser::new(&BTreeMap::new(), &BTreeMap::new(), &provider)
+            .with_density_resolver(&mut resolver)
+            .parse(&json)
+            .unwrap()
+    }
+
+    fn block_state(name: &str) -> u16 {
+        provider().block_by_name(name).unwrap().default_state
+    }
+
+    fn apply_at(rule: &SurfaceRule, x: i32, y: i32, z: i32) -> Option<u16> {
+        let noises = BTreeMap::new();
+        let mut ctx = context(y, "minecraft:plains", &noises);
+        ctx.x = x;
+        ctx.z = z;
+        rule.apply(&ctx)
+    }
+
+    #[test]
+    fn ore_vein_non_positive_density_places_nothing() {
+        for density in [-1.0, 0.0] {
+            let rule = ore_vein_rule(density, 1.0, -1.0, 0.0);
+            assert_eq!(apply_at(&rule, 3, 64, -2), None, "density = {density}");
+        }
+    }
+
+    #[test]
+    fn ore_vein_positive_filler_gap_places_filler() {
+        let filler = block_state("test:filler");
+        let rule = ore_vein_rule(1.0, 1.0, 0.5, 0.0);
+        assert_eq!(apply_at(&rule, 3, 64, -2), Some(filler));
+        // A zero gap does not force the filler block.
+        let no_gap = ore_vein_rule(1.0, 1.0, 0.0, 0.0);
+        assert_eq!(apply_at(&no_gap, 3, 64, -2), Some(block_state("test:ore")));
+    }
+
+    #[test]
+    fn ore_vein_full_richness_places_ore_or_raw_ore() {
+        let ore = ore_vein_rule(1.0, 1.0, -1.0, 0.0);
+        assert_eq!(apply_at(&ore, 3, 64, -2), Some(block_state("test:ore")));
+        let raw = ore_vein_rule(1.0, 1.0, -1.0, 1.0);
+        assert_eq!(apply_at(&raw, 3, 64, -2), Some(block_state("test:raw_ore")));
+    }
+
+    #[test]
+    fn ore_vein_zero_richness_places_filler() {
+        let rule = ore_vein_rule(1.0, 0.0, -1.0, 0.0);
+        assert_eq!(apply_at(&rule, 3, 64, -2), Some(block_state("test:filler")));
+    }
+
+    #[test]
+    fn ore_vein_draws_are_deterministic_per_position() {
+        let rule = ore_vein_rule(1.0, 0.5, -1.0, 0.5);
+        for (x, y, z) in [(3, 64, -2), (4, 64, -2), (3, 65, -2), (-17, -32, 9)] {
+            let first = apply_at(&rule, x, y, z);
+            let second = apply_at(&rule, x, y, z);
+            assert_eq!(first, second, "at ({x}, {y}, {z})");
+        }
+    }
+
+    #[test]
+    fn ore_vein_requires_a_density_resolver() {
+        let provider = provider();
+        let value: Value = serde_json::from_str(
+            r#"{
+                "type": "minecraft:ore_vein",
+                "density": 0.5,
+                "richness": 0.5,
+                "filler_gap": -1.0,
+                "ore_block": "test:ore",
+                "raw_ore_block": "test:raw_ore",
+                "filler_block": "test:filler",
+                "raw_ore_chance": 0.02
+            }"#,
+        )
+        .unwrap();
+        let error = SurfaceRuleParser::new(&BTreeMap::new(), &BTreeMap::new(), &provider)
+            .parse(&value)
+            .unwrap_err();
+        assert!(error.contains("density resolver"), "{error}");
     }
 }

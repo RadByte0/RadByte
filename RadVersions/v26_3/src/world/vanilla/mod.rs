@@ -504,7 +504,8 @@ impl VanillaOverworldGenerator {
                 &pack.material_rules,
                 &pack.material_conditions,
                 provider,
-            );
+            )
+            .with_density_resolver(&mut resolver);
             parser.parse(json).ok()
         });
         let surface_noises: std::collections::BTreeMap<String, NormalNoise> = pack
