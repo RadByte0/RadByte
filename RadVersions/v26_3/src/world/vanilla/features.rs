@@ -577,12 +577,16 @@ fn decoration_for_biome(name: &str) -> BiomeDecoration {
 }
 
 /// Picks a tree species for the biome resource `name`.
+///
+/// Sole production caller is `decorate_chunk_named` with the deco-seeded
+/// `tree_rng` (`set_feature_seed(deco_seed, 0, 9)`), so the bounded draw uses
+/// the proven Java-31 variant for feature-placement streams.
 fn tree_kind_for_biome(name: &str, rng: &mut Xoroshiro128PlusPlus) -> Option<TreeKind> {
     let candidates = tree_candidates_for_biome(name);
     if candidates.is_empty() {
         return None;
     }
-    Some(candidates[rng.next_int_bounded(candidates.len() as u32) as usize])
+    Some(candidates[rng.next_int_bounded_java31(candidates.len() as u32) as usize])
 }
 
 fn set_if_in_chunk(col: &mut ChunkColumn, lx: isize, wy: i32, lz: isize, block: u16) {
@@ -627,19 +631,23 @@ fn tree_blocks(kind: TreeKind, palette: &FeaturePalette) -> (u16, u16) {
 }
 
 /// Trunk height in blocks for `kind`.
+///
+/// Reached in production only via `place_tree` from `decorate_chunk_named`
+/// with the deco-seeded `tree_rng`, so bounded draws use the Java-31 variant
+/// proven for feature-placement streams.
 fn tree_height(kind: TreeKind, rng: &mut Xoroshiro128PlusPlus) -> i32 {
     match kind {
-        TreeKind::Oak => 4 + rng.next_int_bounded(3) as i32,
-        TreeKind::FancyOak => 6 + rng.next_int_bounded(3) as i32,
-        TreeKind::Birch => 5 + rng.next_int_bounded(3) as i32,
-        TreeKind::Spruce => 6 + rng.next_int_bounded(4) as i32,
-        TreeKind::DarkOak => 5 + rng.next_int_bounded(3) as i32,
-        TreeKind::Acacia => 5 + rng.next_int_bounded(3) as i32,
-        TreeKind::Jungle => 8 + rng.next_int_bounded(5) as i32,
-        TreeKind::MegaJungle => 10 + rng.next_int_bounded(5) as i32,
-        TreeKind::Cherry => 6 + rng.next_int_bounded(3) as i32,
-        TreeKind::Mangrove => 5 + rng.next_int_bounded(3) as i32,
-        TreeKind::PaleOak => 6 + rng.next_int_bounded(3) as i32,
+        TreeKind::Oak => 4 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::FancyOak => 6 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::Birch => 5 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::Spruce => 6 + rng.next_int_bounded_java31(4) as i32,
+        TreeKind::DarkOak => 5 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::Acacia => 5 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::Jungle => 8 + rng.next_int_bounded_java31(5) as i32,
+        TreeKind::MegaJungle => 10 + rng.next_int_bounded_java31(5) as i32,
+        TreeKind::Cherry => 6 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::Mangrove => 5 + rng.next_int_bounded_java31(3) as i32,
+        TreeKind::PaleOak => 6 + rng.next_int_bounded_java31(3) as i32,
     }
 }
 
@@ -847,8 +855,9 @@ pub fn decorate_chunk_named(
     // Trees: TREE_ATTEMPTS passes, each picking one random column and planting
     // that column's biome share of the vanilla tree count.
     for _ in 0..TREE_ATTEMPTS {
-        let lx = tree_rng.next_int_bounded(16) as usize;
-        let lz = tree_rng.next_int_bounded(16) as usize;
+        // tree_rng is deco-seeded (set_feature_seed above): Java-31 draws.
+        let lx = tree_rng.next_int_bounded_java31(16) as usize;
+        let lz = tree_rng.next_int_bounded_java31(16) as usize;
         let idx = lx * 16 + lz;
         let sy = surface_ys[idx];
         if sy <= super::SEA_LEVEL || sy >= 260 {
@@ -918,7 +927,7 @@ pub fn decorate_chunk_named(
                     );
                 }
                 if roll(&mut flora_rng, cover.flowers) && air_at(col, 1) {
-                    let flower = if flora_rng.next_int_bounded(3) == 0 {
+                    let flower = if flora_rng.next_int_bounded_java31(3) == 0 {
                         palette.dandelion
                     } else {
                         palette.flower
@@ -926,7 +935,7 @@ pub fn decorate_chunk_named(
                     set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, flower);
                 }
                 if roll(&mut flora_rng, cover.mushrooms) && air_at(col, 1) {
-                    let mushroom = if flora_rng.next_int_bounded(2) == 0 {
+                    let mushroom = if flora_rng.next_int_bounded_java31(2) == 0 {
                         palette.brown_mushroom
                     } else {
                         palette.red_mushroom
@@ -939,7 +948,7 @@ pub fn decorate_chunk_named(
                     set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.dead_bush);
                 }
                 if roll(&mut flora_rng, cover.cactus) && air_at(col, 1) && air_at(col, 2) {
-                    let height = 1 + flora_rng.next_int_bounded(2) as i32;
+                    let height = 1 + flora_rng.next_int_bounded_java31(2) as i32;
                     for dy in 1..=height {
                         set_if_in_chunk(col, lx as isize, sy + dy, lz as isize, palette.cactus);
                     }
@@ -948,7 +957,7 @@ pub fn decorate_chunk_named(
             if roll(&mut flora_rng, cover.sugar_cane)
                 && water_adjacent(col, lx, sy, lz, palette.water)
             {
-                let height = 1 + flora_rng.next_int_bounded(3) as i32;
+                let height = 1 + flora_rng.next_int_bounded_java31(3) as i32;
                 for dy in 1..=height {
                     if !air_at(col, dy) {
                         break;
@@ -1124,9 +1133,24 @@ pub enum IntProvider {
 }
 
 impl IntProvider {
-    /// Samples a value from `rng`.
+    /// Samples a value from `rng` using the Lemire bounded draw.
     #[must_use]
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        self.sample_inner(rng, false)
+    }
+
+    /// Samples a value from a deco-seeded feature-placement stream.
+    ///
+    /// Identical to [`Self::sample`] except bounded draws use
+    /// [`Xoroshiro128PlusPlus::next_int_bounded_java31`], the variant proven
+    /// for streams seeded via `set_feature_seed`. The ore placement chain in
+    /// `run_placement` is the only production caller.
+    #[must_use]
+    pub fn sample_java31(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        self.sample_inner(rng, true)
+    }
+
+    fn sample_inner(&self, rng: &mut Xoroshiro128PlusPlus, java31: bool) -> i32 {
         match *self {
             Self::Constant(value) => value,
             Self::Uniform {
@@ -1137,7 +1161,13 @@ impl IntProvider {
                     min_inclusive
                 } else {
                     let span = (max_inclusive - min_inclusive) as u32;
-                    min_inclusive + rng.next_int_bounded(span.saturating_add(1)) as i32
+                    let bound = span.saturating_add(1);
+                    let draw = if java31 {
+                        rng.next_int_bounded_java31(bound)
+                    } else {
+                        rng.next_int_bounded(bound)
+                    };
+                    min_inclusive + draw as i32
                 }
             }
         }
@@ -1194,9 +1224,25 @@ pub enum HeightProvider {
 }
 
 impl HeightProvider {
-    /// Samples a Y from `rng`.
+    /// Samples a Y from `rng` using the Lemire bounded draw.
     #[must_use]
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        self.sample_inner(rng, false)
+    }
+
+    /// Samples a Y from a deco-seeded feature-placement stream.
+    ///
+    /// Identical to [`Self::sample`] except bounded draws (uniform and the
+    /// two trapezoid draws) use
+    /// [`Xoroshiro128PlusPlus::next_int_bounded_java31`], the variant proven
+    /// for streams seeded via `set_feature_seed`. The ore placement chain in
+    /// `run_placement` is the only production caller.
+    #[must_use]
+    pub fn sample_java31(&self, rng: &mut Xoroshiro128PlusPlus) -> i32 {
+        self.sample_inner(rng, true)
+    }
+
+    fn sample_inner(&self, rng: &mut Xoroshiro128PlusPlus, java31: bool) -> i32 {
         let (min, max) = match *self {
             Self::Constant(anchor) => return anchor.resolve(),
             Self::Uniform {
@@ -1213,13 +1259,21 @@ impl HeightProvider {
             return min;
         }
         let span = (max - min) as u32;
+        let bound = span.saturating_add(1);
+        let draw = |rng: &mut Xoroshiro128PlusPlus| {
+            (if java31 {
+                rng.next_int_bounded_java31(bound)
+            } else {
+                rng.next_int_bounded(bound)
+            }) as i32
+        };
         match self {
             Self::Trapezoid { .. } => {
-                let a = rng.next_int_bounded(span.saturating_add(1)) as i32;
-                let b = rng.next_int_bounded(span.saturating_add(1)) as i32;
+                let a = draw(rng);
+                let b = draw(rng);
                 min + (a + b) / 2
             }
-            _ => min + rng.next_int_bounded(span.saturating_add(1)) as i32,
+            _ => min + draw(rng),
         }
     }
 }
@@ -1783,7 +1837,10 @@ fn run_placement(
     for modifier in placement {
         match modifier {
             PlacementModifier::Count(count) => {
-                let total = count.sample(rng).max(0) as usize;
+                // `rng` here is the deco-seeded stream from
+                // `place_ore_features` (set_feature_seed), so placement draws
+                // use the Java-31 bounded variant.
+                let total = count.sample_java31(rng).max(0) as usize;
                 let mut expanded = Vec::with_capacity(positions.len().saturating_mul(total));
                 for _ in 0..total {
                     expanded.extend_from_slice(&positions);
@@ -1792,13 +1849,13 @@ fn run_placement(
             }
             PlacementModifier::InSquare => {
                 for position in &mut positions {
-                    position.0 += rng.next_int_bounded(16) as i32;
-                    position.2 += rng.next_int_bounded(16) as i32;
+                    position.0 += rng.next_int_bounded_java31(16) as i32;
+                    position.2 += rng.next_int_bounded_java31(16) as i32;
                 }
             }
             PlacementModifier::HeightRange(height) => {
                 for position in &mut positions {
-                    position.1 = height.sample(rng);
+                    position.1 = height.sample_java31(rng);
                 }
             }
             PlacementModifier::Biome => {}
@@ -1895,14 +1952,16 @@ fn place_ore_blob(
     let angle = rng.next_float() * std::f32::consts::PI;
     let (sin, cos) = angle.sin_cos();
     let spread = size as f32 / 8.0;
+    // `rng` is the same deco-seeded stream that ran the placement chain for
+    // this feature (see `place_resolved_ore`), so blob offsets use Java-31.
     let start = (
         ox as f32 + sin * spread,
-        oy as f32 + rng.next_int_bounded(3) as f32 - 1.0,
+        oy as f32 + rng.next_int_bounded_java31(3) as f32 - 1.0,
         oz as f32 + cos * spread,
     );
     let end = (
         ox as f32 - sin * spread,
-        oy as f32 + rng.next_int_bounded(3) as f32 - 1.0,
+        oy as f32 + rng.next_int_bounded_java31(3) as f32 - 1.0,
         oz as f32 - cos * spread,
     );
     for step in 0..size {
@@ -1913,9 +1972,9 @@ fn place_ore_blob(
         let radius = ((std::f32::consts::PI * t).sin() + 1.0) * 0.5 * (size as f32 / 16.0) + 0.5;
         let r = radius.ceil() as i32;
         let bound = (2 * r + 1) as u32;
-        let x = center_x.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
-        let y = center_y.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
-        let z = center_z.round() as i32 + rng.next_int_bounded(bound) as i32 - r;
+        let x = center_x.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
+        let y = center_y.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
+        let z = center_z.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
         if !(0..16).contains(&x)
             || !(0..16).contains(&z)
             || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)

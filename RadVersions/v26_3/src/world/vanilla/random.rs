@@ -141,6 +141,13 @@ impl Xoroshiro128PlusPlus {
 
     /// Generates a bounded non-negative integer in `0..bound` using Lemire's
     /// multiply-shift method with rejection.
+    ///
+    /// This is deliberately kept for the streams that provably use it in
+    /// vanilla (the noise permutation in `noise.rs`, aquifer, structures and
+    /// loot): switching those streams to the Java-style draw below regresses
+    /// the oracle world. Feature-placement streams seeded through the
+    /// decoration seed use [`Self::next_int_bounded_java31`] instead; the two
+    /// methods are not interchangeable.
     #[inline]
     pub fn next_int_bounded(&mut self, bound: u32) -> u32 {
         if bound <= 1 {
@@ -153,6 +160,39 @@ impl Xoroshiro128PlusPlus {
                 continue;
             }
             return (product >> 32) as u32;
+        }
+    }
+
+    /// Generates a bounded non-negative integer in `0..bound` using the
+    /// Java-style 31-bit draw proven for deco-seeded feature-placement streams.
+    ///
+    /// The draw is `r31 = (next_long() >> 33) as u32`. For a power-of-two
+    /// `bound` the result is `(bound * r31) >> 31`; otherwise the Java
+    /// rejection loop keeps the draw when
+    /// `u.wrapping_sub(u % bound).wrapping_add(bound - 1) as i32 >= 0` and
+    /// redraws otherwise (mirroring `LegacyRandom::next_bounded` in
+    /// `carver.rs`). `bound <= 1` returns `0` without consuming a draw.
+    ///
+    /// Only use this on streams seeded via the decoration/feature-seed chain
+    /// (`set_feature_seed` in `features.rs`); noise, aquifer, structure and
+    /// loot streams must keep [`Self::next_int_bounded`] (Lemire).
+    #[inline]
+    pub fn next_int_bounded_java31(&mut self, bound: u32) -> u32 {
+        if bound <= 1 {
+            return 0;
+        }
+        let mut u = (self.next_long() >> 33) as u32;
+        let m = bound - 1;
+        if bound & m == 0 {
+            return ((u64::from(bound) * u64::from(u)) >> 31) as u32;
+        }
+        loop {
+            let r = u % bound;
+            // Java: `u - (r = u % bound) + m < 0` redraws.
+            if u.wrapping_sub(r).wrapping_add(m) as i32 >= 0 {
+                return r;
+            }
+            u = (self.next_long() >> 33) as u32;
         }
     }
 
@@ -361,5 +401,55 @@ mod tests {
             let v = parent.fork_positional(x, y, z).next_float();
             assert_eq!((f64::from(v) * 32.0) as u32, bucket, "at({x}, {y}, {z})");
         }
+    }
+
+    #[test]
+    fn java31_bounded_matches_feature_probe_exp_col() {
+        // Probe vector: from_seed(60005), 32x nextInt(16) on a deco-seeded
+        // feature-placement stream (radbyte_feature_probe `rng2.py`).
+        let expected: [u32; 32] = [
+            7, 12, 2, 13, 3, 10, 10, 4, 10, 9, 7, 3, 15, 2, 5, 15, 13, 14, 4, 12, 11, 2, 6, 8, 12,
+            8, 11, 13, 2, 10, 2, 12,
+        ];
+        let mut rng = Xoroshiro128PlusPlus::from_seed(60_005);
+        for (i, &want) in expected.iter().enumerate() {
+            assert_eq!(rng.next_int_bounded_java31(16), want, "expCol draw {i}");
+        }
+    }
+
+    #[test]
+    fn java31_bounded_matches_feature_triple_including_384() {
+        // Feature triple x = nextInt(16), z = nextInt(16), y = nextInt(384)
+        // from seed deco + 60000 + index, with deco(0, 0) = worldSeed.
+        // Index 0 in a seed-0 world is seed 60000; 384 is not a power of two.
+        let mut rng = Xoroshiro128PlusPlus::from_seed(60_000);
+        assert_eq!(rng.next_int_bounded_java31(16), 10);
+        assert_eq!(rng.next_int_bounded_java31(16), 9);
+        assert_eq!(rng.next_int_bounded_java31(384), 348);
+
+        let mut rng = Xoroshiro128PlusPlus::from_seed(60_001);
+        assert_eq!(rng.next_int_bounded_java31(16), 3);
+        assert_eq!(rng.next_int_bounded_java31(16), 13);
+        assert_eq!(rng.next_int_bounded_java31(384), 233);
+    }
+
+    #[test]
+    fn java31_bounded_at_most_one_consumes_no_draw() {
+        let mut rng = Xoroshiro128PlusPlus::from_seed(60_005);
+        assert_eq!(rng.next_int_bounded_java31(0), 0);
+        assert_eq!(rng.next_int_bounded_java31(1), 0);
+        let mut fresh = Xoroshiro128PlusPlus::from_seed(60_005);
+        assert_eq!(rng.next_long(), fresh.next_long());
+    }
+
+    #[test]
+    fn java31_bounded_rejection_redraws() {
+        // bound = 2^30 + 1: from seed 1 the first r31 is 2_027_148_889,
+        // whose remainder 953_407_064 makes
+        // `u - r + (bound - 1) == 2_147_483_649`, negative as i32, so the
+        // draw is rejected and the result comes from the second draw.
+        let bound: u32 = (1 << 30) + 1;
+        let mut rng = Xoroshiro128PlusPlus::from_seed(1);
+        assert_eq!(rng.next_int_bounded_java31(bound), 751_073_537);
     }
 }
