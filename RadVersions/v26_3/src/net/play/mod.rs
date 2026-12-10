@@ -5,11 +5,11 @@ mod mining;
 mod use_item_on;
 
 use super::play_helpers::{
-    ChunkStream, block_state_to_pick_item_id, initial_chunk_waves, is_spawn_protected,
-    sync_player_chunks, sync_player_inventory,
+    ChunkStream, ChunkStreamerHandle, ChunkSyncRequest, block_state_to_pick_item_id,
+    initial_chunk_waves, is_spawn_protected, resolve_new_spawn_position, resolve_saved_y,
+    surface_ground_y, sync_player_inventory,
 };
 use super::*;
-use crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_play(
@@ -60,9 +60,9 @@ pub(super) async fn run_play(
             .insert(player_uuid, s.dimension);
         state.player_stats.write().insert(player_uuid, s.stats);
     }
-    let init_x = saved.as_ref().map_or(cfg.spawn_x, |s| s.x);
-    let init_y = saved.as_ref().map_or(cfg.spawn_y, |s| s.y);
-    let init_z = saved.as_ref().map_or(cfg.spawn_z, |s| s.z);
+    let mut init_x = saved.as_ref().map_or(cfg.spawn_x, |s| s.x);
+    let mut init_y = saved.as_ref().map_or(cfg.spawn_y, |s| s.y);
+    let mut init_z = saved.as_ref().map_or(cfg.spawn_z, |s| s.z);
     let init_yaw = saved.as_ref().map_or(0.0, |s| s.yaw);
     let init_pitch = saved.as_ref().map_or(0.0, |s| s.pitch);
     let init_hp = saved.as_ref().map_or(20.0, |s| s.hp);
@@ -78,6 +78,38 @@ pub(super) async fn run_play(
         .map_or(crate::world::worldgen::DimensionId::Overworld, |s| {
             s.dimension
         });
+
+    // Resolve a safe spawn Y against the actual terrain before any position
+    // packet is sent: the configured spawn_y may be below the surface (new
+    // players would suffocate inside blocks), and a saved position may have
+    // been recorded while the feet/head were inside solid blocks. New
+    // players always enter in the Overworld, so the dry-ground search runs
+    // there; returning players keep their X/Z and only get lifted out of
+    // solid blocks at the same column.
+    let mut default_spawn_pos =
+        BlockPos::new(cfg.spawn_x as i32, cfg.spawn_y as i32, cfg.spawn_z as i32);
+    if saved.is_none() {
+        let (safe_x, safe_y, safe_z) =
+            resolve_new_spawn_position(&state, init_dim, cfg.spawn_x, cfg.spawn_y, cfg.spawn_z);
+        init_x = safe_x;
+        init_y = safe_y;
+        init_z = safe_z;
+        default_spawn_pos = BlockPos::new(
+            safe_x.floor() as i32,
+            safe_y.floor() as i32,
+            safe_z.floor() as i32,
+        );
+    } else {
+        init_y = resolve_saved_y(&state, init_dim, init_x, init_y, init_z);
+        if let Some(top) = surface_ground_y(
+            &state,
+            init_dim,
+            cfg.spawn_x.floor() as i32,
+            cfg.spawn_z.floor() as i32,
+        ) {
+            default_spawn_pos = BlockPos::new(cfg.spawn_x as i32, top + 1, cfg.spawn_z as i32);
+        }
+    }
 
     let spawn_cx = (init_x / 16.0).floor() as i32;
     let spawn_cz = (init_z / 16.0).floor() as i32;
@@ -135,7 +167,7 @@ pub(super) async fn run_play(
     let _ = encode_packet(
         &SetDefaultSpawnPosition {
             dimension_name: init_dim.resource_name().into(),
-            location: BlockPos::new(cfg.spawn_x as i32, cfg.spawn_y as i32, cfg.spawn_z as i32),
+            location: default_spawn_pos,
             yaw: 0.0,
             pitch: 0.0,
         },
@@ -239,17 +271,17 @@ pub(super) async fn run_play(
     let _ = tx.try_send(init_batch.freeze());
 
     let mut loaded_chunks: HashSet<(i32, i32)> = HashSet::new();
-    let mut pending_outer_chunks: std::collections::VecDeque<(i32, i32)> =
-        std::collections::VecDeque::new();
     {
+        // Only the immediate neighbourhood streams synchronously here (before
+        // the first post-login frame is read). The remaining view-distance
+        // area is owned by the background chunk streamer below, which derives
+        // it from the same center/view-distance desired state.
         let immediate_r = effective_view_distance.min(4);
         let all_coords = chunks_in_radius(spawn_cx, spawn_cz, effective_view_distance);
         let mut immediate_coords = Vec::new();
         for (cx, cz) in all_coords {
             if (cx - spawn_cx).abs().max((cz - spawn_cz).abs()) <= immediate_r {
                 immediate_coords.push((cx, cz));
-            } else {
-                pending_outer_chunks.push_back((cx, cz));
             }
         }
         state
@@ -490,53 +522,34 @@ pub(super) async fn run_play(
         )
         .await;
 
+    // Background chunk streamer for everything after the synchronous
+    // immediate join streaming: the initial request streams the remaining
+    // view-distance area, and movement/teleport/view-distance changes only
+    // record a new desired center (latest wins) instead of awaiting
+    // generation in this play task.
+    let chunk_streamer = ChunkStreamerHandle::spawn(
+        Arc::clone(&state),
+        tx.clone(),
+        ChunkSyncRequest {
+            dim: init_dim,
+            cx: spawn_cx,
+            cz: spawn_cz,
+            view_distance: effective_view_distance,
+            force: false,
+        },
+        loaded_chunks,
+    );
+
     let mut cur_x = init_x;
     let mut cur_y = init_y;
     let mut cur_z = init_z;
     let mut cur_yaw = init_yaw;
     let mut cur_pitch = init_pitch;
-    let mut cur_cx = spawn_cx;
-    let mut cur_cz = spawn_cz;
     let mut last_move_at = Instant::now();
     let mut mining_target = mining::MiningAttempt::default();
     let disconnect_reason;
 
     loop {
-        if !pending_outer_chunks.is_empty() {
-            let mut batch_coords = Vec::with_capacity(CHUNK_STREAM_WAVE_SIZE);
-            while batch_coords.len() < CHUNK_STREAM_WAVE_SIZE {
-                let Some((cx, cz)) = pending_outer_chunks.pop_front() else {
-                    break;
-                };
-                if !loaded_chunks.contains(&(cx, cz))
-                    && (cx - cur_cx).abs().max((cz - cur_cz).abs()) <= effective_view_distance
-                {
-                    batch_coords.push((cx, cz));
-                }
-            }
-            if !batch_coords.is_empty() {
-                let active_dim = state
-                    .players
-                    .read()
-                    .get(&entity_id)
-                    .map_or(init_dim, |p| p.dimension);
-                state
-                    .ensure_chunks_extras_loaded(active_dim, &batch_coords)
-                    .await;
-                // Generate the batch off-lock, then insert and encode under
-                // short locks only.
-                let mut stream = ChunkStream::new(&state, active_dim, &batch_coords);
-                let mut chunk_batch = BytesMut::with_capacity(batch_coords.len() * 4096);
-                let encoded = stream.step(&state, &batch_coords, &mut chunk_batch);
-                loaded_chunks.extend(stream.sent_chunks());
-                if encoded > 0 && !tx.send_wait(chunk_batch.freeze()).await {
-                    disconnect_reason = "outbound_closed_during_outer_chunks";
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-
         let mut sync_pos_opt = None;
         let frame_opt = tokio::select! {
             biased;
@@ -562,9 +575,6 @@ pub(super) async fn run_play(
                     break;
                 }
             },
-            () = tokio::task::yield_now(), if !pending_outer_chunks.is_empty() => {
-                continue;
-            }
         };
         // Only frames the tick loop actually processes (currently
         // chunk-batch acknowledgements) are enqueued, with their real
@@ -643,19 +653,13 @@ pub(super) async fn run_play(
                 if let Some((px, py, pz, pyaw, ppitch, on_ground, cur_dim)) = confirmed_pos {
                     let new_cx = (px / 16.0).floor() as i32;
                     let new_cz = (pz / 16.0).floor() as i32;
-                    sync_player_chunks(
-                        &state,
-                        &tx,
-                        cur_dim,
-                        &mut loaded_chunks,
-                        &mut cur_cx,
-                        &mut cur_cz,
-                        new_cx,
-                        new_cz,
-                        effective_view_distance,
-                        false,
-                    )
-                    .await;
+                    chunk_streamer.request(ChunkSyncRequest {
+                        dim: cur_dim,
+                        cx: new_cx,
+                        cz: new_cz,
+                        view_distance: effective_view_distance,
+                        force: false,
+                    });
                     {
                             let bytes = encode_to_bytes(&rad_core::packet::play::TeleportEntity {
                                 entity_id: VarInt(entity_id),
@@ -685,14 +689,12 @@ pub(super) async fn run_play(
                     &state,
                     entity_id,
                     &tx,
-                    &mut loaded_chunks,
+                    &chunk_streamer,
                     &mut cur_x,
                     &mut cur_y,
                     &mut cur_z,
                     &mut cur_yaw,
                     &mut cur_pitch,
-                    &mut cur_cx,
-                    &mut cur_cz,
                     Some((mv.x, mv.y, mv.z)),
                     None,
                     elapsed,
@@ -708,14 +710,12 @@ pub(super) async fn run_play(
                     &state,
                     entity_id,
                     &tx,
-                    &mut loaded_chunks,
+                    &chunk_streamer,
                     &mut cur_x,
                     &mut cur_y,
                     &mut cur_z,
                     &mut cur_yaw,
                     &mut cur_pitch,
-                    &mut cur_cx,
-                    &mut cur_cz,
                     Some((mv.x, mv.y, mv.z)),
                     Some((mv.yaw, mv.pitch)),
                     elapsed,
@@ -731,14 +731,12 @@ pub(super) async fn run_play(
                     &state,
                     entity_id,
                     &tx,
-                    &mut loaded_chunks,
+                    &chunk_streamer,
                     &mut cur_x,
                     &mut cur_y,
                     &mut cur_z,
                     &mut cur_yaw,
                     &mut cur_pitch,
-                    &mut cur_cx,
-                    &mut cur_cz,
                     None,
                     Some((mv.yaw, mv.pitch)),
                     elapsed,
@@ -754,14 +752,12 @@ pub(super) async fn run_play(
                     &state,
                     entity_id,
                     &tx,
-                    &mut loaded_chunks,
+                    &chunk_streamer,
                     &mut cur_x,
                     &mut cur_y,
                     &mut cur_z,
                     &mut cur_yaw,
                     &mut cur_pitch,
-                    &mut cur_cx,
-                    &mut cur_cz,
                     None,
                     None,
                     elapsed,
@@ -779,7 +775,6 @@ pub(super) async fn run_play(
             let new_vd = vd.clamp(2, cfg.view_distance);
             if new_vd != effective_view_distance {
                 effective_view_distance = new_vd;
-                pending_outer_chunks.clear();
                 if let Ok(bytes) = encode_to_bytes(&SetChunkCacheRadius {
                     view_distance: VarInt(effective_view_distance),
                 }) {
@@ -790,20 +785,13 @@ pub(super) async fn run_play(
                     .read()
                     .get(&entity_id)
                     .map_or(init_dim, |p| p.dimension);
-                let (target_cx, target_cz) = (cur_cx, cur_cz);
-                sync_player_chunks(
-                    &state,
-                    &tx,
-                    cur_dim,
-                    &mut loaded_chunks,
-                    &mut cur_cx,
-                    &mut cur_cz,
-                    target_cx,
-                    target_cz,
-                    effective_view_distance,
-                    true,
-                )
-                .await;
+                chunk_streamer.request(ChunkSyncRequest {
+                    dim: cur_dim,
+                    cx: (cur_x / 16.0).floor() as i32,
+                    cz: (cur_z / 16.0).floor() as i32,
+                    view_distance: effective_view_distance,
+                    force: true,
+                });
             }
         } else if frame.id == rad_core::packet::play::Interact::ID {
             if let Ok(interact) = frame.decode_as::<rad_core::packet::play::Interact>() {
@@ -1042,6 +1030,13 @@ pub(super) async fn run_play(
                     cur_x = respawn_x;
                     cur_y = respawn_y;
                     cur_z = respawn_z;
+                    chunk_streamer.request(ChunkSyncRequest {
+                        dim: crate::world::worldgen::DimensionId::Overworld,
+                        cx: (respawn_x / 16.0).floor() as i32,
+                        cz: (respawn_z / 16.0).floor() as i32,
+                        view_distance: effective_view_distance,
+                        force: true,
+                    });
                     let mut batch = BytesMut::with_capacity(256);
                     let _ = encode_packet(
                         &Respawn {
@@ -2019,15 +2014,11 @@ pub(super) async fn run_play(
                     open_furnace_pos,
                     _anvil_rename,
                     last_projectile_tick,
-                    loaded_chunks,
-                    pending_outer_chunks,
                     cur_x,
                     cur_y,
                     cur_z,
                     cur_yaw,
                     cur_pitch,
-                    cur_cx,
-                    cur_cz,
                     last_move_at,
                     mining_target,
                 )
@@ -2041,15 +2032,11 @@ pub(super) async fn run_play(
                     open_furnace_pos,
                     _anvil_rename,
                     last_projectile_tick,
-                    loaded_chunks,
-                    pending_outer_chunks,
                     cur_x,
                     cur_y,
                     cur_z,
                     cur_yaw,
                     cur_pitch,
-                    cur_cx,
-                    cur_cz,
                     last_move_at,
                     mining_target,
                 ) = next
@@ -2062,6 +2049,7 @@ pub(super) async fn run_play(
     }
 
     tx.disconnect();
+    chunk_streamer.close();
     // Cleanup on disconnect
     state.live_inventories.write().remove(&entity_id);
     let removed = state.players.write().remove(&entity_id);

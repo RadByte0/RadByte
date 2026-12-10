@@ -41,14 +41,12 @@ pub(super) async fn handle_player_move(
     state: &ServerState,
     entity_id: i32,
     tx: &OutboundSender,
-    loaded_chunks: &mut HashSet<(i32, i32)>,
+    streamer: &ChunkStreamerHandle,
     cur_x: &mut f64,
     cur_y: &mut f64,
     cur_z: &mut f64,
     cur_yaw: &mut f32,
     cur_pitch: &mut f32,
-    cur_cx: &mut i32,
-    cur_cz: &mut i32,
     new_pos: Option<(f64, f64, f64)>,
     new_rot: Option<(f32, f32)>,
     elapsed_secs: f64,
@@ -260,19 +258,18 @@ pub(super) async fn handle_player_move(
 
     let new_cx = (nx / 16.0).floor() as i32;
     let new_cz = (nz / 16.0).floor() as i32;
-    sync_player_chunks(
-        state,
-        tx,
-        cur_dim,
-        loaded_chunks,
-        cur_cx,
-        cur_cz,
-        new_cx,
-        new_cz,
-        effective_view_distance,
-        false,
-    )
-    .await;
+    // Record the desired chunk center and return immediately. Chunk
+    // generation runs on the per-session background streamer task, so the
+    // play loop keeps reading movement packets instead of stalling for a
+    // whole generation wave (which previously caused periodic freezes and
+    // rubber-banding while exploring).
+    streamer.request(ChunkSyncRequest {
+        dim: cur_dim,
+        cx: new_cx,
+        cz: new_cz,
+        view_distance: effective_view_distance,
+        force: false,
+    });
 }
 
 /// Size of the first chunk wave sent right after login.
@@ -360,6 +357,18 @@ impl ChunkStream {
         }
     }
 
+    /// Generates one `wave` (rayon, no world lock held) and inserts the
+    /// resulting columns under a short write lock.
+    pub(super) fn generate_wave(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
+        let generated = self.generation.generate(wave.to_vec());
+        let inserted = state
+            .world
+            .write()
+            .insert_generated_chunks(self.dim, generated);
+        self.columns
+            .extend(inserted.into_iter().map(|(cx, cz, col)| ((cx, cz), col)));
+    }
+
     /// Generates one `wave` and appends every ready chunk packet to `packets`.
     ///
     /// Generation runs on rayon with no world lock held; the generated columns
@@ -371,20 +380,26 @@ impl ChunkStream {
         wave: &[(i32, i32)],
         packets: &mut BytesMut,
     ) -> usize {
-        let generated = self.generation.generate(wave.to_vec());
-        let inserted = state
-            .world
-            .write()
-            .insert_generated_chunks(self.dim, generated);
-        self.columns
-            .extend(inserted.into_iter().map(|(cx, cz, col)| ((cx, cz), col)));
+        self.generate_wave(state, wave);
         self.encode_ready(state, packets)
     }
 
-    fn encode_ready(&mut self, state: &ServerState, packets: &mut BytesMut) -> usize {
+    /// Encodes up to `limit` ready chunk packets into `packets` and returns
+    /// the coordinates encoded by this call.
+    ///
+    /// Ready means unsent, generated, and with every planned orthogonal
+    /// neighbour available (see [`ready_chunk_coords`]). Each packet is built
+    /// under a short read lock; the caller decides how packets are grouped
+    /// into outbound frames.
+    pub(super) fn encode_ready_limited(
+        &mut self,
+        state: &ServerState,
+        packets: &mut BytesMut,
+        limit: usize,
+    ) -> Vec<(i32, i32)> {
         let ready = ready_chunk_coords(&self.order, &self.planned, &self.columns, &self.sent);
-        let mut encoded = 0;
-        for (cx, cz) in ready {
+        let mut encoded = Vec::new();
+        for (cx, cz) in ready.into_iter().take(limit) {
             let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
             let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| self.columns.get(&n));
             let pkt = {
@@ -399,10 +414,14 @@ impl ChunkStream {
             };
             if encode_packet(&pkt, packets).is_ok() {
                 self.sent.insert((cx, cz));
-                encoded += 1;
+                encoded.push((cx, cz));
             }
         }
         encoded
+    }
+
+    fn encode_ready(&mut self, state: &ServerState, packets: &mut BytesMut) -> usize {
+        self.encode_ready_limited(state, packets, usize::MAX).len()
     }
 
     /// Coordinates whose packets were encoded successfully.
@@ -411,76 +430,571 @@ impl ChunkStream {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn sync_player_chunks(
+/// Chunk packets encoded per outbound frame by the background streamer.
+///
+/// Sending a generated wave as one giant frame made clients hitch on the
+/// burst; small groups with yields between them smooth delivery without
+/// changing framing (individual Play packets always remain valid, with or
+/// without `ChunkBatch` grouping).
+const STREAMER_SEND_GROUP: usize = 4;
+
+/// A desired chunk-sync state recorded by the play task for the background
+/// streamer to fulfil (latest request wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChunkSyncRequest {
+    /// Dimension the desired set applies to.
+    pub dim: crate::world::worldgen::DimensionId,
+    /// Desired center chunk X.
+    pub cx: i32,
+    /// Desired center chunk Z.
+    pub cz: i32,
+    /// View distance (chunk radius) around the center.
+    pub view_distance: i32,
+    /// Run even when the center/view are unchanged (e.g. view-distance change).
+    pub force: bool,
+}
+
+fn sync_key_matches(a: ChunkSyncRequest, b: ChunkSyncRequest) -> bool {
+    a.dim == b.dim && a.cx == b.cx && a.cz == b.cz && a.view_distance == b.view_distance
+}
+
+struct StreamerInner {
+    /// Latest desired state not yet picked up by the streamer task.
+    pending: Option<ChunkSyncRequest>,
+    /// Set when the owning session ends; the streamer task exits.
+    closed: bool,
+    /// Chunks the client is known to have (sent and not unloaded since).
+    loaded: HashSet<(i32, i32)>,
+    /// Last fully completed sync; identical non-force requests are skipped.
+    synced: Option<ChunkSyncRequest>,
+}
+
+/// Shared state between a play task (producer) and its streamer task
+/// (sole consumer). At most one sync runs at a time for a session because
+/// only the streamer task mutates `loaded`/`synced`.
+struct StreamerShared {
+    inner: std::sync::Mutex<StreamerInner>,
+    notify: tokio::sync::Notify,
+}
+
+impl StreamerShared {
+    fn new(loaded: HashSet<(i32, i32)>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(StreamerInner {
+                pending: None,
+                closed: false,
+                loaded,
+                synced: None,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, StreamerInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records `request` as the latest desired state, replacing any request
+    /// that has not been picked up yet (coalescing: latest wins).
+    fn request(&self, request: ChunkSyncRequest) {
+        self.lock_inner().pending = Some(request);
+        self.notify.notify_waiters();
+    }
+
+    fn take_pending(&self) -> Option<ChunkSyncRequest> {
+        self.lock_inner().pending.take()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.lock_inner().pending.is_some()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock_inner().closed
+    }
+
+    fn close(&self) {
+        self.lock_inner().closed = true;
+        self.notify.notify_waiters();
+    }
+}
+
+/// Handle owned by the play task; dropping it closes the streamer task.
+///
+/// The play task only calls [`ChunkStreamerHandle::request`] (a short lock
+/// plus notify) when movement crosses into a new chunk, a teleport is
+/// confirmed, the view distance changes, or the player respawns. All
+/// generation, extras disk reads, and packet sending happen on the spawned
+/// streamer task, so movement handling never blocks on chunk generation.
+pub(super) struct ChunkStreamerHandle {
+    shared: Arc<StreamerShared>,
+}
+
+impl ChunkStreamerHandle {
+    /// Spawns the background streamer task and queues `initial` as the first
+    /// desired state. `loaded_chunks` is the set already sent during the
+    /// synchronous initial join streaming.
+    pub(super) fn spawn(
+        state: Arc<ServerState>,
+        tx: OutboundSender,
+        initial: ChunkSyncRequest,
+        loaded_chunks: HashSet<(i32, i32)>,
+    ) -> Self {
+        let shared = Arc::new(StreamerShared::new(loaded_chunks));
+        let task_shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            run_chunk_streamer(state, tx, task_shared).await;
+        });
+        let handle = Self { shared };
+        handle.request(initial);
+        handle
+    }
+
+    /// Records the latest desired chunk state without blocking.
+    pub(super) fn request(&self, request: ChunkSyncRequest) {
+        self.shared.request(request);
+    }
+
+    /// Signals the streamer task to exit at its next checkpoint.
+    pub(super) fn close(&self) {
+        self.shared.close();
+    }
+}
+
+impl Drop for ChunkStreamerHandle {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+async fn wait_for_streamer_request(shared: &StreamerShared) -> Option<ChunkSyncRequest> {
+    loop {
+        let notified = shared.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if shared.lock_inner().closed {
+            return None;
+        }
+        if let Some(request) = shared.take_pending() {
+            return Some(request);
+        }
+        notified.await;
+    }
+}
+
+async fn run_chunk_streamer(
+    state: Arc<ServerState>,
+    tx: OutboundSender,
+    shared: Arc<StreamerShared>,
+) {
+    loop {
+        let Some(request) = wait_for_streamer_request(&shared).await else {
+            return;
+        };
+        if !run_chunk_sync_once(&state, &tx, &shared, request).await {
+            return;
+        }
+    }
+}
+
+/// Runs one desired-state sync. Returns `false` when the session is gone
+/// (closed or outbound failed) and the streamer task should exit.
+///
+/// Mirrors the former inline `sync_player_chunks` semantics: same desired
+/// set, same centre/unload packets first, neighbour-gated encoding, and on
+/// completion `loaded` is exactly the desired set. Two additions keep a
+/// fast-moving player responsive without corrupting that bookkeeping:
+/// sent chunks are recorded incrementally (so an aborted sync never causes
+/// duplicates on the next run), and a newer pending request aborts the
+/// remaining waves so the latest desired state runs next.
+async fn run_chunk_sync_once(
     state: &ServerState,
     tx: &OutboundSender,
-    dim: crate::world::worldgen::DimensionId,
-    loaded_chunks: &mut HashSet<(i32, i32)>,
-    cur_cx: &mut i32,
-    cur_cz: &mut i32,
-    new_cx: i32,
-    new_cz: i32,
-    view_distance: i32,
-    force_resync: bool,
-) {
-    if force_resync || new_cx != *cur_cx || new_cz != *cur_cz {
-        *cur_cx = new_cx;
-        *cur_cz = new_cz;
-        let ordered =
-            crate::world::async_chunks::prioritized_chunk_queue((new_cx, new_cz), view_distance);
-        let loaded_vec: Vec<(i32, i32)> = loaded_chunks.iter().copied().collect();
+    shared: &StreamerShared,
+    request: ChunkSyncRequest,
+) -> bool {
+    let (to_unload, to_load, desired) = {
+        let inner = shared.lock_inner();
+        if !request.force
+            && inner
+                .synced
+                .is_some_and(|synced| sync_key_matches(synced, request))
+        {
+            return true;
+        }
+        let ordered = crate::world::async_chunks::prioritized_chunk_queue(
+            (request.cx, request.cz),
+            request.view_distance,
+        );
+        let loaded_vec: Vec<(i32, i32)> = inner.loaded.iter().copied().collect();
         let to_unload = crate::world::async_chunks::chunks_to_unload(
-            (new_cx, new_cz),
-            view_distance,
+            (request.cx, request.cz),
+            request.view_distance,
             &loaded_vec,
         );
         let desired: HashSet<(i32, i32)> = ordered.iter().copied().collect();
-        let mut batch = BytesMut::with_capacity(4096);
+        let to_load: Vec<(i32, i32)> = ordered
+            .into_iter()
+            .filter(|pos| !inner.loaded.contains(pos))
+            .collect();
+        (to_unload, to_load, desired)
+    };
+
+    let mut batch = BytesMut::with_capacity(4096);
+    let _ = encode_packet(
+        &SetChunkCacheCenter {
+            chunk_x: VarInt(request.cx),
+            chunk_z: VarInt(request.cz),
+        },
+        &mut batch,
+    );
+    for &(cx, cz) in &to_unload {
         let _ = encode_packet(
-            &SetChunkCacheCenter {
-                chunk_x: VarInt(new_cx),
-                chunk_z: VarInt(new_cz),
+            &UnloadChunk {
+                chunk_x: cx,
+                chunk_z: cz,
             },
             &mut batch,
         );
-        for (cx, cz) in to_unload {
-            let _ = encode_packet(
-                &UnloadChunk {
-                    chunk_x: cx,
-                    chunk_z: cz,
-                },
-                &mut batch,
-            );
+    }
+    if !tx.send_wait(batch.freeze()).await {
+        shared.close();
+        return false;
+    }
+    {
+        let mut inner = shared.lock_inner();
+        for coord in &to_unload {
+            inner.loaded.remove(coord);
         }
-        if !tx.send_wait(batch.freeze()).await {
-            return;
-        }
-        let to_load: Vec<_> = ordered
-            .into_iter()
-            .filter(|pos| !loaded_chunks.contains(pos))
-            .collect();
-        state.ensure_chunks_extras_loaded(dim, &to_load).await;
+    }
+    if shared.is_closed() {
+        return false;
+    }
+    state
+        .ensure_chunks_extras_loaded(request.dim, &to_load)
+        .await;
+    if shared.is_closed() {
+        return false;
+    }
 
-        // Generate in nearest-first waves so the client receives the closest
-        // chunks while the rest still build. Generation never holds the world
-        // lock; each wave is inserted under a short write lock, and its
-        // packets are sent before the next wave starts.
-        let mut stream = ChunkStream::new(state, dim, &to_load);
-        for wave in crate::world::async_chunks::chunk_waves(
-            &to_load,
-            crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
-        ) {
-            let mut packet_batch = BytesMut::with_capacity(16 * 4096);
-            stream.step(state, wave, &mut packet_batch);
-            if !packet_batch.is_empty() && !tx.send_wait(packet_batch.freeze()).await {
-                return;
+    // Generate in nearest-first waves so the client receives the closest
+    // chunks while the rest still build. Generation never holds the world
+    // lock; each wave is inserted under a short write lock, and its packets
+    // are sent in small groups (with yields) before the next wave starts.
+    let mut stream = ChunkStream::new(state, request.dim, &to_load);
+    for wave in crate::world::async_chunks::chunk_waves(
+        &to_load,
+        crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
+    ) {
+        if shared.has_pending() {
+            return true;
+        }
+        stream.generate_wave(state, wave);
+        loop {
+            if shared.has_pending() {
+                return true;
             }
-            // Yield so the tick loop and other sessions run between waves.
+            if shared.is_closed() {
+                return false;
+            }
+            let mut packet_batch = BytesMut::with_capacity(STREAMER_SEND_GROUP * 4096);
+            let encoded =
+                stream.encode_ready_limited(state, &mut packet_batch, STREAMER_SEND_GROUP);
+            if encoded.is_empty() {
+                break;
+            }
+            if !packet_batch.is_empty() && !tx.send_wait(packet_batch.freeze()).await {
+                shared.close();
+                return false;
+            }
+            {
+                let mut inner = shared.lock_inner();
+                inner.loaded.extend(encoded);
+            }
+            // Yield so the play task, tick loop, and other sessions run
+            // between chunk groups instead of on one giant wave batch.
             tokio::task::yield_now().await;
         }
-        *loaded_chunks = desired;
+        tokio::task::yield_now().await;
     }
+
+    {
+        let mut inner = shared.lock_inner();
+        inner.loaded = desired;
+        inner.synced = Some(request);
+    }
+    true
+}
+
+/// Packet sea level (64) used by spawn resolution: a column is dry only
+/// when its top solid block is at or above this Y (feet strictly above sea
+/// level). A column whose top solid is below this is underwater. Note the
+/// flat generator's surface top is 63, so flat worlds resolve through the
+/// configured-spawn fallback (the default `spawn_y=64` is already the flat
+/// surface feet position).
+pub(super) const SPAWN_SEA_LEVEL_Y: i32 = 64;
+
+/// Maximum block radius searched around the configured spawn for dry ground
+/// when the configured column itself is underwater.
+pub(super) const SPAWN_SEARCH_RADIUS_BLOCKS: i32 = 64;
+
+/// Classification of a block state for spawn-surface scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpawnBlockKind {
+    /// Air-like (including the zero state): never ground, never occupying.
+    Air,
+    /// Water/lava/bubble column: never ground, but swimmable space.
+    Fluid,
+    /// Leaves: solid to stand on, but never chosen as the spawn surface and
+    /// treated as occupying when intersecting the player's body.
+    Leaves,
+    /// Any other non-air block.
+    Solid,
+}
+
+fn spawn_block_kind(regs: &crate::registries::Version26_3Registries, state: u16) -> SpawnBlockKind {
+    if state == 0 || regs.is_air_state(state) {
+        SpawnBlockKind::Air
+    } else if regs.is_fluid_state(state) {
+        SpawnBlockKind::Fluid
+    } else if regs
+        .block_by_state(state)
+        .is_some_and(|block| block.name.ends_with("_leaves"))
+    {
+        SpawnBlockKind::Leaves
+    } else {
+        SpawnBlockKind::Solid
+    }
+}
+
+/// Topmost ground Y in a column: the highest `Solid` block, skipping air,
+/// fluids, and leaves. `None` when the column has no ground (or no column).
+fn top_ground_y<F, G>(get: &mut F, classify: &G, x: i32, z: i32) -> Option<i32>
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    for y in (crate::world::anvil::MIN_WORLD_Y..crate::world::anvil::MAX_WORLD_Y).rev() {
+        if let Some(state) = get(x, y, z)
+            && classify(state) == SpawnBlockKind::Solid
+        {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// Whether a player standing with feet at `feet_y` intersects a solid or
+/// leaves block at feet or head level. Fluids and air do not occupy.
+fn column_occupied<F, G>(get: &mut F, classify: &G, x: i32, feet_y: i32, z: i32) -> bool
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    [feet_y, feet_y + 1].iter().any(|&y| {
+        get(x, y, z).is_some_and(|state| {
+            matches!(
+                classify(state),
+                SpawnBlockKind::Solid | SpawnBlockKind::Leaves
+            )
+        })
+    })
+}
+
+/// First feet Y at or above `from_y` whose feet and head blocks are free.
+fn clear_feet_y_above<F, G>(get: &mut F, classify: &G, x: i32, z: i32, from_y: i32) -> Option<i32>
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    (from_y..crate::world::anvil::MAX_WORLD_Y - 1)
+        .find(|&y| !column_occupied(get, classify, x, y, z))
+}
+
+/// Dry-ground spawn Y for one column, if any: ground at or above sea level
+/// with a clear two-block space above it (above any canopy over the ground).
+fn dry_spawn_y<F, G>(get: &mut F, classify: &G, x: i32, z: i32) -> Option<i32>
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    let top = top_ground_y(get, classify, x, z)?;
+    if top < SPAWN_SEA_LEVEL_Y {
+        return None;
+    }
+    clear_feet_y_above(get, classify, x, z, top + 1)
+}
+
+/// Resolves a safe spawn for a player with no saved data.
+///
+/// Tries the configured column first; when it is underwater (top solid below
+/// sea level), has no ground, or has no clear space above the ground, it
+/// searches columns nearest-first within [`SPAWN_SEARCH_RADIUS_BLOCKS`]
+/// blocks for dry ground. The fractional offset within the origin block is
+/// preserved when the search moves to another column. Falls back to the
+/// configured position verbatim when no dry column exists in range.
+fn resolve_new_spawn_with<F, G>(
+    get: &mut F,
+    classify: &G,
+    cfg_x: f64,
+    cfg_y: f64,
+    cfg_z: f64,
+) -> (f64, f64, f64)
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    let origin_x = cfg_x.floor() as i32;
+    let origin_z = cfg_z.floor() as i32;
+    let frac_x = cfg_x - f64::from(origin_x);
+    let frac_z = cfg_z - f64::from(origin_z);
+
+    if let Some(y) = dry_spawn_y(get, classify, origin_x, origin_z) {
+        return (
+            f64::from(origin_x) + frac_x,
+            f64::from(y),
+            f64::from(origin_z) + frac_z,
+        );
+    }
+
+    let radius = SPAWN_SEARCH_RADIUS_BLOCKS;
+    let mut offsets: Vec<(i32, i32)> = Vec::new();
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx != 0 || dz != 0 {
+                offsets.push((dx, dz));
+            }
+        }
+    }
+    offsets.sort_by_key(|&(dx, dz)| {
+        let (dx, dz) = (i64::from(dx), i64::from(dz));
+        (dx * dx + dz * dz, dx, dz)
+    });
+    for &(dx, dz) in &offsets {
+        let (x, z) = (origin_x + dx, origin_z + dz);
+        if let Some(y) = dry_spawn_y(get, classify, x, z) {
+            return (f64::from(x) + frac_x, f64::from(y), f64::from(z) + frac_z);
+        }
+    }
+
+    (cfg_x, cfg_y, cfg_z)
+}
+
+/// Resolves the spawn Y for a returning player: unchanged unless the saved
+/// feet or head blocks are inside a solid (or leaves), in which case the
+/// player is lifted to the first clear feet position above the saved spot.
+/// When the saved spot is buried under continuous terrain that scan ends at
+/// the surface, exactly the surface+1 lift; in caves/houses it instead stops
+/// at the first free space overhead. X/Z and the exact Y of a clear saved
+/// position are preserved.
+fn resolve_saved_y_with<F, G>(get: &mut F, classify: &G, x: f64, y: f64, z: f64) -> f64
+where
+    F: FnMut(i32, i32, i32) -> Option<u16>,
+    G: Fn(u16) -> SpawnBlockKind,
+{
+    let bx = x.floor() as i32;
+    let bz = z.floor() as i32;
+    let feet_y = y.floor() as i32;
+    if !column_occupied(get, classify, bx, feet_y, bz) {
+        return y;
+    }
+    if let Some(clear_y) = clear_feet_y_above(get, classify, bx, bz, feet_y + 1) {
+        return f64::from(clear_y);
+    }
+    if let Some(top) = top_ground_y(get, classify, bx, bz) {
+        return f64::from(top + 1);
+    }
+    y
+}
+
+/// Lazily generated chunk columns for spawn scanning at join time.
+///
+/// Columns already cached in the world (including player edits not yet
+/// flushed to disk) win; missing columns are loaded/generated through
+/// [`crate::world::GenerationHandles`] without holding the world lock and
+/// kept in a local cache for the duration of the scan. Scanned columns are
+/// deliberately not inserted into the world here: the initial join streamer
+/// regenerates the spawn area through the normal path, so this scan never
+/// changes world-persistence semantics.
+struct LazySpawnColumns<'a> {
+    state: &'a ServerState,
+    dim: crate::world::worldgen::DimensionId,
+    generation: crate::world::GenerationHandles,
+    columns: HashMap<(i32, i32), ChunkColumn>,
+}
+
+impl<'a> LazySpawnColumns<'a> {
+    fn new(state: &'a ServerState, dim: crate::world::worldgen::DimensionId) -> Self {
+        let generation = state.world.read().prepare_generation(dim);
+        Self {
+            state,
+            dim,
+            generation,
+            columns: HashMap::new(),
+        }
+    }
+
+    fn block(&mut self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let lx = x.rem_euclid(16) as usize;
+        let lz = z.rem_euclid(16) as usize;
+        if let Some(col) = self.columns.get(&(cx, cz)) {
+            return Some(col.get_block(lx, y, lz));
+        }
+        if let Some(state) = self.state.world.read().cached_block_in(self.dim, x, y, z) {
+            return Some(state);
+        }
+        let (col, _protected) = self.generation.load_or_generate(cx, cz);
+        let state = col.get_block(lx, y, lz);
+        self.columns.insert((cx, cz), col);
+        Some(state)
+    }
+}
+
+/// Safe spawn for a new player at the configured position in `dim`.
+/// See [`resolve_new_spawn_with`] for the algorithm.
+pub(super) fn resolve_new_spawn_position(
+    state: &ServerState,
+    dim: crate::world::worldgen::DimensionId,
+    cfg_x: f64,
+    cfg_y: f64,
+    cfg_z: f64,
+) -> (f64, f64, f64) {
+    let mut columns = LazySpawnColumns::new(state, dim);
+    let classify = |state_id: u16| spawn_block_kind(&state.registries, state_id);
+    let mut get = |x: i32, y: i32, z: i32| columns.block(x, y, z);
+    resolve_new_spawn_with(&mut get, &classify, cfg_x, cfg_y, cfg_z)
+}
+
+/// Spawn Y for a returning player at the saved position in `dim`, lifted out
+/// of solid blocks when necessary. See [`resolve_saved_y_with`].
+pub(super) fn resolve_saved_y(
+    state: &ServerState,
+    dim: crate::world::worldgen::DimensionId,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> f64 {
+    let mut columns = LazySpawnColumns::new(state, dim);
+    let classify = |state_id: u16| spawn_block_kind(&state.registries, state_id);
+    let mut get = |x: i32, y: i32, z: i32| columns.block(x, y, z);
+    resolve_saved_y_with(&mut get, &classify, x, y, z)
+}
+
+/// Topmost ground Y at `(x, z)` in `dim`, for default-spawn reporting.
+pub(super) fn surface_ground_y(
+    state: &ServerState,
+    dim: crate::world::worldgen::DimensionId,
+    x: i32,
+    z: i32,
+) -> Option<i32> {
+    let mut columns = LazySpawnColumns::new(state, dim);
+    let classify = |state_id: u16| spawn_block_kind(&state.registries, state_id);
+    let mut get = |x: i32, y: i32, z: i32| columns.block(x, y, z);
+    top_ground_y(&mut get, &classify, x, z)
 }
 
 pub(super) fn is_spawn_protected(
@@ -592,5 +1106,249 @@ mod chunk_stream_tests {
             vec![(0, 0)],
             "a neighbour outside the planned set never blocks a packet"
         );
+    }
+}
+
+#[cfg(test)]
+mod spawn_resolution_tests {
+    use super::*;
+
+    const AIR: u16 = 0;
+    const SOLID: u16 = 1;
+    const FLUID: u16 = 2;
+    const LEAVES: u16 = 3;
+
+    fn classify(state: u16) -> SpawnBlockKind {
+        match state {
+            AIR => SpawnBlockKind::Air,
+            FLUID => SpawnBlockKind::Fluid,
+            LEAVES => SpawnBlockKind::Leaves,
+            _ => SpawnBlockKind::Solid,
+        }
+    }
+
+    fn fill(
+        column: &mut HashMap<(i32, i32, i32), u16>,
+        x: i32,
+        z: i32,
+        from: i32,
+        to: i32,
+        state: u16,
+    ) {
+        for y in from..=to {
+            column.insert((x, y, z), state);
+        }
+    }
+
+    fn lookup(
+        column: &HashMap<(i32, i32, i32), u16>,
+    ) -> impl Fn(i32, i32, i32) -> Option<u16> + '_ {
+        move |x, y, z| Some(column.get(&(x, y, z)).copied().unwrap_or(AIR))
+    }
+
+    #[test]
+    fn new_spawn_uses_topmost_solid_plus_one() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 70, SOLID);
+        let mut get = lookup(&column);
+        let (x, y, z) = resolve_new_spawn_with(&mut get, &classify, 0.5, 64.0, 0.5);
+        assert_eq!((x, y, z), (0.5, 71.0, 0.5));
+    }
+
+    #[test]
+    fn ground_at_sea_level_counts_as_dry() {
+        // Top solid at packet sea level 64: feet at 65, above the waterline.
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 64, SOLID);
+        let mut get = lookup(&column);
+        let (_, y, _) = resolve_new_spawn_with(&mut get, &classify, 0.5, 48.1, 0.5);
+        assert_eq!(y, 65.0);
+    }
+
+    #[test]
+    fn leaves_on_top_are_skipped_as_ground() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 70, SOLID);
+        fill(&mut column, 0, 0, 71, 72, LEAVES);
+        let mut get = lookup(&column);
+        assert_eq!(top_ground_y(&mut get, &classify, 0, 0), Some(70));
+        // Feet clear of the canopy: spawn above the leaves, on the tree top.
+        let (_, y, _) = resolve_new_spawn_with(&mut get, &classify, 0.5, 64.0, 0.5);
+        assert_eq!(y, 73.0);
+    }
+
+    #[test]
+    fn wet_spawn_column_searches_for_dry_ground() {
+        let mut world = HashMap::new();
+        for x in -5..=5 {
+            for z in -5..=5 {
+                fill(&mut world, x, z, -64, 60, SOLID);
+                fill(&mut world, x, z, 61, 63, FLUID);
+            }
+        }
+        // Only (3, -2) is dry land nearby.
+        fill(&mut world, 3, -2, -64, 70, SOLID);
+        let mut get = lookup(&world);
+        let (x, y, z) = resolve_new_spawn_with(&mut get, &classify, 0.5, 64.0, 0.5);
+        assert_eq!((x, y, z), (3.5, 71.0, -1.5));
+    }
+
+    #[test]
+    fn all_wet_search_falls_back_to_configured_position() {
+        let mut get = |_x: i32, y: i32, _z: i32| {
+            Some(if y <= 60 {
+                SOLID
+            } else if y <= 63 {
+                FLUID
+            } else {
+                AIR
+            })
+        };
+        let (x, y, z) = resolve_new_spawn_with(&mut get, &classify, 0.5, 64.0, 0.5);
+        assert_eq!((x, y, z), (0.5, 64.0, 0.5));
+    }
+
+    #[test]
+    fn dry_ground_beyond_search_radius_is_not_used() {
+        let mut get = |x: i32, y: i32, z: i32| {
+            Some(if x == 65 && z == 0 {
+                if y <= 70 { SOLID } else { AIR }
+            } else if y <= 60 {
+                SOLID
+            } else if y <= 63 {
+                FLUID
+            } else {
+                AIR
+            })
+        };
+        let (x, y, z) = resolve_new_spawn_with(&mut get, &classify, 0.5, 64.0, 0.5);
+        assert_eq!(
+            (x, y, z),
+            (0.5, 64.0, 0.5),
+            "dry ground 65 blocks away is outside the search radius"
+        );
+    }
+
+    #[test]
+    fn saved_inside_solid_is_lifted_to_surface() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 70, SOLID);
+        let mut get = lookup(&column);
+        // Buried at cfg-style Y=64 under a surface at 70.
+        assert_eq!(
+            resolve_saved_y_with(&mut get, &classify, 0.5, 64.0, 0.5),
+            71.0
+        );
+    }
+
+    #[test]
+    fn saved_clear_position_is_preserved_exactly() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 63, SOLID);
+        let mut get = lookup(&column);
+        assert_eq!(
+            resolve_saved_y_with(&mut get, &classify, 0.5, 64.25, 0.5),
+            64.25
+        );
+    }
+
+    #[test]
+    fn saved_in_fluid_is_not_lifted() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 60, SOLID);
+        fill(&mut column, 0, 0, 61, 63, FLUID);
+        let mut get = lookup(&column);
+        assert_eq!(
+            resolve_saved_y_with(&mut get, &classify, 0.5, 62.0, 0.5),
+            62.0
+        );
+    }
+
+    #[test]
+    fn saved_with_solid_head_only_is_lifted_one_block_clear() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 63, SOLID);
+        fill(&mut column, 0, 0, 65, 65, SOLID);
+        let mut get = lookup(&column);
+        assert_eq!(
+            resolve_saved_y_with(&mut get, &classify, 0.5, 64.0, 0.5),
+            66.0
+        );
+    }
+
+    #[test]
+    fn saved_inside_leaves_is_lifted_above_canopy() {
+        let mut column = HashMap::new();
+        fill(&mut column, 0, 0, -64, 70, SOLID);
+        fill(&mut column, 0, 0, 71, 72, LEAVES);
+        let mut get = lookup(&column);
+        assert_eq!(
+            resolve_saved_y_with(&mut get, &classify, 0.5, 71.0, 0.5),
+            73.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod streamer_tests {
+    use super::*;
+
+    fn request(cx: i32, cz: i32) -> ChunkSyncRequest {
+        ChunkSyncRequest {
+            dim: crate::world::worldgen::DimensionId::Overworld,
+            cx,
+            cz,
+            view_distance: 2,
+            force: false,
+        }
+    }
+
+    #[test]
+    fn rapid_requests_coalesce_to_latest_only() {
+        let shared = StreamerShared::new(HashSet::new());
+        shared.request(request(1, 0));
+        shared.request(request(2, 0));
+        assert_eq!(
+            shared.take_pending(),
+            Some(request(2, 0)),
+            "only the latest desired center runs; intermediate centers are skipped"
+        );
+        assert_eq!(shared.take_pending(), None);
+    }
+
+    #[test]
+    fn requests_queued_during_a_sync_skip_intermediate_centers() {
+        let shared = StreamerShared::new(HashSet::new());
+        // Simulate the streamer taking the first request as in-flight.
+        shared.request(request(1, 0));
+        let _in_flight = shared.take_pending().expect("first request taken");
+        // Two more centers arrive while that sync runs.
+        shared.request(request(2, 0));
+        shared.request(request(3, 0));
+        assert_eq!(
+            shared.take_pending(),
+            Some(request(3, 0)),
+            "the middle center must never run once superseded"
+        );
+        assert!(!shared.has_pending());
+    }
+
+    #[test]
+    fn completed_sync_key_ignores_force_flag() {
+        let mut completed = request(4, -2);
+        completed.force = true;
+        assert!(sync_key_matches(completed, request(4, -2)));
+        assert!(!sync_key_matches(request(4, -2), request(4, -3)));
+        let mut wider = request(4, -2);
+        wider.view_distance = 3;
+        assert!(!sync_key_matches(request(4, -2), wider));
+    }
+
+    #[test]
+    fn close_is_terminal_for_the_wait_loop() {
+        let shared = StreamerShared::new(HashSet::new());
+        shared.request(request(1, 1));
+        shared.close();
+        assert!(shared.is_closed());
     }
 }
