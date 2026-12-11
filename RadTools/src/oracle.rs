@@ -28,11 +28,14 @@ pub struct WorldgenOracleArgs {
     pub biome_parameters: Option<PathBuf>,
     /// Whether to enable the datapack's data-driven placed-feature ore pass.
     pub data_driven_features: bool,
+    /// Whether to enable the statistical worm carver pass.
+    pub statistical_carvers: bool,
 }
 
 impl WorldgenOracleArgs {
     /// Parses `--world-dir`, `--seed`, `--package` and the optional `--radius`,
-    /// `--datapack`, `--biome-parameters`, and `--data-driven-features` flag.
+    /// `--datapack`, `--biome-parameters`, `--data-driven-features` and
+    /// `--statistical-carvers` flags.
     pub fn parse(args: &[std::ffi::OsString]) -> Result<Self, String> {
         let mut world_dir = None;
         let mut seed = None;
@@ -41,10 +44,15 @@ impl WorldgenOracleArgs {
         let mut datapack = None;
         let mut biome_parameters = None;
         let mut data_driven_features = false;
+        let mut statistical_carvers = false;
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             if flag.to_str() == Some("--data-driven-features") {
                 data_driven_features = true;
+                continue;
+            }
+            if flag.to_str() == Some("--statistical-carvers") {
+                statistical_carvers = true;
                 continue;
             }
             let value = iter
@@ -79,6 +87,7 @@ impl WorldgenOracleArgs {
             datapack,
             biome_parameters,
             data_driven_features,
+            statistical_carvers,
         })
     }
 
@@ -114,6 +123,7 @@ pub fn run(args: &WorldgenOracleArgs) -> Result<String, String> {
         None => VanillaOverworldGenerator::new(args.seed),
     };
     let generator = generator.with_data_driven_features(args.data_driven_features);
+    let generator = generator.with_statistical_carvers(args.statistical_carvers);
     let generator = match &args.biome_parameters {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -293,6 +303,7 @@ mod tests {
             "--radius",
             "3",
             "--data-driven-features",
+            "--statistical-carvers",
         ]
         .iter()
         .map(Into::into)
@@ -303,6 +314,7 @@ mod tests {
         assert_eq!(parsed.package, PathBuf::from("versions/26.3"));
         assert_eq!(parsed.radius, 3);
         assert!(parsed.data_driven_features);
+        assert!(parsed.statistical_carvers);
         assert_eq!(parsed.chunk_coords().len(), 49);
         assert!(WorldgenOracleArgs::parse(&[]).is_err());
     }
