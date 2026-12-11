@@ -321,6 +321,12 @@ pub struct WorldgenPalette {
     pub sand: u16,
     /// Sandstone state ID.
     pub sandstone: u16,
+    /// Chiseled sandstone state ID.
+    pub chiseled_sandstone: u16,
+    /// Gravel state ID.
+    pub gravel: u16,
+    /// Packed ice state ID.
+    pub packed_ice: u16,
     /// Snow block state ID.
     pub snow_block: u16,
     /// Terracotta state ID.
@@ -401,6 +407,8 @@ pub struct WorldgenPalette {
     pub pale_oak_leaves: u16,
     /// Oak planks state ID.
     pub oak_planks: u16,
+    /// Dark oak planks state ID.
+    pub dark_oak_planks: u16,
     /// Cobblestone state ID.
     pub cobblestone: u16,
     /// Mossy cobblestone state ID.
@@ -548,6 +556,9 @@ impl WorldgenPalette {
             grass_block,
             sand,
             sandstone: opt("minecraft:sandstone", sand),
+            chiseled_sandstone: opt("minecraft:chiseled_sandstone", sand),
+            gravel: opt("minecraft:gravel", dirt),
+            packed_ice: opt("minecraft:packed_ice", stone),
             snow_block: opt("minecraft:snow_block", stone),
             terracotta: opt("minecraft:terracotta", sand),
             emerald_ore: opt("minecraft:emerald_ore", diamond_ore),
@@ -603,6 +614,7 @@ impl WorldgenPalette {
             pale_oak_log: opt("minecraft:pale_oak_log", oak_log),
             pale_oak_leaves: leaves("minecraft:pale_oak_leaves", oak_leaves),
             oak_planks: opt("minecraft:oak_planks", oak_log),
+            dark_oak_planks: opt("minecraft:dark_oak_planks", oak_log),
             cobblestone,
             mossy_cobblestone,
             obsidian,
@@ -1290,6 +1302,10 @@ mod tests {
             grass_block: 4,
             sand: 5,
             sandstone: 5,
+            chiseled_sandstone: 5,
+            gravel: 5,
+            packed_ice: 5,
+            dark_oak_planks: 5,
             snow_block: 5,
             terracotta: 5,
             emerald_ore: 9,
@@ -1396,6 +1412,10 @@ mod tests {
             grass_block: 5,
             sand: 6,
             sandstone: 7,
+            chiseled_sandstone: 7,
+            gravel: 7,
+            packed_ice: 7,
+            dark_oak_planks: 7,
             snow_block: 7,
             terracotta: 7,
             emerald_ore: 9,

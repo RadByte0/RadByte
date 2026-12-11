@@ -1063,13 +1063,14 @@ impl VanillaOverworldGenerator {
             self.biome_table
                 .lookup_name(self.sample_climate(wx, SEA_LEVEL, wz))
         };
+        let height_at = |wx: i32, wz: i32| self.surface_height_at(wx, wz);
         structures::place_structures_in_chunk_with_templates(
             self.seed,
             cx,
             cz,
             &mut col,
-            &surface_ys,
             &biome_at,
+            &height_at,
             &palette.structures,
             &self.structure_templates,
         );

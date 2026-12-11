@@ -10,12 +10,23 @@ use crate::world::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 
 #[derive(Debug, Clone, Copy)]
 pub struct StructurePalette {
+    pub air: u16,
     pub cobblestone: u16,
     pub stone_bricks: u16,
     pub obsidian: u16,
     pub oak_planks: u16,
     pub sandstone: u16,
     pub end_portal_frame: u16,
+    pub sand: u16,
+    pub chiseled_sandstone: u16,
+    pub dark_oak_planks: u16,
+    pub dark_oak_log: u16,
+    pub oak_log: u16,
+    pub snow_block: u16,
+    pub packed_ice: u16,
+    pub chest: u16,
+    pub tnt: u16,
+    pub mossy_cobblestone: u16,
 }
 
 impl StructurePalette {
@@ -23,12 +34,23 @@ impl StructurePalette {
     #[must_use]
     pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
         Self {
+            air: pal.air,
             cobblestone: pal.cobblestone,
             stone_bricks: pal.stone_bricks,
             obsidian: pal.obsidian,
             oak_planks: pal.oak_planks,
             sandstone: pal.sandstone,
             end_portal_frame: pal.end_portal_frame,
+            sand: pal.sand,
+            chiseled_sandstone: pal.chiseled_sandstone,
+            dark_oak_planks: pal.dark_oak_planks,
+            dark_oak_log: pal.dark_oak_log,
+            oak_log: pal.oak_log,
+            snow_block: pal.snow_block,
+            packed_ice: pal.packed_ice,
+            chest: pal.chest,
+            tnt: pal.tnt,
+            mossy_cobblestone: pal.mossy_cobblestone,
         }
     }
 }
@@ -36,12 +58,23 @@ impl StructurePalette {
 impl Default for StructurePalette {
     fn default() -> Self {
         Self {
+            air: 0,
             cobblestone: 33,
             stone_bricks: 34,
             obsidian: 35,
             oak_planks: 36,
             sandstone: 37,
             end_portal_frame: 38,
+            sand: 39,
+            chiseled_sandstone: 40,
+            dark_oak_planks: 41,
+            dark_oak_log: 42,
+            oak_log: 43,
+            snow_block: 44,
+            packed_ice: 45,
+            chest: 46,
+            tnt: 47,
+            mossy_cobblestone: 48,
         }
     }
 }
@@ -58,6 +91,9 @@ pub enum StructureKind {
     Shipwreck,
     OceanRuin,
     AbandonedCamp,
+    Igloo,
+    SwampHut,
+    BuriedTreasure,
 }
 
 /// Structures that have a whole-structure (or single-building) template in
@@ -110,6 +146,36 @@ const PLACEMENT_SETS: &[PlacementSet] = &[
         separation: 8,
         salt: 91231127,
     },
+    PlacementSet {
+        kind: StructureKind::Igloo,
+        spacing: 32,
+        separation: 8,
+        salt: 14357618,
+    },
+];
+
+/// Procedural (non-template) structure sets with their vanilla grids.
+/// Desert/jungle pyramids and swamp huts are built block by block;
+/// buried treasures use spacing 1 with a frequency roll instead.
+const PROCEDURAL_SETS: &[PlacementSet] = &[
+    PlacementSet {
+        kind: StructureKind::DesertPyramid,
+        spacing: 32,
+        separation: 8,
+        salt: 14357617,
+    },
+    PlacementSet {
+        kind: StructureKind::JunglePyramid,
+        spacing: 32,
+        separation: 8,
+        salt: 14357619,
+    },
+    PlacementSet {
+        kind: StructureKind::SwampHut,
+        spacing: 32,
+        separation: 8,
+        salt: 14357620,
+    },
 ];
 
 impl StructureKind {
@@ -127,6 +193,9 @@ impl StructureKind {
             Self::Shipwreck => "shipwreck",
             Self::OceanRuin => "underwater_ruin",
             Self::AbandonedCamp => "campsite",
+            Self::Igloo => "igloo",
+            Self::SwampHut => "swamp_hut",
+            Self::BuriedTreasure => "buried_treasure",
         }
     }
 }
@@ -225,6 +294,22 @@ fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
             bare.contains("ocean") || bare == "beach" || bare == "river" || bare == "stony_shore"
         }
         StructureKind::OceanRuin => bare.contains("ocean"),
+        StructureKind::Igloo => matches!(
+            bare,
+            "snowy_plains"
+                | "icy_spikes"
+                | "snowy_taiga"
+                | "grove"
+                | "snowy_slopes"
+                | "jagged_peaks"
+                | "frozen_peaks"
+        ),
+        StructureKind::DesertPyramid => bare == "desert",
+        StructureKind::JunglePyramid => {
+            matches!(bare, "jungle" | "sparse_jungle" | "bamboo_jungle")
+        }
+        StructureKind::SwampHut => matches!(bare, "swamp" | "mangrove_swamp"),
+        StructureKind::BuriedTreasure => matches!(bare, "beach" | "stony_shore"),
         StructureKind::AbandonedCamp => matches!(
             bare,
             "bamboo_jungle"
@@ -278,6 +363,10 @@ fn template_for_kind<'a>(
         StructureKind::PillagerOutpost => templates
             .keys()
             .filter(|key| key.contains("watchtower"))
+            .collect(),
+        StructureKind::Igloo => templates
+            .keys()
+            .filter(|key| key.as_str() == "igloo/bottom")
             .collect(),
         StructureKind::Shipwreck => templates
             .keys()
@@ -531,50 +620,275 @@ fn place_template_clipped(
 
 /// Y coordinate used as the origin when no terrain height is available.
 ///
-/// Vanilla structures follow terrain height maps; the generator passes its
-/// per-column surface heights to [`place_structures_in_chunk_with_templates`],
+/// Vanilla structures follow terrain height maps; the generator passes a
+/// chunk-independent height sampler to [`place_structures_in_chunk_with_templates`],
 /// while the legacy [`place_structures_in_chunk`] wrapper (used without
 /// templates) anchors at `y = 64`.
 pub const STRUCTURE_TEMPLATE_ORIGIN_Y: i32 = 64;
 
-/// Terrain surface Y at the structure origin column `(wx, wz)`.
-///
-/// `surface_ys` holds this chunk's column heights indexed by `lx * 16 + lz`.
-/// An origin outside the chunk (structures may start in a neighbouring chunk)
-/// uses the nearest in-chunk column. The result is clamped to the world bounds.
-fn structure_origin_y(
-    surface_ys: &[i32; 256],
+/// Salt used for the buried-treasure frequency roll (spacing-1 set).
+const STRUCTURE_TREASURE_SALT: u64 = 0x5354_5255_4354_0005;
+
+/// Sets one world block when it falls inside chunk `(chunk_x, chunk_z)` and
+/// the world height range (procedural builders clip like templates do).
+fn set_world(
+    col: &mut ChunkColumn,
     chunk_x: i32,
     chunk_z: i32,
     wx: i32,
+    wy: i32,
     wz: i32,
-) -> i32 {
-    let lx = (wx - chunk_x * 16).clamp(0, 15) as usize;
-    let lz = (wz - chunk_z * 16).clamp(0, 15) as usize;
-    surface_ys[lx * 16 + lz].clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1)
+    state: u16,
+) {
+    let (lx, lz) = (wx - chunk_x * 16, wz - chunk_z * 16);
+    if (0..16).contains(&lx)
+        && (0..16).contains(&lz)
+        && (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&wy)
+    {
+        col.set_block(lx as usize, wy, lz as usize, state);
+    }
 }
 
-/// Places structures in chunk `(cx, cz)`, using datapack templates.
+/// Procedural desert pyramid: stepped sandstone mass (21 wide, 12 high)
+/// with chiseled accents, a south entrance tunnel, and a buried treasure
+/// chamber with four chests around a TNT block.
+fn build_desert_pyramid(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    for dy in 0..12 {
+        let r: i32 = 10 - (dy / 2) * 2;
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let edge = dx.abs() == r || dz.abs() == r;
+                let accent = edge && ((dx.abs() == r && dz.abs() == r) || dx == 0 || dz == 0);
+                let block = if accent {
+                    palette.chiseled_sandstone
+                } else {
+                    palette.sandstone
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    // Entrance: two-high corridor from the south face to the centre, then
+    // a shaft down into the treasure chamber.
+    for dy in 0..2 {
+        for dx in -1..=0 {
+            for dz in 0..=10 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dy in -2..=-1 {
+        for dx in -1..=0 {
+            for dz in 0..=1 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            for dy in -3..=-2 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for (dx, dz) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+        set_world(col, cx, cz, wx + dx, base_y - 3, wz + dz, palette.chest);
+    }
+    set_world(col, cx, cz, wx, base_y - 3, wz, palette.tnt);
+}
+
+/// Procedural jungle pyramid: hollow stepped mossy-cobble shell (13 wide)
+/// with stone-brick corners, a south entrance and two interior chests.
+#[allow(clippy::too_many_arguments)]
+fn build_jungle_pyramid(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    for dy in 0..10 {
+        let r: i32 = 6 - dy / 2;
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let edge = dx.abs() == r || dz.abs() == r;
+                if !edge && dy < 9 {
+                    continue;
+                }
+                let block = if dx.abs() == r && dz.abs() == r {
+                    palette.stone_bricks
+                } else if rng.next_float() < 0.4 {
+                    palette.mossy_cobblestone
+                } else {
+                    palette.cobblestone
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 10,
+                wz + dz,
+                palette.stone_bricks,
+            );
+        }
+    }
+    for dy in 0..3 {
+        for dx in -1..=0 {
+            for dz in 4..=6 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    set_world(col, cx, cz, wx + 2, base_y + 1, wz - 2, palette.chest);
+    set_world(col, cx, cz, wx - 2, base_y + 1, wz - 2, palette.chest);
+}
+
+/// Procedural swamp hut: dark-oak legs and floor over shallow water,
+/// plank walls with a south door and window gaps, stepped plank roof.
+fn build_swamp_hut(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    for (dx, dz) in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+        for dy in -2i32..=4 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + dy,
+                wz + dz,
+                palette.dark_oak_log,
+            );
+        }
+    }
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 2,
+                wz + dz,
+                palette.dark_oak_planks,
+            );
+        }
+    }
+    for dy in 3..=5 {
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                let edge = dx.abs() == 2 || dz.abs() == 2;
+                if !edge {
+                    continue;
+                }
+                let corner = dx.abs() == 2 && dz.abs() == 2;
+                let door = dz == 2 && (-1..=0).contains(&dx) && dy <= 4;
+                let window =
+                    dy == 4 && !corner && !door && (dx == 0 || dz == 0 || dx.abs() == 2 && dz == 0);
+                if door || window {
+                    continue;
+                }
+                let block = if corner {
+                    palette.dark_oak_log
+                } else {
+                    palette.dark_oak_planks
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    for (dy, r) in [(6i32, 3i32), (7, 2), (8, 1)] {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                set_world(
+                    col,
+                    cx,
+                    cz,
+                    wx + dx,
+                    base_y + dy,
+                    wz + dz,
+                    palette.dark_oak_planks,
+                );
+            }
+        }
+    }
+    set_world(col, cx, cz, wx, base_y + 9, wz, palette.dark_oak_planks);
+}
+
+/// Places structures in chunk `(cx, cz)`, using datapack templates and
+/// procedural builders.
 ///
 /// Each entry of [`PLACEMENT_SETS`] is evaluated on its own vanilla
 /// random-spread grid (`spacing`/`separation`/`salt`): the candidate chunk
-/// for every neighbouring region is computed, and a template is stamped only
+/// for every neighbouring region is computed, and a structure is placed only
 /// when the candidate lies in or next to this chunk, the biome at the origin
 /// passes the kind's gate, and a matching template exists. Kinds without a
 /// whole-structure template (procedural pyramids/mineshafts/strongholds)
-/// place nothing — there is no placeholder geometry.
+/// place nothing — there is no placeholder geometry. [`PROCEDURAL_SETS`]
+/// (desert/jungle pyramids, swamp huts) are built block by block instead,
+/// and buried treasures use their spacing-1 frequency set. Origin biome and
+/// origin height both come from chunk-independent samplers, so a structure
+/// spilling across a chunk border uses one decision and one base Y.
 #[allow(clippy::too_many_arguments)]
 pub fn place_structures_in_chunk_with_templates(
     seed: i64,
     cx: i32,
     cz: i32,
     col: &mut ChunkColumn,
-    surface_ys: &[i32; 256],
     biome_at: &dyn Fn(i32, i32) -> &'static str,
+    height_at: &dyn Fn(i32, i32) -> i32,
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
 ) {
-    let _ = palette;
+    // Buried treasure (spacing-1 set, frequency 0.01, locate offset [9,0,9]):
+    // a chest buried two blocks under a sand patch on beach/stony shores.
+    {
+        let wx = cx * 16 + 9;
+        let wz = cz * 16 + 9;
+        let biome_name = biome_at(wx, wz);
+        let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+        if structure_biome_allowed(StructureKind::BuriedTreasure, bare) {
+            let mut rng =
+                Xoroshiro128PlusPlus::from_seed(
+                    region_seed(seed, cx, cz, STRUCTURE_TREASURE_SALT) as i64
+                );
+            if rng.next_double() < 0.01 {
+                let sy = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+                for dx in -2i32..=2 {
+                    for dz in -2i32..=2 {
+                        if dx * dx + dz * dz <= 4 {
+                            set_world(col, cx, cz, wx + dx, sy, wz + dz, palette.sand);
+                        }
+                    }
+                }
+                set_world(col, cx, cz, wx, sy - 2, wz, palette.chest);
+            }
+        }
+    }
     for set in PLACEMENT_SETS {
         let rx0 = cx.div_euclid(set.spacing);
         let rz0 = cz.div_euclid(set.spacing);
@@ -616,8 +930,79 @@ pub fn place_structures_in_chunk_with_templates(
                     continue;
                 };
                 let (rotation, mirror) = structure_transform_at(seed, rx, rz);
-                let origin_y = structure_origin_y(surface_ys, cx, cz, wx, wz);
+                let origin_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+                if set.kind == StructureKind::Igloo {
+                    // Igloos are three stacked templates sharing one
+                    // transform; place all three or nothing.
+                    if let (Some(middle), Some(top)) =
+                        (templates.get("igloo/middle"), templates.get("igloo/top"))
+                    {
+                        place_template_clipped(
+                            col,
+                            cx,
+                            cz,
+                            [wx, origin_y, wz],
+                            template,
+                            rotation,
+                            mirror,
+                        );
+                        let mid_y = origin_y + template.size[1];
+                        place_template_clipped(
+                            col,
+                            cx,
+                            cz,
+                            [wx, mid_y, wz],
+                            middle,
+                            rotation,
+                            mirror,
+                        );
+                        let top_y = mid_y + middle.size[1];
+                        place_template_clipped(col, cx, cz, [wx, top_y, wz], top, rotation, mirror);
+                    }
+                    continue;
+                }
                 place_template_clipped(col, cx, cz, [wx, origin_y, wz], template, rotation, mirror);
+            }
+        }
+    }
+    for set in PROCEDURAL_SETS {
+        let rx0 = cx.div_euclid(set.spacing);
+        let rz0 = cz.div_euclid(set.spacing);
+        for drx in -1..=1 {
+            for drz in -1..=1 {
+                let (rx, rz) = (rx0 + drx, rz0 + drz);
+                let (scx, scz) =
+                    region_structure_chunk(seed, rx, rz, set.spacing, set.separation, set.salt);
+                if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
+                    continue;
+                }
+                let wx = scx * 16 + 8;
+                let wz = scz * 16 + 8;
+                let biome_name = biome_at(wx, wz);
+                let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+                if !structure_biome_allowed(set.kind, bare) {
+                    continue;
+                }
+                let origin_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+                match set.kind {
+                    StructureKind::DesertPyramid => {
+                        build_desert_pyramid(col, cx, cz, wx, origin_y, wz, palette)
+                    }
+                    StructureKind::JunglePyramid => {
+                        let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
+                            seed,
+                            rx,
+                            rz,
+                            STRUCTURE_TRANSFORM_SALT,
+                        )
+                            as i64);
+                        build_jungle_pyramid(col, cx, cz, wx, origin_y, wz, palette, &mut rng)
+                    }
+                    StructureKind::SwampHut => {
+                        build_swamp_hut(col, cx, cz, wx, origin_y, wz, palette)
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -635,14 +1020,13 @@ pub fn place_structures_in_chunk(
     col: &mut ChunkColumn,
     palette: &StructurePalette,
 ) {
-    let surface_ys = [STRUCTURE_TEMPLATE_ORIGIN_Y; 256];
     place_structures_in_chunk_with_templates(
         seed,
         cx,
         cz,
         col,
-        &surface_ys,
         &|_, _| "minecraft:plains",
+        &|_, _| STRUCTURE_TEMPLATE_ORIGIN_Y,
         palette,
         &BTreeMap::new(),
     );
@@ -893,8 +1277,8 @@ mod tests {
             0,
             0,
             &mut wrapped,
-            &[STRUCTURE_TEMPLATE_ORIGIN_Y; 256],
             &|_, _| "minecraft:plains",
+            &|_, _| STRUCTURE_TEMPLATE_ORIGIN_Y,
             &palette,
             &BTreeMap::new(),
         );
@@ -943,16 +1327,17 @@ mod tests {
         let seed = (0..10_000)
             .find(|&candidate| region_structure_chunk(candidate, 0, 0, 34, 8, 10387312) == (0, 0))
             .expect("a seed with a village origin inside chunk (0, 0)");
-        let mut surface_ys = [MIN_WORLD_Y; 256];
-        surface_ys[8 * 16 + 8] = 70;
+        let height_at = |wx: i32, wz: i32| {
+            if wx == 8 && wz == 8 { 70 } else { MIN_WORLD_Y }
+        };
         let mut col = ChunkColumn::flat();
         place_structures_in_chunk_with_templates(
             seed,
             0,
             0,
             &mut col,
-            &surface_ys,
             &|_, _| "minecraft:plains",
+            &height_at,
             &palette,
             &templates,
         );
@@ -961,20 +1346,52 @@ mod tests {
         assert_ne!(col.get_block(8, 70, 8), palette.obsidian);
 
         // Heights beyond the world bounds are clamped into the buildable range.
-        let mut clamped_ys = [MIN_WORLD_Y; 256];
-        clamped_ys[8 * 16 + 8] = MAX_WORLD_Y_MINUS_1 + 50;
+        let height_at_clamped = |wx: i32, wz: i32| {
+            if wx == 8 && wz == 8 {
+                MAX_WORLD_Y_MINUS_1 + 50
+            } else {
+                MIN_WORLD_Y
+            }
+        };
         let mut clamped = ChunkColumn::flat();
         place_structures_in_chunk_with_templates(
             seed,
             0,
             0,
             &mut clamped,
-            &clamped_ys,
             &|_, _| "minecraft:plains",
+            &height_at_clamped,
             &palette,
             &templates,
         );
         assert_eq!(clamped.get_block(8, MAX_WORLD_Y_MINUS_1, 8), state);
+    }
+
+    #[test]
+    fn desert_pyramid_builds_tiers_entrance_and_chamber() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        build_desert_pyramid(&mut col, 0, 0, 8, 70, 8, &palette);
+        assert_eq!(col.get_block(0, 70, 0), palette.sandstone);
+        assert_eq!(col.get_block(8, 74, 2), palette.chiseled_sandstone);
+        // Centre ground floor is the entrance corridor endpoint.
+        assert_eq!(col.get_block(8, 70, 8), 0);
+        assert_eq!(col.get_block(9, 67, 9), palette.chest);
+        assert_eq!(col.get_block(8, 67, 8), palette.tnt);
+        // Entrance corridor runs from the south face to the centre.
+        assert_eq!(col.get_block(8, 70, 15), 0);
+    }
+
+    #[test]
+    fn swamp_hut_builds_legs_floor_and_roof() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        build_swamp_hut(&mut col, 0, 0, 8, 70, 8, &palette);
+        assert_eq!(col.get_block(6, 68, 6), palette.dark_oak_log);
+        assert_eq!(col.get_block(8, 72, 8), palette.dark_oak_planks);
+        assert_eq!(col.get_block(8, 79, 8), palette.dark_oak_planks);
+        // Door opening on the south wall stays air.
+        assert_eq!(col.get_block(8, 73, 10), 0);
     }
 
     #[test]
@@ -1038,8 +1455,8 @@ mod tests {
             0,
             0,
             &mut col,
-            &[70; 256],
             &|_, _| "minecraft:ocean",
+            &|_, _| 70,
             &palette,
             &templates,
         );
@@ -1051,6 +1468,145 @@ mod tests {
                         col.get_block(x, y, z),
                         flat.get_block(x, y, z),
                         "ocean biome gate leaked at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jungle_pyramid_builds_hollow_shell_with_chests() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        let mut rng = Xoroshiro128PlusPlus::from_seed(3);
+        build_jungle_pyramid(&mut col, 0, 0, 8, 70, 8, &palette, &mut rng);
+        let edge = col.get_block(8, 70, 2);
+        assert!(edge == palette.cobblestone || edge == palette.mossy_cobblestone);
+        assert_eq!(col.get_block(14, 70, 14), palette.stone_bricks);
+        assert_eq!(col.get_block(8, 71, 8), 0, "interior must stay hollow");
+        assert_eq!(col.get_block(10, 71, 6), palette.chest);
+        assert_eq!(col.get_block(7, 70, 14), 0, "entrance must be carved");
+    }
+
+    #[test]
+    fn igloo_stacks_three_templates_or_places_nothing() {
+        let palette = StructurePalette::default();
+        let part = |state: u16| ResolvedStructureTemplate {
+            size: [1, 1, 1],
+            blocks: vec![([0, 0, 0], state)],
+        };
+        let templates = BTreeMap::from([
+            ("igloo/bottom".to_owned(), part(11)),
+            ("igloo/middle".to_owned(), part(22)),
+            ("igloo/top".to_owned(), part(33)),
+        ]);
+        let seed = (0..10_000)
+            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 32, 8, 14357618) == (0, 0))
+            .expect("a seed with an igloo origin inside chunk (0, 0)");
+        let mut col = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut col,
+            &|_, _| "minecraft:snowy_plains",
+            &|_, _| 70,
+            &palette,
+            &templates,
+        );
+        assert_eq!(col.get_block(8, 70, 8), 11);
+        assert_eq!(col.get_block(8, 71, 8), 22);
+        assert_eq!(col.get_block(8, 72, 8), 33);
+
+        let incomplete: BTreeMap<String, ResolvedStructureTemplate> = BTreeMap::from([
+            ("igloo/bottom".to_owned(), part(11)),
+            ("igloo/middle".to_owned(), part(22)),
+        ]);
+        let mut bare = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut bare,
+            &|_, _| "minecraft:snowy_plains",
+            &|_, _| 70,
+            &palette,
+            &incomplete,
+        );
+        assert_eq!(
+            bare.get_block(8, 70, 8),
+            0,
+            "incomplete igloo must place nothing"
+        );
+        assert_eq!(bare.get_block(8, 71, 8), 0);
+    }
+
+    #[test]
+    fn buried_treasure_places_chest_under_sand_on_beach_only() {
+        let palette = StructurePalette::default();
+        let seed = (0..100_000)
+            .find(|&candidate| {
+                let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
+                    candidate,
+                    0,
+                    0,
+                    STRUCTURE_TREASURE_SALT,
+                ) as i64);
+                rng.next_double() < 0.01
+            })
+            .expect("a seed passing the treasure frequency roll");
+        let mut col = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut col,
+            &|_, _| "minecraft:beach",
+            &|_, _| 70,
+            &palette,
+            &BTreeMap::new(),
+        );
+        assert_eq!(col.get_block(9, 68, 9), palette.chest);
+        assert_eq!(col.get_block(9, 70, 9), palette.sand);
+
+        let mut ocean = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut ocean,
+            &|_, _| "minecraft:ocean",
+            &|_, _| 70,
+            &palette,
+            &BTreeMap::new(),
+        );
+        assert_ne!(ocean.get_block(9, 68, 9), palette.chest);
+    }
+
+    #[test]
+    fn desert_pyramid_is_gated_to_desert_biomes() {
+        let palette = StructurePalette::default();
+        let seed = (0..10_000)
+            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 32, 8, 14357617) == (0, 0))
+            .expect("a seed with a desert pyramid origin inside chunk (0, 0)");
+        let mut col = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut col,
+            &|_, _| "minecraft:ocean",
+            &|_, _| 70,
+            &palette,
+            &BTreeMap::new(),
+        );
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    assert_ne!(
+                        col.get_block(x, y, z),
+                        palette.sandstone,
+                        "pyramid built in ocean at ({x}, {y}, {z})"
                     );
                 }
             }
