@@ -477,6 +477,14 @@ pub struct WorldgenPalette {
     pub nether_gold_ore: u16,
     /// Glowstone state ID.
     pub glowstone: u16,
+    /// Prismarine state ID.
+    pub prismarine: u16,
+    /// Prismarine bricks state ID.
+    pub prismarine_bricks: u16,
+    /// Dark prismarine state ID.
+    pub dark_prismarine: u16,
+    /// Sea lantern state ID.
+    pub sea_lantern: u16,
     /// Netherrack state ID.
     pub netherrack: u16,
     /// Soul sand state ID.
@@ -665,6 +673,10 @@ impl WorldgenPalette {
             crimson_nylium,
             warped_nylium,
             glowstone: opt("minecraft:glowstone", netherrack),
+            prismarine: opt("minecraft:prismarine", stone),
+            prismarine_bricks: opt("minecraft:prismarine_bricks", stone),
+            dark_prismarine: opt("minecraft:dark_prismarine", stone),
+            sea_lantern: opt("minecraft:sea_lantern", netherrack),
             stone_bricks: opt("minecraft:stone_bricks", stone),
             purpur_block: opt("minecraft:purpur_block", end_stone),
             chorus_plant: opt("minecraft:chorus_plant", air),
@@ -1396,6 +1408,10 @@ mod tests {
             crimson_nylium: 12,
             warped_nylium: 12,
             glowstone: 12,
+            prismarine: 12,
+            prismarine_bricks: 12,
+            dark_prismarine: 12,
+            sea_lantern: 12,
             netherrack: 12,
             end_stone: 13,
             sugar_cane: 12,
@@ -1506,6 +1522,10 @@ mod tests {
             crimson_nylium: 12,
             warped_nylium: 12,
             glowstone: 12,
+            prismarine: 12,
+            prismarine_bricks: 12,
+            dark_prismarine: 12,
+            sea_lantern: 12,
             netherrack: 12,
             end_stone: 13,
             sugar_cane: 12,

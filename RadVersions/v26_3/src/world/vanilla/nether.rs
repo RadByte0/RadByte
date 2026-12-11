@@ -139,7 +139,15 @@ impl VanillaNetherGenerator {
     /// `legacy_random_source=true`, and the exact legacy noise-seed
     /// derivation is not yet proven, so this path produces correct-shaped
     /// terrain with modern-seeded noise permutations — statistically
-    /// vanilla-like, not seed-identical. Biome spans are likewise still the
+    /// vanilla-like, not seed-identical. A black-box fitting sweep over
+    /// ~800 candidate legacy derivations (fork/sequential factories,
+    /// hash-name variants, positional draws, bounded-draw flavours)
+    /// against a seed-42 baseline found no terrain derivation standing
+    /// out from chance (best ≈62% vs 46% modern control, far from exact),
+    /// so no candidate is adopted; the remaining lead is that RadByte's
+    /// `OldBlendedNoise` sampling itself may differ from vanilla in a
+    /// sign-changing way, which must be re-derived before reseeding.
+    /// Biome spans are likewise still the
     /// heuristic [`Self::biome_at`] thresholds (vanilla spans are hardcoded
     /// in Java, not in the datapack).
     pub fn from_datapack_checked(

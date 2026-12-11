@@ -29,6 +29,10 @@ pub struct StructurePalette {
     pub mossy_cobblestone: u16,
     pub bedrock: u16,
     pub lava: u16,
+    pub prismarine: u16,
+    pub prismarine_bricks: u16,
+    pub dark_prismarine: u16,
+    pub sea_lantern: u16,
 }
 
 impl StructurePalette {
@@ -55,6 +59,10 @@ impl StructurePalette {
             mossy_cobblestone: pal.mossy_cobblestone,
             bedrock: pal.bedrock,
             lava: pal.lava,
+            prismarine: pal.prismarine,
+            prismarine_bricks: pal.prismarine_bricks,
+            dark_prismarine: pal.dark_prismarine,
+            sea_lantern: pal.sea_lantern,
         }
     }
 }
@@ -81,6 +89,10 @@ impl Default for StructurePalette {
             mossy_cobblestone: 48,
             bedrock: 49,
             lava: 50,
+            prismarine: 51,
+            prismarine_bricks: 52,
+            dark_prismarine: 53,
+            sea_lantern: 54,
         }
     }
 }
@@ -100,6 +112,7 @@ pub enum StructureKind {
     Igloo,
     SwampHut,
     BuriedTreasure,
+    OceanMonument,
 }
 
 /// Structures that have a whole-structure (or single-building) template in
@@ -183,6 +196,12 @@ const PROCEDURAL_SETS: &[PlacementSet] = &[
         separation: 8,
         salt: 14357620,
     },
+    PlacementSet {
+        kind: StructureKind::OceanMonument,
+        spacing: 32,
+        separation: 5,
+        salt: 10387313,
+    },
 ];
 
 impl StructureKind {
@@ -203,6 +222,7 @@ impl StructureKind {
             Self::Igloo => "igloo",
             Self::SwampHut => "swamp_hut",
             Self::BuriedTreasure => "buried_treasure",
+            Self::OceanMonument => "ocean_monument",
         }
     }
 }
@@ -317,6 +337,12 @@ fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
         }
         StructureKind::SwampHut => matches!(bare, "swamp" | "mangrove_swamp"),
         StructureKind::BuriedTreasure => matches!(bare, "beach" | "stony_shore"),
+        // Vanilla gate: the `has_structure/ocean_monument` biome tag
+        // (`#is_deep_ocean`); the surrounding-biome tag is not modelled.
+        StructureKind::OceanMonument => matches!(
+            bare,
+            "deep_ocean" | "deep_cold_ocean" | "deep_frozen_ocean" | "deep_lukewarm_ocean"
+        ),
         StructureKind::AbandonedCamp => matches!(
             bare,
             "bamboo_jungle"
@@ -934,6 +960,156 @@ fn build_mineshaft(
     }
 }
 
+/// Procedural ocean monument: a 57×57 prismarine platform on the ocean
+/// floor carrying a hollow main hall (33×33, sea-lantern studded brick
+/// roof), four corner towers with stepped dark-prismarine caps and
+/// lantern finials, and four wing boxes. This approximates the vanilla
+/// monument's massing and materials only — interior rooms, the elder
+/// guardian chamber and guardian spawns are not modelled. Interiors are
+/// carved air (the monument is hollow), so the builder overwrites
+/// terrain and water alike.
+#[allow(clippy::too_many_arguments)]
+fn build_ocean_monument(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    origin_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    let base_y = (origin_y - 2).clamp(MIN_WORLD_Y + 2, MAX_WORLD_Y_MINUS_1 - 24);
+    // Base platform (57×57, two layers) with a dark-prismarine trim line.
+    for dy in 0..=1i32 {
+        for dx in -28..=28i32 {
+            for dz in -28..=28i32 {
+                let block = if dy == 1 && (dx.abs() == 28 || dz.abs() == 28) {
+                    palette.dark_prismarine
+                } else {
+                    palette.prismarine
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    // One hollow box: carve its volume, then lay floor and perimeter
+    // walls (`cx/cz` here are the box centre offsets from the monument
+    // centre, folded into `ox`/`oz`).
+    let hollow_box =
+        |col: &mut ChunkColumn, ox: i32, oz: i32, hx: i32, hz: i32, y0: i32, y1: i32, wall: u16| {
+            for dy in y0..=y1 {
+                for dx in -hx..=hx {
+                    for dz in -hz..=hz {
+                        set_world(
+                            col,
+                            cx,
+                            cz,
+                            wx + ox + dx,
+                            base_y + dy,
+                            wz + oz + dz,
+                            palette.air,
+                        );
+                    }
+                }
+            }
+            for dx in -hx..=hx {
+                for dz in -hz..=hz {
+                    set_world(col, cx, cz, wx + ox + dx, base_y + y0, wz + oz + dz, wall);
+                    if dx.abs() == hx || dz.abs() == hz {
+                        for dy in y0..=y1 {
+                            set_world(col, cx, cz, wx + ox + dx, base_y + dy, wz + oz + dz, wall);
+                        }
+                    }
+                }
+            }
+        };
+    // Main hall and wings.
+    hollow_box(col, 0, 0, 16, 16, 2, 13, palette.prismarine);
+    hollow_box(col, -22, 0, 6, 8, 2, 9, palette.prismarine);
+    hollow_box(col, 22, 0, 6, 8, 2, 9, palette.prismarine);
+    hollow_box(col, 0, -22, 8, 6, 2, 9, palette.prismarine);
+    hollow_box(col, 0, 22, 8, 6, 2, 9, palette.prismarine);
+    // Hall roof: prismarine-brick slab one block wider than the hall,
+    // with sea lanterns studding the grid joints.
+    for dx in -17..=17 {
+        for dz in -17..=17 {
+            let block = if dx % 8 == 0 && dz % 8 == 0 {
+                palette.sea_lantern
+            } else {
+                palette.prismarine_bricks
+            };
+            set_world(col, cx, cz, wx + dx, base_y + 14, wz + dz, block);
+        }
+    }
+    // Wing roofs.
+    for (ox, oz, hx, hz) in [(-22, 0, 6, 8), (22, 0, 6, 8), (0, -22, 8, 6), (0, 22, 8, 6)] {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                set_world(
+                    col,
+                    cx,
+                    cz,
+                    wx + ox + dx,
+                    base_y + 10,
+                    wz + oz + dz,
+                    palette.prismarine_bricks,
+                );
+            }
+        }
+    }
+    // Corner towers with stepped caps and lantern finials.
+    for (ox, oz) in [(-22, -22), (-22, 22), (22, -22), (22, 22)] {
+        hollow_box(col, ox, oz, 5, 5, 2, 17, palette.prismarine);
+        for (dy, half) in [(18, 5), (19, 3), (20, 1)] {
+            for dx in -half..=half {
+                for dz in -half..=half {
+                    set_world(
+                        col,
+                        cx,
+                        cz,
+                        wx + ox + dx,
+                        base_y + dy,
+                        wz + oz + dz,
+                        palette.dark_prismarine,
+                    );
+                }
+            }
+        }
+        set_world(
+            col,
+            cx,
+            cz,
+            wx + ox,
+            base_y + 21,
+            wz + oz,
+            palette.sea_lantern,
+        );
+    }
+    // Sea-lantern studs in the hall walls at mid-height.
+    for along in (-16..=16).step_by(4) {
+        for (dx, dz) in [(along, -16), (along, 16), (-16, along), (16, along)] {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 8,
+                wz + dz,
+                palette.sea_lantern,
+            );
+        }
+    }
+    // South entrance: gaps in the hall's south wall (wz+16) and in the
+    // south wing's outer wall (wz+28), so the hall is reachable from
+    // outside through the wing interior.
+    for dx in -1..=1 {
+        for dy in 2..=4 {
+            set_world(col, cx, cz, wx + dx, base_y + dy, wz + 16, palette.air);
+            set_world(col, cx, cz, wx + dx, base_y + dy, wz + 28, palette.air);
+        }
+    }
+}
+
 /// Procedural stronghold portal room: a carved stone-brick chamber
 /// (13×11 footprint, 8 high) around a lava basin, a raised platform and
 /// the 12-block end-portal frame ring (eye-less; inserting eyes and
@@ -1249,12 +1425,19 @@ pub fn place_structures_in_chunk_with_templates(
     for set in PROCEDURAL_SETS {
         let rx0 = cx.div_euclid(set.spacing);
         let rz0 = cz.div_euclid(set.spacing);
+        // Ocean monuments span 57 blocks, so chunks up to two away from
+        // the candidate chunk must rebuild (and clip) their share.
+        let reach = if set.kind == StructureKind::OceanMonument {
+            2
+        } else {
+            1
+        };
         for drx in -1..=1 {
             for drz in -1..=1 {
                 let (rx, rz) = (rx0 + drx, rz0 + drz);
                 let (scx, scz) =
                     region_structure_chunk(seed, rx, rz, set.spacing, set.separation, set.salt);
-                if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
+                if (scx - cx).abs() > reach || (scz - cz).abs() > reach {
                     continue;
                 }
                 let wx = scx * 16 + 8;
@@ -1281,6 +1464,9 @@ pub fn place_structures_in_chunk_with_templates(
                     }
                     StructureKind::SwampHut => {
                         build_swamp_hut(col, cx, cz, wx, origin_y, wz, palette)
+                    }
+                    StructureKind::OceanMonument => {
+                        build_ocean_monument(col, cx, cz, wx, origin_y, wz, palette)
                     }
                     _ => {}
                 }
@@ -2008,6 +2194,118 @@ mod tests {
         );
         // No void above the corridor ceiling in the neighbour chunk.
         assert_ne!(south.get_block(7, 51, 0), 0);
+    }
+
+    #[test]
+    fn ocean_monument_builds_platform_hall_and_lanterns() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        build_ocean_monument(&mut col, 0, 0, 8, 42, 8, &palette);
+        // base_y = origin_y - 2 = 40: platform slab at dy0, hall roof at
+        // dy14 (y=54) with a sea lantern stud at its centre grid joint.
+        assert_eq!(col.get_block(8, 40, 8), palette.prismarine);
+        assert_eq!(col.get_block(0, 40, 0), palette.prismarine);
+        assert_eq!(col.get_block(8, 54, 8), palette.sea_lantern);
+        assert_eq!(col.get_block(9, 54, 8), palette.prismarine_bricks);
+        // Hall interior is carved air (flat terrain was solid here).
+        assert_eq!(col.get_block(8, 45, 8), 0);
+        assert_eq!(col.get_block(8, 50, 8), 0);
+
+        // Placement integration: deep-ocean biome gate on the procedural
+        // set (spacing 32, separation 5, salt 10387313).
+        let seed = (0..10_000)
+            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 32, 5, 10387313) == (0, 0))
+            .expect("a seed with a monument candidate in chunk (0, 0)");
+        let mut placed = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut placed,
+            &|_, _| "minecraft:deep_ocean",
+            &|_, _| 40,
+            &palette,
+            &BTreeMap::new(),
+        );
+        let mut bricks = 0;
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    if placed.get_block(x, y, z) == palette.prismarine_bricks {
+                        bricks += 1;
+                    }
+                }
+            }
+        }
+        assert!(bricks > 0, "monument roof must reach the candidate chunk");
+
+        // Wrong biome: nothing built.
+        let mut ocean = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut ocean,
+            &|_, _| "minecraft:ocean",
+            &|_, _| 40,
+            &palette,
+            &BTreeMap::new(),
+        );
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    assert_ne!(ocean.get_block(x, y, z), palette.prismarine_bricks);
+                }
+            }
+        }
+
+        // Reach: chunks two away from the candidate still receive their
+        // platform strip (footprint ±28 around the candidate centre).
+        for (ccx, local_x) in [(2, 0usize), (-2, 15usize)] {
+            let mut edge = ChunkColumn::flat();
+            place_structures_in_chunk_with_templates(
+                seed,
+                ccx,
+                0,
+                &mut edge,
+                &|_, _| "minecraft:deep_ocean",
+                &|_, _| 40,
+                &palette,
+                &BTreeMap::new(),
+            );
+            assert_eq!(
+                edge.get_block(local_x, 38, 8),
+                palette.prismarine,
+                "platform strip missing in reach-2 chunk {ccx}"
+            );
+        }
+
+        // Tower finial + wing/entrance geometry, seen from the chunks
+        // that actually contain them (centre world (8, 8), base_y=40).
+        let mut tower_chunk = ChunkColumn::flat();
+        build_ocean_monument(&mut tower_chunk, 1, 1, 8, 42, 8, &palette);
+        // South-east tower finial at world (30, 61, 30) -> local (14, 14).
+        assert_eq!(tower_chunk.get_block(14, 61, 14), palette.sea_lantern);
+        // Its north wall at world (30, 50, 25) -> local (14, 50, 9).
+        assert_eq!(tower_chunk.get_block(14, 50, 9), palette.prismarine);
+
+        let mut wing_chunk = ChunkColumn::flat();
+        build_ocean_monument(&mut wing_chunk, 0, 1, 8, 42, 8, &palette);
+        // South wing roof at world (8, 50, 31) -> local (8, 50, 15).
+        assert_eq!(wing_chunk.get_block(8, 50, 15), palette.prismarine_bricks);
+        // Entrance gaps: hall south wall world z=24 -> local 8; wing
+        // outer wall world z=36 -> local 4. Both open at dy2..=4.
+        assert_eq!(wing_chunk.get_block(8, 43, 8), 0);
+        assert_eq!(wing_chunk.get_block(8, 43, 4), 0);
+
+        // Clamp: an absurd origin height keeps the finial inside the
+        // world (base_y clamped to MAX-1-24, finial at +21).
+        let mut clamped = ChunkColumn::flat();
+        build_ocean_monument(&mut clamped, 1, 1, 8, 1000, 8, &palette);
+        assert_eq!(
+            clamped.get_block(14, MAX_WORLD_Y_MINUS_1 - 3, 14),
+            palette.sea_lantern
+        );
     }
 
     /// Synthetic provider extended with one property-carrying block.
