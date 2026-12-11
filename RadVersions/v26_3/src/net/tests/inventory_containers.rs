@@ -164,6 +164,7 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
 
     let (mut p1, mut buf1) = connect_test_player(addr, "smelt_alice").await;
     wait_for_player(&state, "smelt_alice").await;
+    drain_pending_packets(&mut p1, &mut buf1).await;
 
     // Right-click the placed furnace at (2, 64, 2)
     send_packet(
@@ -187,7 +188,8 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
     let mut saw_content = false;
     let mut saw_data = false;
     let mut state_id = 0i32;
-    for _ in 0..32 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(300),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -262,7 +264,8 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
     .unwrap();
 
     let mut took_stone = false;
-    for _ in 0..24 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(300),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -306,8 +309,8 @@ async fn e2e_furnace_ui_smelts_and_persists_across_reload() {
 async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync() {
     use bytes::BytesMut;
     use rad_core::packet::play::{
-        ChatCommand, ContainerClick, ContainerClose, ContainerSetContent, ItemComponentPatch,
-        ItemStack, OpenScreen, SimpleSlot,
+        ChatCommand, ContainerClick, ContainerClose, ContainerSetContent,
+        ContainerSetContentStacks, ItemComponentPatch, ItemStack, OpenScreen, SimpleSlot,
     };
 
     // 1. ItemStack with data components roundtrips wire + persistence
@@ -354,7 +357,9 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     let mut cfg = test_server_config(ServerForwardingMode::Modern);
     cfg.admins.insert("viewer_a".into());
-    let state = Arc::new(test_state(cfg));
+    // The datapack recipes live under `dir`; the state must use it as its
+    // world dir or startup load and `/reload` cannot see them.
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
 
     // Place a chest at (2, 64, 2) and crafting table at (3, 64, 2)
     {
@@ -374,6 +379,14 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
             state.registries.blocks.crafting_table.default_state,
         );
     }
+    // Pre-register an empty chest so first open does not populate it with
+    // structure loot; this test asserts deterministic slot-0 placement.
+    state.containers.write().ensure_chest_in(
+        crate::world::worldgen::DimensionId::Overworld,
+        2,
+        64,
+        2,
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -391,8 +404,27 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     let (mut p1, mut buf1) = connect_test_player(addr, "viewer_a").await;
     let (mut p2, mut buf2) = connect_test_player(addr, "viewer_b").await;
-    wait_for_player(&state, "viewer_a").await;
+    let viewer_a_id = wait_for_player(&state, "viewer_a").await;
     wait_for_player(&state, "viewer_b").await;
+    // The starter inventory uses legacy 777 item ids; point viewer_a's
+    // slots at the harness ids this test asserts on (slot 36 = stone for
+    // crafting, slot 39 = cobblestone for the chest deposit).
+    {
+        let inv = state.live_inventories.read()[&viewer_a_id].clone();
+        let mut inv = inv.lock().unwrap();
+        inv.slots[36] = SimpleSlot {
+            count: 64,
+            item_id: mc777::items::STONE,
+        };
+        inv.slot_components[36] = ItemComponentPatch::default();
+        inv.slots[39] = SimpleSlot {
+            count: 64,
+            item_id: mc777::items::COBBLESTONE,
+        };
+        inv.slot_components[39] = ItemComponentPatch::default();
+    }
+    drain_pending_packets(&mut p1, &mut buf1).await;
+    drain_pending_packets(&mut p2, &mut buf2).await;
     // Both players open the same chest at (2, 64, 2)
     let open_chest_pkt = UseItemOn {
         hand: VarInt(0),
@@ -406,9 +438,11 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         sequence: VarInt(1),
     };
     send_packet(&mut p1, &open_chest_pkt).await.unwrap();
+    send_packet(&mut p2, &open_chest_pkt).await.unwrap();
 
     let mut p1_chest_sid = 0;
-    for _ in 0..20 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(200),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -416,9 +450,9 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         .await
         .ok()
         .flatten()
-            && frame.id == ContainerSetContent::ID
+            && frame.id == ContainerSetContentStacks::ID
         {
-            let c = frame.decode_as::<ContainerSetContent>().unwrap();
+            let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
             if c.window_id.0 == 1 {
                 p1_chest_sid = c.state_id.0;
                 break;
@@ -428,7 +462,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     assert!(p1_chest_sid > 0, "viewer_a should open chest window 1");
     // Wait until viewer_b also finishes opening chest window 1
     let mut p2_opened = false;
-    for _ in 0..20 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(200),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -436,9 +471,9 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         .await
         .ok()
         .flatten()
-            && frame.id == ContainerSetContent::ID
+            && frame.id == ContainerSetContentStacks::ID
         {
-            let c = frame.decode_as::<ContainerSetContent>().unwrap();
+            let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
             if c.window_id.0 == 1 {
                 p2_opened = true;
                 break;
@@ -465,7 +500,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     // viewer_b MUST receive updated ContainerSetContent for window 1 with cobblestone in slot 0
     let mut p2_saw_update = false;
-    for _ in 0..24 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(250),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -473,9 +509,9 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
         .await
         .ok()
         .flatten()
-            && frame.id == ContainerSetContent::ID
+            && frame.id == ContainerSetContentStacks::ID
         {
-            let c = frame.decode_as::<ContainerSetContent>().unwrap();
+            let c = frame.decode_as::<ContainerSetContentStacks>().unwrap();
             if c.window_id.0 == 1
                 && c.slots[0].item_id == mc777::items::COBBLESTONE
                 && c.slots[0].count == 64
@@ -527,10 +563,19 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state.recipes.read().len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert_eq!(state.recipes.read().len(), 2);
 
     // viewer_a opens Crafting Table at (3, 64, 2) and crafts stone -> diamond via reloaded recipe
+    drain_pending_packets(&mut p1, &mut buf1).await;
     send_packet(
         &mut p1,
         &UseItemOn {
@@ -550,7 +595,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
 
     let mut craft_sid = 0;
     let mut saw_craft_screen = false;
-    for _ in 0..24 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(200),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -594,7 +640,8 @@ async fn e2e_block4_components_runtime_recipe_reload_and_two_viewer_chest_sync()
     .unwrap();
 
     let mut crafted_diamond = false;
-    for _ in 0..24 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
         if let Some(frame) = timeout(
             Duration::from_millis(200),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -699,6 +746,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
 
         let (mut p1, mut buf1) = connect_test_player(addr, "comp_user").await;
         wait_for_player(&state, "comp_user").await;
+        drain_pending_packets(&mut p1, &mut buf1).await;
 
         // Open chest at (2, 64, 2) -> initial ContainerSetContentStacks (window 1) includes player's
         // hotbar slot 0 at window slot 54 with full ItemComponentPatch loaded from playerdata.
@@ -721,7 +769,8 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
 
         let mut chest_sid = 0;
         let mut saw_initial_patch = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -766,7 +815,8 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
         .unwrap();
 
         let mut saw_in_chest = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -822,20 +872,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
 
         let (mut p1, mut buf1) = connect_test_player(addr, "comp_user").await;
         wait_for_player(&state2, "comp_user").await;
-        for _ in 0..120 {
-            let Some(frame) = timeout(
-                Duration::from_millis(60),
-                read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
-            )
-            .await
-            .ok()
-            .flatten() else {
-                break;
-            };
-            if frame.id == ContainerSetContentStacks::ID {
-                break;
-            }
-        }
+        drain_pending_packets(&mut p1, &mut buf1).await;
 
         // Open chest at (2, 64, 2) after full server restart
         send_packet(
@@ -857,7 +894,8 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
 
         let mut chest_sid = 0;
         let mut chest_has_patch_after_restart = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -901,7 +939,8 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
         .unwrap();
 
         let mut returned_with_patch = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -1027,36 +1066,13 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
 
         let (mut alice, mut buf_a) = connect_test_player(addr, "comp_alice").await;
         wait_for_player(&state, "comp_alice").await;
-        for _ in 0..120 {
-            let Some(frame) = timeout(
-                Duration::from_millis(60),
-                read_raw_frame(&mut alice, &mut buf_a, 1024 * 1024),
-            )
-            .await
-            .ok()
-            .flatten() else {
-                break;
-            };
-            if frame.id == ContainerSetContentStacks::ID {
-                break;
-            }
-        }
+        drain_pending_packets(&mut alice, &mut buf_a).await;
         let (mut bob, mut buf_b) = connect_test_player(addr, "comp_bob").await;
         wait_for_player(&state, "comp_bob").await;
-        for _ in 0..120 {
-            let Some(frame) = timeout(
-                Duration::from_millis(60),
-                read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
-            )
-            .await
-            .ok()
-            .flatten() else {
-                break;
-            };
-            if frame.id == ContainerSetContentStacks::ID {
-                break;
-            }
-        }
+        drain_pending_packets(&mut bob, &mut buf_b).await;
+        // Alice may receive Bob-join packets while Bob connects; drain again
+        // so her chest-open scan starts from a quiet socket.
+        drain_pending_packets(&mut alice, &mut buf_a).await;
 
         let open_chest = UseItemOn {
             hand: VarInt(0),
@@ -1073,7 +1089,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         send_packet(&mut bob, &open_chest).await.unwrap();
 
         let mut alice_sid = 0;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut alice, &mut buf_a, 1024 * 1024),
@@ -1091,7 +1108,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
             }
         }
         let mut bob_sid = 0;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
@@ -1128,7 +1146,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
 
         // Both Alice and Bob must receive the 16 apples with full components in chest slot 0.
         let mut bob_saw_16 = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(200),
                 read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
@@ -1159,10 +1178,12 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         //    right-clicks chest slot 1 (places 1, carries 7),
         //    left-clicks chest slot 2 (places 7).
         for (slot, button) in [(0i16, 1i8), (1i16, 1i8), (2i16, 0i8)] {
-            // Drain Alice's latest state_id
-            for _ in 0..8 {
+            // Drain Alice's latest state_id until the socket goes idle
+            // (capped), so the next click uses the server's current revision.
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < drain_deadline {
                 let Ok(Some(frame)) = timeout(
-                    Duration::from_millis(40),
+                    Duration::from_millis(80),
                     read_raw_frame(&mut alice, &mut buf_a, 1024 * 1024),
                 )
                 .await
@@ -1195,7 +1216,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
 
         // Bob waits for the split result (8 in slot 0, 1 in slot 1, 7 in slot 2)
         let mut bob_saw_split = false;
-        for _ in 0..32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(150),
                 read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
@@ -1243,7 +1265,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         .unwrap();
 
         let mut bob_took_7 = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(150),
                 read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
@@ -1324,7 +1347,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
             .unwrap();
         }
         let mut alice_died_hp = None;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(150),
                 read_raw_frame(&mut alice, &mut buf_a, 1024 * 1024),
@@ -1358,7 +1382,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
 
         let mut alice_respawned = false;
         let mut alice_hp_after_respawn = None;
-        for _ in 0..30 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(150),
                 read_raw_frame(&mut alice, &mut buf_a, 1024 * 1024),
@@ -1400,6 +1425,10 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         });
 
         let (mut bob, mut buf_b) = connect_test_player(addr, "comp_bob").await;
+        // Without registration the UseItemOn handler sees a dead/default
+        // session and ignores the chest click entirely.
+        wait_for_player(&state2, "comp_bob").await;
+        drain_pending_packets(&mut bob, &mut buf_b).await;
 
         send_packet(
             &mut bob,
@@ -1420,7 +1449,8 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
 
         let mut chest_conserved = false;
         let mut bob_has_7_after_restart = false;
-        for _ in 0..24 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
             if let Some(frame) = timeout(
                 Duration::from_millis(150),
                 read_raw_frame(&mut bob, &mut buf_b, 1024 * 1024),
@@ -1513,21 +1543,15 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
     let (mut picker, mut picker_buf) = connect_test_player(addr, "Picker").await;
     let (mut nether_bob, mut nether_buf) = connect_test_player(addr, "NetherBob").await;
 
+    // Sessions register after the initial chunk waves; wait for all three
+    // before indexing `state.players` / `live_inventories` below.
+    wait_for_player(&state, "Dropper").await;
+    wait_for_player(&state, "Picker").await;
+    wait_for_player(&state, "NetherBob").await;
     // Drain initial join packets for all 3 players
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    for (sock, buf) in [
-        (&mut dropper, &mut dropper_buf),
-        (&mut picker, &mut picker_buf),
-        (&mut nether_bob, &mut nether_buf),
-    ] {
-        while tokio::time::timeout(
-            Duration::from_millis(20),
-            read_raw_frame(sock, buf, 1024 * 1024),
-        )
-        .await
-        .is_ok()
-        {}
-    }
+    drain_pending_packets(&mut dropper, &mut dropper_buf).await;
+    drain_pending_packets(&mut picker, &mut picker_buf).await;
+    drain_pending_packets(&mut nether_bob, &mut nether_buf).await;
 
     // Move NetherBob to Nether and Picker away from (0, 64, 0) initially so Picker doesn't auto-pickup yet
     let (dropper_eid, picker_eid, nether_eid) = {
@@ -1865,6 +1889,22 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
 
     let state2 = Arc::new(test_state_with_world_dir(cfg, Some(temp_dir.clone())));
     assert_eq!(state2.entities.read().dropped_item_count(), 1);
+    // Anvil reload reassigns entity ids (starting at 10_000); the wire
+    // packets after restart carry the reloaded id, not `persisted_eid`
+    // from the pre-restart server.
+    let reloaded_eid = state2
+        .entities
+        .read()
+        .all_dropped_items()
+        .next()
+        .map(|item| {
+            assert_eq!(item.stack.item_id, mc777::items::STICK);
+            assert_eq!(item.stack.count, 4);
+            assert_eq!(item.stack.components, custom_comp);
+            item.entity_id
+        })
+        .expect("persisted dropped item must reload into state2");
+    let _ = persisted_eid;
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();
     let s2 = Arc::clone(&state2);
@@ -1875,9 +1915,10 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
     });
 
     let (mut late_joiner, mut late_buf) = connect_test_player(addr2, "LateJoiner").await;
+    wait_for_player(&state2, "LateJoiner").await;
     let mut saw_persisted_spawn = false;
     let mut saw_persisted_meta = false;
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
     while (!saw_persisted_spawn || !saw_persisted_meta) && tokio::time::Instant::now() < deadline2 {
         if let Ok(Some(frame)) = tokio::time::timeout(
             Duration::from_millis(100),
@@ -1887,13 +1928,13 @@ async fn dropped_item_e2e_drop_pickup_partial_concurrent_dimension_and_restart()
         {
             if frame.id == SpawnEntity::ID
                 && let Ok(s) = frame.decode_as::<SpawnEntity>()
-                && s.entity_id.0 == persisted_eid
+                && s.entity_id.0 == reloaded_eid
                 && s.entity_type.0 == mc777::entities::ITEM
             {
                 saw_persisted_spawn = true;
             } else if frame.id == SetEntityData::ID
                 && let Ok(m) = frame.decode_as::<SetEntityData>()
-                && m.entity_id.0 == persisted_eid
+                && m.entity_id.0 == reloaded_eid
                 && m.entries.iter().any(|e| {
                     e.index == 8
                         && matches!(

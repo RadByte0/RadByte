@@ -412,6 +412,23 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
             Arc::new(pkg),
             Arc::new(registries),
         ));
+        // Flatten a deterministic arena (bedrock top at y=48) around the
+        // spawn column so mob/player ground contact does not depend on
+        // generated terrain heights at the offsets this test uses.
+        {
+            let bedrock = state.registries.blocks.bedrock.default_state;
+            let mut world = state.world.write();
+            for bx in -8..24 {
+                for bz in -12..12 {
+                    for by in 40..48 {
+                        world.set_block_in(DimensionId::Overworld, bx, by, bz, bedrock);
+                    }
+                    for by in 48..80 {
+                        world.set_block_in(DimensionId::Overworld, bx, by, bz, 0);
+                    }
+                }
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 

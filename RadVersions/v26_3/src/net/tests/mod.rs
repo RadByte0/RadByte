@@ -388,6 +388,26 @@ async fn wait_for_player(state: &ServerState, username: &str) -> i32 {
     .expect("player session must register")
 }
 
+/// Drains packets already queued on the socket (initial chunk waves,
+/// inventory sync, entity spawns, ...) so a subsequent scan is not
+/// exhausted by stale frames that arrived before the action under test.
+/// Stops after a short idle gap, capped so a continuously streaming
+/// socket cannot hang the test.
+async fn drain_pending_packets(stream: &mut TcpStream, buf: &mut BytesMut) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(
+            Duration::from_millis(80),
+            read_raw_frame(stream, buf, 1024 * 1024),
+        )
+        .await
+        {
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+}
+
 async fn connect_test_player(addr: SocketAddr, name: &str) -> (TcpStream, BytesMut) {
     let (client, buf, _) = connect_test_player_with_login(addr, name).await;
     (client, buf)
