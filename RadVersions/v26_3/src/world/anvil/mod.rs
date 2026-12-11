@@ -365,18 +365,12 @@ impl ChunkColumn {
         })
     }
 
-    /// Creates a standard flat chunk (`Y = -64..48` stone, `Y = 48..64` grass/surface, `64..` air).
+    /// Creates a standard flat chunk (`Y = -64..64` solid stone, `64..` air).
     #[must_use]
     pub fn flat() -> Self {
         let mut sections = Vec::with_capacity(OVERWORLD_SECTIONS);
         for idx in 0..OVERWORLD_SECTIONS {
-            let state = if idx == 7 {
-                9
-            } else if idx < 7 {
-                1
-            } else {
-                0
-            };
+            let state = if idx < 8 { 1 } else { 0 };
             sections.push(ChunkSection::Uniform(state));
         }
         Self {

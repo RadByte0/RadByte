@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
+      - uses: actions/checkout@v4
       - name: Create release upfront
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,6 +80,15 @@ jobs:
           EOF
             gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md --generate-notes
           fi
+      - name: Upload shared license files once
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for f in LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md; do
+            if [ -f "$f" ]; then
+              gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$f" --clobber
+            fi
+          done
 
   build:
     name: Build (${{ matrix.target }})
@@ -154,6 +164,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
       - name: Upload assets to GitHub Release (Windows)
         if: ${{ startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' }}
@@ -161,6 +172,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          Remove-Item release-assets\LICENSE-MIT, release-assets\LICENSE-APACHE, release-assets\NOTICE, release-assets\THIRD_PARTY_NOTICES.md -ErrorAction SilentlyContinue
           gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets).FullName --clobber
 
   build-radbridge:

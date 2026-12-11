@@ -26,6 +26,7 @@ jobs:
           fi
           echo "No Minecraft runtime data is tracked."
 
+  verify:
     strategy:
       fail-fast: false
       matrix:
