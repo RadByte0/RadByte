@@ -1116,7 +1116,7 @@ impl GeneratorCache {
                 vanilla::nether::NetherBlockPalette::from_worldgen(&palette),
             ),
             worldgen::DimensionId::End => CachedVanillaGenerator::End(
-                Arc::new(vanilla::end::VanillaEndGenerator::new(seed)),
+                cached_end_generator(seed, datapack_path, provider),
                 vanilla::end::EndBlockPalette::from_worldgen(&palette),
             ),
         };
@@ -1187,6 +1187,28 @@ fn cached_nether_generator(
                 "vanilla nether datapack generator unavailable; falling back to the hand-written approximation"
             );
             Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed))
+        }
+    }
+}
+
+fn cached_end_generator(
+    seed: i64,
+    datapack_path: Option<&Path>,
+    provider: &dyn rad_core::registry_provider::RegistryProvider,
+) -> Arc<vanilla::end::VanillaEndGenerator> {
+    let Some(path) = datapack_path else {
+        return Arc::new(vanilla::end::VanillaEndGenerator::new(seed));
+    };
+    let pack = vanilla::datapack::VanillaDatapack::load_from_jar_or_fallback(Some(path));
+    match vanilla::end::VanillaEndGenerator::from_datapack_checked(seed, &pack, provider) {
+        Ok(generator) => Arc::new(generator),
+        Err(reason) => {
+            warn!(
+                datapack = %path.display(),
+                %reason,
+                "vanilla end datapack generator unavailable; falling back to the hand-written approximation"
+            );
+            Arc::new(vanilla::end::VanillaEndGenerator::new(seed))
         }
     }
 }

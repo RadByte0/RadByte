@@ -323,6 +323,45 @@ impl<'a> DensityResolver<'a> {
                 cache: Arc::new(RwLock::new(HashMap::new())),
             },
             "minecraft:blend_density" => child(self, "input")?,
+            "minecraft:slice" => {
+                let axis = field("axis")?
+                    .as_str()
+                    .ok_or("'minecraft:slice.axis' must be a string")?;
+                if axis != "y" {
+                    return Err(format!("slice axis '{axis}' is not supported"));
+                }
+                DensityFunction::SliceY {
+                    coordinate: number("coordinate")? as i32,
+                    input: Box::new(child(self, "input")?),
+                }
+            }
+            "minecraft:distance_to_point" => {
+                let metric = field("metric")?
+                    .as_str()
+                    .ok_or("'minecraft:distance_to_point.metric' must be a string")?;
+                if metric != "euclidean" {
+                    return Err(format!(
+                        "distance_to_point metric '{metric}' is not supported"
+                    ));
+                }
+                let point = field("point")?
+                    .as_array()
+                    .ok_or("'minecraft:distance_to_point.point' must be an array")?;
+                if point.len() != 3 {
+                    return Err(
+                        "'minecraft:distance_to_point.point' must have 3 entries".to_string()
+                    );
+                }
+                let coord = |v: &Value| {
+                    v.as_f64().ok_or_else(|| {
+                        "distance_to_point point entries must be numbers".to_string()
+                    })
+                };
+                DensityFunction::DistanceToPoint {
+                    point: [coord(&point[0])?, coord(&point[1])?, coord(&point[2])?],
+                }
+            }
+            "minecraft:end_outer_islands" => DensityFunction::EndOuterIslands,
             "minecraft:blend_alpha" => DensityFunction::Constant(1.0),
             "minecraft:blend_offset" => DensityFunction::Constant(0.0),
             // No structure density is modelled, so the beardifier contribution is zero.

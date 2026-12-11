@@ -246,6 +246,19 @@ pub enum DensityFunction {
         upper_bound: Box<DensityFunction>,
         cell_height: i32,
     },
+    /// Vanilla `slice` with `axis = "y"`: evaluates the input at a fixed Y
+    /// coordinate regardless of the query Y.
+    SliceY {
+        coordinate: i32,
+        input: Box<DensityFunction>,
+    },
+    /// Vanilla `distance_to_point` (euclidean metric only).
+    DistanceToPoint { point: [f64; 3] },
+    /// Vanilla `end_outer_islands`: a hardcoded Java island sampler with no
+    /// datapack parameters. Stubbed to a very negative constant so the
+    /// enclosing `max` picks the main-island disc; outer islands are absent
+    /// until the algorithm is fitted from a baseline.
+    EndOuterIslands,
 }
 
 impl DensityFunction {
@@ -423,6 +436,14 @@ impl DensityFunction {
                 }
                 f64::from(lower)
             }
+            Self::SliceY { coordinate, input } => input.compute(x, *coordinate, z),
+            Self::DistanceToPoint { point } => {
+                let dx = f64::from(x) - point[0];
+                let dy = f64::from(y) - point[1];
+                let dz = f64::from(z) - point[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            }
+            Self::EndOuterIslands => -1000.0,
         }
     }
 }
