@@ -27,6 +27,7 @@ pub struct StructurePalette {
     pub chest: u16,
     pub tnt: u16,
     pub mossy_cobblestone: u16,
+    pub bedrock: u16,
 }
 
 impl StructurePalette {
@@ -51,6 +52,7 @@ impl StructurePalette {
             chest: pal.chest,
             tnt: pal.tnt,
             mossy_cobblestone: pal.mossy_cobblestone,
+            bedrock: pal.bedrock,
         }
     }
 }
@@ -75,6 +77,7 @@ impl Default for StructurePalette {
             chest: 46,
             tnt: 47,
             mossy_cobblestone: 48,
+            bedrock: 49,
         }
     }
 }
@@ -839,6 +842,94 @@ fn build_swamp_hut(
     set_world(col, cx, cz, wx, base_y + 9, wz, palette.dark_oak_planks);
 }
 
+/// Salt for the mineshaft frequency roll (spacing-1 set).
+const STRUCTURE_MINESHAFT_SALT: u64 = 0x5354_5255_4354_0006;
+
+/// Carves one mineshaft cell to air unless it is bedrock.
+fn carve_mineshaft_cell(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    let (lx, lz) = (wx - cx * 16, wz - cz * 16);
+    if (0..16).contains(&lx)
+        && (0..16).contains(&lz)
+        && (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&wy)
+        && col.get_block(lx as usize, wy, lz as usize) != palette.bedrock
+    {
+        col.set_block(lx as usize, wy, lz as usize, palette.air);
+    }
+}
+
+/// Procedural mineshaft: a 3-wide, 3-high main corridor with oak support
+/// pillars and beams every five blocks, two side branches, and an
+/// occasional chest at a branch end. Rails and fences are not modelled.
+/// Tunnels carve through any non-bedrock block, clipped to the generating
+/// chunk like template stamps; a shaft whose origin is in this chunk does
+/// not deterministically continue into neighbours (documented
+/// approximation — vanilla shafts are generated per-region).
+#[allow(clippy::too_many_arguments)]
+fn build_mineshaft(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let along_x = rng.next_float() < 0.5;
+    let at = |along: i32, perp: i32| {
+        if along_x {
+            (wx + along, wz + perp)
+        } else {
+            (wx + perp, wz + along)
+        }
+    };
+    for t in -8..16 {
+        for p in -1..=1 {
+            for dy in 0..3 {
+                let (x, z) = at(t, p);
+                carve_mineshaft_cell(col, cx, cz, x, base_y + dy, z, palette);
+            }
+        }
+    }
+    for t in (-5..20).step_by(5) {
+        for side in [-1, 1] {
+            let (x, z) = at(t, side);
+            for dy in 0..3 {
+                set_world(col, cx, cz, x, base_y + dy, z, palette.oak_log);
+            }
+        }
+        for p in -1..=1 {
+            let (x, z) = at(t, p);
+            set_world(col, cx, cz, x, base_y + 2, z, palette.oak_planks);
+        }
+    }
+    for _ in 0..2 {
+        let t0 = -4 + rng.next_int_bounded(16) as i32;
+        let side = if rng.next_float() < 0.5 { -1 } else { 1 };
+        let len = 6 + rng.next_int_bounded(7) as i32;
+        for s in 0..len {
+            for p in -1..=1 {
+                for dy in 0..3 {
+                    let (x, z) = at(t0 + p, side * (2 + s));
+                    carve_mineshaft_cell(col, cx, cz, x, base_y + dy, z, palette);
+                }
+            }
+        }
+        if rng.next_float() < 0.5 {
+            let (x, z) = at(t0, side * (1 + len));
+            set_world(col, cx, cz, x, base_y, z, palette.chest);
+        }
+    }
+}
+
 /// Places structures in chunk `(cx, cz)`, using datapack templates and
 /// procedural builders.
 ///
@@ -887,6 +978,22 @@ pub fn place_structures_in_chunk_with_templates(
                 }
                 set_world(col, cx, cz, wx, sy - 2, wz, palette.chest);
             }
+        }
+    }
+    // Mineshafts (spacing-1 set, frequency 0.004, approximated as a
+    // per-chunk Bernoulli roll).
+    {
+        let mut rng =
+            Xoroshiro128PlusPlus::from_seed(
+                region_seed(seed, cx, cz, STRUCTURE_MINESHAFT_SALT) as i64
+            );
+        if rng.next_double() < 0.004 {
+            let wx = cx * 16 + 8;
+            let wz = cz * 16 + 8;
+            let top = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+            let base_y = (top - 10 - rng.next_int_bounded(16) as i32)
+                .clamp(MIN_WORLD_Y + 3, MAX_WORLD_Y_MINUS_1 - 3);
+            build_mineshaft(col, cx, cz, wx, base_y, wz, palette, &mut rng);
         }
     }
     for set in PLACEMENT_SETS {
@@ -1611,6 +1718,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mineshaft_carves_tunnel_with_supports() {
+        let palette = StructurePalette::default();
+        let mut placed_chest = false;
+        for seed in 0..50i64 {
+            let mut col = ChunkColumn::flat();
+            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+            build_mineshaft(&mut col, 0, 0, 8, 56, 8, &palette, &mut rng);
+            assert_eq!(col.get_block(8, 57, 8), palette.air, "tunnel not carved");
+            let mut logs = 0;
+            let mut chests = 0;
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                        match col.get_block(x, y, z) {
+                            b if b == palette.oak_log => logs += 1,
+                            b if b == palette.chest => chests += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(logs > 0, "no support pillars for seed {seed}");
+            if chests > 0 {
+                placed_chest = true;
+                break;
+            }
+        }
+        assert!(placed_chest, "no seed in 0..50 placed a branch chest");
     }
 
     /// Synthetic provider extended with one property-carrying block.
