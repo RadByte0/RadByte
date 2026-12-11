@@ -170,7 +170,7 @@ pub fn read_snapshot_memfd(fd: std::os::unix::io::RawFd) -> Result<UpgradeSnapsh
     use std::io::Read;
     use std::os::unix::io::FromRawFd;
 
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut buf = Vec::new();
     file.take((MAX_SNAPSHOT_BYTES + 1) as u64)
         .read_to_end(&mut buf)
