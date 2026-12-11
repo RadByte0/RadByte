@@ -107,24 +107,68 @@ impl Default for LevelMetadata {
 }
 
 impl LevelMetadata {
-    /// Loads `<world_dir>/level.dat` (gzipped Named NBT), returning defaults if missing or invalid.
+    /// Loads `<world_dir>/level.dat` (gzipped Named NBT), returning defaults if missing.
+    ///
+    /// A present-but-corrupt file is quarantined to `level.dat.corrupt`
+    /// with a loud warning instead of being silently replaced by
+    /// defaults (which would regenerate the world under a new seed and
+    /// overwrite the only copy of the original on the next save).
     #[must_use]
     pub fn load_from_dir(world_dir: &Path) -> Self {
+        match Self::try_load_from_dir(world_dir) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let path = world_dir.join("level.dat");
+                // First free quarantine name so earlier corrupt samples
+                // are never clobbered.
+                let mut corrupt_path = world_dir.join("level.dat.corrupt");
+                let mut suffix = 1u32;
+                while corrupt_path.exists() {
+                    corrupt_path = world_dir.join(format!("level.dat.corrupt.{suffix}"));
+                    suffix += 1;
+                }
+                match std::fs::rename(&path, &corrupt_path) {
+                    Ok(()) => warn!(
+                        path = %path.display(),
+                        quarantine = %corrupt_path.display(),
+                        %err,
+                        "level.dat is corrupt; quarantined it and falling back to defaults"
+                    ),
+                    Err(rename_err) => warn!(
+                        path = %path.display(),
+                        %err,
+                        %rename_err,
+                        "level.dat is corrupt and quarantine rename failed; falling back to defaults"
+                    ),
+                }
+                Self::default()
+            }
+        }
+    }
+
+    /// Like [`Self::load_from_dir`] but surfaces parse/read failures of an
+    /// existing `level.dat` as errors (missing file yields defaults).
+    pub fn try_load_from_dir(world_dir: &Path) -> std::io::Result<Self> {
+        let invalid =
+            |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_owned());
         let path = world_dir.join("level.dat");
-        let Ok(compressed) = std::fs::read(path) else {
-            return Self::default();
+        let compressed = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(err) => return Err(err),
         };
         let mut dec = GzDecoder::new(compressed.as_slice()).take(4 * 1024 * 1024);
         let mut raw = Vec::new();
-        if dec.read_to_end(&mut raw).is_err() {
-            return Self::default();
-        }
+        dec.read_to_end(&mut raw)
+            .map_err(|_| invalid("level.dat gzip decode failed"))?;
         let mut cursor = raw.as_slice();
         let Ok((_, NbtTag::Compound(root))) = decode_named_nbt(&mut cursor) else {
-            return Self::default();
+            return Err(invalid("level.dat NBT decode failed"));
         };
         let Some(NbtTag::Compound(data)) = root.get("Data") else {
-            return Self::default();
+            return Err(invalid("level.dat has no Data compound"));
         };
         let def = Self::default();
         let spawn_arr = match data.get("spawn") {
@@ -141,7 +185,7 @@ impl LevelMetadata {
             },
             _ => None,
         };
-        Self {
+        Ok(Self {
             level_name: match data.get("LevelName") {
                 Some(NbtTag::String(s)) => s.clone(),
                 _ => def.level_name,
@@ -178,7 +222,7 @@ impl LevelMetadata {
                 Some(NbtTag::Int(v)) => *v,
                 _ => def.data_version,
             },
-        }
+        })
     }
 
     /// Atomically writes `level.dat` as gzipped Named NBT to `<world_dir>/level.dat`.
@@ -277,8 +321,15 @@ impl LevelMetadata {
             let old_path = world_dir.join("level.dat_old");
             let _ = std::fs::copy(&path, &old_path);
         }
-        let tmp = world_dir.join(format!("level.dat.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, gz)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = world_dir.join(format!("level.dat.{}.{}.tmp", std::process::id(), nanos));
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&gz)?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -536,6 +587,13 @@ impl WorldState {
         )
     }
 
+    /// Shared light tables, so packet encoders can run without holding
+    /// the world read lock (the tables are immutable after startup).
+    #[must_use]
+    pub fn light_tables_arc(&self) -> Arc<anvil::LightTables> {
+        Arc::clone(&self.light_tables)
+    }
+
     /// Configures the maximum in-memory chunk cache capacity (clamped to >= 1).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_max_cached_chunks(&mut self, max: usize) {
@@ -618,7 +676,9 @@ impl WorldState {
         if self.protected_chunks.contains(&(dim, cx, cz)) {
             return false;
         }
-        self.get_or_load_mut(dim, cx, cz)
+        self.chunks
+            .get_mut(&(dim, cx, cz))
+            .expect("chunk was just loaded")
             .set_block(lx, y, lz, state_id)
     }
 
@@ -1005,35 +1065,62 @@ impl WorldState {
     }
 
     fn evict_if_full(&mut self) {
+        // Coordinates whose flush failed during this pass: skipped for
+        // the remaining evictions instead of wedging the whole pass
+        // (and retried on the next pass, after the chunk may change).
+        let mut failed = FxHashSet::default();
         while self.chunks.len() >= self.max_cached_chunks {
             let oldest = self
                 .chunks
                 .keys()
+                .filter(|coord| !failed.contains(*coord))
                 .min_by_key(|coord| self.access_order.get(*coord).copied().unwrap_or(0))
                 .copied();
             let Some(coord) = oldest else {
                 break;
             };
-            self.access_order.remove(&coord);
-            if let Some(col) = self.chunks.remove(&coord)
-                && col.dirty
+            // Peek first: a dirty chunk whose flush fails stays cached
+            // (with a loud log) instead of being silently discarded.
+            let Some(col) = self.chunks.get(&coord) else {
+                self.access_order.remove(&coord);
+                continue;
+            };
+            if col.dirty
                 && !self.protected_chunks.contains(&coord)
                 && let Some(ref dir) = self.world_dir
-                && let Ok(bytes) = self.encode_chunk_for_storage(&col, coord.1, coord.2)
             {
-                let dim_dir = dimension_dir_for(dir, coord.0);
-                if let Err(err) =
-                    AnvilRegion::write_chunk_payload(&dim_dir, coord.1, coord.2, &bytes)
-                {
-                    warn!(
-                        dim = ?coord.0,
-                        cx = coord.1,
-                        cz = coord.2,
-                        %err,
-                        "failed to flush evicted dirty chunk"
-                    );
+                match self.encode_chunk_for_storage(col, coord.1, coord.2) {
+                    Ok(bytes) => {
+                        let dim_dir = dimension_dir_for(dir, coord.0);
+                        if let Err(err) =
+                            AnvilRegion::write_chunk_payload(&dim_dir, coord.1, coord.2, &bytes)
+                        {
+                            warn!(
+                                dim = ?coord.0,
+                                cx = coord.1,
+                                cz = coord.2,
+                                %err,
+                                "failed to flush evicted dirty chunk; keeping it cached"
+                            );
+                            failed.insert(coord);
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            dim = ?coord.0,
+                            cx = coord.1,
+                            cz = coord.2,
+                            %err,
+                            "failed to encode evicted dirty chunk; keeping it cached"
+                        );
+                        failed.insert(coord);
+                        continue;
+                    }
                 }
             }
+            self.access_order.remove(&coord);
+            self.chunks.remove(&coord);
         }
     }
 }
@@ -1448,7 +1535,13 @@ mod tests {
 
     #[test]
     fn lru_eviction_flushes_dirty_chunks_and_bounds_cache() {
-        let dir = std::env::temp_dir().join("rad_world_lru_test");
+        let dir = std::env::temp_dir().join(format!(
+            "rad_world_lru_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
 
         let regs = Arc::new(
@@ -1475,7 +1568,13 @@ mod tests {
 
     #[test]
     fn corrupt_or_foreign_mca_chunk_is_protected_from_overwrite() {
-        let dir = std::env::temp_dir().join("rad_world_foreign_mca_test");
+        let dir = std::env::temp_dir().join(format!(
+            "rad_world_foreign_mca_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
 
         // Write foreign/corrupt zlib payload into chunk (0, 0)

@@ -9,6 +9,7 @@ use rad_core::auto_update::{
     cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
     format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radons_enabled, spawn_launcher_update_watcher, stage_binary_update_from_reader,
+    verify_staged_binary_checksum,
 };
 
 fn release_repo() -> &'static str {
@@ -84,15 +85,21 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
             .and_then(|r| r.error_for_status())
         {
             Ok(resp) => {
-                if let Err(e) =
-                    stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))
-                {
-                    tracing::warn!(error = %e, "RadLimbo update download failed");
-                } else {
-                    tracing::info!(tag = %latest_tag, "auto-updated RadLimbo; restarting");
-                    if let Err(e) = apply_staged_binary_and_restart() {
-                        tracing::warn!(error = %e, "RadLimbo self-update failed");
+                match stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag)) {
+                    Err(e) => {
+                        tracing::warn!(error = %e, "RadLimbo update download failed");
                     }
+                    Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
+                        Ok(()) => {
+                            tracing::info!(tag = %latest_tag, "auto-updated RadLimbo; restarting");
+                            if let Err(e) = apply_staged_binary_and_restart() {
+                                tracing::warn!(error = %e, "RadLimbo self-update failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "RadLimbo update checksum verification failed; not applying")
+                        }
+                    },
                 }
             }
             Err(e) => {

@@ -152,15 +152,6 @@ pub(super) async fn handle_login_and_play(
     .await;
 }
 
-/// Returns `true` for loopback (`127.0.0.1`, `::1`) and RFC-1918 private LAN addresses.
-#[must_use]
-pub(super) fn is_lan_or_loopback(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => v6.is_loopback(),
-    }
-}
-
 pub(super) async fn verify_forwarding(
     stream: &mut TcpStream,
     read_buf: &mut BytesMut,
@@ -201,7 +192,18 @@ pub(super) async fn verify_forwarding(
             .flatten()
             .ok_or("Timed out waiting for Velocity forwarding response")?;
             if !resp.successful || resp.message_id.0 != 1 {
-                if cfg.allow_direct_lan && is_lan_or_loopback(peer_addr.ip()) {
+                // Direct-login fallback is an explicit opt-in for local
+                // development only: loopback peers, never LAN/private
+                // addresses (a forwarded/NATed source can look private).
+                // IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) counts.
+                let peer_ip = match peer_addr.ip() {
+                    std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                        Some(v4) => std::net::IpAddr::V4(v4),
+                        None => std::net::IpAddr::V6(v6),
+                    },
+                    v4 => v4,
+                };
+                if cfg.allow_direct_lan && peer_ip.is_loopback() {
                     return Ok((
                         rad_core::crypto::offline_player_uuid(&login_start.username),
                         login_start.username.clone(),

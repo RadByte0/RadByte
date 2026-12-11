@@ -341,7 +341,9 @@ pub struct MobPlayerTarget {
     pub can_be_targeted: bool,
     pub yaw: f32,
     pub pitch: f32,
-    pub held_item: String,
+    /// Resolved once per tick by the caller (item-name lookup + food
+    /// classification), so no per-tick name String is allocated.
+    pub held_item_is_breeding_food: bool,
 }
 
 /// Supported projectile archetypes.
@@ -1239,7 +1241,7 @@ impl EntityManager {
                     can_be_targeted,
                     yaw: 0.0,
                     pitch: 0.0,
-                    held_item: String::new(),
+                    held_item_is_breeding_food: false,
                 },
             )
             .collect();
@@ -1370,7 +1372,7 @@ impl EntityManager {
                 players
                     .iter()
                     .filter(|p| p.can_be_targeted && p.dimension == mob.dimension)
-                    .filter(|p| is_breeding_food(&p.held_item))
+                    .filter(|p| p.held_item_is_breeding_food)
                     .map(|p| {
                         let d2 =
                             (p.x - mob.x).powi(2) + (p.y - mob.y).powi(2) + (p.z - mob.z).powi(2);
@@ -2182,7 +2184,7 @@ impl EntityManager {
     }
 }
 
-fn is_breeding_food(item: &str) -> bool {
+pub(crate) fn is_breeding_food(item: &str) -> bool {
     matches!(
         item,
         "minecraft:wheat"

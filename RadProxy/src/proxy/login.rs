@@ -58,10 +58,7 @@ pub(super) async fn handle_login(
         else {
             return;
         };
-        let player_uuid = Uuid::new_v3(
-            &Uuid::NAMESPACE_OID,
-            format!("OfflinePlayer:{username}").as_bytes(),
-        );
+        let player_uuid = rad_core::crypto::offline_player_uuid(&username);
         LoginStart {
             username,
             player_uuid,
@@ -115,8 +112,11 @@ pub(super) async fn handle_login(
             }
         }
     } else {
+        // Offline mode: never trust the client-supplied UUID — derive it
+        // from the username exactly like the server does, so a custom
+        // client cannot claim another player's identity.
         PlayerIdentity {
-            uuid: login.player_uuid,
+            uuid: rad_core::crypto::offline_player_uuid(&login.username),
             username: login.username.clone(),
             properties: Vec::new(),
         }
@@ -185,16 +185,79 @@ pub(super) async fn handle_login(
         return;
     };
 
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    state.register_player(
-        identity.username.clone(),
-        identity.uuid,
-        current_server.clone(),
-        handshake.protocol_version.0,
-        handshake.server_address.clone(),
-        handshake.server_port,
-        control_tx.clone(),
-    );
+    // Re-check access gates against the LIVE config right before
+    // registration: this login may have spent seconds in Mojang auth
+    // while an operator enabled maintenance/bans/whitelist changes.
+    let live_cfg = state.current_config();
+    let cfg = &*live_cfg;
+    let is_admin = cfg.admins.contains(&lower_name);
+    if cfg.banned_players.contains(&lower_name) {
+        let reason = TextComponent::text("You are banned from this proxy.").color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+    if cfg.maintenance_mode && !is_admin {
+        let reason = TextComponent::text(&cfg.maintenance_kick_message).color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+    if cfg.whitelist_enabled && !is_admin && !cfg.whitelist.contains(&lower_name) {
+        let reason = TextComponent::text("You are not whitelisted on this server.").color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    }
+
+    // Atomic claim (the advisory checks above race parallel logins):
+    // on duplicate, kick the previous session and briefly retry while
+    // its teardown frees the username slot.
+    let max_claim = if cfg.enforce_max_players && !is_admin {
+        Some(cfg.max_players)
+    } else {
+        None
+    };
+    let mut claimed: Option<(
+        mpsc::UnboundedReceiver<PlayerControl>,
+        mpsc::UnboundedSender<PlayerControl>,
+    )> = None;
+    let mut full_reject = false;
+    for attempt in 0..50 {
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        match state.try_register_player(
+            identity.username.clone(),
+            identity.uuid,
+            current_server.clone(),
+            handshake.protocol_version.0,
+            handshake.server_address.clone(),
+            handshake.server_port,
+            control_tx.clone(),
+            max_claim,
+        ) {
+            super::RegisterClaim::Ok => {
+                claimed = Some((control_rx, control_tx));
+                break;
+            }
+            super::RegisterClaim::Full => {
+                full_reject = true;
+                break;
+            }
+            super::RegisterClaim::Duplicate => {
+                if attempt == 0 && cfg.kick_existing_players {
+                    state.kick_player(&identity.username, "You logged in from another location.");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    let Some((mut control_rx, control_tx)) = claimed else {
+        let msg = if full_reject {
+            "The server is currently full."
+        } else {
+            "You are already connected to this proxy."
+        };
+        let reason = TextComponent::text(msg).color("red");
+        send_login_disconnect(&mut client, &reason).await;
+        return;
+    };
     state.online_players.fetch_add(1, Ordering::Relaxed);
     if cfg
         .admins
@@ -217,6 +280,9 @@ pub(super) async fn handle_login(
     let mut return_target: Option<(String, SocketAddr)> = None;
 
     loop {
+        // Pick up hot-reloaded routing/permission settings between backend switches.
+        let live_cfg = state.current_config();
+        let cfg = &*live_cfg;
         let Some((connected_name, connected_addr, mut backend)) =
             (if let Some(stream) = preconnected_backend.take() {
                 Some((current_server.clone(), backend_addr, stream))
@@ -246,6 +312,7 @@ pub(super) async fn handle_login(
                     current_server.as_deref(),
                     backend_addr,
                     cfg,
+                    &state.backend_probes,
                 )
                 .await
                 {
@@ -420,6 +487,7 @@ pub(super) async fn handle_login(
                         backend_addr,
                         last_pos,
                         cfg,
+                        &state.backend_probes,
                     )
                     .await
                     {
@@ -532,9 +600,7 @@ pub(super) async fn handle_login(
                             Vec::new(),
                         )
                     };
-                    std::mem::forget(c_stream);
-                    std::mem::forget(b_stream);
-                    state.send_upgrade_session(super::upgrade::SessionSnapshot {
+                    let sent = state.send_upgrade_session(super::upgrade::SessionSnapshot {
                         peer_addr,
                         username: identity.username.clone(),
                         uuid: *identity.uuid.as_bytes(),
@@ -554,6 +620,12 @@ pub(super) async fn handle_login(
                         client_wsa_protocol_info,
                         backend_wsa_protocol_info,
                     });
+                    if sent {
+                        std::mem::forget(c_stream);
+                        std::mem::forget(b_stream);
+                    } else {
+                        tracing::warn!(username = %identity.username, "hot-upgrade snapshot send failed; closing session sockets");
+                    }
                 }
                 return;
             }
@@ -687,6 +759,13 @@ impl BackendProbes {
         false
     }
 
+    /// Coalesced readiness probe for hold loops: concurrent held players
+    /// share one in-flight status ping per backend instead of probing
+    /// per player per poll.
+    async fn probe_ready(&self, addr: SocketAddr) -> bool {
+        self.check_with(addr, probe_status_ping(addr)).await
+    }
+
     async fn stopped_accepting(&self, addr: SocketAddr) -> bool {
         if self.is_marked_restarting(addr) {
             return true;
@@ -789,6 +868,7 @@ async fn hold_joining_player_until_backend_ready(
     current_server: Option<&str>,
     backend_addr: SocketAddr,
     cfg: &ProxyConfig,
+    probes: &BackendProbes,
 ) -> JoinHoldResult {
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
         cfg.hold.max_hold_seconds
@@ -825,7 +905,7 @@ async fn hold_joining_player_until_backend_ready(
                     continue;
                 }
                 let ready = if poll_ms >= 200 {
-                    if probe_status_ping(backend_addr).await {
+                    if probes.probe_ready(backend_addr).await {
                         consecutive_ready = consecutive_ready.saturating_add(1);
                         consecutive_ready >= 2
                     } else {
@@ -887,6 +967,7 @@ async fn hold_player_during_restart(
     backend_addr: SocketAddr,
     last_pos: PlayerHoldPos,
     cfg: &ProxyConfig,
+    probes: &BackendProbes,
 ) -> HoldResult {
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
         cfg.hold.max_hold_seconds
@@ -973,7 +1054,7 @@ async fn hold_player_during_restart(
                     continue;
                 }
                 let ready = if cfg.seamless_restart_poll_ms >= 200 {
-                    if probe_status_ping(backend_addr).await {
+                    if probes.probe_ready(backend_addr).await {
                         consecutive_ready = consecutive_ready.saturating_add(1);
                         consecutive_ready >= 2
                     } else {
@@ -1061,6 +1142,15 @@ async fn hold_player_during_restart(
                             consumed = frame_end;
                         }
                         read_buf.advance(consumed);
+                        // Bound the residue: an endless partial frame
+                        // must not grow the buffer for the whole hold.
+                        if matches!(
+                            peek_frame_status(read_buf, cfg.max_packet_size),
+                            FramePeek::Invalid
+                        ) || read_buf.len() > cfg.max_packet_size.saturating_add(5)
+                        {
+                            return HoldResult::ClientClosed;
+                        }
                     }
                 }
             }
@@ -1228,6 +1318,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                 b_addr,
                                 last_pos,
                                 &live_cfg,
+                                &state.backend_probes,
                             )
                             .await
                             {
@@ -1384,9 +1475,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                 Vec::new(),
                             )
                         };
-                        std::mem::forget(c_stream);
-                        std::mem::forget(b_stream);
-                        state.send_upgrade_session(super::upgrade::SessionSnapshot {
+                        let sent = state.send_upgrade_session(super::upgrade::SessionSnapshot {
                             peer_addr: sess.peer_addr,
                             username: sess.username.clone(),
                             uuid: sess.uuid,
@@ -1404,6 +1493,12 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             client_wsa_protocol_info,
                             backend_wsa_protocol_info,
                         });
+                        if sent {
+                            std::mem::forget(c_stream);
+                            std::mem::forget(b_stream);
+                        } else {
+                            tracing::warn!(username = %sess.username, "hot-upgrade snapshot send failed; closing session sockets");
+                        }
                     }
                     return;
                 }
@@ -1483,16 +1578,38 @@ pub(super) async fn authenticate_online_client(
         .decode_as::<EncryptionResponse>()
         .map_err(|_| TextComponent::text("Malformed encryption response.").color("red"))?;
 
-    let decrypted_token = keypair
-        .decrypt(&enc_resp.verify_token)
-        .map_err(|_| TextComponent::text("Invalid verify token.").color("red"))?;
+    // RSA PKCS#1 decrypts on the blocking pool so a login flood cannot
+    // stall the connection's core thread.
+    let (token_result, secret_result) = {
+        let keypair_clone = keypair.clone();
+        let verify_ciphertext = enc_resp.verify_token.clone();
+        let secret_ciphertext = enc_resp.shared_secret.clone();
+        tokio::task::spawn_blocking(move || {
+            (
+                keypair_clone.decrypt(&verify_ciphertext),
+                keypair_clone.decrypt(&secret_ciphertext),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Err(rad_core::error::Error::Crypto(
+                    "rsa decrypt task panicked".into(),
+                )),
+                Err(rad_core::error::Error::Crypto(
+                    "rsa decrypt task panicked".into(),
+                )),
+            )
+        })
+    };
+    let decrypted_token =
+        token_result.map_err(|_| TextComponent::text("Invalid verify token.").color("red"))?;
     if decrypted_token.as_slice() != verify_token {
         return Err(TextComponent::text("Verify token mismatch.").color("red"));
     }
 
-    let decrypted_secret = keypair
-        .decrypt(&enc_resp.shared_secret)
-        .map_err(|_| TextComponent::text("Invalid shared secret.").color("red"))?;
+    let decrypted_secret =
+        secret_result.map_err(|_| TextComponent::text("Invalid shared secret.").color("red"))?;
     let secret: [u8; 16] = decrypted_secret
         .try_into()
         .map_err(|_| TextComponent::text("Shared secret must be 16 bytes.").color("red"))?;

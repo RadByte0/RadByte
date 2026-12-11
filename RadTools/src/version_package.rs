@@ -190,7 +190,13 @@ mod tests {
 
     #[test]
     fn create_rejects_existing_destination_and_missing_inputs() {
-        let dir = std::env::temp_dir().join("radtools_pkg_test");
+        let dir = std::env::temp_dir().join(format!(
+            "radtools_pkg_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let versions = dir.join("versions");
         let existing = versions.join("26.3");

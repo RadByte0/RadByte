@@ -133,7 +133,13 @@ mod tests {
             None
         );
 
-        let dir = std::env::temp_dir().join("radbyte_favicon_test");
+        let dir = std::env::temp_dir().join(format!(
+            "radbyte_favicon_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::create_dir_all(&dir);
         let file_path = dir.join("icon.png");
         let bytes = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];

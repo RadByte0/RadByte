@@ -8,6 +8,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 /// 1024-bit RSA keypair used for `EncryptionRequest` / `EncryptionResponse`.
+#[derive(Clone)]
 pub struct ProxyKeypair {
     private_key: RsaPrivateKey,
     /// DER-encoded SubjectPublicKeyInfo bytes sent to clients.

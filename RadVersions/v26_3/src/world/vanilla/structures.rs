@@ -437,8 +437,29 @@ fn structure_transform_at(seed: i64, rx: i32, rz: i32) -> (Rotation, Mirror) {
     (rotation, mirror)
 }
 
+type StrongholdRingCache = std::sync::Mutex<Option<(i64, Vec<(i32, i32)>)>>;
+
+/// Stronghold ring chunks for `seed`, memoized in a single-entry cache
+/// (placement asks for the ring on every generated chunk; the trig+RNG
+/// derivation is seed-fixed for a world's lifetime).
 #[must_use]
 pub fn stronghold_chunks(seed: i64) -> Vec<(i32, i32)> {
+    static CACHE: std::sync::OnceLock<StrongholdRingCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_seed, chunks)) = &*guard
+        && *cached_seed == seed
+    {
+        return chunks.clone();
+    }
+    let computed = stronghold_chunks_uncached(seed);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((seed, computed.clone()));
+    }
+    computed
+}
+
+fn stronghold_chunks_uncached(seed: i64) -> Vec<(i32, i32)> {
     let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
     let mut out = Vec::with_capacity(128);
     let ring_counts = [3, 6, 10, 15, 21, 28, 36, 9];

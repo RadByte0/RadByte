@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use super::datapack::NoiseDef;
@@ -316,11 +317,11 @@ impl<'a> DensityResolver<'a> {
             },
             "minecraft:flat_cache" => DensityFunction::FlatCache {
                 inner: Box::new(child(self, "input")?),
-                cache: Arc::new(RwLock::new(HashMap::new())),
+                cache: Arc::new(RwLock::new(FxHashMap::default())),
             },
             "minecraft:cache_2d" => DensityFunction::Cache2D {
                 inner: Box::new(child(self, "input")?),
-                cache: Arc::new(RwLock::new(HashMap::new())),
+                cache: Arc::new(RwLock::new(FxHashMap::default())),
             },
             "minecraft:blend_density" => child(self, "input")?,
             "minecraft:slice" => {

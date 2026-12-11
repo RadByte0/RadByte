@@ -214,7 +214,7 @@ fn main() {
             env!("CARGO_PKG_VERSION"),
             concat!("RadServer/", env!("CARGO_PKG_VERSION")),
             "rad-server",
-            "RadByte0/Float",
+            "RadByte0/RadByte",
         ) {
             tracing::warn!(
                 "{}",

@@ -295,7 +295,7 @@ fn live_mob_tick_creeper_fuse_and_enderman_projectile_escape() {
         can_be_targeted: true,
         yaw: 90.0,
         pitch: 0.0,
-        held_item: String::new(),
+        held_item_is_breeding_food: false,
     };
     let mut creepers = EntityManager::new();
     creepers.spawn_mob_in(
@@ -365,7 +365,7 @@ fn live_mob_tick_creeper_fuse_and_enderman_projectile_escape() {
     passives.spawn_mob_in(DimensionId::Overworld, 300, MobKind::Cow, 0.5, 64.0, 0.5);
     let tempted = MobPlayerTarget {
         x: 5.5,
-        held_item: "minecraft:wheat".into(),
+        held_item_is_breeding_food: true,
         ..player.clone()
     };
     let _ = passives.tick_in_area_with_context(&mut world, &[tempted], &area, 6000, true);

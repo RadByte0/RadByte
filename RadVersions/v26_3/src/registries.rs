@@ -242,6 +242,12 @@ pub struct Version26_3Registries {
     pub entities: EntityIds,
     /// Resolved menu type IDs.
     pub menus: MenuIds,
+    /// Memoized provider lookups: sim helpers resolve block entries per
+    /// neighbour per tick, and the provider path allocates Strings and
+    /// clones entries on every call. Read-first double-checked locking
+    /// keeps hits allocation-free apart from the returned entry clone.
+    by_state_cache: Arc<std::sync::RwLock<FxHashMap<u16, Option<BlockRegistryEntry>>>>,
+    by_name_cache: Arc<std::sync::RwLock<FxHashMap<String, Option<BlockRegistryEntry>>>>,
 }
 
 impl std::fmt::Debug for Version26_3Registries {
@@ -397,6 +403,8 @@ impl Version26_3Registries {
             items,
             entities,
             menus,
+            by_state_cache: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
+            by_name_cache: Arc::new(std::sync::RwLock::new(FxHashMap::default())),
         })
     }
 
@@ -437,14 +445,32 @@ impl Version26_3Registries {
                 .is_some_and(|e| state_in_entry(e, state))
     }
 
-    /// Looks up a block entry by resource name.
+    /// Looks up a block entry by resource name (memoized).
     pub fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
-        self.provider.block_by_name(name)
+        if let Ok(cache) = self.by_name_cache.read()
+            && let Some(entry) = cache.get(name)
+        {
+            return entry.clone();
+        }
+        let entry = self.provider.block_by_name(name);
+        if let Ok(mut cache) = self.by_name_cache.write() {
+            cache.insert(name.to_owned(), entry.clone());
+        }
+        entry
     }
 
-    /// Looks up a block entry by global block state ID.
+    /// Looks up a block entry by global block state ID (memoized).
     pub fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
-        self.provider.block_by_state(state)
+        if let Ok(cache) = self.by_state_cache.read()
+            && let Some(entry) = cache.get(&state)
+        {
+            return entry.clone();
+        }
+        let entry = self.provider.block_by_state(state);
+        if let Ok(mut cache) = self.by_state_cache.write() {
+            cache.insert(state, entry.clone());
+        }
+        entry
     }
 
     /// Returns the property table of a block, when the version package provides it.

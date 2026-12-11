@@ -165,7 +165,13 @@ mod tests {
 
     #[test]
     fn stage_validates_target_and_copies_expected_artifacts() {
-        let dir = std::env::temp_dir().join("radtools_stage_test");
+        let dir = std::env::temp_dir().join(format!(
+            "radtools_stage_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let build = dir.join("build");
         let out = dir.join("out");
@@ -196,7 +202,13 @@ mod tests {
 
     #[test]
     fn notes_rejects_invalid_inputs_and_renders_when_assets_present() {
-        let dir = std::env::temp_dir().join("radtools_notes_test");
+        let dir = std::env::temp_dir().join(format!(
+            "radtools_notes_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let assets = dir.join("assets");
         let out = dir.join("notes.md");

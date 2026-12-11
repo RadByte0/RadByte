@@ -37,8 +37,8 @@ This keeps the audit trail in `docs/PROVENANCE_CLEAN_ROOM.md` and
 
 ## Before opening a pull request
 
-- `cargo fmt --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `cargo test --workspace --locked`
 
 By submitting a contribution you confirm you have the right to license it under

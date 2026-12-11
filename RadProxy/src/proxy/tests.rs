@@ -332,6 +332,30 @@ fn parses_proxy_chat_commands() {
 }
 
 #[test]
+fn parses_signed_chat_command_packets_only_for_proxy_commands() {
+    use rad_core::types::Encode as _;
+
+    let signed_frame = |command: &str| {
+        let mut body = BytesMut::new();
+        VarInt(SIGNED_CHAT_COMMAND_ID).encode(&mut body).unwrap();
+        rad_core::types::write_string(&mut body, command, 32767).unwrap();
+        // Timestamp, salt, empty argument signatures, last-seen update.
+        body.extend_from_slice(&[0u8; 21]);
+        let mut frame = BytesMut::new();
+        VarInt(body.len() as i32).encode(&mut frame).unwrap();
+        frame.extend_from_slice(&body);
+        frame
+    };
+
+    assert!(matches!(
+        inspect_proxy_command(&signed_frame("server survival"), None),
+        Some(ProxyCommand::ServerSwitch("survival"))
+    ));
+    // Backend commands must still be forwarded untouched.
+    assert!(inspect_proxy_command(&signed_frame("say hello"), None).is_none());
+}
+
+#[test]
 fn resolves_initial_and_fallback_servers() {
     let mut cfg = test_config(None, ForwardingMode::None);
     let lobby: SocketAddr = "127.0.0.1:25566".parse().unwrap();
@@ -630,6 +654,220 @@ async fn e2e_play_brand_commands_and_bungeecord_switch() {
 
     lobby_task.await.unwrap();
     survival_task.await.unwrap();
+}
+
+/// Boots a minimal proxy + backend, logs in `AdminUser`, sends `find AdminUser` using
+/// the given serverbound command packet id, and returns the proxy's chat reply.
+///
+/// When `reload_admin_after_connect` is set, the admin entry is added to the config
+/// file and hot-reloaded *after* the player is already in Play.
+async fn admin_command_reply(packet_id: i32, reload_admin_after_connect: bool) -> Option<String> {
+    use rad_core::packet::configuration::{AcknowledgeFinishConfiguration, FinishConfiguration};
+    use rad_core::packet::play::{ChatCommand, PlayLogin};
+    use rad_core::types::Encode as _;
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        let login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<LoginStart>()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: login.player_uuid,
+                username: login.username,
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        out.clear();
+        encode_packet(&FinishConfiguration, &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        out.clear();
+        encode_packet(&test_play_login(), &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    if !reload_admin_after_connect {
+        cfg.admins.insert("adminuser".into());
+    }
+    let reload_path = std::env::temp_dir().join(format!(
+        "radproxy-admin-reload-{}-{}-{}.toml",
+        std::process::id(),
+        packet_id,
+        reload_admin_after_connect
+    ));
+    let _ = std::fs::remove_file(&reload_path);
+    let state = Arc::new(
+        ProxyState::new(cfg, RadonManager::new(), None)
+            .with_config_path(reload_path.to_string_lossy().into_owned()),
+    );
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: proxy_addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "AdminUser".into(),
+            player_uuid: offline_player_uuid("AdminUser"),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    out.clear();
+    encode_packet(&rad_core::packet::login::LoginAcknowledged, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<FinishConfiguration>()
+        .unwrap();
+    out.clear();
+    encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<PlayLogin>()
+        .unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<DeclareCommands>()
+        .unwrap();
+
+    if reload_admin_after_connect {
+        std::fs::write(
+            &reload_path,
+            "config_version = 2\n[network]\nserver_ip = \"127.0.0.1\"\nserver_port = 1\n[servers.server]\nip = \"127.0.0.1\"\nport = 25566\n[security]\nadmins = [\"AdminUser\"]\n",
+        )
+        .unwrap();
+        state
+            .reload(&reload_path.to_string_lossy())
+            .expect("admin config reload");
+        assert!(state.current_config().admins.contains("adminuser"));
+    }
+
+    out.clear();
+    if packet_id == ChatCommand::ID {
+        encode_packet(
+            &ChatCommand {
+                command: "find AdminUser".into(),
+            },
+            &mut out,
+        )
+        .unwrap();
+    } else {
+        // Signed command layout: command string, timestamp, salt, argument
+        // signatures, last-seen update. The proxy only needs the leading string.
+        let mut body = BytesMut::new();
+        VarInt(packet_id).encode(&mut body).unwrap();
+        rad_core::types::write_string(&mut body, "find AdminUser", 32767).unwrap();
+        body.extend_from_slice(&[0u8; 21]);
+        VarInt(body.len() as i32).encode(&mut out).unwrap();
+        out.extend_from_slice(&body);
+    }
+    client.write_all(&out).await.unwrap();
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .and_then(|frame| frame.decode_as::<SystemChatMessage>().ok())
+    .map(|chat| format!("{:?}", chat.content));
+
+    let _ = backend_task.await;
+    let _ = std::fs::remove_file(&reload_path);
+    reply
+}
+
+#[tokio::test]
+async fn e2e_admin_command_works_for_both_command_packet_ids() {
+    for packet_id in [ChatCommand::ID, SIGNED_CHAT_COMMAND_ID] {
+        let reply = admin_command_reply(packet_id, false).await;
+        let reply = reply.unwrap_or_else(|| {
+            panic!("no proxy reply for admin command sent as packet 0x{packet_id:02X}")
+        });
+        assert!(
+            reply.contains("AdminUser"),
+            "admin /find was not handled by the proxy for packet 0x{packet_id:02X}: {reply}"
+        );
+        assert!(
+            !reply.to_ascii_lowercase().contains("permission"),
+            "admin was denied for packet 0x{packet_id:02X}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_admin_command_works_after_config_reload() {
+    let reply = admin_command_reply(ChatCommand::ID, true)
+        .await
+        .expect("no proxy reply for admin command after reload");
+    assert!(
+        reply.contains("AdminUser"),
+        "admin /find was not handled after reload: {reply}"
+    );
+    assert!(
+        !reply.to_ascii_lowercase().contains("permission"),
+        "admin was denied after reload: {reply}"
+    );
 }
 
 #[tokio::test]
@@ -2781,7 +3019,7 @@ async fn quiesce_and_export_upgrade_captures_active_idle_play_session() {
 #[test]
 fn set_available_update_notifies_admins_once_per_tag() {
     let mut cfg = test_config(None, ForwardingMode::None);
-    cfg.admins.insert("AdminUser".into());
+    cfg.admins.insert("adminuser".into());
     let state = ProxyState::new(cfg, RadonManager::new(), None);
 
     let (admin_tx, mut admin_rx) = mpsc::unbounded_channel();

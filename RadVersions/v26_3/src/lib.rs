@@ -219,6 +219,17 @@ pub fn run_server_with_tick_hook(
             Some(world_dir),
             version_package,
         ));
+        {
+            // The default 256-chunk cache is smaller than one player's
+            // view area at the default distance (625 chunks at vd 12),
+            // causing constant evict/regenerate churn. Size it from the
+            // configured view distance (streamed area plus headroom),
+            // with a 1024 floor.
+            let side = (2 * view_distance.max(1) + 1) as usize;
+            let cache_chunks = (side * side * 2).max(1024);
+            state.world.write().set_max_cached_chunks(cache_chunks);
+            info!(cache_chunks, "sized chunk cache from view distance");
+        }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let tick_handle = net::tick::spawn_tick_loop_with_hook(Arc::clone(&state), shutdown_rx, hook);
         if let Some(metrics_addr) = metrics_bind_addr {

@@ -161,6 +161,47 @@ pub fn decode_raw_frame_slice(
     decode_frame_body(frame_bytes, compression)
 }
 
+/// Peeks the packet ID of a complete raw frame without copying or fully
+/// decompressing it: for compressed frames only the first bytes of the
+/// zlib stream (enough for the ID VarInt) are inflated. Returns `None`
+/// on any malformed input — callers should fall back to full decode,
+/// which surfaces the precise error. Used by proxies to decide whether
+/// a frame needs inspection at all before paying decode costs.
+pub fn peek_raw_frame_id(raw_frame: &[u8], compression: Option<CompressionConfig>) -> Option<i32> {
+    let mut peek = raw_frame;
+    let frame_len = VarInt::decode(&mut peek).ok()?.0;
+    if frame_len <= 0 || peek.len() < frame_len as usize {
+        return None;
+    }
+    let frame_len = frame_len as usize;
+    let Some(comp) = compression else {
+        let mut id_slice = &peek[..frame_len];
+        return VarInt::decode(&mut id_slice).ok().map(|v| v.0);
+    };
+    let data_len = VarInt::decode(&mut peek).ok()?.0;
+    if data_len < 0 {
+        return None;
+    }
+    if data_len == 0 {
+        return VarInt::decode(&mut peek).ok().map(|v| v.0);
+    }
+    if (data_len as usize) > comp.max_uncompressed_size {
+        return None;
+    }
+    let mut decoder = ZlibDecoder::new(peek);
+    let mut id_bytes = [0u8; 5];
+    let mut filled = 0usize;
+    while filled < id_bytes.len() {
+        match decoder.read(&mut id_bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    let mut id_slice = &id_bytes[..filled];
+    VarInt::decode(&mut id_slice).ok().map(|v| v.0)
+}
+
 fn decode_frame_body(
     mut frame_bytes: Bytes,
     compression: Option<CompressionConfig>,
@@ -424,6 +465,34 @@ mod tests {
             payload: Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1, 0xFF]),
         };
         assert!(raw_trailing.decode_as::<PingRequest>().is_err());
+    }
+
+    #[test]
+    fn peek_raw_frame_id_matches_decode() {
+        // Uncompressed.
+        let mut frame = BytesMut::new();
+        encode_frame(0x2A, b"hello", &mut frame).unwrap();
+        assert_eq!(peek_raw_frame_id(&frame, None), Some(0x2A));
+
+        // Compressed above threshold (payload forces compression).
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 1_048_576,
+        };
+        let payload = vec![7u8; 512];
+        let mut cframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2B, &payload, &mut cframe, Some(4), None).unwrap();
+        assert_eq!(peek_raw_frame_id(&cframe, Some(comp)), Some(0x2B));
+
+        // Compressed below threshold (data_len == 0 path).
+        let mut sframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2C, b"hi", &mut sframe, Some(256), None).unwrap();
+        assert_eq!(peek_raw_frame_id(&sframe, Some(comp)), Some(0x2C));
+
+        // Malformed inputs peek as None (caller falls back to decode).
+        assert_eq!(peek_raw_frame_id(&[0x80], None), None);
+        assert_eq!(peek_raw_frame_id(&[], None), None);
+        assert_eq!(peek_raw_frame_id(&[0x7F, 0x01], None), None);
     }
 
     #[test]

@@ -349,7 +349,7 @@ impl VanillaNetherGenerator {
                             }
                         }
                     };
-                    col.set_block(lx, wy, lz, block);
+                    col.set_block_generated(lx, wy, lz, block);
                 }
             }
         }
@@ -496,7 +496,7 @@ impl VanillaNetherGenerator {
                     } else {
                         blocks[index]
                     };
-                    col.set_block(lx, wy, lz, block);
+                    col.set_block_generated(lx, wy, lz, block);
                 }
             }
         }

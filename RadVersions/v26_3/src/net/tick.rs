@@ -321,10 +321,24 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 ka_seq = ka_seq.wrapping_add(1);
                 step_keep_alive(&state, ka_seq, Duration::from_secs(30)).await;
             }
-            // Stream chunks based on available credit.
+            // Stream chunks based on available credit. The write lock is
+            // only taken for players who actually have pending chunks
+            // (in production the streamer owns chunk delivery, so this
+            // legacy path usually has none and must not stall joins).
             {
-                let mut players = state.players.write();
-                for player in players.values_mut() {
+                let pending_ids: Vec<i32> = {
+                    let players = state.players.read();
+                    players
+                        .values()
+                        .filter(|p| !p.pending_chunks.is_empty())
+                        .map(|p| p.entity_id)
+                        .collect()
+                };
+                for eid in pending_ids {
+                    let mut players = state.players.write();
+                    let Some(player) = players.get_mut(&eid) else {
+                        continue;
+                    };
                     // Accumulate credit
                     player.chunk_batch_state.chunk_credit +=
                         player.chunk_batch_state.desired_chunks_per_tick / 20.0;
@@ -717,7 +731,7 @@ pub async fn step_world_tick_in_area(
         players
             .values()
             .map(|p| {
-                let held_item = inventories
+                let held_item_is_breeding_food = inventories
                     .get(&p.entity_id)
                     .and_then(|inv| inv.lock().ok())
                     .and_then(|inv| {
@@ -725,9 +739,8 @@ pub async fn step_world_tick_in_area(
                             .get(36 + usize::from(inv.selected_hotbar))
                             .map(|slot| slot.item_id)
                     })
-                    .and_then(|item_id| state.registries.provider().item_name_by_id(item_id))
-                    .unwrap_or("")
-                    .to_owned();
+                    .and_then(|item_id| state.registries.item_name_by_id(item_id))
+                    .is_some_and(crate::gameplay::entity::is_breeding_food);
                 MobPlayerTarget {
                     entity_id: p.entity_id,
                     dimension: p.dimension,
@@ -737,18 +750,11 @@ pub async fn step_world_tick_in_area(
                     can_be_targeted: !p.dead && (p.game_mode == 0 || p.game_mode == 2),
                     yaw: p.yaw,
                     pitch: p.pitch,
-                    held_item,
+                    held_item_is_breeding_food,
                 }
             })
             .collect()
     };
-
-    let sim_coords: Vec<(i32, i32)> = player_targets
-        .iter()
-        .map(|p| ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4))
-        .collect();
-    let _region_phases =
-        crate::world::parallel_tick::partition_non_adjacent_regions(&sim_coords, 4);
 
     let day_time = state.level_meta.read().day_time;
     let mob_griefing = state.game_rules.read().mob_griefing;

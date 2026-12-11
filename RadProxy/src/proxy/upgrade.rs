@@ -10,6 +10,27 @@ use serde::{Deserialize, Serialize};
 /// Magic header for serialized `UpgradeSnapshot` payloads.
 pub const UPGRADE_MAGIC: &[u8; 8] = b"RBPXUP01";
 
+/// Hard cap on a serialized upgrade snapshot (contains the RSA key and
+/// live cipher states; never let an untrusted local writer feed an
+/// unbounded decode).
+pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Unguessable-enough random token for handoff names (pid + clock +
+/// counter through splitmix64). Handoff paths must never be predictable
+/// (`radproxy-upgrade-<pid>`), or a same-host user can plant/read them.
+pub(crate) fn random_token() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut x = nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    format!("{:016x}", x ^ (x >> 31))
+}
+
 /// Snapshot of a bound listener socket.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListenerSnapshot {
@@ -64,6 +85,9 @@ impl UpgradeSnapshot {
 
     /// Validates the `RBPXUP01` magic header and deserializes the snapshot.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err("UpgradeSnapshot exceeds size cap".to_string());
+        }
         let rest = bytes
             .strip_prefix(UPGRADE_MAGIC)
             .ok_or_else(|| "invalid UpgradeSnapshot magic".to_string())?;
@@ -103,16 +127,33 @@ pub fn write_snapshot_memfd(data: &[u8]) -> std::io::Result<std::os::unix::io::R
 
     #[cfg(not(target_os = "linux"))]
     let mut file = {
-        let path =
-            std::env::temp_dir().join(format!("radproxy-upgrade-{}.bin", std::process::id()));
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        let _ = std::fs::remove_file(&path);
-        f
+        use std::os::unix::fs::OpenOptionsExt;
+        // Random name + owner-only mode + create_new: a predictable
+        // temp path could be pre-planted/symlinked by another local user.
+        let mut opened = None;
+        let mut last_err = None;
+        for _ in 0..8 {
+            let path = std::env::temp_dir().join(format!(
+                "radproxy-upgrade-{}-{}.bin",
+                std::process::id(),
+                random_token()
+            ));
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(f) => {
+                    let _ = std::fs::remove_file(&path);
+                    opened = Some(f);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        opened.ok_or_else(|| last_err.expect("open attempts exhausted"))?
     };
 
     file.write_all(data)?;
@@ -131,7 +172,9 @@ pub fn read_snapshot_memfd(fd: std::os::unix::io::RawFd) -> Result<UpgradeSnapsh
 
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    file.take((MAX_SNAPSHOT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
     UpgradeSnapshot::decode(&buf)
 }
 

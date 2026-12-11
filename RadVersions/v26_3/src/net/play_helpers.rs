@@ -1,10 +1,13 @@
 //! Play-state movement validation, chunk streaming sync, inventory sync, and pick-item helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
 
-use crate::world::anvil::ChunkColumn;
+use crate::world::anvil::{ChunkColumn, LightTables};
 
 pub(super) async fn sync_player_inventory(
     state: &ServerState,
@@ -302,11 +305,11 @@ pub(super) fn initial_chunk_waves(coords: &[(i32, i32)]) -> impl Iterator<Item =
 /// A coordinate is ready when it was not sent yet, its column is available,
 /// and every planned orthogonal neighbour is available too: chunk packets seed
 /// border light from neighbour columns.
-fn ready_chunk_coords(
+fn ready_chunk_coords<S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
     order: &[(i32, i32)],
-    planned: &HashSet<(i32, i32)>,
-    columns: &HashMap<(i32, i32), ChunkColumn>,
-    sent: &HashSet<(i32, i32)>,
+    planned: &HashSet<(i32, i32), S1>,
+    columns: &HashMap<(i32, i32), ChunkColumn, S2>,
+    sent: &HashSet<(i32, i32), S3>,
 ) -> Vec<(i32, i32)> {
     order
         .iter()
@@ -326,15 +329,22 @@ fn ready_chunk_coords(
 ///
 /// Columns are generated through [`crate::world::GenerationHandles`] on
 /// rayon's pool without holding the world lock, inserted under a short write
-/// lock, and encoded under a short read lock. A chunk is encoded at most once,
-/// and only when its planned orthogonal neighbours are available.
+/// lock, and encoded from the stream's own copies. A chunk is encoded at
+/// most once, and only when its planned orthogonal neighbours are available.
 pub(super) struct ChunkStream {
     dim: crate::world::worldgen::DimensionId,
     generation: crate::world::GenerationHandles,
+    light_tables: std::sync::Arc<LightTables>,
     order: Vec<(i32, i32)>,
-    planned: HashSet<(i32, i32)>,
-    columns: HashMap<(i32, i32), ChunkColumn>,
-    sent: HashSet<(i32, i32)>,
+    planned: FxHashSet<(i32, i32)>,
+    columns: FxHashMap<(i32, i32), ChunkColumn>,
+    sent: FxHashSet<(i32, i32)>,
+    /// Ready coords from the last scan, reused across encode groups:
+    /// rescanning the whole order per 4-packet group was O(order) with
+    /// SipHash lookups each; readiness only grows as waves land, so the
+    /// list is recomputed only when a wave inserted new columns.
+    ready_cache: VecDeque<(i32, i32)>,
+    ready_dirty: bool,
 }
 
 impl ChunkStream {
@@ -346,14 +356,20 @@ impl ChunkStream {
         dim: crate::world::worldgen::DimensionId,
         order: &[(i32, i32)],
     ) -> Self {
-        let generation = state.world.read().prepare_generation(dim);
+        let world = state.world.read();
+        let generation = world.prepare_generation(dim);
+        let light_tables = world.light_tables_arc();
+        drop(world);
         Self {
             dim,
             generation,
+            light_tables,
             order: order.to_vec(),
             planned: order.iter().copied().collect(),
-            columns: HashMap::new(),
-            sent: HashSet::new(),
+            columns: FxHashMap::default(),
+            sent: FxHashSet::default(),
+            ready_cache: VecDeque::new(),
+            ready_dirty: true,
         }
     }
 
@@ -365,6 +381,9 @@ impl ChunkStream {
             .world
             .write()
             .insert_generated_chunks(self.dim, generated);
+        if !inserted.is_empty() {
+            self.ready_dirty = true;
+        }
         self.columns
             .extend(inserted.into_iter().map(|(cx, cz, col)| ((cx, cz), col)));
     }
@@ -388,33 +407,52 @@ impl ChunkStream {
     /// the coordinates encoded by this call.
     ///
     /// Ready means unsent, generated, and with every planned orthogonal
-    /// neighbour available (see [`ready_chunk_coords`]). Each packet is built
-    /// under a short read lock; the caller decides how packets are grouped
-    /// into outbound frames.
+    /// neighbour available (see [`ready_chunk_coords`]). Packets are built
+    /// from the stream's own columns and captured light tables (no world
+    /// lock); the caller decides how packets are grouped into outbound
+    /// frames.
     pub(super) fn encode_ready_limited(
         &mut self,
-        state: &ServerState,
+        _state: &ServerState,
         packets: &mut BytesMut,
         limit: usize,
     ) -> Vec<(i32, i32)> {
-        let ready = ready_chunk_coords(&self.order, &self.planned, &self.columns, &self.sent);
+        if self.ready_dirty {
+            self.ready_cache =
+                ready_chunk_coords(&self.order, &self.planned, &self.columns, &self.sent)
+                    .into_iter()
+                    .collect();
+            self.ready_dirty = false;
+        }
         let mut encoded = Vec::new();
-        for (cx, cz) in ready.into_iter().take(limit) {
+        while encoded.len() < limit {
+            let Some((cx, cz)) = self.ready_cache.pop_front() else {
+                break;
+            };
+            if self.sent.contains(&(cx, cz)) {
+                continue;
+            }
+            let Some(col) = self.columns.get(&(cx, cz)) else {
+                continue;
+            };
             let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
             let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| self.columns.get(&n));
-            let pkt = {
-                let world = state.world.read();
-                world.chunk_packet_from_column(
-                    &self.columns[&(cx, cz)],
-                    self.dim,
-                    cx,
-                    cz,
-                    &neighbor_cols,
-                )
-            };
+            // Light tables are captured at stream creation: encoding no
+            // longer holds the world read lock for the whole lighting
+            // computation.
+            let pkt = col.to_packet_with_tables_and_neighbors_dim(
+                cx,
+                cz,
+                &self.light_tables,
+                neighbor_cols,
+                ChunkColumn::section_range_for(self.dim.min_y(), self.dim.height()),
+            );
             if encode_packet(&pkt, packets).is_ok() {
                 self.sent.insert((cx, cz));
                 encoded.push((cx, cz));
+            } else {
+                self.ready_cache.push_front((cx, cz));
+                break;
             }
         }
         encoded

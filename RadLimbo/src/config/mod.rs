@@ -228,6 +228,19 @@ pub struct LimboConfig {
 impl LimboConfig {
     /// Builds validated runtime config from a [`LimboConfigFile`].
     pub fn from_file_struct(file: LimboConfigFile) -> Result<Self, String> {
+        if matches!(
+            file.forwarding_mode,
+            LimboForwardingMode::Modern | LimboForwardingMode::BungeeGuard
+        ) && (file.forwarding_secret.is_empty()
+            || file.forwarding_secret == "change-me-radbyte-secret"
+            || file.forwarding_secret.len() < 16)
+        {
+            return Err(
+                "forwarding secret must be set to a private value of at least 16 characters \
+                 (the shipped placeholder is public and rejected)"
+                    .to_owned(),
+            );
+        }
         if !file.spawn_x.is_finite() || !file.spawn_y.is_finite() || !file.spawn_z.is_finite() {
             return Err("spawn coordinates must be finite".to_owned());
         }

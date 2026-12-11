@@ -371,7 +371,13 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
 
 #[tokio::test]
 async fn function_command_executes_mcfunction_and_blocks_traversal() {
-    let dir = std::env::temp_dir().join("rad_function_cmd_test");
+    let dir = std::env::temp_dir().join(format!(
+        "rad_function_cmd_test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let fn_dir = dir.join("datapacks").join("functions").join("kit");
     std::fs::create_dir_all(&fn_dir).unwrap();

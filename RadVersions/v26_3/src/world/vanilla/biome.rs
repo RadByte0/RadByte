@@ -213,6 +213,15 @@ impl Ord for QueueEntry {
     }
 }
 
+thread_local! {
+    /// Reused A* priority queue for `lookup_name` (called ~2k times per
+    /// generated chunk): taking it out avoids a fresh heap allocation
+    /// growing from zero on every lookup. `lookup_name` never re-enters
+    /// itself while holding the queue.
+    static LOOKUP_QUEUE: std::cell::RefCell<BinaryHeap<QueueEntry>> =
+        const { std::cell::RefCell::new(BinaryHeap::new()) };
+}
+
 /// Adaptive 6D grid (trie) over a table's parameter boxes.
 ///
 /// Each level branches on the exact climate span of one axis, in
@@ -753,7 +762,10 @@ impl OverworldBiomeTable {
         let root = &self.index.nodes[self.index.root as usize];
         // Greedy descent first: a good incumbent lets the A* skip most pushes.
         let (mut best_fitness, mut best_index, mut best) = self.greedy_candidate(point, &axes);
-        let mut queue = BinaryHeap::new();
+        let mut queue = LOOKUP_QUEUE.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        // The early-exit break can leave stale entries from the previous
+        // lookup on the heap; drop them (capacity is retained).
+        queue.clear();
         queue.push(QueueEntry {
             bound: root.min_offset_sq,
             partial: 0.0,
@@ -810,6 +822,9 @@ impl OverworldBiomeTable {
                 });
             }
         }
+        LOOKUP_QUEUE.with(|slot| {
+            *slot.borrow_mut() = queue;
+        });
         best
     }
 

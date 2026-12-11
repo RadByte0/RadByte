@@ -74,11 +74,11 @@ jobs:
           <details>
           <summary>RadBridge</summary>
 
-          - Universal Plugin/Mod (Java 8Ã¢â‚¬â€œ27, MC 1.7.2Ã¢â‚¬â€œlatest): [Download](${BASE}/RadBridge-${GITHUB_REF_NAME}.jar)
+          - Universal Plugin/Mod (Java 8-27, MC 1.7.2-latest): [Download](${BASE}/RadBridge-${GITHUB_REF_NAME}.jar)
 
           </details>
           EOF
-            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md --generate-notes
+            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md --generate-notes --draft
           fi
       - name: Upload shared license files once
         env:
@@ -123,7 +123,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          toolchain: stable
+          toolchain: '1.100'
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
@@ -165,6 +165,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md
+          for f in release-assets/*; do
+            [ -f "$f" ] || continue
+            case "$f" in *.sha256) continue;; esac
+            # macOS runners ship shasum, not GNU sha256sum.
+            hash=$(sha256sum "$f" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$f" | awk '{print $1}')
+            printf '%s  %s\n' "$hash" "$(basename "$f")" > "$f.sha256"
+          done
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
       - name: Upload assets to GitHub Release (Windows)
         if: ${{ startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' }}
@@ -173,6 +180,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Remove-Item release-assets\LICENSE-MIT, release-assets\LICENSE-APACHE, release-assets\NOTICE, release-assets\THIRD_PARTY_NOTICES.md -ErrorAction SilentlyContinue
+          Get-ChildItem release-assets -File | Where-Object { $_.Name -notlike '*.sha256' } | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            [System.IO.File]::WriteAllText("$($_.FullName).sha256", "$hash  $($_.Name)`n")
+          }
           gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets).FullName --clobber
 
   build-radbridge:
@@ -193,8 +204,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar" --clobber
+          jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
+          sha256sum "$jar" | awk -v name="$(basename "$jar")" '{print $1"  "name}' > "$jar.sha256"
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$jar" "$jar.sha256" --clobber
       - name: Publish RadBridge to Modrinth
+        # Never block the GitHub release (draft -> publish) on Modrinth.
+        continue-on-error: true
         if: ${{ vars.MODRINTH_PROJECT_ID != '' }}
         shell: bash
         env:
@@ -259,3 +274,16 @@ jobs:
             exit 1
           fi
           jq -r '"Published Modrinth version " + .id' "$resp"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build, build-radbridge]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish the draft release once all assets are uploaded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --draft=false

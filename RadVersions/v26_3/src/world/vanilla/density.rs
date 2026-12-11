@@ -4,8 +4,16 @@
 #![allow(clippy::missing_const_for_thread_local)]
 #![allow(clippy::collapsible_if)]
 
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+
+use rustc_hash::FxHashMap;
+
+/// Upper bound for the shared flat/2D density caches. Keys are
+/// chunk-scoped, so without a bound they grow for the generator's whole
+/// lifetime; past this many entries the cache is cleared wholesale
+/// (recomputed values may then differ from first-caller-wins cells,
+/// which is already schedule-dependent under parallel generation).
+const MAX_DENSITY_CACHE_ENTRIES: usize = 1 << 16;
 
 use super::noise::{BlendedNoise, NormalNoise};
 
@@ -216,13 +224,13 @@ pub enum DensityFunction {
     /// Cache key: (chunk_x, chunk_z, cell_x, cell_z, cell_y)
     FlatCache {
         inner: Box<DensityFunction>,
-        cache: Arc<RwLock<HashMap<(i32, i32, i32, i32, i32), f64>>>,
+        cache: Arc<RwLock<FxHashMap<(i32, i32, i32, i32, i32), f64>>>,
     },
     /// 2D column cache (xz-plane) - caches density values for vertical columns.
     /// Cache key: (chunk_x, chunk_z, x_in_chunk, z_in_chunk)
     Cache2D {
         inner: Box<DensityFunction>,
-        cache: Arc<RwLock<HashMap<(i32, i32, i32, i32), f64>>>,
+        cache: Arc<RwLock<FxHashMap<(i32, i32, i32, i32), f64>>>,
     },
     /// Single-evaluation cache wrapper - caches the first evaluation result.
     CacheOnce {
@@ -363,6 +371,9 @@ impl DensityFunction {
                         return v;
                     }
                     let v = inner.compute(x, y, z);
+                    if cache_guard.len() >= MAX_DENSITY_CACHE_ENTRIES {
+                        cache_guard.clear();
+                    }
                     cache_guard.insert(key, v);
                     v
                 } else {
@@ -382,6 +393,9 @@ impl DensityFunction {
                         return v;
                     }
                     let v = inner.compute(x, y, z);
+                    if cache_guard.len() >= MAX_DENSITY_CACHE_ENTRIES {
+                        cache_guard.clear();
+                    }
                     cache_guard.insert(key, v);
                     v
                 } else {

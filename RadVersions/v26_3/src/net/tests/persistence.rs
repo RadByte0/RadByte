@@ -2,7 +2,13 @@ use super::*;
 
 #[tokio::test]
 async fn player_inventory_and_hotbar_persist_atomically_across_save_all() {
-    let dir = std::env::temp_dir().join("rad_playerdata_atomic_test");
+    let dir = std::env::temp_dir().join(format!(
+        "rad_playerdata_atomic_test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
     let _ = std::fs::remove_dir_all(&dir);
 
     let state = test_state_with_world_dir(

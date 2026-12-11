@@ -9,7 +9,7 @@ use rad_core::auto_update::{
     cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
     format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radapi_enabled, is_auto_update_radons_enabled, spawn_launcher_update_watcher,
-    stage_binary_update_from_reader, stream_reader_to_file,
+    stage_binary_update_from_reader, stream_reader_to_file, verify_staged_binary_checksum,
 };
 
 fn release_repo() -> &'static str {
@@ -86,15 +86,21 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
             .and_then(|r| r.error_for_status())
         {
             Ok(resp) => {
-                if let Err(e) =
-                    stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))
-                {
-                    tracing::warn!(error = %e, "RadProxy update download failed");
-                } else {
-                    tracing::info!(tag = %latest_tag, "auto-updated RadProxy; restarting");
-                    if let Err(e) = apply_staged_binary_and_restart() {
-                        tracing::warn!(error = %e, "RadProxy self-update failed");
+                match stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag)) {
+                    Err(e) => {
+                        tracing::warn!(error = %e, "RadProxy update download failed");
                     }
+                    Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
+                        Ok(()) => {
+                            tracing::info!(tag = %latest_tag, "auto-updated RadProxy; restarting");
+                            if let Err(e) = apply_staged_binary_and_restart() {
+                                tracing::warn!(error = %e, "RadProxy self-update failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "RadProxy update checksum verification failed; not applying")
+                        }
+                    },
                 }
             }
             Err(e) => {
@@ -119,8 +125,15 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
         {
             let dest = api_dir.join(local_name);
             if stream_reader_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
-                let _ = std::fs::write(&api_tag_marker, &latest_tag);
-                tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
+                match verify_staged_binary_checksum(&dl_client, &url, &dest) {
+                    Ok(()) => {
+                        let _ = std::fs::write(&api_tag_marker, &latest_tag);
+                        tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "RadAPI runtime checksum verification failed; not loading it");
+                    }
+                }
             }
         }
     }

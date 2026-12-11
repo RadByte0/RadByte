@@ -26,10 +26,27 @@ pub(super) async fn handle_container_click(
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
         });
+    // Reach check (same convention as UseItemOn): a container left open
+    // must stay within reach of the player's eyes, else clicks are
+    // dropped and the open position is forgotten.
+    let container_within_reach = |pos: (DimensionId, i32, i32, i32)| {
+        let dx = f64::from(pos.1) + 0.5 - cur_x;
+        let dy = f64::from(pos.2) + 0.5 - (cur_y + 1.62);
+        let dz = f64::from(pos.3) + 0.5 - cur_z;
+        dx * dx + dy * dy + dz * dz <= 36.0
+    };
+    // When a container closes by distance below, clicks on the player's
+    // own inventory section are translated to window 0 instead of being
+    // dropped with the container slots.
+    let mut effective_window = click.window_id.0;
+    let mut effective_slot = click.slot;
+    let mut furnace_handled = false;
     if is_furnace {
         if let Some(fpos) = (*open_furnace_pos)
             && fpos.0 == cur_dim
+            && container_within_reach(fpos)
         {
+            furnace_handled = true;
             let mut furnaces = state.furnaces.write();
             if let Some(f) = furnaces.get_mut_in(fpos.0, fpos.1, fpos.2, fpos.3) {
                 let mut fslots = [
@@ -77,15 +94,34 @@ pub(super) async fn handle_container_click(
             }
         } else {
             (*open_furnace_pos) = None;
+            // Furnace player-inventory slots start at 3; translate them
+            // to window 0 (slots 9..) and fall through to generic handling.
+            if click.slot >= 3 {
+                effective_window = 0;
+                effective_slot = 9 + (click.slot - 3);
+            }
         }
-        sync_player_inventory(state, entity_id, inventory, tx).await;
-        return;
+        if furnace_handled {
+            sync_player_inventory(state, entity_id, inventory, tx).await;
+            return;
+        }
     }
     if (*open_chest_pos).is_some_and(|pos| pos.0 != cur_dim) {
         (*open_chest_pos) = None;
     }
+    if (*open_chest_pos).is_some_and(|pos| !container_within_reach(pos)) {
+        (*open_chest_pos) = None;
+        if let Some(p) = state.players.write().get_mut(&entity_id) {
+            p.open_chest = None;
+        }
+        // Chest-window player slots (27..63) map to window 0 slots 9...
+        if click.window_id.0 > 0 && click.slot >= 27 {
+            effective_window = 0;
+            effective_slot = 9 + (click.slot - 27);
+        }
+    }
     let click_res = {
-        let mut containers = if click.window_id.0 > 0 && !is_craft3x3 {
+        let mut containers = if effective_window > 0 && !is_craft3x3 {
             Some(state.containers.write())
         } else {
             None
@@ -97,9 +133,9 @@ pub(super) async fn handle_container_click(
                     .map(|(s, comp)| (s, Some(comp)))
             });
             inventory.lock().unwrap().apply_container_click_with_drop(
-                click.window_id.0,
+                effective_window,
                 click.state_id.0,
-                click.slot,
+                effective_slot,
                 click.button,
                 click.mode.0,
                 chest_ref,

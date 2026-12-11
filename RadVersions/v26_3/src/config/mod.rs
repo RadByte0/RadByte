@@ -363,7 +363,7 @@ impl Default for ServerConfigFile {
             max_concurrent_logins: default_max_concurrent_logins(),
             login_timeout_secs: 10,
             forwarding_timeout_secs: 5,
-            allow_direct_lan: true,
+            allow_direct_lan: false,
             configuration_timeout_secs: 10,
             play_read_timeout_secs: 35,
             admins: Vec::new(),
@@ -505,9 +505,15 @@ impl ServerConfig {
         if matches!(
             file.forwarding_mode,
             ServerForwardingMode::Modern | ServerForwardingMode::BungeeGuard
-        ) && file.forwarding_secret.is_empty()
+        ) && (file.forwarding_secret.is_empty()
+            || file.forwarding_secret == "change-me-radbyte-secret"
+            || file.forwarding_secret.len() < 16)
         {
-            return Err("forwarding secret must not be empty".to_owned());
+            return Err(
+                "forwarding secret must be set to a private value of at least 16 characters \
+                 (the shipped placeholder is public and rejected)"
+                    .to_owned(),
+            );
         }
         if !file.spawn_x.is_finite() || !file.spawn_y.is_finite() || !file.spawn_z.is_finite() {
             return Err("spawn coordinates must be finite".to_owned());

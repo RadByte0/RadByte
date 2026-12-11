@@ -57,7 +57,8 @@ fn download_api_library(dest: &Path, api_version: u32) -> Result<(), String> {
     std::fs::rename(&tmp, dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
-    })
+    })?;
+    rad_core::auto_update::verify_staged_binary_checksum(&client, &url, dest)
 }
 
 fn verify_and_load_api(path: &Path, api_version: u32) -> Result<Library, String> {

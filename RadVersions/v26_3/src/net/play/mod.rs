@@ -52,13 +52,29 @@ pub(super) async fn run_play(
         }
     });
 
-    let saved = state.load_player_data(player_uuid).await;
+    // Legacy alias: offline UUIDs issued before the vanilla MD5-only
+    // derivation used UUIDv3/DNS; fall back to those files when the
+    // current UUID has no saved data.
+    let legacy_uuid = Uuid::new_v3(
+        &Uuid::NAMESPACE_DNS,
+        format!("OfflinePlayer:{username}").as_bytes(),
+    );
+    let saved = state
+        .load_player_data_with_legacy(player_uuid, legacy_uuid)
+        .await;
     if let Some(ref s) = saved {
+        // `or_insert`: a duplicate login racing a live session must not
+        // clobber the live session's dimension/stats with stale saves.
         state
             .player_dimensions
             .write()
-            .insert(player_uuid, s.dimension);
-        state.player_stats.write().insert(player_uuid, s.stats);
+            .entry(player_uuid)
+            .or_insert(s.dimension);
+        state
+            .player_stats
+            .write()
+            .entry(player_uuid)
+            .or_insert(s.stats);
     }
     let mut init_x = saved.as_ref().map_or(cfg.spawn_x, |s| s.x);
     let mut init_y = saved.as_ref().map_or(cfg.spawn_y, |s| s.y);
@@ -416,85 +432,124 @@ pub(super) async fn run_play(
         }
     }
 
+    // Atomic registration claim computed under the players write lock
+    // below: login-time checks alone are TOCTOU (concurrent logins can
+    // both pass during the configuration phase).
+    let is_op = state.permission_level(&username, Some(player_uuid)).await > 0;
+    let max_players = usize::try_from(cfg.max_players).unwrap_or(usize::MAX);
+    let mut registration_reject: Option<&'static str> = None;
     {
         let mut players = state.players.write();
-        // Send existing players to the newcomer + newcomer to existing players
-        let mut all_entries = Vec::with_capacity(players.len() + 1);
-        for other in players.values() {
+        // Decide the claim BEFORE any tab-list/spawn broadcasts, so a
+        // rejected login never ghosts itself to existing clients.
+        if players.values().any(|p| p.uuid == player_uuid) {
+            registration_reject = Some("A connection with this account is already on the server.");
+        } else if players.len() >= max_players && !is_op {
+            registration_reject = Some("The server is full!");
+        }
+        if registration_reject.is_none() {
+            // Send existing players to the newcomer + newcomer to existing players
+            let mut all_entries = Vec::with_capacity(players.len() + 1);
+            for other in players.values() {
+                all_entries.push(PlayerInfoAddEntry {
+                    uuid: other.uuid,
+                    name: other.username.clone(),
+                    properties: other.properties.clone(),
+                    game_mode: VarInt(i32::from(other.game_mode)),
+                    listed: true,
+                    latency: VarInt(0),
+                });
+                if other.dimension == init_dim
+                    && let Ok(spawn_bytes) = encode_to_bytes(&SpawnEntity {
+                        entity_id: VarInt(other.entity_id),
+                        uuid: other.uuid,
+                        entity_type: VarInt(state.registries.entities.player),
+                        x: other.x,
+                        y: other.y,
+                        z: other.z,
+                        velocity: LpVec3::ZERO,
+                        pitch: deg_to_angle(other.pitch),
+                        yaw: deg_to_angle(other.yaw),
+                        head_yaw: deg_to_angle(other.yaw),
+                        data: VarInt(0),
+                    })
+                {
+                    let _ = tx.try_send(spawn_bytes);
+                }
+            }
             all_entries.push(PlayerInfoAddEntry {
-                uuid: other.uuid,
-                name: other.username.clone(),
-                properties: other.properties.clone(),
-                game_mode: VarInt(i32::from(other.game_mode)),
+                uuid: player_uuid,
+                name: username.clone(),
+                properties: properties.clone(),
+                game_mode: VarInt(i32::from(init_mode)),
                 listed: true,
                 latency: VarInt(0),
             });
-            if other.dimension == init_dim
-                && let Ok(spawn_bytes) = encode_to_bytes(&SpawnEntity {
-                    entity_id: VarInt(other.entity_id),
-                    uuid: other.uuid,
-                    entity_type: VarInt(state.registries.entities.player),
-                    x: other.x,
-                    y: other.y,
-                    z: other.z,
-                    velocity: LpVec3::ZERO,
-                    pitch: deg_to_angle(other.pitch),
-                    yaw: deg_to_angle(other.yaw),
-                    head_yaw: deg_to_angle(other.yaw),
-                    data: VarInt(0),
-                })
-            {
-                let _ = tx.try_send(spawn_bytes);
+            if let Ok(info_bytes) = encode_to_bytes(&PlayerInfoUpdate {
+                entries: all_entries,
+            }) {
+                let _ = tx.try_send(info_bytes);
             }
-        }
-        all_entries.push(PlayerInfoAddEntry {
-            uuid: player_uuid,
-            name: username.clone(),
-            properties: properties.clone(),
-            game_mode: VarInt(i32::from(init_mode)),
-            listed: true,
-            latency: VarInt(0),
-        });
-        if let Ok(info_bytes) = encode_to_bytes(&PlayerInfoUpdate {
-            entries: all_entries,
-        }) {
-            let _ = tx.try_send(info_bytes);
-        }
 
-        if let (Ok(new_info), Ok(new_spawn)) = (
-            encode_to_bytes(&PlayerInfoUpdate {
-                entries: vec![PlayerInfoAddEntry {
+            if let (Ok(new_info), Ok(new_spawn)) = (
+                encode_to_bytes(&PlayerInfoUpdate {
+                    entries: vec![PlayerInfoAddEntry {
+                        uuid: player_uuid,
+                        name: username.clone(),
+                        properties,
+                        game_mode: VarInt(i32::from(init_mode)),
+                        listed: true,
+                        latency: VarInt(0),
+                    }],
+                }),
+                encode_to_bytes(&SpawnEntity {
+                    entity_id: VarInt(entity_id),
                     uuid: player_uuid,
-                    name: username.clone(),
-                    properties,
-                    game_mode: VarInt(i32::from(init_mode)),
-                    listed: true,
-                    latency: VarInt(0),
-                }],
-            }),
-            encode_to_bytes(&SpawnEntity {
-                entity_id: VarInt(entity_id),
-                uuid: player_uuid,
-                entity_type: VarInt(state.registries.entities.player),
-                x: session.x,
-                y: session.y,
-                z: session.z,
-                velocity: LpVec3::ZERO,
-                pitch: 0,
-                yaw: 0,
-                head_yaw: 0,
-                data: VarInt(0),
-            }),
-        ) {
-            for other in players.values() {
-                let _ = other.tx.try_send(new_info.clone());
-                if other.dimension == init_dim {
-                    let _ = other.tx.try_send(new_spawn.clone());
+                    entity_type: VarInt(state.registries.entities.player),
+                    x: session.x,
+                    y: session.y,
+                    z: session.z,
+                    velocity: LpVec3::ZERO,
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: VarInt(0),
+                }),
+            ) {
+                for other in players.values() {
+                    let _ = other.tx.try_send(new_info.clone());
+                    if other.dimension == init_dim {
+                        let _ = other.tx.try_send(new_spawn.clone());
+                    }
                 }
             }
-        }
 
-        players.insert(entity_id, session);
+            players.insert(entity_id, session);
+        }
+    }
+    if let Some(reason) = registration_reject {
+        warn!(%peer_addr, %username, %reason, "rejected duplicate/overflow play registration");
+        // Undo spawn-time registrations (normal cleanup is skipped on
+        // this early return). Dimension/stats are only removed when no
+        // live session owns the UUID (duplicate case).
+        state.live_inventories.write().remove(&entity_id);
+        let has_live_duplicate = state.players.read().values().any(|p| p.uuid == player_uuid);
+        if !has_live_duplicate {
+            state.player_dimensions.write().remove(&player_uuid);
+            state.player_stats.write().remove(&player_uuid);
+        }
+        let json_reason = TextComponent::text(reason)
+            .to_json()
+            .unwrap_or_else(|_| format!(r#"{{"text":"{reason}"}}"#));
+        if let Ok(bytes) = encode_to_bytes(&PlayDisconnect {
+            reason: rad_core::nbt::NbtTag::String(json_reason),
+        }) {
+            // Wait for the writer to flush the reason before aborting.
+            let _ = tx.send_wait(bytes).await;
+        }
+        tx.disconnect();
+        writer_task.abort();
+        return;
     }
 
     // Dispatch join hook after player registration with loaded stats so teleport/kick actions apply.

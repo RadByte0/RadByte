@@ -1112,6 +1112,7 @@ pub fn check_and_update_radons(
                 .send()
                 .and_then(|r| r.error_for_status())
                 && stream_reader_to_file(resp, &wasm_dest, 32 * 1024 * 1024, false).is_ok()
+                && verify_staged_binary_checksum(dl_client, &url, &wasm_dest).is_ok()
                 && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok()
             {
                 updated_any = true;
@@ -1367,6 +1368,22 @@ pub fn run_manual_launcher_update(
     repo: &str,
 ) -> Result<bool, String> {
     if has_staged_binary_update() {
+        // Verify a pre-staged binary (possibly staged by an older build
+        // or another launcher path) before applying it.
+        if let Ok(dl_client) = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .user_agent(user_agent)
+            .build()
+            && let Some(tag) = staged_binary_update_tag()
+            && let Ok((target, _, _)) = crate::api_runtime::api_target_info()
+            && let Ok((_, staged_path, _)) = staged_update_paths()
+        {
+            let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+            let asset = format!("{asset_prefix}-{target}{exe_ext}");
+            let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+            verify_staged_binary_checksum(&dl_client, &url, &staged_path)?;
+        }
         tracing::info!(
             launcher = launcher_name,
             "applying staged update and restarting..."
@@ -1408,6 +1425,81 @@ pub fn run_manual_launcher_update(
             Ok(false)
         }
     }
+}
+
+/// Verifies a freshly staged update binary against its `<asset>.sha256`
+/// sidecar when the release publishes one. A present-but-mismatching
+/// checksum is a hard failure (staged file removed); a missing sidecar
+/// (older releases) only logs a warning for backward compatibility.
+#[cfg(feature = "updater")]
+pub fn verify_staged_binary_checksum(
+    dl_client: &reqwest::blocking::Client,
+    asset_url: &str,
+    staged_path: &Path,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let sidecar_url = format!("{asset_url}.sha256");
+    let expected = dl_client
+        .get(&sidecar_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .ok()
+        .and_then(|r| r.text().ok())
+        .and_then(|text| {
+            text.split_whitespace()
+                .next()
+                .map(str::to_ascii_lowercase)
+                .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+    if expected.is_none() {
+        tracing::warn!(%sidecar_url, "no usable sha256 sidecar for update asset; continuing without checksum verification");
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    // Any verification failure discards the staged binary, so a later
+    // check never applies an unverified file left behind.
+    fn discard_on_error<T>(result: Result<T, String>, path: &Path) -> Result<T, String> {
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+    let mut file = discard_on_error(
+        std::fs::File::open(staged_path).map_err(|e| format!("open staged update: {e}")),
+        staged_path,
+    )?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = discard_on_error(
+            file.read(&mut buf)
+                .map_err(|e| format!("read staged update: {e}")),
+            staged_path,
+        )?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual = hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+    if actual != expected {
+        let _ = std::fs::remove_file(staged_path);
+        return Err(format!(
+            "staged update sha256 mismatch (expected {expected}, got {actual}); refusing to apply"
+        ));
+    }
+    tracing::info!(%asset_url, "staged update verified against sha256 sidecar");
+    Ok(())
 }
 
 /// Checks for a newer launcher release and stages it, distinguishing missing/building assets from up-to-date.
@@ -1462,7 +1554,9 @@ pub fn check_and_stage_launcher_detailed_with_clients(
             .send()
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("failed to download {url}: {e}"))?;
-        stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&ready_tag))?;
+        let staged_path =
+            stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&ready_tag))?;
+        verify_staged_binary_checksum(dl_client, &url, &staged_path)?;
     }
     Ok(UpdateCheckOutcome::Staged { tag: ready_tag })
 }

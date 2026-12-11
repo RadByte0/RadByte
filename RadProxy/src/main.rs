@@ -77,7 +77,7 @@ fn main() {
                 break;
             }
         }
-        pipe_opt.and_then(|pipe| match std::fs::read(&pipe) {
+        pipe_opt.and_then(|pipe| match read_bounded_snapshot_file(&pipe) {
             Ok(bytes) => match proxy::upgrade::UpgradeSnapshot::decode(&bytes) {
                 Ok(snap) => {
                     tracing::info!(
@@ -137,7 +137,14 @@ fn main() {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     if adopted_upgrade.is_none() {
-        auto_update::run_startup_auto_update(&rad_cfg_path, work_dir);
+        // Never block listener readiness on a network update check /
+        // download before bind: run it on a background thread (it
+        // applies + restarts by itself when an update is staged).
+        let rad_cfg_path = rad_cfg_path.clone();
+        let work_dir = work_dir.to_path_buf();
+        std::thread::spawn(move || {
+            auto_update::run_startup_auto_update(&rad_cfg_path, &work_dir);
+        });
     }
     let mut config = match ProxyConfig::load_or_create(&cfg_path) {
         Ok(cfg) => cfg,
@@ -196,10 +203,12 @@ fn main() {
     let query_addr = std::net::SocketAddr::new(bind_addr.ip(), config.query_port);
     let tcp_fast_open = config.tcp_fast_open;
     let radon_count = radons.len();
-    let state = Arc::new(
-        ProxyState::new(config, radons, keypair)
-            .with_config_path(cfg_path.to_string_lossy().into_owned()),
-    );
+    let state = Arc::new(ProxyState::new_with_config_path(
+        config,
+        radons,
+        keypair,
+        cfg_path.to_string_lossy().into_owned(),
+    ));
     let reload_state = Arc::clone(&state);
     auto_update::spawn_background_watcher(
         rad_cfg_path.clone(),
@@ -349,8 +358,12 @@ fn run_thread_per_core(
     let adopted_session_count = adopted_sessions.len();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    // Global connection cap across all workers (per-IP limits alone do
+    // not bound total task/buffer memory under a distributed flood).
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(8192));
     for idx in 0..workers {
         let state = Arc::clone(&state);
+        let conn_semaphore = Arc::clone(&conn_semaphore);
         let mut worker_shutdown = shutdown_rx.clone();
         let adopted_fd = adopted_listeners.get_mut(idx).and_then(Option::take);
         std::thread::Builder::new()
@@ -385,13 +398,24 @@ fn run_thread_per_core(
                             accepted = listener.accept() => {
                                 match accepted {
                                     Ok((stream, peer_addr)) => {
-                                        let state = Arc::clone(&state);
-                                        tokio::task::spawn_local(async move {
-                                            handle_connection(stream, peer_addr, state).await;
-                                        });
+                                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                                            Ok(permit) => {
+                                                let state = Arc::clone(&state);
+                                                tokio::task::spawn_local(async move {
+                                                    let _permit = permit;
+                                                    handle_connection(stream, peer_addr, state).await;
+                                                });
+                                            }
+                                            Err(_) => {
+                                                tracing::debug!(%peer_addr, "global connection cap reached; dropping connection");
+                                            }
+                                        }
                                     }
                                     Err(err) => {
                                         error!(worker = idx, %err, "failed to accept connection");
+                                        // Back off: at fd exhaustion a tight
+                                        // accept-error loop burns a core.
+                                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                                     }
                                 }
                             }
@@ -511,6 +535,7 @@ fn run_multi_thread(
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let accept_state = Arc::clone(&state);
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(8192));
         let accept_handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -518,13 +543,22 @@ fn run_multi_thread(
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer_addr)) => {
-                                let state = Arc::clone(&accept_state);
-                                tokio::spawn(async move {
-                                    handle_connection(stream, peer_addr, state).await;
-                                });
+                                match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                                    Ok(permit) => {
+                                        let state = Arc::clone(&accept_state);
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            handle_connection(stream, peer_addr, state).await;
+                                        });
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(%peer_addr, "global connection cap reached; dropping connection");
+                                    }
+                                }
                             }
                             Err(err) => {
                                 error!(%err, "failed to accept connection");
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                             }
                         }
                     }
@@ -538,6 +572,17 @@ fn run_multi_thread(
 
         run_control_loop(state, shutdown_tx, Some(accept_handle), rad_cfg_path).await;
     });
+}
+
+/// Bounded read of a Windows hot-upgrade pipe snapshot file.
+#[cfg(windows)]
+fn read_bounded_snapshot_file(pipe: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(pipe)?;
+    let mut bytes = Vec::new();
+    file.take((proxy::upgrade::MAX_SNAPSHOT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
@@ -578,7 +623,11 @@ async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::io::Write;
-        let pipe_name = format!(r"\\.\pipe\radproxy-upgrade-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\radproxy-upgrade-{}-{}",
+            std::process::id(),
+            proxy::upgrade::random_token()
+        );
         let mut child = std::process::Command::new(&exe)
             .args(&passthrough_args)
             .arg("--hot-upgrade-pipe")

@@ -595,13 +595,27 @@ impl Packet for DeclareCommands {
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
     fn decode_body(buf: &mut impl Buf) -> Result<Self> {
-        let count = VarInt::decode(buf)?.0.max(0) as usize;
-        let mut nodes = Vec::with_capacity(count);
+        // Bounded counts: never pre-allocate from an unchecked count
+        // claimed by a (possibly hostile) backend.
+        fn bounded(raw: i32, limit: usize, label: &str) -> Result<usize> {
+            let count = usize::try_from(raw).map_err(|_| {
+                crate::error::Error::InvalidPacket(format!("negative {label} count: {raw}"))
+            })?;
+            if count > limit {
+                return Err(crate::error::Error::InvalidPacket(format!(
+                    "{label} count {count} exceeds limit {limit}"
+                )));
+            }
+            Ok(count)
+        }
+        let count = bounded(VarInt::decode(buf)?.0, 100_000, "command nodes")?;
+        // Never pre-allocate beyond what the buffer actually holds.
+        let mut nodes = Vec::with_capacity(count.min(buf.remaining()));
         for _ in 0..count {
             let flags = u8::decode(buf)?;
             let executable = (flags & 0x04) != 0;
-            let child_count = VarInt::decode(buf)?.0.max(0) as usize;
-            let mut children = Vec::with_capacity(child_count);
+            let child_count = bounded(VarInt::decode(buf)?.0, 100_000, "command children")?;
+            let mut children = Vec::with_capacity(child_count.min(buf.remaining()));
             for _ in 0..child_count {
                 children.push(VarInt::decode(buf)?);
             }

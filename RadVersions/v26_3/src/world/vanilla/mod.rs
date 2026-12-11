@@ -895,7 +895,7 @@ impl VanillaOverworldGenerator {
                             }
                         };
 
-                        col.set_block(lx, wy, lz, block);
+                        col.set_block_generated(lx, wy, lz, block);
                     }
                     continue;
                 }
@@ -1012,7 +1012,7 @@ impl VanillaOverworldGenerator {
                     } else {
                         blocks[index]
                     };
-                    col.set_block(lx, wy, lz, block);
+                    col.set_block_generated(lx, wy, lz, block);
                 }
             }
         }

@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 
 use bytes::{Buf, Bytes, BytesMut};
-use rad_core::codec::decode_raw_frame_slice;
+use rad_core::codec::{decode_raw_frame_slice, peek_raw_frame_id};
 use rad_core::crypto::mojang_server_hash;
 use rad_core::nbt::NbtTag;
 use rad_core::packet::configuration::{
@@ -68,7 +68,6 @@ use crate::radon::{RadonAction, RadonContext, RadonManager};
 
 struct CachedStatus {
     online_count: i32,
-    protocol_version: i32,
     encoded_frame: Bytes,
 }
 
@@ -103,9 +102,20 @@ pub enum PlayerControl {
     ForwardPluginMessage {
         /// BungeeCord subchannel name.
         channel: String,
-        /// Raw forwarded payload bytes.
-        data: Vec<u8>,
+        /// Raw forwarded payload bytes (shared when broadcast to many).
+        data: std::sync::Arc<[u8]>,
     },
+}
+
+/// Outcome of an atomic [`ProxyState::try_register_player`] claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterClaim {
+    /// Player inserted.
+    Ok,
+    /// A session with this username already exists.
+    Duplicate,
+    /// `max_players` (when enforced) reached.
+    Full,
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +151,9 @@ pub struct ProxyState {
     server_players: Mutex<HashMap<String, usize>>,
     active_players: Mutex<HashMap<String, ActivePlayer>>,
     reload_lock: Mutex<()>,
-    status_cache: ArcSwapOption<CachedStatus>,
+    /// Per-protocol status frames (single-entry cache thrashed when
+    /// clients of different protocol versions ping alternately).
+    status_cache: Mutex<rustc_hash::FxHashMap<i32, Arc<CachedStatus>>>,
     passthrough_cache: Mutex<Option<CachedPassthrough>>,
     backend_probes: login::BackendProbes,
     motd_counter: AtomicU64,
@@ -156,8 +168,29 @@ pub struct ProxyState {
 
 impl ProxyState {
     /// Creates a new [`ProxyState`] from `config`, `radons`, and optional `keypair`.
+    /// The profile cache is loaded once from the config file's directory
+    /// (see [`Self::new_with_config_path`]); constructing then reloading
+    /// it leaked the first cache's writer thread.
     #[must_use]
+    #[allow(dead_code)]
     pub fn new(config: ProxyConfig, radons: RadonManager, keypair: Option<ProxyKeypair>) -> Self {
+        Self::new_with_config_path(config, radons, keypair, "radproxy.toml")
+    }
+
+    /// Like [`Self::new`] but loads the profile cache from `config_path`'s
+    /// directory in a single load.
+    #[must_use]
+    pub fn new_with_config_path(
+        config: ProxyConfig,
+        radons: RadonManager,
+        keypair: Option<ProxyKeypair>,
+        config_path: impl Into<String>,
+    ) -> Self {
+        let config_path = config_path.into();
+        let cache_dir = std::path::Path::new(&config_path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
         let ip_filter = Arc::new(IpFilter::new(
             config.max_connections_per_ip,
             config.rate_limit_per_sec,
@@ -169,15 +202,15 @@ impl ProxyState {
             keypair,
             http: reqwest::Client::new(),
             profile_cache: Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
-                std::path::Path::new("."),
+                cache_dir,
             )),
             metrics: ProxyMetrics::default(),
             online_players: AtomicI32::new(0),
-            config_path: "radproxy.toml".to_owned(),
+            config_path,
             server_players: Mutex::new(HashMap::new()),
             active_players: Mutex::new(HashMap::new()),
             reload_lock: Mutex::new(()),
-            status_cache: ArcSwapOption::empty(),
+            status_cache: Mutex::new(rustc_hash::FxHashMap::default()),
             passthrough_cache: Mutex::new(None),
             backend_probes: login::BackendProbes::default(),
             backend_restarting: std::sync::atomic::AtomicBool::new(false),
@@ -191,6 +224,7 @@ impl ProxyState {
 
     /// Sets the active configuration file path used by [`Self::reload_current`].
     #[must_use]
+    #[allow(dead_code)]
     pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
         self.config_path = path.into();
         let cache_dir = std::path::Path::new(&self.config_path)
@@ -260,6 +294,48 @@ impl ProxyState {
                 tx,
             },
         );
+    }
+
+    /// Atomic login claim: inserts the player only if the (lowercased)
+    /// username is free and the active-player count is below
+    /// `max_players` (when set). The login path's earlier checks are
+    /// advisory (parallel logins can both pass them during auth
+    /// latency); this claim is the authority.
+    #[allow(clippy::too_many_arguments)]
+    fn try_register_player(
+        &self,
+        username: String,
+        uuid: Uuid,
+        server: Option<String>,
+        protocol_version: i32,
+        handshake_host: String,
+        handshake_port: u16,
+        tx: mpsc::UnboundedSender<PlayerControl>,
+        max_players: Option<i32>,
+    ) -> RegisterClaim {
+        let mut guard = self.active_players.lock().expect("active_players poisoned");
+        if let Some(max) = max_players
+            && guard.len() as i32 >= max
+        {
+            return RegisterClaim::Full;
+        }
+        let key = username.to_ascii_lowercase();
+        if guard.contains_key(&key) {
+            return RegisterClaim::Duplicate;
+        }
+        guard.insert(
+            key,
+            ActivePlayer {
+                username,
+                uuid,
+                server,
+                protocol_version,
+                handshake_host,
+                handshake_port,
+                tx,
+            },
+        );
+        RegisterClaim::Ok
     }
 
     fn unregister_player(&self, username: &str, tx: &mpsc::UnboundedSender<PlayerControl>) {
@@ -365,11 +441,14 @@ impl ProxyState {
 
     /// Sends all online players to `server_name` (`addr`). Returns the number of players signalled.
     pub fn send_all(&self, server_name: &str, addr: SocketAddr) -> usize {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        // Collect senders under the lock, send after dropping it.
+        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            guard.values().map(|p| p.tx.clone()).collect()
+        };
         let mut count = 0;
-        for player in guard.values() {
-            if player
-                .tx
+        for tx in txs {
+            if tx
                 .send(PlayerControl::Switch {
                     name: server_name.to_owned(),
                     addr,
@@ -384,11 +463,13 @@ impl ProxyState {
 
     /// Broadcasts a system chat alert to all online players. Returns the number of recipients.
     pub fn alert_all(&self, message: &str) -> usize {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            guard.values().map(|p| p.tx.clone()).collect()
+        };
         let mut count = 0;
-        for player in guard.values() {
-            if player
-                .tx
+        for tx in txs {
+            if tx
                 .send(PlayerControl::SystemChat(message.to_owned()))
                 .is_ok()
             {
@@ -410,33 +491,42 @@ impl ProxyState {
 
     /// Kicks all online players (e.g. during graceful proxy shutdown).
     pub fn kick_all(&self, reason: &str) {
-        let guard = self.active_players.lock().expect("active_players poisoned");
-        for player in guard.values() {
-            let _ = player.tx.send(PlayerControl::Kick(reason.to_owned()));
+        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            guard.values().map(|p| p.tx.clone()).collect()
+        };
+        for tx in txs {
+            let _ = tx.send(PlayerControl::Kick(reason.to_owned()));
         }
     }
 
     /// Transfers `1.20.5+` players back to the proxy host/port on restart, or kicks legacy clients.
     pub fn transfer_or_kick_all(&self, kick_reason: &str) -> (usize, usize) {
         let cfg = self.current_config();
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let targets: Vec<(mpsc::UnboundedSender<PlayerControl>, i32, String, u16)> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            guard
+                .values()
+                .map(|p| {
+                    (
+                        p.tx.clone(),
+                        p.protocol_version,
+                        p.handshake_host.clone(),
+                        p.handshake_port,
+                    )
+                })
+                .collect()
+        };
         let mut transferred = 0usize;
         let mut kicked = 0usize;
-        for player in guard.values() {
-            let host = cfg
-                .transfer_host
-                .clone()
-                .unwrap_or_else(|| player.handshake_host.clone());
-            let port = cfg.transfer_port.unwrap_or(player.handshake_port);
-            if cfg.transfer_on_restart
-                && player.protocol_version >= 766
-                && !host.is_empty()
-                && port > 0
-            {
-                let _ = player.tx.send(PlayerControl::Transfer { host, port });
+        for (tx, protocol_version, handshake_host, handshake_port) in targets {
+            let host = cfg.transfer_host.clone().unwrap_or(handshake_host);
+            let port = cfg.transfer_port.unwrap_or(handshake_port);
+            if cfg.transfer_on_restart && protocol_version >= 766 && !host.is_empty() && port > 0 {
+                let _ = tx.send(PlayerControl::Transfer { host, port });
                 transferred += 1;
             } else {
-                let _ = player.tx.send(PlayerControl::Kick(kick_reason.to_owned()));
+                let _ = tx.send(PlayerControl::Kick(kick_reason.to_owned()));
                 kicked += 1;
             }
         }
@@ -458,15 +548,19 @@ impl ProxyState {
     }
 
     /// Sends an exported [`upgrade::SessionSnapshot`] during hot-upgrade quiesce.
-    pub(crate) fn send_upgrade_session(&self, snap: upgrade::SessionSnapshot) {
+    /// Returns `false` when no exporter is collecting (or the channel is
+    /// closed) — callers must only `mem::forget` the live sockets after a
+    /// successful send, otherwise the fds leak in this process.
+    pub(crate) fn send_upgrade_session(&self, snap: upgrade::SessionSnapshot) -> bool {
         if let Some(tx) = self
             .upgrade_snapshot_tx
             .lock()
             .expect("upgrade_snapshot_tx poisoned")
             .as_ref()
         {
-            let _ = tx.send(snap);
+            return tx.send(snap).is_ok();
         }
+        false
     }
 
     /// Signals all active Play sessions to quiesce at the next frame boundary and collects
@@ -490,12 +584,22 @@ impl ProxyState {
 
         let mut sessions = Vec::with_capacity(expected);
         if expected > 0 {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
             while sessions.len() < expected {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Some(snap)) => sessions.push(snap),
                     Ok(None) | Err(_) => break,
                 }
+            }
+            if sessions.len() < expected {
+                // Sessions still in login/hold/switch never reach a Play
+                // frame boundary to export; they will be disconnected by
+                // the exec. Surface it instead of silently losing them.
+                warn!(
+                    expected,
+                    collected = sessions.len(),
+                    "hot-upgrade quiesce timed out waiting for all sessions to export"
+                );
             }
         }
         *self
@@ -586,17 +690,18 @@ impl ProxyState {
         if cfg.admins.is_empty() {
             return;
         }
-        let guard = self.active_players.lock().expect("active_players poisoned");
-        for (lower_name, player) in guard.iter() {
-            if cfg
-                .admins
+        // `admins` and the map keys are both lowercased: O(1) lookup,
+        // and sends happen after the registry lock is dropped.
+        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            guard
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(lower_name))
-            {
-                let _ = player
-                    .tx
-                    .send(PlayerControl::SystemChat(message.to_owned()));
-            }
+                .filter(|(lower_name, _)| cfg.admins.contains(*lower_name))
+                .map(|(_, p)| p.tx.clone())
+                .collect()
+        };
+        for tx in txs {
+            let _ = tx.send(PlayerControl::SystemChat(message.to_owned()));
         }
     }
 
@@ -610,7 +715,7 @@ impl ProxyState {
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
             let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
                 channel: channel.to_owned(),
-                data: data.to_vec(),
+                data: std::sync::Arc::from(data),
             });
             return true;
         }
@@ -618,19 +723,31 @@ impl ProxyState {
     }
 
     fn forward_to_server(&self, server: &str, channel: &str, data: &[u8]) -> usize {
-        let guard = self.active_players.lock().expect("active_players poisoned");
-        let all = server.eq_ignore_ascii_case("ALL") || server.eq_ignore_ascii_case("ONLINE");
-        let mut sent_servers = std::collections::HashSet::new();
+        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(data);
+        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            let all = server.eq_ignore_ascii_case("ALL") || server.eq_ignore_ascii_case("ONLINE");
+            let mut sent_servers = std::collections::HashSet::new();
+            let mut txs = Vec::new();
+            for player in guard.values() {
+                let Some(srv) = player.server.as_deref() else {
+                    continue;
+                };
+                if (all || srv.eq_ignore_ascii_case(server)) && sent_servers.insert(srv) {
+                    txs.push(player.tx.clone());
+                }
+            }
+            txs
+        };
         let mut count = 0usize;
-        for player in guard.values() {
-            let Some(srv) = player.server.as_deref() else {
-                continue;
-            };
-            if (all || srv.eq_ignore_ascii_case(server)) && sent_servers.insert(srv.to_owned()) {
-                let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
+        for tx in txs {
+            if tx
+                .send(PlayerControl::ForwardPluginMessage {
                     channel: channel.to_owned(),
-                    data: data.to_vec(),
-                });
+                    data: std::sync::Arc::clone(&shared),
+                })
+                .is_ok()
+            {
                 count += 1;
             }
         }
@@ -694,34 +811,42 @@ impl ProxyState {
         self.config.store(Arc::new(new_cfg.clone()));
         let prev_radons = self.radons.swap(Arc::new(new_radons));
         prev_radons.disable_all();
-        self.status_cache.store(None);
+        self.status_cache
+            .lock()
+            .expect("status_cache poisoned")
+            .clear();
         *self
             .passthrough_cache
             .lock()
             .expect("passthrough_cache poisoned") = None;
 
-        // Immediately enforce newly added bans (or whitelist if kick_existing_players is enabled).
-        let guard = self.active_players.lock().expect("active_players poisoned");
-        for (lower_name, player) in guard.iter() {
-            let banned = new_cfg
-                .banned_players
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(lower_name));
-            let not_whitelisted = new_cfg.whitelist_enabled
-                && new_cfg.kick_existing_players
-                && !new_cfg
-                    .whitelist
-                    .iter()
-                    .any(|w| w.eq_ignore_ascii_case(lower_name));
-            if banned {
-                let _ = player.tx.send(PlayerControl::Kick(
-                    "You have been banned from this proxy.".to_owned(),
-                ));
-            } else if not_whitelisted {
-                let _ = player.tx.send(PlayerControl::Kick(
-                    "You are not whitelisted on this proxy.".to_owned(),
-                ));
+        // Immediately enforce newly added bans / whitelist / maintenance.
+        // Sets are stored lowercased and map keys are lowercased: O(1)
+        // lookups, and kicks are sent after the registry lock is dropped.
+        let kicks: Vec<(mpsc::UnboundedSender<PlayerControl>, String)> = {
+            let guard = self.active_players.lock().expect("active_players poisoned");
+            let mut kicks = Vec::new();
+            for (lower_name, player) in guard.iter() {
+                let reason = if new_cfg.banned_players.contains(lower_name) {
+                    Some("You have been banned from this proxy.".to_owned())
+                } else if new_cfg.maintenance_mode && !new_cfg.admins.contains(lower_name) {
+                    Some(new_cfg.maintenance_kick_message.clone())
+                } else if new_cfg.whitelist_enabled
+                    && new_cfg.kick_existing_players
+                    && !new_cfg.whitelist.contains(lower_name)
+                {
+                    Some("You are not whitelisted on this proxy.".to_owned())
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    kicks.push((player.tx.clone(), reason));
+                }
             }
+            kicks
+        };
+        for (tx, reason) in kicks {
+            let _ = tx.send(PlayerControl::Kick(reason));
         }
         info!(
             radons = count,
@@ -765,10 +890,9 @@ impl ProxyState {
             && cfg.motds.is_empty()
             && !cfg.sample_players_in_ping
         {
-            let guard = self.status_cache.load();
-            if let Some(cached) = guard.as_ref()
+            let guard = self.status_cache.lock().expect("status_cache poisoned");
+            if let Some(cached) = guard.get(&client_protocol)
                 && cached.online_count == current_online
-                && cached.protocol_version == client_protocol
             {
                 return Some(cached.encoded_frame.clone());
             }
@@ -831,11 +955,17 @@ impl ProxyState {
             && cfg.motds.is_empty()
             && !cfg.sample_players_in_ping
         {
-            self.status_cache.store(Some(Arc::new(CachedStatus {
-                online_count: current_online,
-                protocol_version: client_protocol,
-                encoded_frame: frozen.clone(),
-            })));
+            let mut cache = self.status_cache.lock().expect("status_cache poisoned");
+            if cache.len() >= 16 && !cache.contains_key(&client_protocol) {
+                cache.clear();
+            }
+            cache.insert(
+                client_protocol,
+                Arc::new(CachedStatus {
+                    online_count: current_online,
+                    encoded_frame: frozen.clone(),
+                }),
+            );
         }
 
         Some(frozen)

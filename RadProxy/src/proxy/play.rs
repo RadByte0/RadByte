@@ -28,12 +28,11 @@ pub(super) async fn proxy_with_server_switch(
     return_target: Option<&(String, SocketAddr)>,
     cfg: &ProxyConfig,
 ) -> ProxyExit {
-    let is_admin = cfg.admins.contains(&username.to_ascii_lowercase());
     let mut commands_sent = false;
-    client_buf.reserve(256 * 1024);
-    backend_buf.reserve(256 * 1024);
-    let mut to_backend_out = BytesMut::with_capacity(512 * 1024);
-    let mut to_client_out = BytesMut::with_capacity(512 * 1024);
+    client_buf.reserve(64 * 1024);
+    backend_buf.reserve(64 * 1024);
+    let mut to_backend_out = BytesMut::with_capacity(64 * 1024);
+    let mut to_client_out = BytesMut::with_capacity(64 * 1024);
 
     if !client_buf.is_empty()
         && let Err(exit) = process_client_buf(
@@ -47,13 +46,13 @@ pub(super) async fn proxy_with_server_switch(
             backend_compression,
             &mut commands_sent,
             &mut pending_chat,
-            is_admin,
             state,
             username,
             current_server,
             last_pos,
             player_lang,
             legacy_protocol,
+            protocol_version,
             cfg,
         )
         .await
@@ -73,7 +72,6 @@ pub(super) async fn proxy_with_server_switch(
             backend_compression,
             &mut commands_sent,
             &mut pending_chat,
-            is_admin,
             state,
             peer_addr,
             username,
@@ -93,12 +91,22 @@ pub(super) async fn proxy_with_server_switch(
     auto_return_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     auto_return_tick.tick().await;
     let mut quiesce_rx = state.subscribe_quiesce();
+    // Hoisted read-deadline sleep: reset only when activity changes
+    // instead of recreating a timer-wheel entry every loop iteration.
+    let mut read_sleep = Box::pin(tokio::time::sleep(Duration::from_secs(86400 * 365)));
+    let mut read_sleep_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if *quiesce_rx.borrow() {
             return ProxyExit::HotUpgradeExport { backend_buf };
         }
         let read_deadline = cfg.read_timeout.map(|d| last_activity + d);
+        if read_deadline != read_sleep_deadline {
+            let target = read_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400 * 365));
+            read_sleep.as_mut().reset(target);
+            read_sleep_deadline = read_deadline;
+        }
         tokio::select! {
             _ = quiesce_rx.changed() => {
                 if *quiesce_rx.borrow() {
@@ -174,13 +182,7 @@ pub(super) async fn proxy_with_server_switch(
                     return ProxyExit::Closed;
                 }
             }
-            _ = async {
-                if let Some(deadline) = read_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
+            _ = &mut read_sleep => {
                 send_disconnect_for_state(client, *client_state, client_compression, "Timed out").await;
                 return ProxyExit::Closed;
             }
@@ -200,13 +202,13 @@ pub(super) async fn proxy_with_server_switch(
                     backend_compression,
                     &mut commands_sent,
                     &mut pending_chat,
-                    is_admin,
                     state,
                     username,
                     current_server,
                     last_pos,
                     player_lang,
                     legacy_protocol,
+                    protocol_version,
                     cfg,
                 )
                 .await
@@ -230,7 +232,6 @@ pub(super) async fn proxy_with_server_switch(
                     backend_compression,
                     &mut commands_sent,
                     &mut pending_chat,
-                    is_admin,
                     state,
                     peer_addr,
                     username,
@@ -249,6 +250,32 @@ pub(super) async fn proxy_with_server_switch(
     }
 }
 
+/// Clientbound packet IDs the proxy actually inspects in Play/Configuration;
+/// everything else takes the zero-copy pass-through fast path.
+const CLIENT_INSPECTED_IDS: &[i32] = &[
+    0x00,
+    0x0E,
+    MovePlayerPos::ID,
+    MovePlayerPosRot::ID,
+    LoginAcknowledged::ID,
+    AcknowledgeFinishConfiguration::ID,
+    ChatCommand::ID,
+    SIGNED_CHAT_COMMAND_ID,
+];
+
+/// Backend packet IDs the proxy actually inspects; everything else takes
+/// the zero-copy pass-through fast path.
+const BACKEND_INSPECTED_IDS: &[i32] = &[
+    FinishConfiguration::ID,
+    ConfigClientboundPluginMessage::ID,
+    SynchronizePlayerPosition::ID,
+    DeclareCommands::ID,
+    PlayClientboundPluginMessage::ID,
+    PlayDisconnect::ID,
+    ConfigurationDisconnect::ID,
+    rad_core::packet::play::PlayLogin::ID,
+];
+
 #[allow(clippy::too_many_arguments)]
 async fn process_client_buf(
     client: &mut EncryptedStream,
@@ -261,13 +288,13 @@ async fn process_client_buf(
     backend_compression: Option<CompressionConfig>,
     _commands_sent: &mut bool,
     _pending_chat: &mut Option<String>,
-    is_admin: bool,
     state: &ProxyState,
     username: &str,
     current_server: Option<&str>,
     last_pos: &mut PlayerHoldPos,
     player_lang: &mut PlayerLocaleState,
     legacy_protocol: bool,
+    protocol_version: i32,
     cfg: &ProxyConfig,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
@@ -302,6 +329,16 @@ async fn process_client_buf(
     {
         let frame_end = consumed + rel_end;
         let frame = &client_buf[consumed..frame_end];
+        // Fast path: same compression and an uninspected ID — copy the
+        // raw frame straight through without decode/decompress.
+        if same_compression
+            && let Some(peek_id) = peek_raw_frame_id(frame, client_compression)
+            && !CLIENT_INSPECTED_IDS.contains(&peek_id)
+        {
+            out.extend_from_slice(frame);
+            consumed = frame_end;
+            continue;
+        }
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, client_compression) else {
             return Err(ProxyExit::Closed);
         };
@@ -342,7 +379,9 @@ async fn process_client_buf(
             {
                 *client_state = WireState::Play;
             } else if *client_state == WireState::Play
-                && pkt.id == ChatCommand::ID
+                && (pkt.id == ChatCommand::ID
+                    || (protocol_version == rad_core::PROTOCOL_VERSION
+                        && pkt.id == SIGNED_CHAT_COMMAND_ID))
                 && let Some(cmd) = parse_proxy_command_payload(&pkt.payload)
             {
                 if cfg.log_command_executions {
@@ -362,12 +401,10 @@ async fn process_client_buf(
                     frame_end,
                     client_state,
                     client_compression,
-                    is_admin,
                     state,
                     username,
                     current_server,
                     player_lang,
-                    cfg,
                 )
                 .await
                 {
@@ -419,14 +456,17 @@ async fn handle_proxy_command(
     frame_end: usize,
     client_state: &mut WireState,
     client_compression: Option<CompressionConfig>,
-    is_admin: bool,
     state: &ProxyState,
     username: &str,
     current_server: Option<&str>,
     player_lang: &mut PlayerLocaleState,
-    cfg: &ProxyConfig,
 ) -> Option<ProxyExit> {
     use rad_core::i18n::{ClientLang, ClientMsg, translate};
+    // Resolve permissions and routing from the live configuration so that
+    // `rp reload` applies to players who are already connected.
+    let live_cfg = state.current_config();
+    let cfg = &*live_cfg;
+    let is_admin = cfg.admins.contains(&username.to_ascii_lowercase());
     let lang = player_lang.effective();
     match cmd {
         ProxyCommand::ServerSwitch(target_name) => {
@@ -840,7 +880,6 @@ async fn process_backend_buf(
     backend_compression: Option<CompressionConfig>,
     commands_sent: &mut bool,
     pending_chat: &mut Option<String>,
-    is_admin: bool,
     state: &ProxyState,
     peer_addr: SocketAddr,
     username: &str,
@@ -854,6 +893,12 @@ async fn process_backend_buf(
     out.clear();
     let same_compression = client_compression == backend_compression;
     let mut saw_play_login = false;
+    // Live admin state for DeclareCommands merging (reload may have
+    // granted/revoked admin mid-session; execution checks live too).
+    let live_is_admin = state
+        .current_config()
+        .admins
+        .contains(&username.to_ascii_lowercase());
 
     if legacy_protocol && same_compression {
         while let FramePeek::Ready(rel_end) =
@@ -883,6 +928,14 @@ async fn process_backend_buf(
     {
         let frame_end = consumed + rel_end;
         let frame = &backend_buf[consumed..frame_end];
+        if same_compression
+            && let Some(peek_id) = peek_raw_frame_id(frame, backend_compression)
+            && !BACKEND_INSPECTED_IDS.contains(&peek_id)
+        {
+            out.extend_from_slice(frame);
+            consumed = frame_end;
+            continue;
+        }
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, backend_compression)
         else {
             return Err(ProxyExit::BackendClosed { kick_reason: None });
@@ -931,7 +984,7 @@ async fn process_backend_buf(
             if *backend_state == WireState::Play && pkt.id == DeclareCommands::ID {
                 *commands_sent = true;
                 if let Ok(backend_cmds) = DeclareCommands::decode_body(&mut &pkt.payload[..]) {
-                    let merged = merge_declare_commands(backend_cmds, is_admin);
+                    let merged = merge_declare_commands(backend_cmds, live_is_admin);
                     if encode_packet_with_compression(
                         &merged,
                         out,
@@ -945,12 +998,16 @@ async fn process_backend_buf(
                 }
             }
 
-            if *backend_state == WireState::Play
+            // Peek the channel without copying the payload; decode only
+            // for channels this proxy actually handles.
+            let plugin_channel = if *backend_state == WireState::Play
                 && pkt.id == PlayClientboundPluginMessage::ID
-                && let Ok(plugin_pkt) =
-                    PlayClientboundPluginMessage::decode_body(&mut &pkt.payload[..])
-                && plugin_pkt.channel == "rp:r"
             {
+                peek_plugin_channel(&pkt.payload)
+            } else {
+                None
+            };
+            if plugin_channel == Some("rp:r") {
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);
                 }
@@ -961,12 +1018,11 @@ async fn process_backend_buf(
                 return Err(ProxyExit::BackendClosed { kick_reason: None });
             }
 
-            if *backend_state == WireState::Play
-                && cfg.bungeecord_messaging
-                && pkt.id == PlayClientboundPluginMessage::ID
+            if cfg.bungeecord_messaging
+                && (plugin_channel == Some("bungeecord:main")
+                    || plugin_channel == Some("BungeeCord"))
                 && let Ok(plugin_pkt) =
                     PlayClientboundPluginMessage::decode_body(&mut &pkt.payload[..])
-                && (plugin_pkt.channel == "bungeecord:main" || plugin_pkt.channel == "BungeeCord")
                 && let Some(req) = parse_bungee_request(&plugin_pkt.data)
             {
                 if let Some(exit) = dispatch_bungee_request(
@@ -1040,7 +1096,7 @@ async fn process_backend_buf(
             saw_play_login = true;
             if !*commands_sent {
                 encode_packet_with_compression(
-                    &build_proxy_declare_commands(is_admin),
+                    &build_proxy_declare_commands(live_is_admin),
                     out,
                     client_compression.map(|c| c.threshold),
                 )
@@ -1425,10 +1481,28 @@ pub(super) fn inspect_proxy_command(
         }
     }
     let packet_id = VarInt::decode(&mut slice).ok()?.0;
-    if packet_id != ChatCommand::ID {
+    if packet_id != ChatCommand::ID && packet_id != SIGNED_CHAT_COMMAND_ID {
         return None;
     }
     parse_proxy_command_payload(slice)
+}
+
+/// Serverbound `Chat Command Signed` packet id in Play (`0x08` in protocol 777).
+///
+/// The payload starts with the same `String command` field as [`ChatCommand`],
+/// followed by the timestamp, salt, argument signatures, and last-seen update.
+pub(super) const SIGNED_CHAT_COMMAND_ID: i32 = 0x08;
+
+/// Peeks the channel string of a clientbound plugin-message payload
+/// (`String channel` + opaque data) without copying the data.
+fn peek_plugin_channel(payload: &[u8]) -> Option<&str> {
+    let mut slice = payload;
+    let len = VarInt::decode(&mut slice).ok()?.0;
+    let len = usize::try_from(len).ok()?;
+    if len > slice.len() {
+        return None;
+    }
+    core::str::from_utf8(&slice[..len]).ok()
 }
 
 pub(super) fn parse_proxy_command_payload(mut slice: &[u8]) -> Option<ProxyCommand<'_>> {

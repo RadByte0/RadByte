@@ -1181,19 +1181,58 @@ impl ServerState {
     /// falling back to legacy `playerdata/<uuid>.dat` or `playerdata/<uuid>.json` if present,
     /// and merges `players/stats/<uuid>.json` when available.
     pub async fn load_player_data(&self, uuid: Uuid) -> Option<SavedPlayerData> {
+        self.load_player_data_inner(uuid, None).await
+    }
+
+    /// Like [`Self::load_player_data`], but also tries `legacy_uuid` files
+    /// when no data exists under `uuid`. Used for the pre-MD5 offline
+    /// UUIDs (v3/DNS) issued before the vanilla-compatible derivation, so
+    /// existing offline playerdata is not orphaned by the upgrade.
+    pub async fn load_player_data_with_legacy(
+        &self,
+        uuid: Uuid,
+        legacy_uuid: Uuid,
+    ) -> Option<SavedPlayerData> {
+        self.load_player_data_inner(uuid, Some(legacy_uuid)).await
+    }
+
+    async fn load_player_data_inner(
+        &self,
+        uuid: Uuid,
+        legacy_uuid: Option<Uuid>,
+    ) -> Option<SavedPlayerData> {
         let dir = self.world.read().world_dir()?.to_path_buf();
         let registries = Arc::clone(&self.registries);
-        let players_data_dat = dir.join("players").join("data").join(format!("{uuid}.dat"));
-        let players_dat = dir.join("players").join(format!("{uuid}.dat"));
-        let legacy_dat = dir.join("playerdata").join(format!("{uuid}.dat"));
+        let mut dat_candidates = vec![
+            dir.join("players").join("data").join(format!("{uuid}.dat")),
+            dir.join("players").join(format!("{uuid}.dat")),
+            dir.join("playerdata").join(format!("{uuid}.dat")),
+        ];
         let legacy_json = dir.join("playerdata").join(format!("{uuid}.json"));
-        let stats_json = dir
-            .join("players")
-            .join("stats")
-            .join(format!("{uuid}.json"));
+        let mut stats_candidates = vec![
+            dir.join("players")
+                .join("stats")
+                .join(format!("{uuid}.json")),
+        ];
+        if let Some(legacy) = legacy_uuid
+            && legacy != uuid
+        {
+            dat_candidates.push(
+                dir.join("players")
+                    .join("data")
+                    .join(format!("{legacy}.dat")),
+            );
+            dat_candidates.push(dir.join("players").join(format!("{legacy}.dat")));
+            dat_candidates.push(dir.join("playerdata").join(format!("{legacy}.dat")));
+            stats_candidates.push(
+                dir.join("players")
+                    .join("stats")
+                    .join(format!("{legacy}.json")),
+            );
+        }
         tokio::task::spawn_blocking(move || {
             let mut loaded = None;
-            for dat_path in [&players_data_dat, &players_dat, &legacy_dat] {
+            for dat_path in &dat_candidates {
                 if let Ok(compressed) = std::fs::read(dat_path) {
                     use flate2::read::GzDecoder;
                     use std::io::Read;
@@ -1215,11 +1254,15 @@ impl ServerState {
             {
                 loaded = serde_json::from_str(&raw).ok();
             }
-            if let Some(ref mut data) = loaded
-                && let Ok(raw_stats) = std::fs::read_to_string(&stats_json)
-                && let Ok(parsed_stats) = parse_vanilla_player_stats(&raw_stats)
-            {
-                data.stats = parsed_stats;
+            if let Some(ref mut data) = loaded {
+                for stats_path in &stats_candidates {
+                    if let Ok(raw_stats) = std::fs::read_to_string(stats_path)
+                        && let Ok(parsed_stats) = parse_vanilla_player_stats(&raw_stats)
+                    {
+                        data.stats = parsed_stats;
+                        break;
+                    }
+                }
             }
             loaded
         })
@@ -1235,7 +1278,7 @@ impl ServerState {
         uuid: Uuid,
         data: &SavedPlayerData,
     ) -> std::io::Result<()> {
-        let _save_guard = self.save_mutex.lock();
+        let _save_guard = self.save_mutex.lock().await;
         self.save_player_data_unlocked(uuid, data).await
     }
 
@@ -1332,7 +1375,7 @@ impl ServerState {
 
     /// Persists all dirty chunks (async I/O with revision guard) and all online players' state.
     pub async fn save_all(&self) -> std::io::Result<usize> {
-        let _save_guard = self.save_mutex.lock();
+        let _save_guard = self.save_mutex.lock().await;
         let snapshots: Vec<(Uuid, SavedPlayerData)> = {
             let dims = self.player_dimensions.read();
             let stats_map = self.player_stats.read();
@@ -1475,13 +1518,34 @@ impl ServerState {
         let dir_clone = world_dir.clone();
         let saved_revs = tokio::task::spawn_blocking(
             move || -> std::io::Result<Vec<(crate::world::worldgen::DimensionId, i32, i32, u64)>> {
-                let mut done = Vec::with_capacity(dirty.len());
+                // Group by dimension and use the batched region writer:
+                // one open/header rewrite and two syncs per region file
+                // instead of per chunk.
+                type DimEntries = Vec<(i32, i32, u64, Vec<u8>)>;
+                let mut by_dim: rustc_hash::FxHashMap<
+                    crate::world::worldgen::DimensionId,
+                    DimEntries,
+                > = rustc_hash::FxHashMap::default();
                 for (dim, cx, cz, rev, bytes) in dirty {
-                    let dim_dir = crate::world::dimension_dir_for(&dir_clone, dim);
-                    crate::world::anvil::AnvilRegion::write_chunk_payload(
-                        &dim_dir, cx, cz, &bytes,
+                    by_dim.entry(dim).or_default().push((cx, cz, rev, bytes));
+                }
+                let mut done = Vec::new();
+                for (dim, entries) in &by_dim {
+                    let dim_dir = crate::world::dimension_dir_for(&dir_clone, *dim);
+                    let batch: Vec<(i32, i32, &[u8])> = entries
+                        .iter()
+                        .map(|(cx, cz, _, bytes)| (*cx, *cz, bytes.as_slice()))
+                        .collect();
+                    crate::world::anvil::AnvilRegion::write_subdir_chunk_payload_batch(
+                        &dim_dir,
+                        "region",
+                        &batch,
                     )?;
-                    done.push((dim, cx, cz, rev));
+                    done.extend(
+                        entries
+                            .iter()
+                            .map(|(cx, cz, rev, _)| (*dim, *cx, *cz, *rev)),
+                    );
                 }
                 Ok(done)
             },
@@ -1709,22 +1773,50 @@ pub(super) async fn step_keep_alive(state: &ServerState, ka_seq: i64, timeout: D
         let _ = p.tx.try_send(bytes.clone());
     }
     for eid in timed_out {
-        if let Some(p) = players.remove(&eid) {
+        if let Some(p) = players.get(&eid) {
             info!(
                 entity_id = eid,
                 username = %p.username,
                 reason = "keep_alive_timeout",
                 "disconnecting timed-out player"
             );
+            // Only drop the transport: the play loop owns removal and
+            // playerdata saving on disconnect, so removing here would
+            // lose all progress since the last autosave.
             p.tx.disconnect();
         }
+    }
+    // Reap zombie sessions: transport cancelled long ago but the play
+    // loop never ran its cleanup (panic/abort). Without this they would
+    // hold a player slot and block re-login with the same UUID forever.
+    // In-memory state is already unreachable on that path, so removal
+    // (without a save) only frees the slot.
+    let zombie_ids: Vec<(i32, Uuid)> = players
+        .iter()
+        .filter(|(_, p)| {
+            p.tx.is_cancelled()
+                && now.duration_since(p.last_activity) > timeout + Duration::from_secs(120)
+        })
+        .map(|(&eid, p)| (eid, p.uuid))
+        .collect();
+    for (eid, uuid) in zombie_ids {
+        players.remove(&eid);
+        drop(players);
+        state.player_dimensions.write().remove(&uuid);
+        state.player_stats.write().remove(&uuid);
+        warn!(
+            entity_id = eid,
+            %uuid,
+            "reaped zombie session whose play loop exited without cleanup"
+        );
+        players = state.players.write();
     }
 }
 
 /// Disconnects players whose `last_activity` exceeds `timeout`.
 pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
     let now = Instant::now();
-    let mut players = state.players.write();
+    let players = state.players.read();
     let timed_out: Vec<i32> = players
         .iter()
         .filter(|(_, p)| now.duration_since(p.last_activity) >= timeout)
@@ -1741,7 +1833,7 @@ pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
     })
     .ok();
     for eid in timed_out {
-        if let Some(p) = players.remove(&eid) {
+        if let Some(p) = players.get(&eid) {
             info!(
                 entity_id = eid,
                 username = %p.username,
@@ -1751,6 +1843,7 @@ pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
             if let Some(ref pkt) = disconnect_bytes {
                 let _ = p.tx.try_send(pkt.clone());
             }
+            // Removal + playerdata save happen in the play-loop cleanup.
             p.tx.disconnect();
         }
     }

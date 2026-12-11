@@ -1,13 +1,13 @@
 //! Anti-bot connection rate limiter and per-IP concurrency guard.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex as ParkingMutex;
+use rustc_hash::{FxHashMap, FxHasher};
 
 const SHARD_COUNT: usize = 64;
 
@@ -22,7 +22,9 @@ struct IpEntry {
 pub struct IpFilter {
     max_connections_per_ip: usize,
     rate_limit_per_sec: u32,
-    shards: Vec<ParkingMutex<HashMap<IpAddr, IpEntry>>>,
+    shards: Vec<ParkingMutex<FxHashMap<IpAddr, IpEntry>>>,
+    /// Gates the O(shard) prune scan to ~1 in 256 acquires.
+    prune_counter: AtomicU64,
 }
 
 impl IpFilter {
@@ -30,18 +32,19 @@ impl IpFilter {
     #[must_use]
     pub fn new(max_connections_per_ip: usize, rate_limit_per_sec: u32) -> Self {
         let shards = (0..SHARD_COUNT)
-            .map(|_| ParkingMutex::new(HashMap::new()))
+            .map(|_| ParkingMutex::new(FxHashMap::default()))
             .collect();
         Self {
             max_connections_per_ip,
             rate_limit_per_sec,
             shards,
+            prune_counter: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    fn shard_for(&self, ip: IpAddr) -> &ParkingMutex<HashMap<IpAddr, IpEntry>> {
-        let mut hasher = DefaultHasher::new();
+    fn shard_for(&self, ip: IpAddr) -> &ParkingMutex<FxHashMap<IpAddr, IpEntry>> {
+        let mut hasher = FxHasher::default();
         ip.hash(&mut hasher);
         &self.shards[(hasher.finish() as usize) % SHARD_COUNT]
     }
@@ -59,7 +62,14 @@ impl IpFilter {
         let mut map = self.shard_for(ip).lock();
 
         // Periodically prune stale idle entries to prevent unbounded memory growth under flood.
-        if map.len() > 256 {
+        // Gated by a global counter: scanning the whole shard on every
+        // acquire over the threshold is O(shard) per connection attempt.
+        if map.len() > 256
+            && self
+                .prune_counter
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(256)
+        {
             map.retain(|_, v| {
                 v.active > 0 || now.duration_since(v.window_start) < Duration::from_secs(5)
             });

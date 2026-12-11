@@ -170,10 +170,12 @@ async fn step_keep_alive_sends_single_id_and_disconnects_timed_out_session() {
             .is_err()
     );
 
-    // After timeout elapses, player is removed and unified cancel is triggered.
+    // After timeout elapses, the transport is cancelled but the session
+    // stays registered: the play loop owns removal + playerdata saving
+    // on disconnect (removing here would lose unsaved progress).
     tokio::time::sleep(Duration::from_millis(50)).await;
     step_keep_alive(&state, 12, Duration::from_millis(40)).await;
-    assert!(state.players.read().is_empty());
+    assert!(state.players.read().contains_key(&1));
     assert!(tx.is_cancelled());
 }
 
@@ -258,7 +260,12 @@ async fn step_idle_timeouts_disconnects_only_idle_players() {
     step_idle_timeouts(&state, Duration::from_secs(60)).await;
 
     let players = state.players.read();
-    assert!(!players.contains_key(&1), "idle player must be removed");
+    // Session stays registered (play-loop cleanup removes + saves it);
+    // only the transport is dropped here.
+    assert!(
+        players.contains_key(&1),
+        "idle player stays registered for play-loop cleanup"
+    );
     assert!(players.contains_key(&2), "active player must remain");
     assert!(
         tokio::time::timeout(Duration::from_secs(2), rx_idle.recv())

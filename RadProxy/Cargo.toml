@@ -18,6 +18,7 @@ radon-abi = { path = "../RadON/abi" }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
 rand.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
+rustc-hash = "2"
 rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true

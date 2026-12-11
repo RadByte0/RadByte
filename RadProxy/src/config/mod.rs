@@ -489,7 +489,9 @@ impl Default for ProxyConfigFile {
             haproxy_protocol: false,
             haproxy_trusted_proxies: Vec::new(),
             haproxy_allow_untrusted: false,
-            forwarding_mode: ForwardingMode::Modern,
+            // Secure generated default: no identity forwarding until the
+            // operator opts in with a real secret (placeholder rejected).
+            forwarding_mode: ForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             online_mode: true,
             motd: "RadProxy".into(),
@@ -909,6 +911,36 @@ impl ProxyConfig {
             raw.forwarding_secret_file.as_deref(),
             &raw.forwarding_secret,
         )?;
+        if raw.haproxy_allow_untrusted
+            && raw.haproxy_trusted_proxies.is_empty()
+            && bind_addr.ip().is_unspecified()
+        {
+            warn!(
+                "haproxy_allow_untrusted is enabled on a public bind with no trusted proxies: \
+                 any client can spoof its source IP (bans, rate limits, forwarded identity)"
+            );
+        }
+        if let Some(metrics_addr) = &metrics_bind_addr
+            && !metrics_addr.ip().is_loopback()
+        {
+            warn!(
+                addr = %metrics_addr,
+                "metrics endpoint binds a non-loopback address without authentication"
+            );
+        }
+        if matches!(
+            raw.forwarding_mode,
+            ForwardingMode::Modern | ForwardingMode::BungeeGuard
+        ) && (forwarding_secret.is_empty()
+            || forwarding_secret == b"change-me-radbyte-secret"
+            || forwarding_secret.len() < 16)
+        {
+            return Err(Error::InvalidString(
+                "forwarding secret must be set to a private value of at least 16 characters \
+                 (the shipped placeholder is public and rejected)"
+                    .to_owned(),
+            ));
+        }
 
         Ok(Self {
             config_version: raw.config_version,
@@ -932,7 +964,7 @@ impl ProxyConfig {
             sample_players_in_ping: raw.sample_players_in_ping,
             handshake_timeout: Duration::from_millis(raw.handshake_timeout_ms),
             connect_timeout: Duration::from_millis(raw.connect_timeout_ms),
-            max_packet_size: raw.max_packet_size,
+            max_packet_size: raw.max_packet_size.clamp(4096, 16 * 1024 * 1024),
             max_connections_per_ip: raw.max_connections_per_ip,
             rate_limit_per_sec: raw.rate_limit_per_sec,
             kick_existing_players: raw.kick_existing_players,
@@ -1002,7 +1034,10 @@ impl ProxyConfig {
                 raw.query_map
             },
             query_show_plugins: raw.query_show_plugins,
-            hold: raw.hold,
+            hold: HoldConfig {
+                max_hold_seconds: raw.hold.max_hold_seconds.min(600),
+                ..raw.hold
+            },
             ping: raw.ping,
             restart_disconnect_reasons: raw.restart_disconnect_reasons,
             hold_on_unexpected_eof: raw.hold_on_unexpected_eof,
@@ -2113,6 +2148,28 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
     Ok(cfg)
 }
 
+/// Writes a generated forwarding-secret file with owner-only
+/// permissions where the platform supports them.
+fn write_secret_file(path: &Path, secret: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(secret.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, secret)?;
+        Ok(())
+    }
+}
+
 fn resolve_forwarding_secret(
     config_path: &Path,
     secret_file: Option<&str>,
@@ -2132,11 +2189,15 @@ fn resolve_forwarding_secret(
         if resolved.exists() {
             let content = fs::read_to_string(&resolved)?;
             let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.as_bytes().to_vec());
+            if trimmed.is_empty() {
+                return Err(Error::InvalidString(format!(
+                    "forwarding secret file {} is empty",
+                    resolved.display()
+                )));
             }
+            return Ok(trimmed.as_bytes().to_vec());
         } else if !inline_secret.is_empty() {
-            let _ = fs::write(&resolved, inline_secret);
+            write_secret_file(&resolved, inline_secret)?;
         }
     }
     Ok(inline_secret.as_bytes().to_vec())
@@ -2306,6 +2367,50 @@ max_packet_size = 2097152
         assert_eq!(cfg.bind_addr, "51.195.148.135:30000".parse().unwrap());
         assert!(cfg.seamless_restart);
         assert_eq!(cfg.max_packet_size, 2_097_152);
+    }
+
+    #[test]
+    fn security_section_admins_are_loaded_and_lowercased() {
+        let dir =
+            std::env::temp_dir().join(format!("radproxy-security-admins-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("proxy.toml");
+        let toml_text = r#"
+config_version = 2
+[network]
+server_ip = "0.0.0.0"
+server_port = 30000
+[forwarding]
+forwarding_mode = "modern"
+forwarding_secret = "test-secret-key-123456"
+[servers.server]
+ip = "127.0.0.1"
+port = 25566
+[restricted_servers]
+creative = ["Builder"]
+[security]
+admins = ["AnarchByte", "lihtaryk"]
+"#;
+        fs::write(&toml_path, toml_text).unwrap();
+        let cfg = ProxyConfig::load_or_create(&toml_path).expect("config must parse");
+        assert!(cfg.admins.contains("anarchbyte"));
+        assert!(cfg.admins.contains("lihtaryk"));
+
+        // Round-trip through the generated TOML writer as well.
+        let mut file = ProxyConfigFile {
+            admins: vec!["AnarchByte".into(), "lihtaryk".into()],
+            ..ProxyConfigFile::default()
+        };
+        file.restricted_servers
+            .insert("creative".into(), vec!["Builder".into()]);
+        fs::write(&toml_path, write_proxy_toml(&file)).unwrap();
+        let cfg = ProxyConfig::load_or_create(&toml_path).expect("written config must parse");
+        assert!(cfg.admins.contains("anarchbyte"));
+        assert!(cfg.admins.contains("lihtaryk"));
+        assert!(cfg.restricted_servers["creative"].contains("builder"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

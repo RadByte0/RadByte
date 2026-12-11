@@ -143,27 +143,45 @@ pub(super) async fn connect_with_fallback(
         return None;
     }
 
-    // Try all candidate backends in parallel; the first successful connect wins.
-    // This avoids waiting the full connect_timeout on a dead primary before
-    // trying fallbacks, which was the biggest contributor to slow login.
+    // Connect to the primary first; only hedge (race the fallbacks) if
+    // it has not answered within a short grace period. This avoids
+    // phantom connections to every backend on every login while still
+    // bounding dead-primary latency far below the full connect timeout.
     let connect_timeout = cfg.connect_timeout;
     let (tx, mut rx) =
         tokio::sync::mpsc::unbounded_channel::<(Option<String>, SocketAddr, TcpStream)>();
-    for (name, addr) in targets {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let ok = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-            if let Some(stream) = ok {
-                let _ = tx.send((name, addr, stream));
-            }
-        });
+    let mut handles = Vec::new();
+    let mut targets = targets.into_iter();
+    let spawn_connect =
+        |tx: tokio::sync::mpsc::UnboundedSender<(Option<String>, SocketAddr, TcpStream)>,
+         name: Option<String>,
+         addr: SocketAddr| {
+            tokio::spawn(async move {
+                let ok = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                if let Some(stream) = ok {
+                    let _ = tx.send((name, addr, stream));
+                }
+            })
+        };
+    if let Some((name, addr)) = targets.next() {
+        handles.push(spawn_connect(tx.clone(), name, addr));
     }
-    drop(tx);
-
-    tokio::time::timeout(cfg.connect_timeout, rx.recv())
-        .await
-        .unwrap_or_default()
+    let winner = match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+        Ok(Some(res)) => Some(res),
+        _ => {
+            for (name, addr) in targets {
+                handles.push(spawn_connect(tx.clone(), name, addr));
+            }
+            tokio::time::timeout(cfg.connect_timeout, rx.recv())
+                .await
+                .unwrap_or_default()
+        }
+    };
+    for handle in handles {
+        handle.abort();
+    }
+    winner
 }

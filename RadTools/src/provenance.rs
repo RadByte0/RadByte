@@ -186,7 +186,13 @@ mod tests {
 
     #[test]
     fn audit_writes_expected_reports_for_temp_tree() {
-        let dir = std::env::temp_dir().join("radtools_provenance_test");
+        let dir = std::env::temp_dir().join(format!(
+            "radtools_provenance_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("sample.rs"), "pub fn ok() {}\n").unwrap();

@@ -14,7 +14,7 @@ use rad_core::auto_update::{
 use rad_core::version_package::LoadedVersionPackage;
 
 fn release_repo() -> &'static str {
-    option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/Float")
+    option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
 }
 
 /// Checks GitHub Releases for newer launcher, version library, and `RadAPI` updates when enabled.
@@ -69,15 +69,21 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
             .and_then(|r| r.error_for_status())
         {
             Ok(resp) => {
-                if let Err(e) =
-                    stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag))
-                {
-                    tracing::warn!(error = %e, "RadServer update download failed");
-                } else {
-                    tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
-                    if let Err(e) = apply_staged_binary_and_restart() {
-                        tracing::warn!(error = %e, "RadServer self-update failed");
+                match stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&latest_tag)) {
+                    Err(e) => {
+                        tracing::warn!(error = %e, "RadServer update download failed");
                     }
+                    Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
+                        Ok(()) => {
+                            tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
+                            if let Err(e) = apply_staged_binary_and_restart() {
+                                tracing::warn!(error = %e, "RadServer self-update failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "RadServer update checksum verification failed; not applying")
+                        }
+                    },
                 }
             }
             Err(e) => {
@@ -150,7 +156,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     }
 }
 
-use rad_core::auto_update::stage_binary_update_from_reader;
+use rad_core::auto_update::{stage_binary_update_from_reader, verify_staged_binary_checksum};
 
 /// Download to a file with SHA256 verification
 fn download_stream_to_file<R: std::io::Read>(
@@ -384,10 +390,11 @@ fn download_binary_with_backoff(
     loop {
         match client.get(&url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => {
-                // Use stage_binary_update_from_reader which creates exe.new
-                return stage_binary_update_from_reader(resp, max_bytes, Some(tag))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string());
+                // Use stage_binary_update_from_reader which creates exe.new,
+                // then verify against the .sha256 sidecar before returning.
+                let staged = stage_binary_update_from_reader(resp, max_bytes, Some(tag))?;
+                verify_staged_binary_checksum(client, &url, &staged)?;
+                return Ok(());
             }
             Err(e) => {
                 tracing::debug!(error = %e, attempt = attempts, "binary not ready yet");
@@ -417,7 +424,10 @@ fn download_library_with_backoff(
     expected_sha256: Option<&str>,
     max_bytes: usize,
 ) -> Result<(), String> {
-    let url = format!("https://github.com/RadByte0/Float/releases/download/{tag}/{asset}");
+    let url = format!(
+        "https://github.com/{}/releases/download/{tag}/{asset}",
+        release_repo()
+    );
     let mut attempts: u32 = 0;
 
     loop {
@@ -458,6 +468,13 @@ fn download_library_with_backoff(
                         );
                         let _ = std::fs::remove_file(&tmp_path);
                         attempts += 1;
+                        if attempts > 30 {
+                            return Err(format!(
+                                "timed out waiting for {} after {} attempts",
+                                asset, attempts
+                            ));
+                        }
+                        std::thread::sleep(poll_backoff_duration(attempts.saturating_sub(1)));
                         continue;
                     }
 
@@ -474,6 +491,13 @@ fn download_library_with_backoff(
                         );
                         let _ = std::fs::remove_file(&tmp_path);
                         attempts += 1;
+                        if attempts > 30 {
+                            return Err(format!(
+                                "timed out waiting for {} after {} attempts",
+                                asset, attempts
+                            ));
+                        }
+                        std::thread::sleep(poll_backoff_duration(attempts.saturating_sub(1)));
                         continue;
                     }
 
@@ -492,6 +516,15 @@ fn download_library_with_backoff(
                                 );
                                 let _ = std::fs::remove_file(&tmp_path);
                                 attempts += 1;
+                                if attempts > 30 {
+                                    return Err(format!(
+                                        "timed out waiting for {} after {} attempts",
+                                        asset, attempts
+                                    ));
+                                }
+                                std::thread::sleep(poll_backoff_duration(
+                                    attempts.saturating_sub(1),
+                                ));
                                 continue;
                             }
                         }

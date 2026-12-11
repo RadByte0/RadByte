@@ -7,7 +7,6 @@ pub use region::{
 };
 use region::{get_nibble, set_nibble, vanilla_block_entry_to_state_with};
 
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -168,32 +167,32 @@ impl ChunkSection {
         }
     }
 
-    fn non_air_count(&self) -> i16 {
-        match self {
-            Self::Uniform(0) => 0,
-            Self::Uniform(_) => 4096,
-            Self::Blocks(arr) => arr.iter().filter(|&&id| id != 0).count() as i16,
-        }
-    }
-
     fn encode_paletted(&self, out: &mut BytesMut) {
-        out.put_i16(self.non_air_count());
-        out.put_i16(0); // fluid_count (777+)
         match self {
             Self::Uniform(id) => {
+                out.put_i16(if *id == 0 { 0 } else { 4096 });
+                out.put_i16(0); // fluid_count (777+)
                 out.put_u8(0); // single-valued palette (no long array follows in 777)
                 let _ = VarInt(i32::from(*id)).encode(out);
             }
             Self::Blocks(arr) => {
+                // Single pass: palette build and non-air count together
+                // (previously two full 4,096-cell scans plus a SipHash map).
                 let mut palette: Vec<u16> = Vec::new();
-                let mut map: HashMap<u16, usize> = HashMap::new();
+                let mut map: rustc_hash::FxHashMap<u16, usize> = rustc_hash::FxHashMap::default();
+                let mut non_air: i16 = 0;
                 for &id in arr.iter() {
+                    if id != 0 {
+                        non_air += 1;
+                    }
                     map.entry(id).or_insert_with(|| {
                         let idx = palette.len();
                         palette.push(id);
                         idx
                     });
                 }
+                out.put_i16(non_air);
+                out.put_i16(0); // fluid_count (777+)
                 if palette.len() == 1 {
                     out.put_u8(0);
                     let _ = VarInt(i32::from(palette[0])).encode(out);
@@ -312,6 +311,9 @@ impl ChunkColumn {
         };
         let (count_bytes, mut rest) = bytes.split_at_checked(2).ok_or_else(invalid)?;
         let count = u16::from_le_bytes(count_bytes.try_into().map_err(|_| invalid())?) as usize;
+        if count != OVERWORLD_SECTIONS {
+            return Err(invalid());
+        }
         let mut sections = Vec::with_capacity(count);
         for _ in 0..count {
             let (tag, tail) = rest.split_at_checked(1).ok_or_else(invalid)?;
@@ -413,7 +415,9 @@ impl ChunkColumn {
         }
         let sec_idx = ((y - MIN_WORLD_Y) / 16) as usize;
         let local_y = ((y - MIN_WORLD_Y) % 16) as usize;
-        self.sections[sec_idx].get(x, local_y, z)
+        self.sections
+            .get(sec_idx)
+            .map_or(0, |sec| sec.get(x, local_y, z))
     }
 
     /// Sets block state ID at chunk-local `(x, y, z)` and marks the chunk dirty.
@@ -423,11 +427,28 @@ impl ChunkColumn {
         }
         let sec_idx = ((y - MIN_WORLD_Y) / 16) as usize;
         let local_y = ((y - MIN_WORLD_Y) % 16) as usize;
-        self.sections[sec_idx].set(x, local_y, z, state_id);
+        let Some(sec) = self.sections.get_mut(sec_idx) else {
+            return false;
+        };
+        sec.set(x, local_y, z, state_id);
         self.vanilla_light = None;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Bulk-generation block write for freshly built columns: callers
+    /// guarantee `x,z < 16` and `y` inside the container, so this skips
+    /// the range checks and per-call revision bumps of [`Self::set_block`]
+    /// (dirty is still marked; `vanilla_light` is already `None` on
+    /// generated columns).
+    pub(crate) fn set_block_generated(&mut self, x: usize, y: i32, z: usize, state_id: u16) {
+        let sec_idx = ((y - MIN_WORLD_Y) / 16) as usize;
+        let local_y = ((y - MIN_WORLD_Y) % 16) as usize;
+        if let Some(sec) = self.sections.get_mut(sec_idx) {
+            sec.set(x, local_y, z, state_id);
+        }
+        self.dirty = true;
     }
 
     /// Gets the biome registry ID at chunk-local `(x, y, z)`.

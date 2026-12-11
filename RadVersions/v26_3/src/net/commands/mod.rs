@@ -818,7 +818,7 @@ fn try_stage_update(state: &ServerState) -> Result<bool, String> {
         return Err("failed to create HTTP client".into());
     };
 
-    let repo = "RadByte0/Float";
+    let repo = "RadByte0/RadByte";
     let (target, _, lib_ext) = rad_core::api_runtime::api_target_info().map_err(|e| {
         tracing::warn!("unsupported platform for update: {e}");
         e.to_string()
