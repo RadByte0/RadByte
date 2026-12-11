@@ -82,6 +82,12 @@ pub struct FeaturePalette {
     pub brown_mushroom: u16,
     /// Red mushroom state ID.
     pub red_mushroom: u16,
+    /// Mushroom stem state ID (huge mushroom trunk).
+    pub mushroom_stem: u16,
+    /// Brown mushroom block state ID (huge brown mushroom cap).
+    pub brown_mushroom_block: u16,
+    /// Red mushroom block state ID (huge red mushroom cap).
+    pub red_mushroom_block: u16,
     /// Snow layer state ID.
     pub snow_layer: u16,
     /// Sand state ID.
@@ -146,6 +152,9 @@ impl FeaturePalette {
             dead_bush: ground.dead_bush,
             brown_mushroom: ground.brown_mushroom,
             red_mushroom: ground.red_mushroom,
+            mushroom_stem: ground.mushroom_stem,
+            brown_mushroom_block: ground.brown_mushroom_block,
+            red_mushroom_block: ground.red_mushroom_block,
             snow_layer: ground.snow_layer,
             sand: pal.sand,
             red_sand: ground.red_sand,
@@ -194,6 +203,9 @@ impl Default for FeaturePalette {
             dead_bush: 49,
             brown_mushroom: 50,
             red_mushroom: 51,
+            mushroom_stem: 55,
+            brown_mushroom_block: 56,
+            red_mushroom_block: 57,
             snow_layer: 52,
             sand: 6,
             red_sand: 53,
@@ -332,11 +344,15 @@ fn family_tree_candidates(bare: &str) -> &'static [TreeKind] {
 
 /// Number of tree placement passes per chunk.
 ///
-/// Vanilla's per-biome tree `count` modifiers are applied within one pass: the
-/// pass picks a random column, looks up that column's biome and plants
-/// `trees per chunk / TREE_ATTEMPTS` trees on average. Ten passes therefore
-/// reproduce the area-weighted vanilla density for mixed-biome chunks.
-const TREE_ATTEMPTS: u32 = 10;
+/// Each pass picks one random column, looks up that column's biome and plants
+/// one tree there with probability `trees per chunk / TREE_ATTEMPTS`, so the
+/// expected attempts per chunk equal the area-weighted vanilla count for any
+/// density (0.05 plains .. 50 jungle). The pass count must exceed the largest
+/// biome count: with only 10 passes a 16-attempt biome (dark forest) is
+/// capped at ten columns and the surplus attempts are wasted re-planting the
+/// same column. 64 passes keep same-column collisions negligible while the
+/// per-pass Bernoulli draw stays cheap.
+const TREE_ATTEMPTS: u32 = 64;
 
 /// Tree density over one column's worth of a biome, in expected blocks per chunk.
 ///
@@ -682,7 +698,9 @@ fn tree_height(kind: TreeKind, rng: &mut Xoroshiro128PlusPlus) -> i32 {
         TreeKind::FancyOak => 6 + rng.next_int_bounded_java31(3) as i32,
         TreeKind::Birch => 5 + rng.next_int_bounded_java31(3) as i32,
         TreeKind::Spruce => 6 + rng.next_int_bounded_java31(4) as i32,
-        TreeKind::DarkOak => 5 + rng.next_int_bounded_java31(3) as i32,
+        // Measured vanilla dark oak trunks are 7..9 high (black-box seed-42
+        // forest census: modes 7/8/9), not the 5..7 of a plain oak.
+        TreeKind::DarkOak => 7 + rng.next_int_bounded_java31(3) as i32,
         TreeKind::Acacia => 5 + rng.next_int_bounded_java31(3) as i32,
         TreeKind::Jungle => 8 + rng.next_int_bounded_java31(5) as i32,
         TreeKind::MegaJungle => 10 + rng.next_int_bounded_java31(5) as i32,
@@ -746,7 +764,9 @@ fn canopy_cells(
             leaf_disc_cells(&mut cells, top_x, top_y + 1, top_z, 1);
         }
         TreeKind::Birch => {
-            leaf_disc_cells(&mut cells, top_x, top_y - 2, top_z, 1);
+            // Measured vanilla birch canopy footprints are ~24-30 columns
+            // (one radius-2 disc), not a radius-1 column.
+            leaf_disc_cells(&mut cells, top_x, top_y - 2, top_z, 2);
             leaf_disc_cells(&mut cells, top_x, top_y - 1, top_z, 1);
             leaf_disc_cells(&mut cells, top_x, top_y, top_z, 1);
             cells.push((top_x, top_y + 1, top_z));
@@ -826,6 +846,12 @@ fn canopy_cells(
 }
 
 /// Places the species-specific canopy around the top of the trunk.
+///
+/// Canopy cells only replace air or existing leaves; solid cells (terrain
+/// bumps, other trunks) are skipped rather than failing the tree, matching
+/// the vanilla foliage placer. A strict fail-the-tree check instead thins
+/// tall trees on slopes far below their measured density.
+#[allow(clippy::too_many_arguments)]
 fn place_canopy(
     col: &mut ChunkColumn,
     kind: TreeKind,
@@ -834,9 +860,20 @@ fn place_canopy(
     top_z: isize,
     height: i32,
     leaves: u16,
+    palette: &FeaturePalette,
 ) {
+    let leaf_states = all_leaf_states(palette);
     for (x, y, z) in canopy_cells(kind, top_x, top_y, top_z, height) {
-        set_if_in_chunk(col, x, y, z, leaves);
+        if !(0..16).contains(&x)
+            || !(0..16).contains(&z)
+            || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
+        {
+            continue;
+        }
+        let block = col.get_block(x as usize, y, z as usize);
+        if block == palette.air || leaf_states.contains(&block) {
+            col.set_block(x as usize, y, z as usize, leaves);
+        }
     }
 }
 
@@ -921,11 +958,10 @@ fn place_leaf_litter(
 ///
 /// The whole trunk (and mangrove root cluster) must lie inside the chunk: a
 /// trunk is never clipped, so no isolated border logs are produced. The canopy
-/// may be clipped by the chunk edge. A tree also fails when its trunk would
-/// pass through an occupied cell or its canopy would overwrite a solid block
-/// (canopy cells may only replace air or existing leaves), which is the
-/// survival filter that thins dense ten-attempt forest planting down towards
-/// the measured ~2.2 successful trees per chunk. When `leaf_litter` is set,
+/// may be clipped by the chunk edge and skips solid cells instead of failing
+/// (see [`place_canopy`]). A tree also fails when its trunk would pass through
+/// an occupied cell, which is part of the survival filtering that thins dense
+/// forest planting towards the measured density. When `leaf_litter` is set,
 /// the leaf-litter ground decorator runs after a successful planting.
 #[allow(clippy::too_many_arguments)]
 fn place_tree(
@@ -966,34 +1002,105 @@ fn place_tree(
     let top_x = lx + trunk_lean(kind, height - 1, height);
     let top_y = base_y + height - 1;
 
-    // Occupancy / survival: trunk cells must be empty; canopy cells may only
-    // replace air or existing leaves. Hitting a solid block fails the tree.
+    // Occupancy / survival: trunk cells must be empty. Canopy cells that hit
+    // a solid block are skipped by the foliage placer instead of failing
+    // the tree (see place_canopy).
     for &(dx, dy, dz) in &cells {
         let block = col.get_block((lx + dx) as usize, base_y + dy, (lz + dz) as usize);
         if block != palette.air {
             return false;
         }
     }
-    let leaf_states = all_leaf_states(palette);
-    for (x, y, z) in canopy_cells(kind, top_x, top_y, lz, height) {
-        if !(0..16).contains(&x)
-            || !(0..16).contains(&z)
-            || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
-        {
-            continue;
-        }
-        let block = col.get_block(x as usize, y, z as usize);
-        if block != palette.air && !leaf_states.contains(&block) {
-            return false;
-        }
-    }
 
-    place_canopy(col, kind, top_x, top_y, lz, height, leaves);
+    place_canopy(col, kind, top_x, top_y, lz, height, leaves, palette);
     for &(dx, dy, dz) in &cells {
         set_if_in_chunk(col, lx + dx, base_y + dy, lz + dz, log);
     }
     if leaf_litter {
         place_leaf_litter(col, lx, base_y, lz, kind, palette, rng);
+    }
+    true
+}
+
+/// Plants one huge mushroom at `(lx, base_y, lz)`, returning `false` when the
+/// site is unsuitable.
+///
+/// Geometry measured black-box on the seed-42 dark forest: stems are 4..6
+/// blocks of mushroom stem on grass/dirt; the brown cap is a single
+/// corner-trimmed radius-3 disc on top of the stem, the red cap a dome of
+/// corner-trimmed radius-2/radius-2/radius-1 discs plus the centre cell.
+fn place_giant_mushroom(
+    col: &mut ChunkColumn,
+    lx: isize,
+    base_y: i32,
+    lz: isize,
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) -> bool {
+    if palette.mushroom_stem == palette.air {
+        return false;
+    }
+    let brown = rng.next_float() < 0.5;
+    let cap_block = if brown {
+        palette.brown_mushroom_block
+    } else {
+        palette.red_mushroom_block
+    };
+    if cap_block == palette.air {
+        return false;
+    }
+    let below = col.get_block(lx as usize, base_y - 1, lz as usize);
+    if below != palette.grass_block && below != palette.dirt {
+        return false;
+    }
+    let stem_h = 4 + rng.next_int_bounded_java31(3) as i32;
+    for dy in 0..stem_h {
+        let block = col.get_block(lx as usize, base_y + dy, lz as usize);
+        if block != palette.air {
+            return false;
+        }
+    }
+    let cap_y = base_y + stem_h;
+    let layers: &[(i32, isize)] = if brown {
+        &[(0, 3)]
+    } else {
+        &[(0, 2), (1, 2), (2, 1), (3, 0)]
+    };
+    let leaf_states = all_leaf_states(palette);
+    for &(dy, radius) in layers {
+        let y = cap_y + dy;
+        if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y) {
+            return false;
+        }
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() == radius && dz.abs() == radius && radius > 0 {
+                    continue;
+                }
+                let (x, z) = (lx + dx, lz + dz);
+                if !(0..16).contains(&x) || !(0..16).contains(&z) {
+                    continue;
+                }
+                let block = col.get_block(x as usize, y, z as usize);
+                if block != palette.air && !leaf_states.contains(&block) {
+                    return false;
+                }
+            }
+        }
+    }
+    for dy in 0..stem_h {
+        set_if_in_chunk(col, lx, base_y + dy, lz, palette.mushroom_stem);
+    }
+    for &(dy, radius) in layers {
+        let y = cap_y + dy;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx.abs() == radius && dz.abs() == radius && radius > 0 {
+                    continue;
+                }
+                set_if_in_chunk(col, lx + dx, y, lz + dz, cap_block);
+            }
+        }
     }
     true
 }
@@ -1019,8 +1126,9 @@ pub fn decorate_chunk_named(
     let mut tree_rng = set_feature_seed(deco_seed, 0, 9);
     let mut flora_rng = set_feature_seed(deco_seed, 1, 9);
 
-    // Trees: TREE_ATTEMPTS passes, each picking one random column and planting
-    // that column's biome share of the vanilla tree count.
+    // Trees: TREE_ATTEMPTS passes; each picks one random column and plants
+    // one tree there with probability (biome trees)/TREE_ATTEMPTS, giving the
+    // area-weighted vanilla attempt count per chunk at any density.
     for _ in 0..TREE_ATTEMPTS {
         // tree_rng is deco-seeded (set_feature_seed above): Java-31 draws.
         let lx = tree_rng.next_int_bounded_java31(16) as usize;
@@ -1031,55 +1139,87 @@ pub fn decorate_chunk_named(
             continue;
         }
         let name = biome_names[idx];
-        let expected = decoration_for_biome(name).trees / TREE_ATTEMPTS as f32;
-        let mut whole = expected.floor() as u32;
-        if tree_rng.next_float() < expected.fract() {
-            whole += 1;
+        let chance = (decoration_for_biome(name).trees / TREE_ATTEMPTS as f32).min(1.0);
+        if tree_rng.next_float() >= chance {
+            continue;
         }
-        for _ in 0..whole {
-            let Some(kind) = tree_kind_for_biome(name, &mut tree_rng) else {
-                break;
-            };
-            // Only the leaf-litter forest feature carries the ground-litter
-            // decorator; other biomes plant bare trees.
-            let leaf_litter = matches!(
-                name.strip_prefix("minecraft:").unwrap_or(name),
-                "forest" | "flower_forest" | "dappled_forest"
-            );
-            if leaf_litter {
-                // Column-local generation cannot spill a canopy into the
-                // neighbouring chunk, so border trunks whose canopy would be
-                // clipped are rejected instead of planted half-size. This
-                // also acts as a survival filter on the ten forest attempts.
-                let radius = canopy_ground_radius(kind);
-                let (fx, fz) = (lx as isize, lz as isize);
-                if fx < radius || fx >= 16 - radius || fz < radius || fz >= 16 - radius {
-                    continue;
-                }
-                // Residual calibrated survival: ten attempts per chunk yield
-                // ~2.2 planted trees in measured vanilla seed-5 forest
-                // (55 tree components over 25 chunks) once the water-depth,
-                // soil and occupancy filters above have run. This factor is
-                // the measured conditional pass rate of those filters. Birch
-                // gets a lower factor because its small canopy and narrow
-                // border margin otherwise over-survive: measured vanilla
-                // birch trees are only ~17% of forest trees (51 of 292 logs)
-                // despite the selector's 0.20 birch chance.
-                let survival = if kind == TreeKind::Birch { 0.36 } else { 0.69 };
-                if tree_rng.next_float() >= survival {
-                    continue;
-                }
+        let Some(kind) = tree_kind_for_biome(name, &mut tree_rng) else {
+            continue;
+        };
+        // Only the leaf-litter forest features carry the ground-litter
+        // decorator; other biomes plant bare trees. Measurement on the
+        // seed-42 dark forest shows 92% of leaf litter sits under dark oaks,
+        // so dark forest carries the decorator too. The calibrated
+        // border/survival filter below was tuned on oak/birch forest and
+        // does not apply to dark forest (its radius-3 border rejection
+        // alone would discard most dark oak attempts).
+        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+        let leaf_litter = matches!(
+            bare,
+            "forest" | "flower_forest" | "dappled_forest" | "dark_forest"
+        );
+        let calibrated = matches!(bare, "forest" | "flower_forest" | "dappled_forest");
+        if calibrated {
+            // Column-local generation cannot spill a canopy into the
+            // neighbouring chunk, so border trunks whose canopy would be
+            // clipped are rejected instead of planted half-size. This
+            // also acts as a survival filter on the forest attempts.
+            let radius = canopy_ground_radius(kind);
+            let (fx, fz) = (lx as isize, lz as isize);
+            if fx < radius || fx >= 16 - radius || fz < radius || fz >= 16 - radius {
+                continue;
             }
-            place_tree(
-                col,
-                lx as isize,
-                sy + 1,
-                lz as isize,
-                kind,
-                leaf_litter,
-                palette,
-                &mut tree_rng,
-            );
+            // Residual calibrated survival: ~10 attempts per chunk yield
+            // ~2.2 planted trees in measured vanilla seed-5 forest
+            // (55 tree components over 25 chunks) once the water-depth,
+            // soil and occupancy filters above have run. This factor is
+            // the measured conditional pass rate of those filters. Birch
+            // gets a lower factor because its small canopy and narrow
+            // border margin otherwise over-survive: measured vanilla
+            // birch trees are only ~17% of forest trees (51 of 292 logs)
+            // despite the selector's 0.20 birch chance.
+            let survival = if kind == TreeKind::Birch { 0.36 } else { 0.69 };
+            if tree_rng.next_float() >= survival {
+                continue;
+            }
+        }
+        place_tree(
+            col,
+            lx as isize,
+            sy + 1,
+            lz as isize,
+            kind,
+            leaf_litter,
+            palette,
+            &mut tree_rng,
+        );
+    }
+
+    // Giant mushrooms (dark forest): measured ~4 systems per 25 chunks.
+    if tree_rng.next_float() < 0.16 {
+        for _ in 0..8 {
+            let lx = tree_rng.next_int_bounded_java31(16) as usize;
+            let lz = tree_rng.next_int_bounded_java31(16) as usize;
+            let idx = lx * 16 + lz;
+            let sy = surface_ys[idx];
+            if sy <= super::SEA_LEVEL || sy >= 260 {
+                continue;
+            }
+            let bare = biome_names[idx]
+                .strip_prefix("minecraft:")
+                .unwrap_or(biome_names[idx]);
+            if bare == "dark_forest"
+                && place_giant_mushroom(
+                    col,
+                    lx as isize,
+                    sy + 1,
+                    lz as isize,
+                    palette,
+                    &mut tree_rng,
+                )
+            {
+                break;
+            }
         }
     }
 

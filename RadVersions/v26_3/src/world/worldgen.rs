@@ -173,6 +173,12 @@ pub struct GroundCoverPalette {
     pub snow_layer: u16,
     /// Red sand.
     pub red_sand: u16,
+    /// Mushroom stem (huge mushroom trunk).
+    pub mushroom_stem: u16,
+    /// Brown mushroom block (huge brown mushroom cap).
+    pub brown_mushroom_block: u16,
+    /// Red mushroom block (huge red mushroom cap).
+    pub red_mushroom_block: u16,
 }
 
 impl GroundCoverPalette {
@@ -200,6 +206,9 @@ impl GroundCoverPalette {
             red_mushroom: opt("minecraft:red_mushroom", 0),
             snow_layer: opt("minecraft:snow", 0),
             red_sand: opt("minecraft:red_sand", opt("minecraft:sand", 0)),
+            mushroom_stem: opt("minecraft:mushroom_stem", 0),
+            brown_mushroom_block: opt("minecraft:brown_mushroom_block", 0),
+            red_mushroom_block: opt("minecraft:red_mushroom_block", 0),
         }
     }
 
@@ -216,6 +225,10 @@ impl GroundCoverPalette {
             red_mushroom: pal.dandelion,
             snow_layer: pal.snow_block,
             red_sand: pal.sand,
+            // No registry: giant mushrooms stay disabled (air states).
+            mushroom_stem: pal.air,
+            brown_mushroom_block: pal.air,
+            red_mushroom_block: pal.air,
         }
     }
 }
