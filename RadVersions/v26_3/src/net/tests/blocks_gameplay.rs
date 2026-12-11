@@ -614,16 +614,8 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
     let (mut p2, mut buf2) = connect_test_player(addr, "dim_bob").await;
 
     // Drain initial packets for both players
-    let _ = timeout(
-        Duration::from_millis(120),
-        read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
-    )
-    .await;
-    let _ = timeout(
-        Duration::from_millis(120),
-        read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
-    )
-    .await;
+    drain_pending_packets(&mut p1, &mut buf1).await;
+    drain_pending_packets(&mut p2, &mut buf2).await;
 
     // Alice switches to Nether
     send_packet(
@@ -636,7 +628,8 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
     .unwrap();
 
     let mut p1_saw_respawn = false;
-    for _ in 0..48 {
+    let respawn_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < respawn_deadline && !p1_saw_respawn {
         if let Some(frame) = timeout(
             Duration::from_millis(400),
             read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
@@ -650,7 +643,6 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
             assert_eq!(r.dimension_name, "minecraft:the_nether");
             assert_eq!(r.dimension_type.0, 1);
             p1_saw_respawn = true;
-            break;
         }
     }
     assert!(
@@ -660,7 +652,8 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
 
     // Bob in Overworld should see RemoveEntities for Alice, and NOT see Alice's Nether block updates
     let mut p2_saw_remove = false;
-    for _ in 0..256 {
+    let remove_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < remove_deadline && !p2_saw_remove {
         if let Some(frame) = timeout(
             Duration::from_millis(250),
             read_raw_frame(&mut p2, &mut buf2, 1024 * 1024),
@@ -671,7 +664,6 @@ async fn e2e_dimension_respawn_isolation_and_reconnect() {
             && frame.id == RemoveEntities::ID
         {
             p2_saw_remove = true;
-            break;
         }
     }
     assert!(
