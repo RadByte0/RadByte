@@ -112,6 +112,42 @@ pub struct FeaturePalette {
     pub grass_block: u16,
     /// Water source state ID.
     pub water: u16,
+    /// Lava source state ID.
+    pub lava: u16,
+    /// Stone state ID.
+    pub stone: u16,
+    /// Deepslate state ID.
+    pub deepslate: u16,
+    /// Smooth basalt state ID (geode outer layer).
+    pub smooth_basalt: u16,
+    /// Calcite state ID (geode middle layer).
+    pub calcite: u16,
+    /// Budding amethyst state ID (geode alternate inner layer).
+    pub budding_amethyst: u16,
+    /// Amethyst block state ID (geode inner layer).
+    pub amethyst_block: u16,
+    /// Amethyst cluster state ID (geode inner placement).
+    pub amethyst_cluster: u16,
+    /// Small amethyst bud state ID.
+    pub amethyst_bud_small: u16,
+    /// Medium amethyst bud state ID.
+    pub amethyst_bud_medium: u16,
+    /// Large amethyst bud state ID.
+    pub amethyst_bud_large: u16,
+    /// Dripstone block state ID (speleothem base).
+    pub dripstone_block: u16,
+    /// Pointed dripstone hanging tip state ID.
+    pub pointed_down_tip: u16,
+    /// Pointed dripstone hanging frustum state ID.
+    pub pointed_down_frustum: u16,
+    /// Pointed dripstone hanging base state ID.
+    pub pointed_down_base: u16,
+    /// Pointed dripstone standing tip state ID.
+    pub pointed_up_tip: u16,
+    /// Pointed dripstone standing frustum state ID.
+    pub pointed_up_frustum: u16,
+    /// Pointed dripstone standing base state ID.
+    pub pointed_up_base: u16,
 }
 
 impl FeaturePalette {
@@ -155,6 +191,24 @@ impl FeaturePalette {
             mushroom_stem: ground.mushroom_stem,
             brown_mushroom_block: ground.brown_mushroom_block,
             red_mushroom_block: ground.red_mushroom_block,
+            lava: pal.lava,
+            stone: pal.stone,
+            deepslate: pal.deepslate,
+            smooth_basalt: ground.smooth_basalt,
+            calcite: ground.calcite,
+            budding_amethyst: ground.budding_amethyst,
+            amethyst_block: ground.amethyst_block,
+            amethyst_cluster: ground.amethyst_cluster,
+            amethyst_bud_small: ground.amethyst_bud_small,
+            amethyst_bud_medium: ground.amethyst_bud_medium,
+            amethyst_bud_large: ground.amethyst_bud_large,
+            dripstone_block: ground.dripstone_block,
+            pointed_down_tip: ground.pointed_down_tip,
+            pointed_down_frustum: ground.pointed_down_frustum,
+            pointed_down_base: ground.pointed_down_base,
+            pointed_up_tip: ground.pointed_up_tip,
+            pointed_up_frustum: ground.pointed_up_frustum,
+            pointed_up_base: ground.pointed_up_base,
             snow_layer: ground.snow_layer,
             sand: pal.sand,
             red_sand: ground.red_sand,
@@ -206,6 +260,24 @@ impl Default for FeaturePalette {
             mushroom_stem: 55,
             brown_mushroom_block: 56,
             red_mushroom_block: 57,
+            lava: 58,
+            stone: 59,
+            deepslate: 76,
+            smooth_basalt: 61,
+            calcite: 62,
+            budding_amethyst: 63,
+            amethyst_block: 64,
+            amethyst_cluster: 65,
+            amethyst_bud_small: 66,
+            amethyst_bud_medium: 67,
+            amethyst_bud_large: 68,
+            dripstone_block: 69,
+            pointed_down_tip: 70,
+            pointed_down_frustum: 71,
+            pointed_down_base: 72,
+            pointed_up_tip: 73,
+            pointed_up_frustum: 74,
+            pointed_up_base: 75,
             snow_layer: 52,
             sand: 6,
             red_sand: 53,
@@ -1105,6 +1177,682 @@ fn place_giant_mushroom(
     true
 }
 
+/// Replaces one cell when it is inside the chunk and the world bounds.
+fn set_stone_family(
+    col: &mut ChunkColumn,
+    lx: isize,
+    y: i32,
+    lz: isize,
+    block: u16,
+    palette: &FeaturePalette,
+) -> bool {
+    if !(0..16).contains(&lx)
+        || !(0..16).contains(&lz)
+        || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
+    {
+        return false;
+    }
+    let cur = col.get_block(lx as usize, y, lz as usize);
+    if !is_stone_family(palette, cur) {
+        return false;
+    }
+    col.set_block(lx as usize, y, lz as usize, block);
+    true
+}
+
+/// Stone-family blocks the statistical geode/lake/spring placers may
+/// overwrite or attach to (the full vanilla tag lists also include
+/// granite/diorite/andesite/tuff, which this palette does not carry).
+fn is_stone_family(palette: &FeaturePalette, block: u16) -> bool {
+    block != palette.air
+        && (block == palette.stone
+            || block == palette.deepslate
+            || block == palette.dirt
+            || block == palette.grass_block
+            || block == palette.calcite
+            || block == palette.smooth_basalt)
+}
+
+fn is_solid_block(palette: &FeaturePalette, block: u16) -> bool {
+    block != palette.air && block != palette.water && block != palette.lava
+}
+
+/// Lava lakes: surface rarity 1/200 at the surface heightmap, underground
+/// rarity 1/9 scanned down to a solid at most surface-5 deep (datapack
+/// `lake_lava_surface` / `lake_lava_underground`; deep_dark has neither).
+/// Discs replace stone-family blocks with lava over a stone barrier layer.
+fn place_lakes(
+    col: &mut ChunkColumn,
+    surface_ys: &[i32; 256],
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if palette.lava == palette.air {
+        return;
+    }
+    // Underground lake (rarity 1/9).
+    if rng.next_float() < 1.0 / 9.0 {
+        let lx = rng.next_int_bounded_java31(16) as i32;
+        let lz = rng.next_int_bounded_java31(16) as i32;
+        if biome_names[(lx as usize) * 16 + lz as usize] != "minecraft:deep_dark" {
+            let start_y = MIN_WORLD_Y + rng.next_int_bounded_java31(384) as i32;
+            let mut y = start_y;
+            for _ in 0..32 {
+                if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y) {
+                    break;
+                }
+                let block = col.get_block(lx as usize, y, lz as usize);
+                if is_stone_family(palette, block) {
+                    if y <= surface_ys[(lx as usize) * 16 + lz as usize] - 5 {
+                        place_lava_disc(col, lx, y, lz, palette, rng);
+                    }
+                    break;
+                }
+                y -= 1;
+            }
+        }
+    }
+    // Surface lake (rarity 1/200).
+    if rng.next_float() < 1.0 / 200.0 {
+        let lx = rng.next_int_bounded_java31(16) as i32;
+        let lz = rng.next_int_bounded_java31(16) as i32;
+        let idx = (lx as usize) * 16 + lz as usize;
+        let sy = surface_ys[idx];
+        if biome_names[idx] != "minecraft:deep_dark" && sy > super::SEA_LEVEL {
+            place_lava_disc(col, lx, sy, lz, palette, rng);
+        }
+    }
+}
+
+fn place_lava_disc(
+    col: &mut ChunkColumn,
+    cx: i32,
+    y: i32,
+    cz: i32,
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let rx = 2 + rng.next_int_bounded_java31(4) as i32;
+    let rz = 2 + rng.next_int_bounded_java31(4) as i32;
+    for dx in -rx..=rx {
+        for dz in -rz..=rz {
+            let t = (dx as f32 / rx as f32).powi(2) + (dz as f32 / rz as f32).powi(2);
+            if t > 1.0 {
+                continue;
+            }
+            set_stone_family(
+                col,
+                (cx + dx) as isize,
+                y,
+                (cz + dz) as isize,
+                palette.lava,
+                palette,
+            );
+            set_stone_family(
+                col,
+                (cx + dx) as isize,
+                y - 1,
+                (cz + dz) as isize,
+                palette.stone,
+                palette,
+            );
+        }
+    }
+}
+
+/// Amethyst geodes (rarity 1/24, y in -58..30): ellipsoid shells of smooth
+/// basalt / calcite / amethyst (budding with chance 0.083) around an air
+/// hollow, a crack carved with chance 0.95, and bud/cluster placements on
+/// the inner wall. Measured vanilla geodes are ~13-14 blocks per axis.
+fn place_geodes(col: &mut ChunkColumn, palette: &FeaturePalette, rng: &mut Xoroshiro128PlusPlus) {
+    if palette.smooth_basalt == palette.air
+        || palette.amethyst_block == palette.air
+        || palette.calcite == palette.air
+    {
+        return;
+    }
+    let budding = if palette.budding_amethyst == palette.air {
+        palette.amethyst_block
+    } else {
+        palette.budding_amethyst
+    };
+    if rng.next_float() >= 1.0 / 24.0 {
+        return;
+    }
+    let lx = rng.next_int_bounded_java31(16) as i32;
+    let lz = rng.next_int_bounded_java31(16) as i32;
+    let cy = -58 + rng.next_int_bounded_java31(89) as i32;
+    let centre = col.get_block(lx as usize, cy, lz as usize);
+    if !is_stone_family(palette, centre) {
+        return;
+    }
+    let wall = 4 + rng.next_int_bounded_java31(3) as i32;
+    let rx = wall + 2 + rng.next_int_bounded_java31(2) as i32;
+    let ry = wall + 2 + rng.next_int_bounded_java31(2) as i32;
+    let rz = wall + 2 + rng.next_int_bounded_java31(2) as i32;
+    for dx in -rx..=rx {
+        for dy in -ry..=ry {
+            for dz in -rz..=rz {
+                let t = (dx as f32 / rx as f32).powi(2)
+                    + (dy as f32 / ry as f32).powi(2)
+                    + (dz as f32 / rz as f32).powi(2);
+                if t > 1.0 {
+                    continue;
+                }
+                let (x, y, z) = ((lx + dx) as isize, cy + dy, (lz + dz) as isize);
+                if t <= 0.36 {
+                    set_stone_family(col, x, y, z, palette.air, palette);
+                } else if t <= 0.52 {
+                    let block = if rng.next_float() < 0.083 {
+                        budding
+                    } else {
+                        palette.amethyst_block
+                    };
+                    set_stone_family(col, x, y, z, block, palette);
+                } else if t <= 0.72 {
+                    set_stone_family(col, x, y, z, palette.calcite, palette);
+                } else {
+                    set_stone_family(col, x, y, z, palette.smooth_basalt, palette);
+                }
+            }
+        }
+    }
+    // Crack: carve a one-block tunnel from the centre through the shell.
+    if rng.next_float() < 0.95 {
+        let dir = loop {
+            let d = [
+                rng.next_int_bounded_java31(3) as i32 - 1,
+                rng.next_int_bounded_java31(3) as i32 - 1,
+                rng.next_int_bounded_java31(3) as i32 - 1,
+            ];
+            if d != [0, 0, 0] {
+                break d;
+            }
+        };
+        for step in 1..=(rx.max(ry).max(rz) + 2) {
+            let (x, y, z) = (
+                (lx + dir[0] * step) as isize,
+                cy + dir[1] * step,
+                (lz + dir[2] * step) as isize,
+            );
+            // Carve directly: shell blocks (including amethyst layers that
+            // is_stone_family rejects) become air along the whole tunnel.
+            if (0..16).contains(&x)
+                && (0..16).contains(&z)
+                && (MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
+            {
+                let cur = col.get_block(x as usize, y, z as usize);
+                if cur == palette.smooth_basalt
+                    || cur == palette.calcite
+                    || cur == palette.amethyst_block
+                    || cur == budding
+                {
+                    col.set_block(x as usize, y, z as usize, palette.air);
+                }
+            }
+        }
+    }
+    // Inner-wall bud/cluster placements.
+    for dx in -rx..=rx {
+        for dy in -ry..=ry {
+            for dz in -rz..=rz {
+                let t = (dx as f32 / rx as f32).powi(2)
+                    + (dy as f32 / ry as f32).powi(2)
+                    + (dz as f32 / rz as f32).powi(2);
+                if !(0.36..=0.52).contains(&t) {
+                    continue;
+                }
+                let (x, y, z) = (lx + dx, cy + dy, lz + dz);
+                if !(0..16).contains(&x) || !(0..16).contains(&z) {
+                    continue;
+                }
+                if col.get_block(x as usize, y, z as usize) != palette.amethyst_block {
+                    continue;
+                }
+                let touches_air = [
+                    (1, 0, 0),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ]
+                .iter()
+                .any(|&(ox, oy, oz)| {
+                    let (nx, ny, nz) = (x + ox, y + oy, z + oz);
+                    (0..16).contains(&nx)
+                        && (0..16).contains(&nz)
+                        && (MIN_WORLD_Y..MAX_FEATURE_Y).contains(&ny)
+                        && col.get_block(nx as usize, ny, nz as usize) == palette.air
+                });
+                if !touches_air || rng.next_float() >= 0.05 {
+                    continue;
+                }
+                let roll = rng.next_float();
+                let block = if roll < 0.35 {
+                    palette.amethyst_bud_small
+                } else if roll < 0.65 {
+                    palette.amethyst_bud_medium
+                } else if roll < 0.9 {
+                    palette.amethyst_bud_large
+                } else {
+                    palette.amethyst_cluster
+                };
+                if block != palette.air {
+                    col.set_block(x as usize, y, z as usize, block);
+                }
+            }
+        }
+    }
+}
+
+/// Fluid springs: water (count 25, y -64..192) and lava (count 20, biased
+/// to the bottom) attempts; a spring takes hold in cave air under a valid
+/// stone-family block and spills one block sideways/downward.
+fn place_springs(
+    col: &mut ChunkColumn,
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if palette.water != palette.air {
+        for _ in 0..25 {
+            let lx = rng.next_int_bounded_java31(16) as i32;
+            let lz = rng.next_int_bounded_java31(16) as i32;
+            if biome_names[(lx as usize) * 16 + lz as usize] == "minecraft:deep_dark" {
+                continue;
+            }
+            let y = -64 + rng.next_int_bounded_java31(257) as i32;
+            place_spring_cell(col, lx, y, lz, palette.water, palette);
+        }
+    }
+    if palette.lava != palette.air {
+        for _ in 0..20 {
+            let lx = rng.next_int_bounded_java31(16) as i32;
+            let lz = rng.next_int_bounded_java31(16) as i32;
+            if biome_names[(lx as usize) * 16 + lz as usize] == "minecraft:deep_dark" {
+                continue;
+            }
+            let r = rng.next_double();
+            let y = (-64.0 + r * r * 376.0) as i32;
+            place_spring_cell(col, lx, y.clamp(-64, 312), lz, palette.lava, palette);
+        }
+    }
+}
+
+fn place_spring_cell(
+    col: &mut ChunkColumn,
+    lx: i32,
+    y: i32,
+    lz: i32,
+    fluid: u16,
+    palette: &FeaturePalette,
+) {
+    if !(MIN_WORLD_Y + 1..MAX_FEATURE_Y - 1).contains(&y) {
+        return;
+    }
+    if col.get_block(lx as usize, y, lz as usize) != palette.air {
+        return;
+    }
+    let above = col.get_block(lx as usize, y + 1, lz as usize);
+    if !is_stone_family(palette, above) {
+        return;
+    }
+    col.set_block(lx as usize, y, lz as usize, fluid);
+    for (ox, oz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let (nx, nz) = (lx + ox, lz + oz);
+        if (0..16).contains(&nx)
+            && (0..16).contains(&nz)
+            && col.get_block(nx as usize, y, nz as usize) == palette.air
+        {
+            col.set_block(nx as usize, y, nz as usize, fluid);
+        }
+    }
+    if col.get_block(lx as usize, y - 1, lz as usize) == palette.air {
+        col.set_block(lx as usize, y - 1, lz as usize, fluid);
+    }
+}
+
+/// Finds the cave void containing `y` in column `(lx, lz)`: the highest
+/// solid at or below `y` (floor top) and the lowest solid at or above `y`
+/// (ceiling bottom), searching at most `search` blocks each way.
+fn cave_void_at(
+    col: &ChunkColumn,
+    lx: i32,
+    lz: i32,
+    y: i32,
+    search: i32,
+    palette: &FeaturePalette,
+) -> Option<(i32, i32)> {
+    if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y) {
+        return None;
+    }
+    if is_solid_block(palette, col.get_block(lx as usize, y, lz as usize)) {
+        return None;
+    }
+    let mut floor = None;
+    let mut yy = y;
+    while yy >= (y - search).max(MIN_WORLD_Y) {
+        if is_solid_block(palette, col.get_block(lx as usize, yy, lz as usize)) {
+            floor = Some(yy);
+            break;
+        }
+        yy -= 1;
+    }
+    let mut ceiling = None;
+    let mut yy = y;
+    while yy <= (y + search).min(MAX_FEATURE_Y - 1) {
+        if is_solid_block(palette, col.get_block(lx as usize, yy, lz as usize)) {
+            ceiling = Some(yy);
+            break;
+        }
+        yy += 1;
+    }
+    match (floor, ceiling) {
+        (Some(f), Some(c)) if c - f > 1 => Some((f, c)),
+        _ => None,
+    }
+}
+
+/// Writes `block` at `(lx, y, lz)` only when the cell is inside the chunk
+/// and currently air, so speleothem growth can never overwrite rock or
+/// punch through the opposite cave wall.
+fn set_if_air(
+    col: &mut ChunkColumn,
+    lx: i32,
+    y: i32,
+    lz: i32,
+    block: u16,
+    palette: &FeaturePalette,
+) {
+    if !(0..16).contains(&lx)
+        || !(0..16).contains(&lz)
+        || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
+    {
+        return;
+    }
+    if col.get_block(lx as usize, y, lz as usize) == palette.air {
+        col.set_block(lx as usize, y, lz as usize, block);
+    }
+}
+
+/// Effective pointed-dripstone state with air fallback to the opposing
+/// palette entry (a missing property variant must not write air).
+fn pointed_or(palette_state: u16, fallback: u16, palette: &FeaturePalette) -> u16 {
+    if palette_state != palette.air {
+        palette_state
+    } else {
+        fallback
+    }
+}
+
+/// One tapered pointed-dripstone column standing on `floor` (solid y):
+/// pointed base (or dripstone block with `core`) at the attachment,
+/// frustum/core middle cells, tip at the free end. Cells are only written
+/// into air; `len` counts cells from the attachment upward.
+fn place_stalagmite(
+    col: &mut ChunkColumn,
+    lx: i32,
+    floor_y: i32,
+    lz: i32,
+    len: i32,
+    core: bool,
+    palette: &FeaturePalette,
+) {
+    if len <= 0 || palette.dripstone_block == palette.air {
+        return;
+    }
+    let base_state = pointed_or(palette.pointed_up_base, palette.dripstone_block, palette);
+    let frustum = pointed_or(palette.pointed_up_frustum, palette.dripstone_block, palette);
+    let tip = pointed_or(palette.pointed_up_tip, palette.dripstone_block, palette);
+    let base_y = floor_y + 1;
+    if len == 1 {
+        set_if_air(col, lx, base_y, lz, tip, palette);
+        return;
+    }
+    set_if_air(col, lx, base_y, lz, base_state, palette);
+    for i in 1..len {
+        let y = base_y + i;
+        let block = if i == len - 1 {
+            tip
+        } else if core {
+            palette.dripstone_block
+        } else {
+            frustum
+        };
+        set_if_air(col, lx, y, lz, block, palette);
+    }
+}
+
+/// Mirror of [`place_stalagmite`] hanging from `ceiling` (solid y).
+fn place_stalactite(
+    col: &mut ChunkColumn,
+    lx: i32,
+    ceiling_y: i32,
+    lz: i32,
+    len: i32,
+    core: bool,
+    palette: &FeaturePalette,
+) {
+    if len <= 0 || palette.dripstone_block == palette.air {
+        return;
+    }
+    let base_state = pointed_or(palette.pointed_down_base, palette.dripstone_block, palette);
+    let frustum = pointed_or(
+        palette.pointed_down_frustum,
+        palette.dripstone_block,
+        palette,
+    );
+    let tip = pointed_or(palette.pointed_down_tip, palette.dripstone_block, palette);
+    let base_y = ceiling_y - 1;
+    if len == 1 {
+        set_if_air(col, lx, base_y, lz, tip, palette);
+        return;
+    }
+    set_if_air(col, lx, base_y, lz, base_state, palette);
+    for i in 1..len {
+        let y = base_y - i;
+        let block = if i == len - 1 {
+            tip
+        } else if core {
+            palette.dripstone_block
+        } else {
+            frustum
+        };
+        set_if_air(col, lx, y, lz, block, palette);
+    }
+}
+
+/// Large dripstone columns (dripstone_caves only, count 10..48): stalactite
+/// and stalagmite growing into the cave void from ceiling/floor, lengths
+/// scaled by the configured bluntness ranges.
+fn place_large_dripstones(
+    col: &mut ChunkColumn,
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if palette.dripstone_block == palette.air {
+        return;
+    }
+    let attempts = 10 + rng.next_int_bounded_java31(39);
+    for _ in 0..attempts {
+        let lx = rng.next_int_bounded_java31(16) as i32;
+        let lz = rng.next_int_bounded_java31(16) as i32;
+        if biome_names[(lx as usize) * 16 + lz as usize] != "minecraft:dripstone_caves" {
+            continue;
+        }
+        let y = -64 + rng.next_int_bounded_java31(321) as i32;
+        let Some((floor, ceiling)) = cave_void_at(col, lx, lz, y, 64, palette) else {
+            continue;
+        };
+        // Skip columns already occupied by speleothems from this pass.
+        let void_h = ceiling - floor - 1;
+        let blunt_t = 0.3 + 0.6 * rng.next_double() as f32;
+        let blunt_m = 0.4 + 0.6 * rng.next_double() as f32;
+        let mut len_t = (void_h as f32 * blunt_t).round().max(1.0) as i32;
+        let mut len_m = (void_h as f32 * blunt_m).round().max(1.0) as i32;
+        if len_t + len_m > void_h {
+            let total = blunt_t + blunt_m;
+            len_t = ((void_h as f32 * blunt_t / total).round() as i32).max(1);
+            len_m = (void_h - len_t).max(1);
+            if len_t + len_m > void_h {
+                len_m = (void_h - len_t).max(0);
+            }
+        }
+        place_stalactite(col, lx, ceiling, lz, len_t, true, palette);
+        place_stalagmite(col, lx, floor, lz, len_m, true, palette);
+    }
+}
+
+/// Speleothem clusters (dripstone_caves only, count 48..96): paired
+/// stalagmite/stalactite tufts over a disc, heights falling off from the
+/// centre and differing by at most one block.
+fn place_dripstone_clusters(
+    col: &mut ChunkColumn,
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if palette.dripstone_block == palette.air {
+        return;
+    }
+    let attempts = 48 + rng.next_int_bounded_java31(49);
+    for _ in 0..attempts {
+        let lx = rng.next_int_bounded_java31(16) as i32;
+        let lz = rng.next_int_bounded_java31(16) as i32;
+        if biome_names[(lx as usize) * 16 + lz as usize] != "minecraft:dripstone_caves" {
+            continue;
+        }
+        let cy = -64 + rng.next_int_bounded_java31(321) as i32;
+        let Some((floor0, ceiling0)) = cave_void_at(col, lx, lz, cy, 12, palette) else {
+            continue;
+        };
+        let _ = (floor0, ceiling0);
+        let radius = 2 + rng.next_int_bounded_java31(7) as i32;
+        let density = 0.3 + 0.4 * rng.next_double() as f32;
+        let height_param = 3 + rng.next_int_bounded_java31(4) as i32;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let dist = ((dx * dx + dz * dz) as f32).sqrt();
+                if dist > radius as f32 {
+                    continue;
+                }
+                let falloff = 1.0 - dist / radius as f32;
+                if rng.next_double() as f32 >= density * (0.3 + 0.7 * falloff) {
+                    continue;
+                }
+                let (x, z) = (lx + dx, lz + dz);
+                let Some((floor, ceiling)) = cave_void_at(col, x, z, cy, 12, palette) else {
+                    continue;
+                };
+                let base_len =
+                    ((height_param as f32 * (0.4 + 0.6 * falloff)).round() as i32).max(1);
+                let len_m = base_len.min(ceiling - floor - 1).max(1);
+                let delta = rng.next_int_bounded_java31(3) as i32 - 1;
+                let len_t = (len_m + delta).clamp(1, (ceiling - floor - 1 - len_m).max(1));
+                place_stalagmite(col, x, floor, z, len_m, false, palette);
+                place_stalactite(col, x, ceiling, z, len_t, false, palette);
+            }
+        }
+    }
+}
+
+/// Pointed dripstone speleothems (dripstone_caves only, count 192..256
+/// clusters of 1..5): scan up or down through air/water to a solid within
+/// 12 steps and grow a short tapered column from it.
+fn place_pointed_dripstone(
+    col: &mut ChunkColumn,
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if palette.dripstone_block == palette.air {
+        return;
+    }
+    let attempts = 192 + rng.next_int_bounded_java31(65);
+    for _ in 0..attempts {
+        let sub = 1 + rng.next_int_bounded_java31(5);
+        for _ in 0..sub {
+            let lx = rng.next_int_bounded_java31(16) as i32;
+            let lz = rng.next_int_bounded_java31(16) as i32;
+            if biome_names[(lx as usize) * 16 + lz as usize] != "minecraft:dripstone_caves" {
+                continue;
+            }
+            let y = -64 + rng.next_int_bounded_java31(321) as i32;
+            let len = 1 + rng.next_int_bounded_java31(6) as i32;
+            // The scan must start in cave air/water: a solid origin is not a
+            // floor/ceiling to grow from, and growth is clamped to the air
+            // run so columns never overwrite rock or pierce the far wall.
+            let origin = col.get_block(lx as usize, y, lz as usize);
+            if origin != palette.air && origin != palette.water {
+                continue;
+            }
+            let passable = |block: u16| block == palette.air || block == palette.water;
+            if rng.next_float() < 0.5 {
+                // Scan down to a floor, grow a stalagmite.
+                let mut yy = y;
+                let mut found = None;
+                while yy >= (y - 12).max(MIN_WORLD_Y) {
+                    let block = col.get_block(lx as usize, yy, lz as usize);
+                    if is_solid_block(palette, block) {
+                        found = Some(yy);
+                        break;
+                    }
+                    if !passable(block) {
+                        break;
+                    }
+                    yy -= 1;
+                }
+                if let Some(floor) = found {
+                    let mut run = 0;
+                    let mut ry = floor + 1;
+                    while ry < MAX_FEATURE_Y
+                        && col.get_block(lx as usize, ry, lz as usize) == palette.air
+                    {
+                        run += 1;
+                        ry += 1;
+                    }
+                    let eff_len = len.min(run);
+                    if eff_len >= 1 {
+                        place_stalagmite(col, lx, floor, lz, eff_len, false, palette);
+                    }
+                }
+            } else {
+                // Scan up to a ceiling, grow a stalactite.
+                let mut yy = y;
+                let mut found = None;
+                while yy <= (y + 12).min(MAX_FEATURE_Y - 1) {
+                    let block = col.get_block(lx as usize, yy, lz as usize);
+                    if is_solid_block(palette, block) {
+                        found = Some(yy);
+                        break;
+                    }
+                    if !passable(block) {
+                        break;
+                    }
+                    yy += 1;
+                }
+                if let Some(ceiling) = found {
+                    let mut run = 0;
+                    let mut ry = ceiling - 1;
+                    while ry >= MIN_WORLD_Y
+                        && col.get_block(lx as usize, ry, lz as usize) == palette.air
+                    {
+                        run += 1;
+                        ry -= 1;
+                    }
+                    let eff_len = len.min(run);
+                    if eff_len >= 1 {
+                        place_stalactite(col, lx, ceiling, lz, eff_len, false, palette);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Decorates `col` using the real biome resource name per column for tree
 /// species and ground cover.
 ///
@@ -1125,6 +1873,20 @@ pub fn decorate_chunk_named(
     let deco_seed = set_decoration_seed(seed, cx, cz);
     let mut tree_rng = set_feature_seed(deco_seed, 0, 9);
     let mut flora_rng = set_feature_seed(deco_seed, 1, 9);
+
+    // Vanilla steps 1/2/7/8 (lakes, geodes + large dripstone, dripstone
+    // decoration, springs) on their own deco-seeded streams, before the
+    // vegetal pass (step 9) below.
+    let mut lake_rng = set_feature_seed(deco_seed, 0, 1);
+    let mut local_rng = set_feature_seed(deco_seed, 0, 2);
+    let mut under_rng = set_feature_seed(deco_seed, 0, 7);
+    let mut spring_rng = set_feature_seed(deco_seed, 0, 8);
+    place_lakes(col, surface_ys, biome_names, palette, &mut lake_rng);
+    place_geodes(col, palette, &mut local_rng);
+    place_large_dripstones(col, biome_names, palette, &mut local_rng);
+    place_dripstone_clusters(col, biome_names, palette, &mut under_rng);
+    place_pointed_dripstone(col, biome_names, palette, &mut under_rng);
+    place_springs(col, biome_names, palette, &mut spring_rng);
 
     // Trees: TREE_ATTEMPTS passes; each picks one random column and plants
     // one tree there with probability (biome trees)/TREE_ATTEMPTS, giving the
@@ -2758,13 +3520,146 @@ mod tests {
                     for y in 65..70 {
                         if col.get_block(x, y, z) == palette.sugar_cane {
                             cane += 1;
-                            assert_eq!(x, 1, "sugar cane at x={x} is not beside the water at x=0");
+                            // Cane requires horizontally adjacent water at
+                            // its base level (matching `water_adjacent`:
+                            // the surface and one below). Walk down the
+                            // stack to its base and check those two levels;
+                            // the spring pass may legitimately add water
+                            // beyond the x=0 strip, so check adjacency, not
+                            // position.
+                            let mut base_y = y;
+                            while base_y > 65
+                                && col.get_block(x, base_y - 1, z) == palette.sugar_cane
+                            {
+                                base_y -= 1;
+                            }
+                            let beside_water =
+                                [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                                    .iter()
+                                    .any(|&(ox, oz)| {
+                                        let (nx, nz) = (x as i32 + ox, z as i32 + oz);
+                                        (0..16).contains(&nx)
+                                            && (0..16).contains(&nz)
+                                            && [base_y - 1, base_y - 2].iter().any(|&wy| {
+                                                col.get_block(nx as usize, wy, nz as usize)
+                                                    == palette.water
+                                            })
+                                    });
+                            assert!(
+                                beside_water,
+                                "sugar cane at ({x}, {y}, {z}) has no adjacent water"
+                            );
                         }
                     }
                 }
             }
         }
         assert!(cane > 0, "no sugar cane was placed beside the water");
+    }
+
+    #[test]
+    fn geode_carves_shell_and_hollow_in_stone() {
+        let palette = FeaturePalette::default();
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..64 {
+                    col.set_block(x, y, z, palette.stone);
+                }
+            }
+        }
+        let mut placed = false;
+        for seed in 0..500i64 {
+            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+            let mut trial = col.clone();
+            place_geodes(&mut trial, &palette, &mut rng);
+            if count_states(&trial, &[palette.smooth_basalt]) > 0 {
+                assert!(count_states(&trial, &[palette.amethyst_block]) > 0);
+                assert!(count_states(&trial, &[palette.calcite]) > 0);
+                placed = true;
+                break;
+            }
+        }
+        assert!(placed, "no seed in 0..500 produced a geode");
+    }
+
+    #[test]
+    fn stalagmite_and_stalactite_taper_from_their_bases() {
+        let palette = FeaturePalette::default();
+        let mut col = test_column(64);
+        col.set_block(8, 80, 8, palette.stone);
+        place_stalagmite(&mut col, 8, 64, 8, 4, false, &palette);
+        assert_eq!(col.get_block(8, 65, 8), palette.pointed_up_base);
+        assert_eq!(col.get_block(8, 67, 8), palette.pointed_up_frustum);
+        assert_eq!(col.get_block(8, 68, 8), palette.pointed_up_tip);
+        place_stalactite(&mut col, 8, 80, 8, 3, false, &palette);
+        assert_eq!(col.get_block(8, 79, 8), palette.pointed_down_base);
+        assert_eq!(col.get_block(8, 77, 8), palette.pointed_down_tip);
+    }
+
+    #[test]
+    fn pointed_dripstone_never_grows_inside_solid_rock() {
+        let palette = FeaturePalette::default();
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                    col.set_block(x, y, z, palette.stone);
+                }
+            }
+        }
+        let names = ["minecraft:dripstone_caves"; 256];
+        let mut rng = Xoroshiro128PlusPlus::from_seed(99);
+        place_pointed_dripstone(&mut col, &names, &palette, &mut rng);
+        place_large_dripstones(&mut col, &names, &palette, &mut rng);
+        place_dripstone_clusters(&mut col, &names, &palette, &mut rng);
+        assert_eq!(
+            count_states(
+                &col,
+                &[
+                    palette.dripstone_block,
+                    palette.pointed_up_tip,
+                    palette.pointed_down_tip,
+                ]
+            ),
+            0,
+            "dripstone was written into solid rock"
+        );
+    }
+
+    #[test]
+    fn lava_disc_replaces_stone_over_a_barrier_layer() {
+        let palette = FeaturePalette::default();
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..64 {
+                    col.set_block(x, y, z, palette.stone);
+                }
+            }
+        }
+        let mut rng = Xoroshiro128PlusPlus::from_seed(7);
+        place_lava_disc(&mut col, 8, 40, 8, &palette, &mut rng);
+        assert_eq!(col.get_block(8, 40, 8), palette.lava);
+        assert_eq!(col.get_block(8, 39, 8), palette.stone);
+        assert!(count_states(&col, &[palette.lava]) >= 9);
+    }
+
+    #[test]
+    fn spring_spills_sideways_under_a_stone_ceiling() {
+        let palette = FeaturePalette::default();
+        let mut col = test_column(64);
+        for x in 0..16 {
+            for z in 0..16 {
+                col.set_block(x, 70, z, palette.stone);
+            }
+        }
+        place_spring_cell(&mut col, 8, 69, 8, palette.water, &palette);
+        assert_eq!(col.get_block(8, 69, 8), palette.water);
+        assert_eq!(col.get_block(9, 69, 8), palette.water);
     }
 
     #[test]

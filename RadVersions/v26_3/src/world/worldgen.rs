@@ -179,6 +179,36 @@ pub struct GroundCoverPalette {
     pub brown_mushroom_block: u16,
     /// Red mushroom block (huge red mushroom cap).
     pub red_mushroom_block: u16,
+    /// Smooth basalt (geode outer layer).
+    pub smooth_basalt: u16,
+    /// Calcite (geode middle layer).
+    pub calcite: u16,
+    /// Budding amethyst (geode alternate inner layer).
+    pub budding_amethyst: u16,
+    /// Amethyst block (geode inner layer / floor).
+    pub amethyst_block: u16,
+    /// Amethyst cluster (geode inner placement).
+    pub amethyst_cluster: u16,
+    /// Small amethyst bud (geode inner placement).
+    pub amethyst_bud_small: u16,
+    /// Medium amethyst bud (geode inner placement).
+    pub amethyst_bud_medium: u16,
+    /// Large amethyst bud (geode inner placement).
+    pub amethyst_bud_large: u16,
+    /// Dripstone block (speleothem/large dripstone base).
+    pub dripstone_block: u16,
+    /// Pointed dripstone hanging tip (`vertical_direction=down, thickness=tip`).
+    pub pointed_down_tip: u16,
+    /// Pointed dripstone hanging frustum.
+    pub pointed_down_frustum: u16,
+    /// Pointed dripstone hanging base (attached to ceiling).
+    pub pointed_down_base: u16,
+    /// Pointed dripstone standing tip (`vertical_direction=up, thickness=tip`).
+    pub pointed_up_tip: u16,
+    /// Pointed dripstone standing frustum.
+    pub pointed_up_frustum: u16,
+    /// Pointed dripstone standing base (attached to floor).
+    pub pointed_up_base: u16,
 }
 
 impl GroundCoverPalette {
@@ -197,6 +227,15 @@ impl GroundCoverPalette {
         let tall_grass_upper = provider
             .state_with_properties(tall_grass_lower, &[("half", "upper")])
             .unwrap_or(tall_grass_lower);
+        let pointed_block = opt("minecraft:pointed_dripstone", 0);
+        let pointed_variant = |direction: &str, thickness: &str| -> u16 {
+            provider
+                .state_with_properties(
+                    pointed_block,
+                    &[("vertical_direction", direction), ("thickness", thickness)],
+                )
+                .unwrap_or(pointed_block)
+        };
         Self {
             tall_grass_lower,
             tall_grass_upper,
@@ -209,6 +248,21 @@ impl GroundCoverPalette {
             mushroom_stem: opt("minecraft:mushroom_stem", 0),
             brown_mushroom_block: opt("minecraft:brown_mushroom_block", 0),
             red_mushroom_block: opt("minecraft:red_mushroom_block", 0),
+            smooth_basalt: opt("minecraft:smooth_basalt", 0),
+            calcite: opt("minecraft:calcite", 0),
+            budding_amethyst: opt("minecraft:budding_amethyst", 0),
+            amethyst_block: opt("minecraft:amethyst_block", 0),
+            amethyst_cluster: opt("minecraft:amethyst_cluster", 0),
+            amethyst_bud_small: opt("minecraft:small_amethyst_bud", 0),
+            amethyst_bud_medium: opt("minecraft:medium_amethyst_bud", 0),
+            amethyst_bud_large: opt("minecraft:large_amethyst_bud", 0),
+            dripstone_block: opt("minecraft:dripstone_block", 0),
+            pointed_down_tip: pointed_variant("down", "tip"),
+            pointed_down_frustum: pointed_variant("down", "frustum"),
+            pointed_down_base: pointed_variant("down", "base"),
+            pointed_up_tip: pointed_variant("up", "tip"),
+            pointed_up_frustum: pointed_variant("up", "frustum"),
+            pointed_up_base: pointed_variant("up", "base"),
         }
     }
 
@@ -229,6 +283,21 @@ impl GroundCoverPalette {
             mushroom_stem: pal.air,
             brown_mushroom_block: pal.air,
             red_mushroom_block: pal.air,
+            smooth_basalt: pal.air,
+            calcite: pal.air,
+            budding_amethyst: pal.air,
+            amethyst_block: pal.air,
+            amethyst_cluster: pal.air,
+            amethyst_bud_small: pal.air,
+            amethyst_bud_medium: pal.air,
+            amethyst_bud_large: pal.air,
+            dripstone_block: pal.air,
+            pointed_down_tip: pal.air,
+            pointed_down_frustum: pal.air,
+            pointed_down_base: pal.air,
+            pointed_up_tip: pal.air,
+            pointed_up_frustum: pal.air,
+            pointed_up_base: pal.air,
         }
     }
 }

@@ -526,8 +526,7 @@ impl VanillaDatapack {
                 .strip_prefix("data/minecraft/structure/")
                 .and_then(|s| s.strip_suffix(".nbt"))
                 && let Some(tmpl) = StructureTemplate::from_gzipped_nbt(&bytes)
-                // Templates without any placeable block would match their
-                // structure kind and silently suppress the legacy placeholder
+                // Templates without any placeable block match nothing useful
                 // in `structures::place_structures_in_chunk_with_templates`,
                 // so they are not registered at all.
                 && !tmpl.palette.is_empty()
@@ -828,7 +827,7 @@ mod tests {
             "data/minecraft/structure/legacy_box.nbt",
             &gzipped(&legacy_root),
         );
-        // A template with no palette/blocks must not shadow the legacy placeholder.
+        // A template with no palette/blocks must not be registered.
         write_stored_zip_entry(
             &mut zip,
             "data/minecraft/structure/empty_box.nbt",
@@ -867,7 +866,7 @@ mod tests {
 
         assert!(
             !pack.structures.contains_key("empty_box"),
-            "empty templates must not suppress the legacy placeholder"
+            "empty templates must not be registered"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

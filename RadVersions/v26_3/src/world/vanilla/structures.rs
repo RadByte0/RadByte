@@ -49,25 +49,67 @@ impl Default for StructurePalette {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructureKind {
     RuinedPortal,
-    Dungeon,
     Village,
     Mineshaft,
     DesertPyramid,
     JunglePyramid,
     PillagerOutpost,
     Stronghold,
+    Shipwreck,
+    OceanRuin,
+    AbandonedCamp,
 }
 
-/// Every [`StructureKind`] in the fixed order used for deterministic selection.
-const STRUCTURE_KINDS: [StructureKind; 8] = [
-    StructureKind::RuinedPortal,
-    StructureKind::Dungeon,
-    StructureKind::Village,
-    StructureKind::Mineshaft,
-    StructureKind::DesertPyramid,
-    StructureKind::JunglePyramid,
-    StructureKind::PillagerOutpost,
-    StructureKind::Stronghold,
+/// Structures that have a whole-structure (or single-building) template in
+/// the datapack and can be stamped today, each with its vanilla
+/// `structure_set` grid (`spacing`/`separation` in chunks, `salt`).
+///
+/// Procedural kinds (pyramids, mineshafts, strongholds) have no templates
+/// and are not placed; jigsaw kinds beyond these need a pool engine.
+struct PlacementSet {
+    kind: StructureKind,
+    spacing: i32,
+    separation: i32,
+    salt: u64,
+}
+
+const PLACEMENT_SETS: &[PlacementSet] = &[
+    PlacementSet {
+        kind: StructureKind::RuinedPortal,
+        spacing: 40,
+        separation: 15,
+        salt: 34222645,
+    },
+    PlacementSet {
+        kind: StructureKind::Village,
+        spacing: 34,
+        separation: 8,
+        salt: 10387312,
+    },
+    PlacementSet {
+        kind: StructureKind::PillagerOutpost,
+        spacing: 32,
+        separation: 8,
+        salt: 165745296,
+    },
+    PlacementSet {
+        kind: StructureKind::Shipwreck,
+        spacing: 24,
+        separation: 4,
+        salt: 165745295,
+    },
+    PlacementSet {
+        kind: StructureKind::OceanRuin,
+        spacing: 20,
+        separation: 8,
+        salt: 14357621,
+    },
+    PlacementSet {
+        kind: StructureKind::AbandonedCamp,
+        spacing: 37,
+        separation: 8,
+        salt: 91231127,
+    },
 ];
 
 impl StructureKind {
@@ -76,13 +118,15 @@ impl StructureKind {
     pub fn template_keyword(self) -> &'static str {
         match self {
             Self::RuinedPortal => "ruined_portal",
-            Self::Dungeon => "dungeon",
             Self::Village => "village",
             Self::Mineshaft => "mineshaft",
             Self::DesertPyramid => "desert_pyramid",
             Self::JunglePyramid => "jungle_pyramid",
             Self::PillagerOutpost => "pillager_outpost",
             Self::Stronghold => "stronghold",
+            Self::Shipwreck => "shipwreck",
+            Self::OceanRuin => "underwater_ruin",
+            Self::AbandonedCamp => "campsite",
         }
     }
 }
@@ -129,35 +173,128 @@ pub fn region_structure_chunk(
     (cx, cz)
 }
 
-/// Salt used for the deterministic structure-kind draw (distinct from the
-/// placement salt so kind selection never disturbs structure positions).
-const STRUCTURE_KIND_SALT: u64 = 0x5354_5255_4354_0001;
 /// Salt used to pick one template when several match the same kind.
 const STRUCTURE_TEMPLATE_SALT: u64 = 0x5354_5255_4354_0002;
 /// Salt used to draw the per-region template rotation and mirror.
 const STRUCTURE_TRANSFORM_SALT: u64 = 0x5354_5255_4354_0003;
+/// Salt used for the pillager-outpost frequency roll (legacy_type_1 ≈ 0.2).
+const STRUCTURE_OUTPOST_FREQ_SALT: u64 = 0x5354_5255_4354_0004;
 
-/// Deterministically chooses which [`StructureKind`] occupies region `(rx, rz)`.
-fn structure_kind_at(seed: i64, rx: i32, rz: i32) -> StructureKind {
-    let mut rng =
-        Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, STRUCTURE_KIND_SALT) as i64);
-    STRUCTURE_KINDS[rng.next_int_bounded(STRUCTURE_KINDS.len() as u32) as usize]
+/// Village template folder for a bare biome name, if that biome can host a
+/// village at all. Temperate biomes use the plains variant.
+fn village_folder(bare: &str) -> Option<&'static str> {
+    Some(match bare {
+        "desert" => "desert",
+        "savanna" => "savanna",
+        "snowy_plains" | "snowy_taiga" => "snowy",
+        "taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => "taiga",
+        "plains"
+        | "sunflower_plains"
+        | "meadow"
+        | "forest"
+        | "flower_forest"
+        | "birch_forest"
+        | "dark_forest"
+        | "dappled_forest"
+        | "old_growth_birch_forest"
+        | "cherry_grove"
+        | "grove"
+        | "windswept_forest"
+        | "pale_garden" => "plains",
+        _ => return None,
+    })
 }
 
-/// Picks a template whose key contains the kind's keyword, deterministically
-/// varying between matches by region.
-fn template_for_kind(
-    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+/// Whether `kind` may generate in the bare biome `bare` (statistical gates
+/// approximating the vanilla `has_structure/*` biome tags).
+fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
+    match kind {
+        StructureKind::RuinedPortal => true,
+        StructureKind::Village => village_folder(bare).is_some(),
+        StructureKind::PillagerOutpost => {
+            !(bare.contains("ocean")
+                || bare == "river"
+                || bare == "beach"
+                || bare == "stony_shore"
+                || bare.contains("deep_dark")
+                || bare.contains("dripstone")
+                || bare == "lush_caves"
+                || bare == "mushroom_fields")
+        }
+        StructureKind::Shipwreck => {
+            bare.contains("ocean") || bare == "beach" || bare == "river" || bare == "stony_shore"
+        }
+        StructureKind::OceanRuin => bare.contains("ocean"),
+        StructureKind::AbandonedCamp => matches!(
+            bare,
+            "bamboo_jungle"
+                | "birch_forest"
+                | "cherry_grove"
+                | "dappled_forest"
+                | "flower_forest"
+                | "forest"
+                | "meadow"
+                | "old_growth_birch_forest"
+                | "old_growth_pine_taiga"
+                | "old_growth_spruce_taiga"
+                | "pale_garden"
+                | "savanna"
+                | "snowy_taiga"
+                | "sparse_jungle"
+                | "swamp"
+                | "taiga"
+                | "windswept_forest"
+                | "wooded_badlands"
+        ),
+        _ => false,
+    }
+}
+
+/// Picks a template for `kind` in `biome_name`, deterministically varying
+/// between matches by region.
+///
+/// Village pools are restricted to the biome variant's house templates and
+/// pillager outposts to whole watchtowers; shipwrecks to complete hulls and
+/// ocean ruins to the big ruin templates. Unfiltered kinds match on their
+/// [`StructureKind::template_keyword`].
+fn template_for_kind<'a>(
+    templates: &'a BTreeMap<String, ResolvedStructureTemplate>,
     kind: StructureKind,
+    biome_name: &str,
     seed: i64,
     rx: i32,
     rz: i32,
-) -> Option<&ResolvedStructureTemplate> {
-    let keyword = kind.template_keyword();
-    let matches: Vec<&String> = templates
-        .keys()
-        .filter(|key| key.contains(keyword))
-        .collect();
+) -> Option<&'a ResolvedStructureTemplate> {
+    let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+    let village_prefix;
+    let matches: Vec<&String> = match kind {
+        StructureKind::Village => {
+            village_prefix = format!("village/{}/houses/", village_folder(bare)?);
+            templates
+                .keys()
+                .filter(|key| key.contains(&village_prefix))
+                .collect()
+        }
+        StructureKind::PillagerOutpost => templates
+            .keys()
+            .filter(|key| key.contains("watchtower"))
+            .collect(),
+        StructureKind::Shipwreck => templates
+            .keys()
+            .filter(|key| key.contains("shipwreck") && key.contains("full"))
+            .collect(),
+        StructureKind::OceanRuin => templates
+            .keys()
+            .filter(|key| key.contains("underwater_ruin/big_"))
+            .collect(),
+        _ => {
+            let keyword = kind.template_keyword();
+            templates
+                .keys()
+                .filter(|key| key.contains(keyword))
+                .collect()
+        }
+    };
     if matches.is_empty() {
         return None;
     }
@@ -195,34 +332,6 @@ pub fn stronghold_chunks(seed: i64) -> Vec<(i32, i32)> {
         }
     }
     out
-}
-
-fn fill_clipped(
-    col: &mut ChunkColumn,
-    chunk_x: i32,
-    chunk_z: i32,
-    bounds: BoundingBox,
-    block: u16,
-) {
-    let min_wx = chunk_x * 16;
-    let max_wx = min_wx + 15;
-    let min_wz = chunk_z * 16;
-    let max_wz = min_wz + 15;
-
-    let x0 = bounds.min_x.max(min_wx);
-    let x1 = bounds.max_x.min(max_wx);
-    let z0 = bounds.min_z.max(min_wz);
-    let z1 = bounds.max_z.min(max_wz);
-    let y0 = bounds.min_y.max(MIN_WORLD_Y);
-    let y1 = bounds.max_y.min(MAX_WORLD_Y_MINUS_1);
-
-    for wx in x0..=x1 {
-        for wz in z0..=z1 {
-            for wy in y0..=y1 {
-                col.set_block((wx - min_wx) as usize, wy, (wz - min_wz) as usize, block);
-            }
-        }
-    }
 }
 
 /// A structure template whose palette entries have been resolved to block state IDs.
@@ -424,8 +533,8 @@ fn place_template_clipped(
 ///
 /// Vanilla structures follow terrain height maps; the generator passes its
 /// per-column surface heights to [`place_structures_in_chunk_with_templates`],
-/// while the legacy [`place_structures_in_chunk`] wrapper anchors templates at
-/// `y = 64` (the same origin as the legacy obsidian placeholder box).
+/// while the legacy [`place_structures_in_chunk`] wrapper (used without
+/// templates) anchors at `y = 64`.
 pub const STRUCTURE_TEMPLATE_ORIGIN_Y: i32 = 64;
 
 /// Terrain surface Y at the structure origin column `(wx, wz)`.
@@ -445,53 +554,80 @@ fn structure_origin_y(
     surface_ys[lx * 16 + lz].clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1)
 }
 
-/// Places structures in chunk `(cx, cz)`, using datapack templates when available.
+/// Places structures in chunk `(cx, cz)`, using datapack templates.
 ///
-/// Each deterministic structure position gets a [`StructureKind`] draw, and the
-/// matching template (a key containing [`StructureKind::template_keyword`]) is
-/// placed with its base on the terrain surface at the structure origin column
-/// (`surface_ys`, indexed by `lx * 16 + lz`), clipped to this chunk and the
-/// world bounds. Every region's template is also rotated and mirrored
-/// deterministically from the region seed. When no template matches the kind,
-/// the legacy `5x5x5` obsidian placeholder box is placed at `y = 64` instead.
+/// Each entry of [`PLACEMENT_SETS`] is evaluated on its own vanilla
+/// random-spread grid (`spacing`/`separation`/`salt`): the candidate chunk
+/// for every neighbouring region is computed, and a template is stamped only
+/// when the candidate lies in or next to this chunk, the biome at the origin
+/// passes the kind's gate, and a matching template exists. Kinds without a
+/// whole-structure template (procedural pyramids/mineshafts/strongholds)
+/// place nothing — there is no placeholder geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn place_structures_in_chunk_with_templates(
     seed: i64,
     cx: i32,
     cz: i32,
     col: &mut ChunkColumn,
     surface_ys: &[i32; 256],
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
 ) {
-    let spacing = 16;
-    let rx = cx.div_euclid(spacing);
-    let rz = cz.div_euclid(spacing);
-    for drx in -1..=1 {
-        for drz in -1..=1 {
-            let (scx, scz) = region_structure_chunk(seed, rx + drx, rz + drz, spacing, 6, 10387312);
-            let wx = scx * 16 + 8;
-            let wz = scz * 16 + 8;
-            let kind = structure_kind_at(seed, rx + drx, rz + drz);
-            if let Some(template) = template_for_kind(templates, kind, seed, rx + drx, rz + drz) {
-                let (rotation, mirror) = structure_transform_at(seed, rx + drx, rz + drz);
+    let _ = palette;
+    for set in PLACEMENT_SETS {
+        let rx0 = cx.div_euclid(set.spacing);
+        let rz0 = cz.div_euclid(set.spacing);
+        for drx in -1..=1 {
+            for drz in -1..=1 {
+                let (rx, rz) = (rx0 + drx, rz0 + drz);
+                let (scx, scz) =
+                    region_structure_chunk(seed, rx, rz, set.spacing, set.separation, set.salt);
+                if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
+                    continue;
+                }
+                let wx = scx * 16 + 8;
+                let wz = scz * 16 + 8;
+                // Biome gate/template choice use the ORIGIN biome (sampled
+                // chunk-independently), never the generating chunk's clamped
+                // column, so neighbouring chunks make the same decision for
+                // a structure that spills across their border.
+                let biome_name = biome_at(wx, wz);
+                let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+                if !structure_biome_allowed(set.kind, bare) {
+                    continue;
+                }
+                if set.kind == StructureKind::PillagerOutpost {
+                    // legacy_type_1 frequency ≈ 0.2, approximated as a
+                    // per-candidate Bernoulli roll.
+                    let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
+                        seed,
+                        rx,
+                        rz,
+                        STRUCTURE_OUTPOST_FREQ_SALT,
+                    ) as i64);
+                    if rng.next_double() >= 0.2 {
+                        continue;
+                    }
+                }
+                let Some(template) =
+                    template_for_kind(templates, set.kind, biome_name, seed, rx, rz)
+                else {
+                    continue;
+                };
+                let (rotation, mirror) = structure_transform_at(seed, rx, rz);
                 let origin_y = structure_origin_y(surface_ys, cx, cz, wx, wz);
                 place_template_clipped(col, cx, cz, [wx, origin_y, wz], template, rotation, mirror);
-                continue;
             }
-            let portal_box = BoundingBox {
-                min_x: wx - 2,
-                min_y: 64,
-                min_z: wz - 2,
-                max_x: wx + 2,
-                max_y: 68,
-                max_z: wz + 2,
-            };
-            fill_clipped(col, cx, cz, portal_box, palette.obsidian);
         }
     }
 }
 
-/// Places structures in chunk `(cx, cz)` using the legacy obsidian placeholder boxes.
+/// Places structures in chunk `(cx, cz)` without any datapack templates.
+///
+/// With no templates resolved this is a no-op: structures only appear when
+/// the generator was built from the datapack (see
+/// [`place_structures_in_chunk_with_templates`]).
 pub fn place_structures_in_chunk(
     seed: i64,
     cx: i32,
@@ -506,6 +642,7 @@ pub fn place_structures_in_chunk(
         cz,
         col,
         &surface_ys,
+        &|_, _| "minecraft:plains",
         palette,
         &BTreeMap::new(),
     );
@@ -697,16 +834,56 @@ mod tests {
         let templates = BTreeMap::from([
             ("desert_pyramid".to_owned(), template.clone()),
             ("ruined_portal/portal_1".to_owned(), template.clone()),
-            ("village/plains/house".to_owned(), template),
+            ("village/plains/houses/small_house_1".to_owned(), template),
         ]);
-        assert!(template_for_kind(&templates, StructureKind::RuinedPortal, 1, 0, 0).is_some());
-        assert!(template_for_kind(&templates, StructureKind::Village, 1, 0, 0).is_some());
-        assert!(template_for_kind(&templates, StructureKind::DesertPyramid, 1, 0, 0).is_some());
-        assert!(template_for_kind(&templates, StructureKind::Dungeon, 1, 0, 0).is_none());
+        assert!(
+            template_for_kind(
+                &templates,
+                StructureKind::RuinedPortal,
+                "minecraft:plains",
+                1,
+                0,
+                0
+            )
+            .is_some()
+        );
+        assert!(
+            template_for_kind(
+                &templates,
+                StructureKind::Village,
+                "minecraft:plains",
+                1,
+                0,
+                0
+            )
+            .is_some()
+        );
+        assert!(
+            template_for_kind(
+                &templates,
+                StructureKind::DesertPyramid,
+                "minecraft:desert",
+                1,
+                0,
+                0
+            )
+            .is_some()
+        );
+        assert!(
+            template_for_kind(
+                &templates,
+                StructureKind::PillagerOutpost,
+                "minecraft:plains",
+                1,
+                0,
+                0
+            )
+            .is_none()
+        );
     }
 
     #[test]
-    fn empty_template_map_preserves_legacy_obsidian_boxes() {
+    fn empty_template_map_places_nothing() {
         let palette = StructurePalette::default();
         let mut legacy = ChunkColumn::flat();
         place_structures_in_chunk(7, 0, 0, &mut legacy, &palette);
@@ -717,6 +894,7 @@ mod tests {
             0,
             &mut wrapped,
             &[STRUCTURE_TEMPLATE_ORIGIN_Y; 256],
+            &|_, _| "minecraft:plains",
             &palette,
             &BTreeMap::new(),
         );
@@ -727,6 +905,20 @@ mod tests {
                         legacy.get_block(x, y, z),
                         wrapped.get_block(x, y, z),
                         "columns differ at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+        // And both are identical to the untouched flat column: no
+        // placeholder geometry is stamped anywhere.
+        let flat = ChunkColumn::flat();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    assert_eq!(
+                        wrapped.get_block(x, y, z),
+                        flat.get_block(x, y, z),
+                        "empty templates changed ({x}, {y}, {z})"
                     );
                 }
             }
@@ -742,16 +934,15 @@ mod tests {
             blocks: vec![([0, 0, 0], state)],
         };
         let mut templates = BTreeMap::new();
-        for kind in STRUCTURE_KINDS {
-            templates.insert(
-                format!("{}/test", kind.template_keyword()),
-                template.clone(),
-            );
-        }
-        // Find a seed whose structure origin for region (0, 0) lies inside chunk (0, 0).
+        templates.insert(
+            "village/plains/houses/test_house".to_owned(),
+            template.clone(),
+        );
+        templates.insert("ruined_portal/test".to_owned(), template.clone());
+        // Find a seed whose village-set candidate for region (0, 0) is chunk (0, 0).
         let seed = (0..10_000)
-            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 16, 6, 10387312) == (0, 0))
-            .expect("a seed with a structure origin inside chunk (0, 0)");
+            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 34, 8, 10387312) == (0, 0))
+            .expect("a seed with a village origin inside chunk (0, 0)");
         let mut surface_ys = [MIN_WORLD_Y; 256];
         surface_ys[8 * 16 + 8] = 70;
         let mut col = ChunkColumn::flat();
@@ -761,6 +952,7 @@ mod tests {
             0,
             &mut col,
             &surface_ys,
+            &|_, _| "minecraft:plains",
             &palette,
             &templates,
         );
@@ -778,10 +970,91 @@ mod tests {
             0,
             &mut clamped,
             &clamped_ys,
+            &|_, _| "minecraft:plains",
             &palette,
             &templates,
         );
         assert_eq!(clamped.get_block(8, MAX_WORLD_Y_MINUS_1, 8), state);
+    }
+
+    #[test]
+    fn village_template_follows_the_biome_variant() {
+        let template = ResolvedStructureTemplate {
+            size: [1, 1, 1],
+            blocks: vec![([0, 0, 0], 1)],
+        };
+        let templates = BTreeMap::from([
+            (
+                "village/taiga/houses/taiga_house".to_owned(),
+                template.clone(),
+            ),
+            (
+                "village/plains/houses/plains_house".to_owned(),
+                template.clone(),
+            ),
+        ]);
+        // Old-growth taiga villages use taiga houses, not plains houses.
+        assert!(
+            template_for_kind(
+                &templates,
+                StructureKind::Village,
+                "minecraft:old_growth_spruce_taiga",
+                1,
+                0,
+                0
+            )
+            .is_some()
+        );
+        let plains_only =
+            BTreeMap::from([("village/plains/houses/plains_house".to_owned(), template)]);
+        assert!(
+            template_for_kind(
+                &plains_only,
+                StructureKind::Village,
+                "minecraft:old_growth_spruce_taiga",
+                1,
+                0,
+                0
+            )
+            .is_none(),
+            "taiga biome must not fall back to plains houses"
+        );
+    }
+
+    #[test]
+    fn village_candidate_in_ocean_biome_places_nothing() {
+        let palette = StructurePalette::default();
+        let template = ResolvedStructureTemplate {
+            size: [1, 1, 1],
+            blocks: vec![([0, 0, 0], 77)],
+        };
+        let templates = BTreeMap::from([("village/plains/houses/test_house".to_owned(), template)]);
+        let seed = (0..10_000)
+            .find(|&candidate| region_structure_chunk(candidate, 0, 0, 34, 8, 10387312) == (0, 0))
+            .expect("a seed with a village origin inside chunk (0, 0)");
+        let mut col = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            0,
+            0,
+            &mut col,
+            &[70; 256],
+            &|_, _| "minecraft:ocean",
+            &palette,
+            &templates,
+        );
+        let flat = ChunkColumn::flat();
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    assert_eq!(
+                        col.get_block(x, y, z),
+                        flat.get_block(x, y, z),
+                        "ocean biome gate leaked at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
     }
 
     /// Synthetic provider extended with one property-carrying block.
