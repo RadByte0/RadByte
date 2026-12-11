@@ -724,6 +724,7 @@ impl VanillaOverworldGenerator {
     /// Interpolated density refined near the zero boundary, where the `4x8`
     /// interpolation error actually changes the solid/air decision (cave and
     /// surface edges). Far from zero the cheap interpolated value is exact enough.
+    #[allow(clippy::too_many_arguments)]
     fn refined_density(
         &self,
         noise_chunk: &NoiseChunk,
@@ -732,8 +733,19 @@ impl VanillaOverworldGenerator {
         lz: usize,
         wx: i32,
         wz: i32,
+        surface_hint: i32,
     ) -> f64 {
         let interpolated = noise_chunk.sample_local(lx, wy, lz);
+        if self.datapack_density && (wy - surface_hint).abs() <= 48 {
+            // Within 48 blocks of the interpolated surface (surface crossing
+            // and shallow cave entrances) the 4x8 cell interpolation wins:
+            // direct evaluation there lands one block low (oracle height
+            // bias -0.86 -> +0.38, median 0). Deep below the band the
+            // near-zero direct refinement below stays, which preserves the
+            // deep cave voids the oracle prefers direct (exact 94.12% ->
+            // 94.25% on the seed-5 fixture, no regression on seeds 42/12345).
+            return interpolated;
+        }
         if self.datapack_density && interpolated.abs() < 0.15 {
             self.final_density.compute(wx, wy, wz)
         } else {
@@ -773,16 +785,26 @@ impl VanillaOverworldGenerator {
                 let wz = base_z + (lz as i32);
                 let column = &mut column_densities
                     [(lx * 16 + lz) * COLUMN_HEIGHT..(lx * 16 + lz + 1) * COLUMN_HEIGHT];
+                let mut surface_hint = MIN_WORLD_Y;
+                if self.datapack_density {
+                    for wy in (MIN_WORLD_Y..320).rev() {
+                        if noise_chunk.sample_local(lx, wy, lz) > 0.0 {
+                            surface_hint = wy;
+                            break;
+                        }
+                    }
+                }
                 let mut surface_y = MIN_WORLD_Y;
                 let mut found_surface = false;
                 for wy in (MIN_WORLD_Y..320).rev() {
                     let index = (wy - MIN_WORLD_Y) as usize;
-                    let density = self.refined_density(&noise_chunk, lx, wy, lz, wx, wz)
-                        + if self.datapack_density {
-                            0.0
-                        } else {
-                            self.compute_3d_density_offset(wx, wy, wz)
-                        };
+                    let density =
+                        self.refined_density(&noise_chunk, lx, wy, lz, wx, wz, surface_hint)
+                            + if self.datapack_density {
+                                0.0
+                            } else {
+                                self.compute_3d_density_offset(wx, wy, wz)
+                            };
                     column[index] = density;
                     if !found_surface && density > 0.0 {
                         surface_y = wy;

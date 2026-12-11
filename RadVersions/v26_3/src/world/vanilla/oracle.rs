@@ -83,6 +83,11 @@ pub struct ChunkDiffReport {
     pub surface_columns_compared: usize,
     /// Mean absolute error of top non-air Y height across compared columns.
     pub height_mae: f64,
+    /// Signed mean of (`actual` top Y - `expected` top Y) across compared
+    /// columns; positive means RadByte terrain sits above Vanilla.
+    pub height_bias_mean: f64,
+    /// Signed median of (`actual` top Y - `expected` top Y) across columns.
+    pub height_bias_median: i32,
     /// Maximum absolute difference in top non-air Y height across compared columns.
     pub height_max_diff: i32,
     /// Number of voxels with matching [`VoxelClass`] (`Air`, `Fluid`, `Solid`).
@@ -118,12 +123,14 @@ impl ChunkDiffReport {
     #[must_use]
     pub fn format_report(&self) -> String {
         let mut out = format!(
-            "biomes={:.2}% ({}/{}), height_mae={:.2} (max_dy={}), solid={:.2}% ({}/{}), exact={:.2}% ({}/{})",
+            "biomes={:.2}% ({}/{}), height_mae={:.2} (max_dy={}), height_bias={:.2} (median {}), solid={:.2}% ({}/{}), exact={:.2}% ({}/{})",
             self.biome_match_pct(),
             self.biome_cells_matched,
             self.biome_cells_total,
             self.height_mae,
             self.height_max_diff,
+            self.height_bias_mean,
+            self.height_bias_median,
             self.solid_match_pct(),
             self.solid_voxels_matched,
             self.total_voxels,
@@ -169,18 +176,29 @@ impl RegionDiffReport {
     }
 }
 
+fn median_i32(values: &mut [i32]) -> i32 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    values[values.len() / 2]
+}
+
 fn compare_chunks_with_counts(
     expected: &ChunkColumn,
     actual: &ChunkColumn,
     regs: &Version26_3Registries,
     mismatch_counts: &mut HashMap<(u16, u16), usize>,
     total_abs_dy: &mut u64,
+    all_signed_dy: &mut Vec<i32>,
 ) -> ChunkDiffReport {
     let mut height_max_diff = 0_i32;
     let mut solid_voxels_matched = 0_usize;
     let mut exact_blocks_matched = 0_usize;
     let mut total_voxels = 0_usize;
     let mut column_abs_dy_sum = 0_u64;
+    let mut column_signed_dy_sum = 0_i64;
+    let mut signed_dys: Vec<i32> = Vec::with_capacity(256);
 
     for lx in 0..16 {
         for lz in 0..16 {
@@ -210,7 +228,11 @@ fn compare_chunks_with_counts(
                 total_voxels += 1;
             }
 
-            let dy = (exp_top - act_top).abs();
+            let signed_dy = act_top - exp_top;
+            signed_dys.push(signed_dy);
+            all_signed_dy.push(signed_dy);
+            column_signed_dy_sum += i64::from(signed_dy);
+            let dy = signed_dy.abs();
             if dy > height_max_diff {
                 height_max_diff = dy;
             }
@@ -239,11 +261,14 @@ fn compare_chunks_with_counts(
     }
 
     let surface_columns_compared = 256_usize;
+    let mut sorted_signed = signed_dys;
     ChunkDiffReport {
         biome_cells_matched,
         biome_cells_total,
         surface_columns_compared,
         height_mae: (column_abs_dy_sum as f64) / (surface_columns_compared as f64),
+        height_bias_mean: (column_signed_dy_sum as f64) / (surface_columns_compared as f64),
+        height_bias_median: median_i32(&mut sorted_signed),
         height_max_diff,
         solid_voxels_matched,
         exact_blocks_matched,
@@ -262,12 +287,14 @@ pub fn compare_chunks(
 ) -> ChunkDiffReport {
     let mut mismatch_counts = HashMap::new();
     let mut total_abs_dy = 0_u64;
+    let mut all_signed_dy = Vec::new();
     compare_chunks_with_counts(
         expected,
         actual,
         regs,
         &mut mismatch_counts,
         &mut total_abs_dy,
+        &mut all_signed_dy,
     )
 }
 
@@ -307,6 +334,7 @@ pub fn compare_vanilla_region_dir_with_generator(
     let mut exact_blocks_matched = 0_usize;
     let mut total_voxels = 0_usize;
     let mut mismatch_counts = HashMap::new();
+    let mut all_signed_dy: Vec<i32> = Vec::new();
 
     for &(cx, cz) in chunks {
         let Some(payload) = AnvilRegion::read_chunk_payload_checked(world_dir, cx, cz)? else {
@@ -324,6 +352,7 @@ pub fn compare_vanilla_region_dir_with_generator(
             regs,
             &mut mismatch_counts,
             &mut chunk_abs_dy,
+            &mut all_signed_dy,
         );
 
         chunks_compared += 1;
@@ -344,6 +373,13 @@ pub fn compare_vanilla_region_dir_with_generator(
     } else {
         (total_abs_dy as f64) / (surface_columns_compared as f64)
     };
+    let height_bias_mean = if all_signed_dy.is_empty() {
+        0.0
+    } else {
+        (all_signed_dy.iter().map(|&v| i64::from(v)).sum::<i64>() as f64)
+            / (all_signed_dy.len() as f64)
+    };
+    let height_bias_median = median_i32(&mut all_signed_dy);
 
     Ok(RegionDiffReport {
         chunks_compared,
@@ -353,6 +389,8 @@ pub fn compare_vanilla_region_dir_with_generator(
             biome_cells_total,
             surface_columns_compared,
             height_mae,
+            height_bias_mean,
+            height_bias_median,
             height_max_diff,
             solid_voxels_matched,
             exact_blocks_matched,
@@ -408,6 +446,8 @@ mod tests {
         let report = compare_chunks(&expected, &actual, &regs);
         assert_eq!(report.height_max_diff, 3);
         assert!((report.height_mae - (3.0 / 256.0)).abs() < 1e-9);
+        assert!((report.height_bias_mean - (3.0 / 256.0)).abs() < 1e-9);
+        assert_eq!(report.height_bias_median, 0);
         assert_eq!(
             report.biome_cells_total - report.biome_cells_matched,
             OVERWORLD_SECTIONS * 4
