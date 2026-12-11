@@ -51,6 +51,26 @@ impl DimensionId {
         }
     }
 
+    /// Lowest Y of this dimension's section window (Overworld `-64`,
+    /// Nether/End `0`).
+    #[must_use]
+    pub const fn min_y(self) -> i32 {
+        match self {
+            Self::Overworld => -64,
+            Self::Nether | Self::End => 0,
+        }
+    }
+
+    /// Height in blocks of this dimension's section window (Overworld
+    /// `384`, Nether/End `256`).
+    #[must_use]
+    pub const fn height(self) -> i32 {
+        match self {
+            Self::Overworld => 384,
+            Self::Nether | Self::End => 256,
+        }
+    }
+
     /// Returns the Anvil subdirectory relative to `world_dir` (`None` for Overworld).
     #[must_use]
     pub const fn anvil_subdir(self) -> Option<&'static str> {

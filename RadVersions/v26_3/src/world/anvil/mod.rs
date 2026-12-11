@@ -512,9 +512,49 @@ impl ChunkColumn {
         tables: &LightTables,
         neighbors: [Option<&Self>; 4],
     ) -> LevelChunkWithLight {
+        self.to_packet_with_tables_and_neighbors_dim(
+            chunk_x,
+            chunk_z,
+            tables,
+            neighbors,
+            0..OVERWORLD_SECTIONS,
+        )
+    }
+
+    /// Container section window for a dimension with the given `min_y` and
+    /// `height` in blocks (Overworld `-64..320` → `0..24`; Nether/End
+    /// `0..256` → `4..20`).
+    #[must_use]
+    pub fn section_range_for(min_y: i32, height: i32) -> std::ops::Range<usize> {
+        let start = ((min_y - MIN_WORLD_Y) / 16).clamp(0, OVERWORLD_SECTIONS as i32) as usize;
+        let end = ((min_y + height - MIN_WORLD_Y) / 16)
+            .clamp(start as i32, OVERWORLD_SECTIONS as i32) as usize;
+        start..end
+    }
+
+    /// Serializes this chunk column restricted to `section_range` container
+    /// sections, for dimensions whose section window is a subrange of the
+    /// container (Nether/End send 16 sections starting at container
+    /// section 4, matching their `min_y = 0`). Lighting is computed over
+    /// the full container and sliced to the window; the vanilla-light fast
+    /// path and neighbour light seeding only apply to the full range.
+    #[must_use]
+    pub fn to_packet_with_tables_and_neighbors_dim(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        tables: &LightTables,
+        neighbors: [Option<&Self>; 4],
+        section_range: std::ops::Range<usize>,
+    ) -> LevelChunkWithLight {
+        let sec_start = section_range.start.min(OVERWORLD_SECTIONS);
+        let sec_end = section_range.end.clamp(sec_start, OVERWORLD_SECTIONS);
+        let full_range = sec_start == 0 && sec_end == OVERWORLD_SECTIONS;
+        let dim_min_y = MIN_WORLD_Y + sec_start as i32 * 16;
+        let dim_max_y = MIN_WORLD_Y + sec_end as i32 * 16;
         let mut data = BytesMut::with_capacity(1024);
-        for (idx, sec) in self.sections.iter().enumerate() {
-            sec.encode_paletted(&mut data);
+        for idx in sec_start..sec_end {
+            self.sections[idx].encode_paletted(&mut data);
             match self.biomes.get(idx) {
                 Some(biomes) => {
                     encode_biome_container(biomes, &mut data, tables.biome_registry_size)
@@ -528,7 +568,8 @@ impl ChunkColumn {
         }
 
         let total_light_sections = OVERWORLD_SECTIONS + 2; // 26 sections: below(-1), 0..23, above(24)
-        if !self.dirty
+        if full_range
+            && !self.dirty
             && let Some(vl) = &self.vanilla_light
         {
             let mut sky_light_mask: u32 = 0;
@@ -691,6 +732,9 @@ impl ChunkColumn {
                 let Some(vl) = nb.vanilla_light.as_deref() else {
                     continue;
                 };
+                if vl.sky_sections.len() != OVERWORLD_SECTIONS + 2 {
+                    continue;
+                }
                 for sec_idx in start_sec..OVERWORLD_SECTIONS {
                     for ly in 0..16usize {
                         let y = MIN_WORLD_Y + (sec_idx as i32) * 16 + ly as i32;
@@ -769,6 +813,16 @@ impl ChunkColumn {
         let mut sky_light_mask: u32 = 0;
         let mut empty_sky_light_mask: u32 = 0;
         let mut sky_lights = Vec::new();
+        // Internal light index = container section + 1 (0 = below world,
+        // 25 = above). Output index 0 is the section below the window
+        // (container sec_start-1 -> internal sec_start) and the last is
+        // the section above the window (container sec_end -> internal
+        // sec_end+1), so the window slice is sec_start..sec_end+2.
+        let sky_sections: Vec<[u8; 2048]> = if full_range {
+            sky_sections
+        } else {
+            sky_sections[sec_start..sec_end + 2].to_vec()
+        };
         for (idx, arr) in sky_sections.into_iter().enumerate() {
             if arr.iter().all(|&b| b == 0) {
                 empty_sky_light_mask |= 1u32 << idx;
@@ -817,6 +871,9 @@ impl ChunkColumn {
             let Some(vl) = nb.vanilla_light.as_deref() else {
                 continue;
             };
+            if vl.block_sections.len() != OVERWORLD_SECTIONS + 2 {
+                continue;
+            }
             for sec_idx in 0..OVERWORLD_SECTIONS {
                 if vl.block_sections[sec_idx + 1].iter().all(|&b| b == 0) {
                     continue;
@@ -897,6 +954,11 @@ impl ChunkColumn {
         let mut block_light_mask: u32 = 0;
         let mut empty_block_light_mask: u32 = 0;
         let mut block_lights = Vec::new();
+        let block_sections: Vec<[u8; 2048]> = if full_range {
+            block_sections
+        } else {
+            block_sections[sec_start..sec_end + 2].to_vec()
+        };
         for (idx, arr) in block_sections.into_iter().enumerate() {
             if arr.iter().all(|&b| b == 0) {
                 empty_block_light_mask |= 1u32 << idx;
@@ -906,7 +968,7 @@ impl ChunkColumn {
             }
         }
 
-        let motion_blocking = self.packed_motion_blocking_heightmap();
+        let motion_blocking = self.packed_motion_blocking_heightmap_for(dim_min_y, dim_max_y);
         let heightmaps = vec![HeightmapEntry {
             kind: VarInt(4), // MOTION_BLOCKING
             data: motion_blocking,
@@ -927,14 +989,18 @@ impl ChunkColumn {
     }
 
     fn packed_motion_blocking_heightmap(&self) -> Vec<i64> {
+        self.packed_motion_blocking_heightmap_for(MIN_WORLD_Y, MAX_WORLD_Y)
+    }
+
+    fn packed_motion_blocking_heightmap_for(&self, min_y: i32, max_y: i32) -> Vec<i64> {
         // 9 bits per column (values 0..384), 7 columns per i64 -> 37 i64s for 256 columns.
         let mut longs = vec![0i64; 37];
         for z in 0..16 {
             for x in 0..16 {
                 let mut height_val: u64 = 0;
-                for y in (MIN_WORLD_Y..MAX_WORLD_Y).rev() {
+                for y in (min_y..max_y).rev() {
                     if self.get_block(x, y, z) != 0 {
-                        height_val = (y - MIN_WORLD_Y + 1) as u64;
+                        height_val = (y - min_y + 1) as u64;
                         break;
                     }
                 }
@@ -1580,5 +1646,97 @@ mod biome_tests {
         let legacy_len = bytes.len() - column.sections.len() * BIOME_CELLS * 2;
         let legacy = ChunkColumn::decode_raw_checkpoint(&bytes[..legacy_len]).unwrap();
         assert_eq!(legacy.get_biome(3, 64, 4), 0);
+    }
+
+    fn mask_u32(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes(bytes.try_into().expect("4-byte light mask"))
+    }
+
+    #[test]
+    fn dimension_window_slices_sections_light_and_heightmap() {
+        assert_eq!(ChunkColumn::section_range_for(-64, 384), 0..24);
+        assert_eq!(ChunkColumn::section_range_for(0, 256), 4..20);
+
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        let tables = LightTables::from_provider(&provider);
+        // Boundary-distinct column: solid container section 3 (below the
+        // 4..20 window), air elsewhere, plus marker blocks that pin the
+        // heightmap in/out of the window and the light slice offset. A
+        // slice shifted by one section moves the dark below-window
+        // section to a different output light index and changes the
+        // exact masks / marker nibbles asserted below.
+        let mut column = ChunkColumn::from_sections(
+            (0..OVERWORLD_SECTIONS)
+                .map(|idx| ChunkSection::Uniform(if idx == 3 { 1 } else { 0 }))
+                .collect(),
+        );
+        assert!(column.set_block(0, 255, 0, 1)); // top of window, column 0
+        assert!(column.set_block(1, 10, 1, 1)); // inside window, column 17
+        assert!(column.set_block(2, -1, 2, 1)); // below window, column 34
+        assert!(column.set_block(3, 256, 3, 1)); // above window, column 51
+
+        let full = column.to_packet_with_tables_and_neighbors(0, 0, &tables, [None; 4]);
+        assert_eq!(
+            mask_u32(&full.sky_light_mask) | mask_u32(&full.empty_sky_light_mask),
+            (1u32 << 26) - 1
+        );
+
+        let dim = column.to_packet_with_tables_and_neighbors_dim(
+            0,
+            0,
+            &tables,
+            [None; 4],
+            ChunkColumn::section_range_for(0, 256),
+        );
+        // 16 window sections + below/above = 18 light sections. Output
+        // section 0 is container 3 (solid, skylight-dark, hence empty);
+        // output sections 1..=17 (container 4..20) carry sky.
+        assert_eq!(mask_u32(&dim.sky_light_mask), 0x3_FFFE);
+        assert_eq!(mask_u32(&dim.empty_sky_light_mask), 0x1);
+        // Marker bytes pin the slice offset: first sky array is
+        // container 4 (marker block at local (0,0,0) darkens byte 0
+        // below the all-15s air value) and last is container 20 (marker
+        // at local (3,0,3) darkens byte 25). A slice shifted either way
+        // would put an all-air section at one of these ends (0xFF).
+        assert_eq!(dim.sky_lights.len(), 17);
+        assert_ne!(dim.sky_lights[0][0], 0xFF);
+        assert_ne!(dim.sky_lights[16][25], 0xFF);
+        assert_eq!(mask_u32(&dim.block_light_mask), 0);
+        assert_eq!(mask_u32(&dim.empty_block_light_mask), (1u32 << 18) - 1);
+        assert!(dim.data.len() < full.data.len());
+
+        // Heightmap is window-relative (min_y = 0) and ignores blocks
+        // outside 0..256: column 0 tops at 255 -> 256, column 17 at
+        // y=10 -> 11, columns 34/51 (outside-only blocks) -> 0.
+        let height_at = |pkt: &LevelChunkWithLight, x: usize, z: usize| -> i64 {
+            let col = z * 16 + x;
+            let word = pkt.heightmaps[0].data[col / 7] as u64;
+            ((word >> ((col % 7) * 9)) & 0x1FF) as i64
+        };
+        assert_eq!(height_at(&dim, 0, 0), 256);
+        assert_eq!(height_at(&dim, 1, 1), 11);
+        assert_eq!(height_at(&dim, 2, 2), 0);
+        assert_eq!(height_at(&dim, 3, 3), 0);
+        // Full-range encoding keeps the container base (-64): 255 -> 320,
+        // and sees the above-window marker (256 -> 321) the dim scan hid.
+        assert_eq!(height_at(&full, 0, 0), 320);
+        assert_eq!(height_at(&full, 3, 3), 321);
+
+        // Edge windows at both container ends stay in bounds and emit
+        // window+2 light sections.
+        for window in [0..4usize, 20..24usize] {
+            let pkt = column.to_packet_with_tables_and_neighbors_dim(
+                0,
+                0,
+                &tables,
+                [None; 4],
+                window.clone(),
+            );
+            let count = (window.end - window.start + 2) as u32;
+            assert_eq!(
+                mask_u32(&pkt.sky_light_mask) | mask_u32(&pkt.empty_sky_light_mask),
+                (1u32 << count) - 1
+            );
+        }
     }
 }

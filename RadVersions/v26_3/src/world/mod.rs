@@ -506,7 +506,13 @@ impl WorldState {
             self.chunks.get(&(dim, cx, cz - 1)),
             self.chunks.get(&(dim, cx, cz + 1)),
         ];
-        col.to_packet_with_tables_and_neighbors(cx, cz, &light_tables, neighbors)
+        col.to_packet_with_tables_and_neighbors_dim(
+            cx,
+            cz,
+            &light_tables,
+            neighbors,
+            ChunkColumn::section_range_for(dim.min_y(), dim.height()),
+        )
     }
 
     /// Builds a chunk packet for `(cx, cz)` in `dim` from an already-loaded ChunkColumn.
@@ -515,13 +521,19 @@ impl WorldState {
     pub fn chunk_packet_from_column(
         &self,
         col: &ChunkColumn,
-        _dim: worldgen::DimensionId,
+        dim: worldgen::DimensionId,
         cx: i32,
         cz: i32,
         neighbors: &[Option<&ChunkColumn>; 4],
     ) -> LevelChunkWithLight {
         let light_tables = Arc::clone(&self.light_tables);
-        col.to_packet_with_tables_and_neighbors(cx, cz, &light_tables, *neighbors)
+        col.to_packet_with_tables_and_neighbors_dim(
+            cx,
+            cz,
+            &light_tables,
+            *neighbors,
+            ChunkColumn::section_range_for(dim.min_y(), dim.height()),
+        )
     }
 
     /// Configures the maximum in-memory chunk cache capacity (clamped to >= 1).
