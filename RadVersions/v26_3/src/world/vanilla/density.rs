@@ -438,15 +438,27 @@ pub struct NoiseChunk {
 }
 
 impl NoiseChunk {
-    /// Builds a `NoiseChunk` for chunk `(cx, cz)` using `final_density`.
+    /// Builds a `NoiseChunk` for chunk `(cx, cz)` using `final_density`
+    /// (Overworld grid: 4x8 cells over `Y = -64..320`).
     #[must_use]
     pub fn for_chunk(cx: i32, cz: i32, final_density: &DensityFunction) -> Self {
-        let cell_width = 4;
-        let cell_height = 8;
-        let min_y = -64;
-        let height = 384;
+        Self::for_chunk_sized(cx, cz, final_density, -64, 384, 4, 8)
+    }
+
+    /// Builds a `NoiseChunk` with explicit grid geometry (other dimensions:
+    /// Nether `0..128` at 4x8, End `0..128` at 8x4).
+    #[must_use]
+    pub fn for_chunk_sized(
+        cx: i32,
+        cz: i32,
+        final_density: &DensityFunction,
+        min_y: i32,
+        height: i32,
+        cell_width: i32,
+        cell_height: i32,
+    ) -> Self {
         let cells_xz = 16 / (cell_width as usize) + 1;
-        let cells_y = height / (cell_height as usize) + 1;
+        let cells_y = (height / cell_height) as usize + 1;
         let mut grid = vec![0.0; cells_xz * cells_xz * cells_y];
         let base_x = cx * 16;
         let base_z = cz * 16;

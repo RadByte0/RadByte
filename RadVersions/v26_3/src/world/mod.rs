@@ -1112,7 +1112,7 @@ impl GeneratorCache {
                 cached_overworld_generator(seed, &palette, datapack_path, provider),
             ),
             worldgen::DimensionId::Nether => CachedVanillaGenerator::Nether(
-                Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed)),
+                cached_nether_generator(seed, &palette, datapack_path, provider),
                 vanilla::nether::NetherBlockPalette::from_worldgen(&palette),
             ),
             worldgen::DimensionId::End => CachedVanillaGenerator::End(
@@ -1164,6 +1164,29 @@ fn cached_overworld_generator(
                 palette,
                 source: GeneratorSource::Approximation,
             }
+        }
+    }
+}
+
+fn cached_nether_generator(
+    seed: i64,
+    _palette: &worldgen::WorldgenPalette,
+    datapack_path: Option<&Path>,
+    provider: &dyn rad_core::registry_provider::RegistryProvider,
+) -> Arc<vanilla::nether::VanillaNetherGenerator> {
+    let Some(path) = datapack_path else {
+        return Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed));
+    };
+    let pack = vanilla::datapack::VanillaDatapack::load_from_jar_or_fallback(Some(path));
+    match vanilla::nether::VanillaNetherGenerator::from_datapack_checked(seed, &pack, provider) {
+        Ok(generator) => Arc::new(generator),
+        Err(reason) => {
+            warn!(
+                datapack = %path.display(),
+                %reason,
+                "vanilla nether datapack generator unavailable; falling back to the hand-written approximation"
+            );
+            Arc::new(vanilla::nether::VanillaNetherGenerator::new(seed))
         }
     }
 }
