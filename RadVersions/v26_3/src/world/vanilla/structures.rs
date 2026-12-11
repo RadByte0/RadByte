@@ -28,6 +28,7 @@ pub struct StructurePalette {
     pub tnt: u16,
     pub mossy_cobblestone: u16,
     pub bedrock: u16,
+    pub lava: u16,
 }
 
 impl StructurePalette {
@@ -53,6 +54,7 @@ impl StructurePalette {
             tnt: pal.tnt,
             mossy_cobblestone: pal.mossy_cobblestone,
             bedrock: pal.bedrock,
+            lava: pal.lava,
         }
     }
 }
@@ -78,6 +80,7 @@ impl Default for StructurePalette {
             tnt: 47,
             mossy_cobblestone: 48,
             bedrock: 49,
+            lava: 50,
         }
     }
 }
@@ -104,7 +107,8 @@ pub enum StructureKind {
 /// `structure_set` grid (`spacing`/`separation` in chunks, `salt`).
 ///
 /// Procedural kinds (pyramids, mineshafts, strongholds) have no templates
-/// and are not placed; jigsaw kinds beyond these need a pool engine.
+/// and are built block by block instead; jigsaw kinds beyond these need a
+/// pool engine.
 struct PlacementSet {
     kind: StructureKind,
     spacing: i32,
@@ -930,6 +934,161 @@ fn build_mineshaft(
     }
 }
 
+/// Procedural stronghold portal room: a carved stone-brick chamber
+/// (13×11 footprint, 8 high) around a lava basin, a raised platform and
+/// the 12-block end-portal frame ring (eye-less; inserting eyes and
+/// activation are handled by the portal interaction code). A short
+/// entrance corridor leaves the south wall. This is an approximation of
+/// the vanilla portal room only — the rest of the stronghold (corridors,
+/// rooms, library) is not modelled. The room is carved out of whatever
+/// terrain is present, unlike the above-ground procedural builders.
+fn build_stronghold_portal_room(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    // Carve the chamber volume out of the rock. The corridor stub is
+    // carved only up to its ceiling (dy3) so no void is left above it.
+    for dy in 0..=7 {
+        for dx in -6..=6 {
+            for dz in -5..=5 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dy in 0..=3 {
+        for dx in -2..=1 {
+            for dz in 6..=11 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    let wall_block = |dx: i32, dy: i32, dz: i32| {
+        if (dx.abs() == 6 && dz.abs() == 5) || (dy == 3 && (dx == 0 || dz == 0)) {
+            palette.mossy_cobblestone
+        } else {
+            palette.stone_bricks
+        }
+    };
+    // Floor, ceiling and perimeter walls (2-wide doorway in the south
+    // wall at dy 1..=2, aligned with the corridor stub).
+    for dx in -6..=6 {
+        for dz in -5..=5 {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.stone_bricks);
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 7,
+                wz + dz,
+                palette.stone_bricks,
+            );
+            if dx.abs() == 6 || dz.abs() == 5 {
+                for dy in 1..=6 {
+                    if dz == 5 && (-1..=0).contains(&dx) && dy <= 2 {
+                        continue;
+                    }
+                    set_world(
+                        col,
+                        cx,
+                        cz,
+                        wx + dx,
+                        base_y + dy,
+                        wz + dz,
+                        wall_block(dx, dy, dz),
+                    );
+                }
+            }
+        }
+    }
+    // Corridor stub: stone floor/ceiling/walls, open 2-wide bore.
+    for dz in 6..=11 {
+        for dx in -2..=1 {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.stone_bricks);
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 3,
+                wz + dz,
+                palette.stone_bricks,
+            );
+        }
+        for dy in 1..=2 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx - 2,
+                base_y + dy,
+                wz + dz,
+                palette.stone_bricks,
+            );
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + 1,
+                base_y + dy,
+                wz + dz,
+                palette.stone_bricks,
+            );
+        }
+    }
+    // Lava basin under the platform, one step up onto it from the south.
+    for dx in -3..=3 {
+        for dz in -2..=2 {
+            set_world(col, cx, cz, wx + dx, base_y + 1, wz + dz, palette.lava);
+        }
+    }
+    for dx in -1..=1 {
+        set_world(
+            col,
+            cx,
+            cz,
+            wx + dx,
+            base_y + 1,
+            wz + 3,
+            palette.stone_bricks,
+        );
+    }
+    // Raised platform (5×5) over the basin.
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 2,
+                wz + dz,
+                palette.stone_bricks,
+            );
+        }
+    }
+    // The 12 end-portal frame blocks: three per side around the 3×3
+    // opening, corners left empty (matching the portal activation ring).
+    for offset in -1..=1 {
+        for (fx, fz) in [(offset, -2), (offset, 2), (-2, offset), (2, offset)] {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + fx,
+                base_y + 3,
+                wz + fz,
+                palette.end_portal_frame,
+            );
+        }
+    }
+}
+
 /// Places structures in chunk `(cx, cz)`, using datapack templates and
 /// procedural builders.
 ///
@@ -938,10 +1097,11 @@ fn build_mineshaft(
 /// for every neighbouring region is computed, and a structure is placed only
 /// when the candidate lies in or next to this chunk, the biome at the origin
 /// passes the kind's gate, and a matching template exists. Kinds without a
-/// whole-structure template (procedural pyramids/mineshafts/strongholds)
-/// place nothing — there is no placeholder geometry. [`PROCEDURAL_SETS`]
-/// (desert/jungle pyramids, swamp huts) are built block by block instead,
-/// and buried treasures use their spacing-1 frequency set. Origin biome and
+/// whole-structure template place nothing — there is no placeholder
+/// geometry. [`PROCEDURAL_SETS`] (desert/jungle pyramids, swamp huts) are
+/// built block by block instead, buried treasures use their spacing-1
+/// frequency set, mineshafts a per-chunk roll, and strongholds get a
+/// procedural portal room at each of the 128 ring-start chunks. Origin biome and
 /// origin height both come from chunk-independent samplers, so a structure
 /// spilling across a chunk border uses one decision and one base Y.
 #[allow(clippy::too_many_arguments)]
@@ -995,6 +1155,20 @@ pub fn place_structures_in_chunk_with_templates(
                 .clamp(MIN_WORLD_Y + 3, MAX_WORLD_Y_MINUS_1 - 3);
             build_mineshaft(col, cx, cz, wx, base_y, wz, palette, &mut rng);
         }
+    }
+    // Stronghold portal rooms at the 128 ring-start chunks (see
+    // `stronghold_chunks`). Neighbouring chunks rebuild the same room
+    // from the ring chunk's centre so border spill is clipped
+    // consistently; the chamber sits below the surface sampler height.
+    for &(scx, scz) in &stronghold_chunks(seed) {
+        if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
+            continue;
+        }
+        let wx = scx * 16 + 8;
+        let wz = scz * 16 + 8;
+        let surface = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+        let base_y = (surface - 24).clamp(MIN_WORLD_Y + 4, MAX_WORLD_Y_MINUS_1 - 7);
+        build_stronghold_portal_room(col, cx, cz, wx, base_y, wz, palette);
     }
     for set in PLACEMENT_SETS {
         let rx0 = cx.div_euclid(set.spacing);
@@ -1749,6 +1923,91 @@ mod tests {
             }
         }
         assert!(placed_chest, "no seed in 0..50 placed a branch chest");
+    }
+
+    #[test]
+    fn stronghold_portal_room_carves_chamber_with_frame_ring() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        build_stronghold_portal_room(&mut col, 0, 0, 8, 40, 8, &palette);
+        // Floor and ceiling slabs.
+        assert_eq!(col.get_block(8, 40, 8), palette.stone_bricks);
+        assert_eq!(col.get_block(8, 47, 8), palette.stone_bricks);
+        // Chamber carved: centre column is lava basin (dy1), platform
+        // (dy2), then open portal well (dy3..=6) under the ceiling.
+        assert_eq!(col.get_block(8, 41, 8), palette.lava);
+        assert_eq!(col.get_block(8, 42, 8), palette.stone_bricks);
+        assert_eq!(col.get_block(8, 43, 8), 0);
+        assert_eq!(col.get_block(8, 44, 8), 0);
+        // Exactly the 12 ring positions hold frame blocks at dy3 (the
+        // activation ring in `portals::try_activate_end_portal`), and
+        // all four corners are empty.
+        for offset in -1..=1 {
+            for (fx, fz) in [(offset, -2), (offset, 2), (-2, offset), (2, offset)] {
+                assert_eq!(
+                    col.get_block((8 + fx) as usize, 43, (8 + fz) as usize),
+                    palette.end_portal_frame,
+                    "missing frame at ({fx}, {fz})"
+                );
+            }
+        }
+        for (fx, fz) in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+            assert_eq!(col.get_block((8 + fx) as usize, 43, (8 + fz) as usize), 0);
+        }
+        // South doorway and corridor bore stay open; corridor wall is stone.
+        assert_eq!(col.get_block(8, 41, 13), 0);
+        assert_eq!(col.get_block(8, 41, 15), 0);
+        assert_eq!(col.get_block(6, 41, 15), palette.stone_bricks);
+        // Ring placement integration: a ring chunk gains a portal room
+        // below the surface sampler height.
+        let seed = 777_2026;
+        let (scx, scz) = stronghold_chunks(seed)[0];
+        let mut ring = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            scx,
+            scz,
+            &mut ring,
+            &|_, _| "minecraft:plains",
+            &|_, _| 70,
+            &palette,
+            &BTreeMap::new(),
+        );
+        let mut ring_frames = 0;
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    if ring.get_block(x, y, z) == palette.end_portal_frame {
+                        ring_frames += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(ring_frames, 12, "portal room must place its 12 frames");
+
+        // The south-neighbour chunk rebuilds the same room (base_y=46
+        // from the height sampler) and receives the corridor spill at
+        // local z=0..3 (dz 6..11 relative to the ring-chunk centre;
+        // the chamber and doorway sit in the ring chunk itself).
+        let mut south = ChunkColumn::flat();
+        place_structures_in_chunk_with_templates(
+            seed,
+            scx,
+            scz + 1,
+            &mut south,
+            &|_, _| "minecraft:plains",
+            &|_, _| 70,
+            &palette,
+            &BTreeMap::new(),
+        );
+        assert_eq!(south.get_block(7, 47, 0), 0, "corridor bore must carve");
+        assert_eq!(
+            south.get_block(6, 47, 0),
+            palette.stone_bricks,
+            "corridor wall must be rebuilt in the neighbour chunk"
+        );
+        // No void above the corridor ceiling in the neighbour chunk.
+        assert_ne!(south.get_block(7, 51, 0), 0);
     }
 
     /// Synthetic provider extended with one property-carrying block.

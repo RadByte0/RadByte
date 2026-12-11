@@ -1044,7 +1044,9 @@ impl WorldState {
 /// instead of rebuilding the noise/density state for every chunk.
 #[derive(Clone)]
 enum CachedVanillaGenerator {
-    Overworld(CachedOverworldGenerator),
+    // Boxed: the Overworld variant (generator Arc + full block palette)
+    // is far larger than the Arc-only Nether/End variants.
+    Overworld(Box<CachedOverworldGenerator>),
     Nether(
         Arc<vanilla::nether::VanillaNetherGenerator>,
         vanilla::nether::NetherBlockPalette,
@@ -1120,9 +1122,9 @@ impl GeneratorCache {
             return Some(cached.clone());
         }
         let cached = match dim {
-            worldgen::DimensionId::Overworld => CachedVanillaGenerator::Overworld(
+            worldgen::DimensionId::Overworld => CachedVanillaGenerator::Overworld(Box::new(
                 cached_overworld_generator(seed, &palette, datapack_path, provider),
-            ),
+            )),
             worldgen::DimensionId::Nether => CachedVanillaGenerator::Nether(
                 cached_nether_generator(seed, &palette, datapack_path, provider),
                 vanilla::nether::NetherBlockPalette::from_worldgen(&palette),
