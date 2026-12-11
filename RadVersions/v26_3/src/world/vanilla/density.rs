@@ -336,6 +336,15 @@ impl DensityFunction {
                 let cell_z = (z / 4).max(-1);
 
                 let key = (x >> 4, z >> 4, cell_x, cell_y, cell_z); // chunk-relative
+                // Double-checked locking: hits take the read lock; the
+                // compute-and-insert path stays under the write lock exactly
+                // as before, so first-caller-wins cell semantics (and thus
+                // deterministic parallel generation) are unchanged.
+                if let Ok(cache_guard) = cache.read() {
+                    if let Some(&v) = cache_guard.get(&key) {
+                        return v;
+                    }
+                }
                 if let Ok(mut cache_guard) = cache.write() {
                     if let Some(&v) = cache_guard.get(&key) {
                         return v;
@@ -350,6 +359,11 @@ impl DensityFunction {
             Self::Cache2D { inner, cache } => {
                 // Cache column at (x, z) for vertical stack
                 let key = (x >> 4, z >> 4, x & 0xF, z & 0xF);
+                if let Ok(cache_guard) = cache.read() {
+                    if let Some(&v) = cache_guard.get(&key) {
+                        return v;
+                    }
+                }
                 if let Ok(mut cache_guard) = cache.write() {
                     if let Some(&v) = cache_guard.get(&key) {
                         return v;
@@ -363,6 +377,13 @@ impl DensityFunction {
             }
             Self::CacheOnce { inner, cache } => {
                 let key = (x, y, z);
+                if let Ok(guard) = cache.read() {
+                    if let Some((cx, cy, cz, value)) = *guard {
+                        if (cx, cy, cz) == key {
+                            return value;
+                        }
+                    }
+                }
                 if let Ok(mut guard) = cache.write() {
                     if let Some((cx, cy, cz, value)) = *guard {
                         if (cx, cy, cz) == key {
