@@ -1096,9 +1096,11 @@ fn region_chunk(region_x: i32, region_z: i32, index: i32, columns_first: bool) -
 
 /// Steps per statistical worm system.
 ///
-/// Black-box measurement of minimal carves (radius multipliers forced to
-/// zero in a probe datapack) leaves ~159 step-centre voxels per system, so
-/// the walk length is ~160 steps regardless of the sampled radii.
+/// NOTE: the original calibration (~159 step-centre voxels per system in a
+/// radius-zeroed probe) was a misreading — re-examination of the surviving
+/// probe dump shows 11 room ellipsoids (3,796 voxels), not 25 systems, and
+/// zero-radius tunnels collapse entirely, so the true walk length is
+/// unmeasured. 160 is retained only as the gated statistical placeholder.
 pub const WORM_STEPS: u32 = 160;
 
 /// Base tunnel radius before the configured multipliers.
@@ -1126,10 +1128,10 @@ pub const WORM_NEIGHBOR_RADIUS: i32 = 4;
 /// positions is still unknown (0/168 traced fixtures match), so starts are
 /// drawn with the correct distributions (per-chunk probability gate,
 /// `very_biased_to_bottom` count, configured Y range, both from
-/// [`CarverRng`]) but at wrong positions. The walk itself follows the
-/// black-box geometry laws: ~160 steps per system, effective radius growing
-/// as `r0 * (1 + 0.30 t)`, and the `floor_level` vertical cutoff
-/// (`y >= centre_y + floor_level * r_v`). Radius multipliers and
+/// [`CarverRng`]) but at wrong positions. The walk itself is a statistical
+/// placeholder (~160 steps per system, uncalibrated — see [`WORM_STEPS`];
+/// effective radius growing as `r0 * (1 + 0.30 t)`, and the `floor_level`
+/// vertical cutoff (`y >= centre_y + floor_level * r_v`). Radius multipliers and
 /// `floor_level` are sampled per system from the configured providers.
 /// Room (cheese) widening and canyons are not modelled. Worm streams are
 /// seeded by the *start* chunk, so a system crossing into this chunk stamps
