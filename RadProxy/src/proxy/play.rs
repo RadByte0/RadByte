@@ -16,7 +16,7 @@ pub(super) async fn proxy_with_server_switch(
     client_compression: Option<CompressionConfig>,
     backend_compression: Option<CompressionConfig>,
     pending_chat: &mut Option<String>,
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     peer_addr: SocketAddr,
     username: &str,
     current_server: Option<&str>,
@@ -29,6 +29,7 @@ pub(super) async fn proxy_with_server_switch(
     cfg: &ProxyConfig,
 ) -> ProxyExit {
     let mut commands_sent = false;
+    let mut last_keepalive: Option<(i64, tokio::time::Instant)> = None;
     client_buf.reserve(64 * 1024);
     backend_buf.reserve(64 * 1024);
     let mut to_backend_out = BytesMut::with_capacity(64 * 1024);
@@ -54,6 +55,7 @@ pub(super) async fn proxy_with_server_switch(
             legacy_protocol,
             protocol_version,
             cfg,
+            &mut last_keepalive,
         )
         .await
     {
@@ -80,6 +82,7 @@ pub(super) async fn proxy_with_server_switch(
             legacy_protocol,
             protocol_version,
             cfg,
+            &mut last_keepalive,
         )
         .await
     {
@@ -210,6 +213,7 @@ pub(super) async fn proxy_with_server_switch(
                     legacy_protocol,
                     protocol_version,
                     cfg,
+                    &mut last_keepalive,
                 )
                 .await
                 {
@@ -240,6 +244,7 @@ pub(super) async fn proxy_with_server_switch(
                     legacy_protocol,
                     protocol_version,
                     cfg,
+                    &mut last_keepalive,
                 )
                 .await
                 {
@@ -262,6 +267,7 @@ const CLIENT_INSPECTED_IDS: &[i32] = &[
     AcknowledgeFinishConfiguration::ID,
     ConfigurationAcknowledged::ID,
     ChatCommand::ID,
+    KeepAliveServerbound::ID,
     SIGNED_CHAT_COMMAND_ID,
 ];
 
@@ -276,8 +282,24 @@ const BACKEND_INSPECTED_IDS: &[i32] = &[
     PlayClientboundPluginMessage::ID,
     PlayDisconnect::ID,
     ConfigurationDisconnect::ID,
+    KeepAliveClientbound::ID,
     rad_core::packet::play::PlayLogin::ID,
 ];
+
+/// If `slot` holds token `id`, clears it and returns the send instant;
+/// mismatched/stale echoes leave the pending token untouched.
+fn take_keepalive_rtt(
+    slot: &mut Option<(i64, tokio::time::Instant)>,
+    id: i64,
+) -> Option<tokio::time::Instant> {
+    match *slot {
+        Some((sent_id, sent_at)) if sent_id == id => {
+            *slot = None;
+            Some(sent_at)
+        }
+        _ => None,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn process_client_buf(
@@ -291,7 +313,7 @@ async fn process_client_buf(
     backend_compression: Option<CompressionConfig>,
     _commands_sent: &mut bool,
     _pending_chat: &mut Option<String>,
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     username: &str,
     current_server: Option<&str>,
     last_pos: &mut PlayerHoldPos,
@@ -299,6 +321,7 @@ async fn process_client_buf(
     legacy_protocol: bool,
     protocol_version: i32,
     cfg: &ProxyConfig,
+    last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -403,6 +426,26 @@ async fn process_client_buf(
                     continue;
                 }
             }
+            // KeepAlive RTT: record only the 777 echo matching the
+            // sent token; other protocols raw-forward (IDs differ).
+            if *client_state == WireState::Play && peek_id == KeepAliveServerbound::ID {
+                if protocol_version != rad_core::PROTOCOL_VERSION {
+                    out.extend_from_slice(frame);
+                    consumed = frame_end;
+                    continue;
+                }
+                if let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 16)
+                    && let Ok(ka) = KeepAliveServerbound::decode_body(&mut &prefix[..])
+                    && let Some(sent_at) = take_keepalive_rtt(last_keepalive, ka.id)
+                {
+                    state.metrics.record_rtt_ms(
+                        u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    out.extend_from_slice(frame);
+                    consumed = frame_end;
+                    continue;
+                }
+            }
             if !CLIENT_INSPECTED_IDS.contains(&peek_id) {
                 out.extend_from_slice(frame);
                 consumed = frame_end;
@@ -438,6 +481,14 @@ async fn process_client_buf(
                     last_pos.yaw = mv.yaw;
                     last_pos.pitch = mv.pitch;
                     last_pos.valid = true;
+                } else if pkt.id == KeepAliveServerbound::ID
+                    && protocol_version == rad_core::PROTOCOL_VERSION
+                    && let Ok(ka) = KeepAliveServerbound::decode_body(&mut &pkt.payload[..])
+                    && let Some(sent_at) = take_keepalive_rtt(last_keepalive, ka.id)
+                {
+                    state.metrics.record_rtt_ms(
+                        u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
                 }
             }
 
@@ -553,7 +604,7 @@ async fn handle_proxy_command(
     frame_end: usize,
     client_state: &mut WireState,
     client_compression: Option<CompressionConfig>,
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     username: &str,
     current_server: Option<&str>,
     player_lang: &mut PlayerLocaleState,
@@ -715,7 +766,7 @@ async fn handle_proxy_command(
             } else {
                 match crate::config::set_player_ban(state.config_path(), target, true) {
                     Ok(changed) => {
-                        let _ = state.reload_current();
+                        let _ = state.reload_current_async().await;
                         state.kick_player(target, "You are banned from this proxy.");
                         if changed {
                             format!("Banned player {target}.")
@@ -739,7 +790,7 @@ async fn handle_proxy_command(
             } else {
                 match crate::config::set_player_ban(state.config_path(), target, false) {
                     Ok(changed) => {
-                        let _ = state.reload_current();
+                        let _ = state.reload_current_async().await;
                         if changed {
                             format!("Unbanned player {target}.")
                         } else {
@@ -761,7 +812,7 @@ async fn handle_proxy_command(
                 translate(lang, ClientMsg::NoPermission("/ban-ip"))
             } else {
                 match crate::config::set_ip_ban(state.config_path(), ip, true) {
-                    Ok(changed) => match state.reload_current() {
+                    Ok(changed) => match state.reload_current_async().await {
                         Ok(_) => {
                             if changed {
                                 format!("Banned IP {ip}.")
@@ -786,7 +837,7 @@ async fn handle_proxy_command(
                 translate(lang, ClientMsg::NoPermission("/unban-ip"))
             } else {
                 match crate::config::set_ip_ban(state.config_path(), ip, false) {
-                    Ok(changed) => match state.reload_current() {
+                    Ok(changed) => match state.reload_current_async().await {
                         Ok(_) => {
                             if changed {
                                 format!("Unbanned IP {ip}.")
@@ -815,7 +866,7 @@ async fn handle_proxy_command(
                     (Some("on"), None) => {
                         match crate::config::set_whitelist_enabled(state.config_path(), true) {
                             Ok(_) => {
-                                let _ = state.reload_current();
+                                let _ = state.reload_current_async().await;
                                 "Whitelist enabled.".to_owned()
                             }
                             Err(err) => format!("Failed to enable whitelist: {err}"),
@@ -824,7 +875,7 @@ async fn handle_proxy_command(
                     (Some("off"), None) => {
                         match crate::config::set_whitelist_enabled(state.config_path(), false) {
                             Ok(_) => {
-                                let _ = state.reload_current();
+                                let _ = state.reload_current_async().await;
                                 "Whitelist disabled.".to_owned()
                             }
                             Err(err) => format!("Failed to disable whitelist: {err}"),
@@ -834,7 +885,7 @@ async fn handle_proxy_command(
                         match crate::config::set_whitelist_player(state.config_path(), player, true)
                         {
                             Ok(changed) => {
-                                let _ = state.reload_current();
+                                let _ = state.reload_current_async().await;
                                 if changed {
                                     format!("Added {player} to whitelist.")
                                 } else {
@@ -851,7 +902,7 @@ async fn handle_proxy_command(
                             false,
                         ) {
                             Ok(changed) => {
-                                let _ = state.reload_current();
+                                let _ = state.reload_current_async().await;
                                 if changed {
                                     format!("Removed {player} from whitelist.")
                                 } else {
@@ -883,7 +934,7 @@ async fn handle_proxy_command(
             let msg = if !is_admin {
                 translate(lang, ClientMsg::NoPermission("/radproxy"))
             } else if subcmd.eq_ignore_ascii_case("reload") {
-                match state.reload_current() {
+                match state.reload_current_async().await {
                     Ok(radons) => translate(lang, ClientMsg::Reloaded(radons)),
                     Err(err) => format!("Failed to reload proxy config: {err}"),
                 }
@@ -910,7 +961,7 @@ async fn handle_proxy_command(
                     "on" => match crate::config::set_maintenance_mode(state.config_path(), true) {
                         Ok(changed) => {
                             if changed {
-                                let _ = state.reload_current();
+                                let _ = state.reload_current_async().await;
                             }
                             "Maintenance mode enabled.".to_owned()
                         }
@@ -920,7 +971,7 @@ async fn handle_proxy_command(
                         match crate::config::set_maintenance_mode(state.config_path(), false) {
                             Ok(changed) => {
                                 if changed {
-                                    let _ = state.reload_current();
+                                    let _ = state.reload_current_async().await;
                                 }
                                 "Maintenance mode disabled.".to_owned()
                             }
@@ -981,7 +1032,7 @@ async fn process_backend_buf(
     backend_compression: Option<CompressionConfig>,
     commands_sent: &mut bool,
     pending_chat: &mut Option<String>,
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     peer_addr: SocketAddr,
     username: &str,
     current_server: Option<&str>,
@@ -989,6 +1040,7 @@ async fn process_backend_buf(
     legacy_protocol: bool,
     protocol_version: i32,
     cfg: &ProxyConfig,
+    last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -1081,13 +1133,29 @@ async fn process_backend_buf(
                 consumed = frame_end;
                 continue;
             }
-            // Conditionally uninspected: brand rewrite disabled, or
-            // kick-reason scanning disabled by configuration.
+            // KeepAlive RTT: stamp the 777 token; other protocols
+            // raw-forward below (IDs differ).
+            if *backend_state == WireState::Play
+                && peek_id == KeepAliveClientbound::ID
+                && protocol_version == rad_core::PROTOCOL_VERSION
+                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, backend_compression, 16)
+                && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &prefix[..])
+            {
+                *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
+                out.extend_from_slice(frame);
+                consumed = frame_end;
+                continue;
+            }
+            // Conditionally uninspected: brand rewrite disabled,
+            // kick-reason scanning disabled by configuration, or
+            // non-777 keepalive (no RTT tracking).
             let dynamically_uninspected = (peek_id == ConfigClientboundPluginMessage::ID
                 && cfg.proxy_brand.is_none())
                 || ((peek_id == PlayDisconnect::ID || peek_id == ConfigurationDisconnect::ID)
                     && cfg.try_servers.is_empty()
-                    && !cfg.seamless_restart);
+                    && !cfg.seamless_restart)
+                || (peek_id == KeepAliveClientbound::ID
+                    && protocol_version != rad_core::PROTOCOL_VERSION);
             if dynamically_uninspected || !BACKEND_INSPECTED_IDS.contains(&peek_id) {
                 out.extend_from_slice(frame);
                 consumed = frame_end;
@@ -1142,6 +1210,14 @@ async fn process_backend_buf(
                 last_pos.yaw = pos.yaw;
                 last_pos.pitch = pos.pitch;
                 last_pos.valid = true;
+            }
+
+            if *backend_state == WireState::Play
+                && pkt.id == KeepAliveClientbound::ID
+                && protocol_version == rad_core::PROTOCOL_VERSION
+                && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &pkt.payload[..])
+            {
+                *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
             }
 
             if *backend_state == WireState::Play && pkt.id == DeclareCommands::ID {
@@ -1381,6 +1457,10 @@ async fn dispatch_bungee_request(
     current_server: Option<&str>,
     cfg: &ProxyConfig,
 ) -> Option<ProxyExit> {
+    if !cfg.backend_privileged_actions && req.is_privileged() {
+        warn!(%username, kind = req.name(), "blocked privileged backend BungeeCord action (backend_privileged_actions = false)");
+        return None;
+    }
     match req {
         BungeeRequest::Connect { server } => {
             if let Some((name, addr)) = state.resolve_named_target_for_user(username, &server, cfg)
@@ -1824,4 +1904,20 @@ pub(super) fn parse_proxy_command_payload(mut slice: &[u8]) -> Option<ProxyComma
         }));
     }
     None
+}
+
+#[cfg(test)]
+mod keepalive_rtt_tests {
+    use super::take_keepalive_rtt;
+
+    #[test]
+    fn matching_token_is_consumed_mismatch_is_retained() {
+        let sent_at = tokio::time::Instant::now();
+        let mut slot = Some((7, sent_at));
+        assert_eq!(take_keepalive_rtt(&mut slot, 8), None);
+        assert_eq!(slot, Some((7, sent_at)));
+        assert_eq!(take_keepalive_rtt(&mut slot, 7), Some(sent_at));
+        assert_eq!(slot, None);
+        assert_eq!(take_keepalive_rtt(&mut slot, 7), None);
+    }
 }

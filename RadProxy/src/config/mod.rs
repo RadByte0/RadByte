@@ -306,6 +306,12 @@ pub struct ProxyConfigFile {
     /// Handle BungeeCord plugin messaging (`bungeecord:main` / `BungeeCord`).
     #[serde(default = "default_true")]
     pub bungeecord_messaging: bool,
+    /// Allow backend-initiated privileged BungeeCord actions affecting
+    /// other players or all servers (`KickPlayer`, broadcast `Message`,
+    /// `ConnectOther`, `Forward`/`ForwardToPlayer`). Set `false` when
+    /// backends are not fully trusted.
+    #[serde(default = "default_true")]
+    pub backend_privileged_actions: bool,
     /// Optional `minecraft:brand` override shown in F3 (e.g., `"RadProxy"`).
     #[serde(default)]
     pub proxy_brand: Option<String>,
@@ -531,6 +537,7 @@ impl Default for ProxyConfigFile {
             load_balance_strategy: LoadBalanceStrategy::LeastPlayers,
             server_groups: HashMap::new(),
             bungeecord_messaging: true,
+            backend_privileged_actions: true,
             proxy_brand: Some("RadProxy".into()),
             seamless_restart: true,
             seamless_restart_timeout_secs: default_seamless_restart_timeout_secs(),
@@ -668,6 +675,9 @@ pub struct ProxyConfig {
     pub server_groups: HashMap<String, Vec<String>>,
     /// Handle BungeeCord plugin messaging (`bungeecord:main`).
     pub bungeecord_messaging: bool,
+    /// Allow backend-initiated privileged BungeeCord actions affecting
+    /// other players or all servers.
+    pub backend_privileged_actions: bool,
     /// Optional `minecraft:brand` override shown in F3.
     pub proxy_brand: Option<String>,
     /// Hold players in-world and reconnect automatically when the backend restarts.
@@ -1004,6 +1014,7 @@ impl ProxyConfig {
             load_balance_strategy: raw.load_balance_strategy,
             server_groups: raw.server_groups,
             bungeecord_messaging: raw.bungeecord_messaging,
+            backend_privileged_actions: raw.backend_privileged_actions,
             proxy_brand: raw.proxy_brand.filter(|s| !s.trim().is_empty()),
             seamless_restart: raw.seamless_restart,
             seamless_restart_timeout_secs: raw.seamless_restart_timeout_secs.clamp(1, 300),
@@ -1201,8 +1212,12 @@ forwarding_secret = {forwarding_secret:?}
         out.push_str("# proxy_brand = \"RadProxy\"\n");
     }
     out.push_str(&format!(
-        "bungeecord_messaging = {}  # Handle bungeecord:main plugin channel\n\n",
+        "bungeecord_messaging = {}  # Handle bungeecord:main plugin channel\n",
         file.bungeecord_messaging
+    ));
+    out.push_str(&format!(
+        "backend_privileged_actions = {}  # Allow backend KickPlayer/broadcast Message/ConnectOther/Forward actions\n\n",
+        file.backend_privileged_actions
     ));
 
     out.push_str(&format!(
@@ -1686,8 +1701,12 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
         out.push_str("# proxy-brand=RadProxy\n");
     }
     out.push_str(&format!(
-        "bungeecord-messaging={}\n\n",
+        "bungeecord-messaging={}\n",
         file.bungeecord_messaging
+    ));
+    out.push_str(&format!(
+        "backend-privileged-actions={}\n\n",
+        file.backend_privileged_actions
     ));
 
     out.push_str("# Security and rate limits\n");
@@ -2085,6 +2104,11 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
                 cfg.bungeecord_messaging = val
                     .parse()
                     .map_err(|_| format!("line {}: invalid bungeecord-messaging", idx + 1))?;
+            }
+            "backend-privileged-actions" => {
+                cfg.backend_privileged_actions = val
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid backend-privileged-actions", idx + 1))?;
             }
             "proxy-brand" => {
                 cfg.proxy_brand = if val.is_empty() {

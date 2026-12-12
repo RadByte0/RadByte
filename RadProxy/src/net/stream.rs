@@ -10,8 +10,8 @@ use tokio::net::TcpStream;
 
 /// Wraps a [`TcpStream`] with an optional [`MinecraftCipher`] so `copy_bidirectional`
 /// and framed packet I/O work seamlessly before and after encryption is enabled.
-pub struct EncryptedStream {
-    inner: TcpStream,
+pub struct EncryptedStream<S = TcpStream> {
+    inner: S,
     cipher: Option<MinecraftCipher>,
     /// Encrypted bytes not yet accepted by the socket. Retained across
     /// partial writes/Pending so retries never re-copy or re-encrypt
@@ -27,18 +27,22 @@ pub struct EncryptedStream {
 }
 
 fn plaintext_hash<'a>(slices: impl Iterator<Item = &'a [u8]>) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // FNV-1a: deterministic across calls (DefaultHasher is randomly
+    // keyed per instance and must NOT be used for retry matching).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for slice in slices {
-        hasher.write(slice);
+        for &byte in slice {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
-    hasher.finish()
+    hash
 }
 
-impl EncryptedStream {
-    /// Creates a new unencrypted [`EncryptedStream`].
+impl<S> EncryptedStream<S> {
+    /// Creates a new unencrypted [`EncryptedStream`] over `inner`.
     #[must_use]
-    pub fn new(inner: TcpStream) -> Self {
+    pub fn new(inner: S) -> Self {
         Self {
             inner,
             cipher: None,
@@ -60,11 +64,11 @@ impl EncryptedStream {
         self.cipher.as_ref().map(MinecraftCipher::snapshot)
     }
 
-    /// Restores an [`EncryptedStream`] from a [`TcpStream`] and optional [`MinecraftCipherState`].
+    /// Restores an [`EncryptedStream`] over `inner` and optional [`MinecraftCipherState`].
     #[allow(dead_code)]
     #[must_use]
     pub fn from_cipher_state(
-        inner: TcpStream,
+        inner: S,
         state: Option<rad_core::security::crypto::MinecraftCipherState>,
     ) -> Self {
         Self {
@@ -77,9 +81,9 @@ impl EncryptedStream {
         }
     }
 
-    /// Consumes the [`EncryptedStream`] and returns the underlying [`TcpStream`].
+    /// Consumes the [`EncryptedStream`] and returns the underlying stream.
     #[must_use]
-    pub fn into_inner(self) -> TcpStream {
+    pub fn into_inner(self) -> S {
         debug_assert!(
             self.pending_off >= self.pending.len(),
             "into_inner discards retained encrypted output; flush first"
@@ -94,7 +98,9 @@ impl EncryptedStream {
     pub fn pending_is_empty(&self) -> bool {
         self.pending_off >= self.pending.len()
     }
+}
 
+impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
     /// Drains retained encrypted bytes. The cipher has already advanced
     /// past all of them; the caller has not yet received an `Ok`, so
     /// this returns `Pending` until everything is on the socket and
@@ -125,7 +131,7 @@ impl EncryptedStream {
     }
 }
 
-impl AsyncRead for EncryptedStream {
+impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -145,7 +151,7 @@ impl AsyncRead for EncryptedStream {
     }
 }
 
-impl AsyncWrite for EncryptedStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -301,6 +307,103 @@ mod tests {
         let mut cipher = MinecraftCipher::new(&[7u8; 16]);
         cipher.decrypt(&mut raw);
         assert_eq!(&raw, b"hello world");
+    }
+
+    /// Inner stream that alternates Pending / small partial accepts.
+    struct PartialWriter {
+        accepted: Vec<u8>,
+        max_chunk: usize,
+        allow: bool,
+    }
+
+    impl AsyncRead for PartialWriter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PartialWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.allow {
+                self.allow = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.allow = false;
+            let n = self.max_chunk.min(buf.len());
+            self.accepted.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_write_all_survives_partial_writes_and_pending() {
+        let mut enc = EncryptedStream::new(PartialWriter {
+            accepted: Vec::new(),
+            max_chunk: 7,
+            allow: false,
+        });
+        enc.enable_encryption(&[3u8; 16]);
+        let plaintext: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        enc.write_all(&plaintext).await.unwrap();
+        let accepted = enc.into_inner().accepted;
+        assert_eq!(accepted.len(), plaintext.len());
+        let mut cipher = MinecraftCipher::new(&[3u8; 16]);
+        let mut decoded = accepted.clone();
+        cipher.decrypt(&mut decoded);
+        assert_eq!(decoded, plaintext);
+    }
+
+    #[tokio::test]
+    async fn abandoned_encrypted_write_then_new_buffer_both_delivered() {
+        // Start a write, poll once manually (mock returns Pending,
+        // leaving bytes retained in pending), drop the future, then
+        // write a different buffer: pending bytes must be drained
+        // exactly once before the replacement is encrypted.
+        let mut enc2 = EncryptedStream::new(PartialWriter {
+            accepted: Vec::new(),
+            max_chunk: 4,
+            allow: false,
+        });
+        enc2.enable_encryption(&[5u8; 16]);
+        {
+            let mut fut =
+                std::future::poll_fn(|cx| Pin::new(&mut enc2).poll_write(cx, b"abandoned-data"));
+            futures_poll_once(&mut fut);
+        }
+        enc2.write_all(b"replacement!").await.unwrap();
+        let accepted = enc2.into_inner().accepted;
+        let mut cipher = MinecraftCipher::new(&[5u8; 16]);
+        let mut plain = accepted.clone();
+        cipher.decrypt(&mut plain);
+        assert_eq!(plain, b"abandoned-datareplacement!");
+    }
+
+    fn futures_poll_once<Fut: std::future::Future + Unpin>(fut: &mut Fut) {
+        use std::task::Context;
+        let waker = futures_test_waker();
+        let mut cx = Context::from_waker(&waker);
+        let _ = Pin::new(fut).poll(&mut cx);
+    }
+
+    fn futures_test_waker() -> std::task::Waker {
+        std::task::Waker::noop().clone()
     }
 
     #[tokio::test]

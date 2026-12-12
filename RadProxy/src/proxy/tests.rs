@@ -92,6 +92,7 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         load_balance_strategy: LoadBalanceStrategy::LeastPlayers,
         server_groups: HashMap::new(),
         bungeecord_messaging: true,
+        backend_privileged_actions: true,
         proxy_brand: Some("RadProxy".into()),
         seamless_restart: false,
         seamless_restart_timeout_secs: 5,

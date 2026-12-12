@@ -40,9 +40,10 @@ use rad_core::packet::login::{
     LoginPluginRequest, LoginPluginResponse, LoginStart, LoginSuccess, SetCompression,
 };
 use rad_core::packet::play::{
-    ChatCommand, ConfigurationAcknowledged, DeclareCommands, KeepAliveClientbound, MovePlayerPos,
-    MovePlayerPosRot, PlayClientboundPluginMessage, PlayDisconnect, PlayServerboundPluginMessage,
-    StartConfiguration, SynchronizePlayerPosition, SystemChatMessage,
+    ChatCommand, ConfigurationAcknowledged, DeclareCommands, KeepAliveClientbound,
+    KeepAliveServerbound, MovePlayerPos, MovePlayerPosRot, PlayClientboundPluginMessage,
+    PlayDisconnect, PlayServerboundPluginMessage, StartConfiguration, SynchronizePlayerPosition,
+    SystemChatMessage,
 };
 use rad_core::packet::status::{
     PingRequest, PlayerSample, PongResponse, StatusPayload, StatusPlayers, StatusRequest,
@@ -271,6 +272,17 @@ impl ProxyState {
     /// Hot-reloads the configured proxy file (`--config` or `radproxy.toml`).
     pub fn reload_current(&self) -> Result<usize> {
         self.reload(&self.config_path)
+    }
+
+    /// [`Self::reload_current`] on the blocking pool: reload does disk
+    /// IO and WASM compilation while holding std mutexes, so it must
+    /// not stall an async worker (or the forwarding loop awaiting it).
+    pub async fn reload_current_async(self: &Arc<Self>) -> Result<usize> {
+        let this = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || this.reload_current()).await {
+            Ok(res) => res,
+            Err(e) => Err(Error::InvalidString(format!("reload task panicked: {e}"))),
+        }
     }
 
     fn increment_server_player(&self, name: &str) {
@@ -1063,7 +1075,7 @@ impl ProxyState {
         )
         .ok()?;
         encode_packet(&StatusRequest, &mut out).ok()?;
-        stream.write_all(&out).await.ok()?;
+        write_all_deadline(&mut stream, &out).await.ok()?;
 
         let mut in_buf = BytesMut::with_capacity(1024);
         let frame = timeout(
@@ -1366,7 +1378,7 @@ async fn handle_status(
                 let Some(encoded) = state.status_frame(cfg, client_protocol).await else {
                     return;
                 };
-                if client.write_all(&encoded).await.is_err() {
+                if write_all_deadline(client, &encoded).await.is_err() {
                     return;
                 }
                 debug!(%peer_addr, "sent StatusResponse");
@@ -1388,7 +1400,7 @@ async fn handle_status(
                     ts[6],
                     ts[7],
                 ];
-                let _ = client.write_all(&pong_frame).await;
+                let _ = write_all_deadline(client, &pong_frame).await;
                 debug!(%peer_addr, "sent PongResponse");
                 return;
             }
@@ -1490,7 +1502,7 @@ async fn handle_status_stack(
                 let Some(encoded) = state.status_frame(cfg, client_protocol).await else {
                     return;
                 };
-                if client.write_all(&encoded).await.is_err() {
+                if write_all_deadline(client, &encoded).await.is_err() {
                     return;
                 }
                 debug!(%peer_addr, "sent StatusResponse");
@@ -1513,7 +1525,7 @@ async fn handle_status_stack(
                     ts[6],
                     ts[7],
                 ];
-                let _ = client.write_all(&pong_frame).await;
+                let _ = write_all_deadline(client, &pong_frame).await;
                 debug!(%peer_addr, "sent PongResponse");
                 return;
             }

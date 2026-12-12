@@ -46,7 +46,7 @@ pub(super) async fn handle_login(
     peer_addr: SocketAddr,
     handshake: &Handshake,
     mut target_backend: Option<SocketAddr>,
-    state: &ProxyState,
+    state: &Arc<ProxyState>,
     cfg: &ProxyConfig,
     radons: &RadonManager,
 ) {
@@ -390,7 +390,11 @@ pub(super) async fn handle_login(
         } else {
             encode_packet(&login, &mut initial_out)
         };
-        if login_encoded.is_err() || backend.write_all(&initial_out).await.is_err() {
+        if login_encoded.is_err()
+            || super::write_all_deadline(&mut backend, &initial_out)
+                .await
+                .is_err()
+        {
             break;
         }
 
@@ -895,7 +899,7 @@ async fn send_hold_chat(
     };
     let mut out = BytesMut::new();
     encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
-    client.write_all(&out).await?;
+    super::write_all_deadline(client, &out).await?;
     Ok(())
 }
 
@@ -922,7 +926,7 @@ async fn send_freeze_position(
     };
     let mut out = BytesMut::new();
     encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
-    client.write_all(&out).await?;
+    super::write_all_deadline(client, &out).await?;
     Ok(())
 }
 
@@ -1023,7 +1027,7 @@ async fn hold_joining_player_until_backend_ready(
                         client_compression.map(|c| c.threshold),
                     )
                     .is_err()
-                        || client.write_all(&out).await.is_err()
+                        || super::write_all_deadline(client, &out).await.is_err()
                     {
                         return JoinHoldResult::ClientClosed;
                     }
@@ -1096,7 +1100,7 @@ async fn hold_player_during_restart(
         let mut out = BytesMut::new();
         if encode_packet_with_compression(&pkt, &mut out, client_compression.map(|c| c.threshold))
             .is_err()
-            || client.write_all(&out).await.is_err()
+            || super::write_all_deadline(client, &out).await.is_err()
         {
             return HoldResult::ClientClosed;
         }
@@ -1130,7 +1134,7 @@ async fn hold_player_during_restart(
                     &mut out,
                     client_compression.map(|c| c.threshold),
                 );
-                let _ = client.write_all(&out).await;
+                let _ = super::write_all_deadline(client, &out).await;
             }
             return HoldResult::Timeout;
         }
@@ -1172,7 +1176,7 @@ async fn hold_player_during_restart(
                             &mut out,
                             client_compression.map(|c| c.threshold),
                         );
-                        let _ = client.write_all(&out).await;
+                        let _ = super::write_all_deadline(client, &out).await;
                     }
                     if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
                         return HoldResult::Reconnected(probe);
@@ -1187,7 +1191,7 @@ async fn hold_player_during_restart(
                     &KeepAliveClientbound { id: ka_id },
                     &mut out,
                     client_compression.map(|c| c.threshold),
-                ).is_err() || client.write_all(&out).await.is_err() {
+                ).is_err() || super::write_all_deadline(client, &out).await.is_err() {
                     return HoldResult::ClientClosed;
                 }
                 let _ = send_hold_chat(client, client_compression, &cfg.seamless_restart_message, true).await;
@@ -1206,7 +1210,7 @@ async fn hold_player_during_restart(
                     )
                     .is_ok()
                     {
-                        let _ = client.write_all(&bar_out).await;
+                        let _ = super::write_all_deadline(client, &bar_out).await;
                     }
                 }
             }
@@ -1443,7 +1447,9 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                     let mut init_out = BytesMut::with_capacity(256);
                     if encode_packet(&forwarded, &mut init_out).is_err()
                         || encode_packet(&ls, &mut init_out).is_err()
-                        || new_backend.write_all(&init_out).await.is_err()
+                        || super::write_all_deadline(&mut new_backend, &init_out)
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -1517,7 +1523,9 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                     let mut init_out = BytesMut::new();
                                     if encode_packet(&hs, &mut init_out).is_err()
                                         || encode_packet(&ls, &mut init_out).is_err()
-                                        || new_stream.write_all(&init_out).await.is_err()
+                                        || super::write_all_deadline(&mut new_stream, &init_out)
+                                            .await
+                                            .is_err()
                                     {
                                         break;
                                     }
@@ -1579,7 +1587,12 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                                 b_comp.map(|c| c.threshold),
                                             )
                                             .is_err()
-                                                || new_stream.write_all(&r_out).await.is_err()
+                                                || super::write_all_deadline(
+                                                    &mut new_stream,
+                                                    &r_out,
+                                                )
+                                                .await
+                                                .is_err()
                                             {
                                                 break;
                                             }
@@ -1591,7 +1604,12 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                                 b_comp.map(|c| c.threshold),
                                             )
                                             .is_ok()
-                                                && new_stream.write_all(&ack_out).await.is_ok()
+                                                && super::write_all_deadline(
+                                                    &mut new_stream,
+                                                    &ack_out,
+                                                )
+                                                .await
+                                                .is_ok()
                                             {
                                                 login_ok = true;
                                             }
@@ -1762,7 +1780,9 @@ pub(super) async fn authenticate_online_client(
     };
 
     let mut out = BytesMut::new();
-    if encode_packet(&enc_req, &mut out).is_err() || client.write_all(&out).await.is_err() {
+    if encode_packet(&enc_req, &mut out).is_err()
+        || super::write_all_deadline(client, &out).await.is_err()
+    {
         return Err(TextComponent::text("Failed to send encryption request.").color("red"));
     }
 
@@ -1913,7 +1933,7 @@ pub(super) async fn negotiate_initial_backend_login(
                         backend_compression.map(|c| c.threshold),
                     )
                     .is_err()
-                        || backend.write_all(&out).await.is_err()
+                        || super::write_all_deadline(backend, &out).await.is_err()
                     {
                         return None;
                     }
@@ -1927,7 +1947,7 @@ pub(super) async fn negotiate_initial_backend_login(
                         client_compression.map(|c| c.threshold),
                     )
                     .is_err()
-                        || client.write_all(&out).await.is_err()
+                        || super::write_all_deadline(client, &out).await.is_err()
                     {
                         return None;
                     }
@@ -1944,7 +1964,7 @@ pub(super) async fn negotiate_initial_backend_login(
                     client_compression.map(|c| c.threshold),
                 )
                 .is_err()
-                    || client.write_all(&out).await.is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
                 {
                     return None;
                 }
@@ -1972,7 +1992,7 @@ pub(super) async fn negotiate_initial_backend_login(
                         &mut comp_out,
                     )
                     .is_err()
-                        || client.write_all(&comp_out).await.is_err()
+                        || super::write_all_deadline(client, &comp_out).await.is_err()
                     {
                         return None;
                     }
@@ -1987,7 +2007,7 @@ pub(super) async fn negotiate_initial_backend_login(
                     client_compression.map(|c| c.threshold),
                 )
                 .is_err()
-                    || client.write_all(&out).await.is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
                 {
                     return None;
                 }
@@ -2020,7 +2040,7 @@ pub(super) async fn negotiate_initial_backend_login(
                     client_compression.map(|c| c.threshold),
                 )
                 .is_err()
-                    || client.write_all(&out).await.is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
                 {
                     return None;
                 }
@@ -2097,7 +2117,7 @@ async fn complete_backend_login_for_switch(
                     backend_compression.map(|c| c.threshold),
                 )
                 .is_err()
-                    || backend.write_all(&out).await.is_err()
+                    || super::write_all_deadline(backend, &out).await.is_err()
                 {
                     return None;
                 }
@@ -2121,7 +2141,7 @@ async fn complete_backend_login_for_switch(
                     backend_compression.map(|c| c.threshold),
                 )
                 .is_err()
-                    || backend.write_all(&out).await.is_err()
+                    || super::write_all_deadline(backend, &out).await.is_err()
                 {
                     return None;
                 }
@@ -2156,7 +2176,7 @@ pub async fn begin_server_switch(
         &mut out,
         compression.map(|c| c.threshold),
     )?;
-    client.write_all(&out).await?;
+    super::write_all_deadline(client, &out).await?;
 
     // Wait for client's Play `ConfigurationAcknowledged` (`0x10` in 777), ignoring any
     // in-flight Play packets sent by the client before it processed `StartConfiguration`.
@@ -2193,7 +2213,7 @@ pub(super) async fn send_login_disconnect(
     if let Ok(pkt) = LoginDisconnect::from_text(reason) {
         let mut out = BytesMut::new();
         if encode_packet_with_compression(&pkt, &mut out, compression_threshold).is_ok() {
-            let _ = client.write_all(&out).await;
+            let _ = super::write_all_deadline(client, &out).await;
         }
     }
 }

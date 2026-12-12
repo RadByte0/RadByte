@@ -93,6 +93,10 @@ pub struct WasmRadon {
     config: String,
     engine: Engine,
     module: Module,
+    /// Host-function linker built once at load; `instantiate` takes
+    /// `&self`, so per-hook rebuilds (5 func_wrap registrations) are
+    /// pure waste on the login hot path.
+    linker: Linker<WasmHostState>,
 }
 
 impl WasmRadon {
@@ -113,12 +117,14 @@ impl WasmRadon {
         let engine = Engine::new(&cfg);
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
+        let linker = Self::build_linker(&engine);
 
         Ok(Self {
             name: name.into(),
             config,
             engine,
             module,
+            linker,
         })
     }
 
@@ -181,8 +187,7 @@ impl WasmRadon {
         if store.set_fuel(WASM_HOOK_FUEL).is_err() {
             return (None, None);
         }
-        let linker = Self::build_linker(&self.engine);
-        let Ok(pre) = linker.instantiate(&mut store, &self.module) else {
+        let Ok(pre) = self.linker.instantiate(&mut store, &self.module) else {
             return (None, None);
         };
         let Ok(instance) = pre.start(&mut store) else {

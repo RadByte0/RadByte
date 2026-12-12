@@ -80,6 +80,45 @@ pub enum BungeeRequest {
     },
 }
 
+impl BungeeRequest {
+    /// True for backend requests that affect players other than the
+    /// sender (or every server): kicking/moving/messaging others or
+    /// injecting plugin messages across the network. Gated by
+    /// `backend_privileged_actions` so untrusted backends cannot
+    /// weaponize the proxy against the whole network.
+    #[must_use]
+    pub fn is_privileged(&self) -> bool {
+        match self {
+            BungeeRequest::KickPlayer { .. }
+            | BungeeRequest::ConnectOther { .. }
+            | BungeeRequest::Forward { .. }
+            | BungeeRequest::ForwardToPlayer { .. } => true,
+            BungeeRequest::Message { player, .. } => player.eq_ignore_ascii_case("ALL"),
+            _ => false,
+        }
+    }
+
+    /// Wire subcommand name (for logging without dumping payloads).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            BungeeRequest::Connect { .. } => "Connect",
+            BungeeRequest::ConnectOther { .. } => "ConnectOther",
+            BungeeRequest::Ip => "IP",
+            BungeeRequest::PlayerCount { .. } => "PlayerCount",
+            BungeeRequest::PlayerList { .. } => "PlayerList",
+            BungeeRequest::GetServers => "GetServers",
+            BungeeRequest::Message { .. } => "Message",
+            BungeeRequest::KickPlayer { .. } => "KickPlayer",
+            BungeeRequest::Uuid => "UUID",
+            BungeeRequest::UuidOther { .. } => "UUIDOther",
+            BungeeRequest::ServerIp { .. } => "ServerIP",
+            BungeeRequest::Forward { .. } => "Forward",
+            BungeeRequest::ForwardToPlayer { .. } => "ForwardToPlayer",
+        }
+    }
+}
+
 fn read_bungee_utf(buf: &mut &[u8]) -> Option<String> {
     if buf.remaining() < 2 {
         return None;
@@ -457,6 +496,73 @@ mod tests {
                 channel: "MyPlugin".into(),
                 data: b"hello".to_vec()
             })
+        );
+    }
+
+    #[test]
+    fn privileged_actions_classification() {
+        assert!(
+            BungeeRequest::KickPlayer {
+                player: "Alex".into(),
+                reason: "x".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::ConnectOther {
+                player: "Alex".into(),
+                server: "lobby".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::Forward {
+                server: "ALL".into(),
+                channel: "c".into(),
+                data: Vec::new()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::ForwardToPlayer {
+                player: "Alex".into(),
+                channel: "c".into(),
+                data: Vec::new()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::Message {
+                player: "ALL".into(),
+                message: "hi".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::Message {
+                player: "all".into(),
+                message: "hi".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            !BungeeRequest::Message {
+                player: "Alex".into(),
+                message: "hi".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            !BungeeRequest::Connect {
+                server: "lobby".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            !BungeeRequest::PlayerList {
+                server: "ALL".into()
+            }
+            .is_privileged()
         );
     }
 }
