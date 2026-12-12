@@ -124,14 +124,24 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
             .and_then(|r| r.error_for_status())
         {
             let dest = api_dir.join(local_name);
-            if stream_reader_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
-                match verify_staged_binary_checksum(&dl_client, &url, &dest) {
-                    Ok(()) => {
-                        let _ = std::fs::write(&api_tag_marker, &latest_tag);
-                        tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
-                    }
+            // Download to a staging file and verify BEFORE replacing the
+            // installed runtime: a checksum failure must leave the
+            // previously working library untouched.
+            let staging = dest.with_extension("download");
+            if stream_reader_to_file(resp, &staging, 32 * 1024 * 1024, false).is_ok() {
+                match verify_staged_binary_checksum(&dl_client, &url, &staging) {
+                    Ok(()) => match std::fs::rename(&staging, &dest) {
+                        Ok(()) => {
+                            let _ = std::fs::write(&api_tag_marker, &latest_tag);
+                            tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&staging);
+                            tracing::warn!(error = %e, "failed to install verified RadAPI runtime");
+                        }
+                    },
                     Err(e) => {
-                        tracing::warn!(error = %e, "RadAPI runtime checksum verification failed; not loading it");
+                        tracing::warn!(error = %e, "RadAPI runtime checksum verification failed; keeping previous runtime");
                     }
                 }
             }

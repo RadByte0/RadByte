@@ -2404,6 +2404,7 @@ fn transfer_or_kick_all_routes_by_protocol_version() {
         777,
         "127.0.0.1".into(),
         25565,
+        "127.0.0.1:25565".parse().unwrap(),
         tx_modern,
     );
     state.register_player(
@@ -2413,6 +2414,7 @@ fn transfer_or_kick_all_routes_by_protocol_version() {
         765,
         "127.0.0.1".into(),
         25565,
+        "127.0.0.1:25565".parse().unwrap(),
         tx_legacy,
     );
 
@@ -3031,6 +3033,7 @@ fn set_available_update_notifies_admins_once_per_tag() {
         PROTOCOL_VERSION,
         String::new(),
         0,
+        "127.0.0.1:25565".parse().unwrap(),
         admin_tx,
     );
     state.register_player(
@@ -3040,6 +3043,7 @@ fn set_available_update_notifies_admins_once_per_tag() {
         PROTOCOL_VERSION,
         String::new(),
         0,
+        "127.0.0.1:25565".parse().unwrap(),
         user_tx,
     );
 

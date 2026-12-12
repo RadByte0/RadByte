@@ -329,6 +329,8 @@ pub fn merge_declare_commands(mut backend: DeclareCommands, is_admin: bool) -> D
     backend.nodes[backend_root].children = kept_children;
 
     // Proxy index 0 is skipped; proxy index `i >= 1` maps to `base + i - 1`.
+    // Root children are captured before the move (no second tree build).
+    let proxy_root_children = proxy.nodes[0].children.clone();
     let offset = backend.nodes.len() as i32 - 1;
     for mut node in proxy.nodes.into_iter().skip(1) {
         for child in &mut node.children {
@@ -336,8 +338,7 @@ pub fn merge_declare_commands(mut backend: DeclareCommands, is_admin: bool) -> D
         }
         backend.nodes.push(node);
     }
-    let proxy_tree = build_proxy_declare_commands(is_admin);
-    for child in &proxy_tree.nodes[0].children {
+    for child in &proxy_root_children {
         backend.nodes[backend_root]
             .children
             .push(VarInt(child.0 + offset));

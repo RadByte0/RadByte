@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Builds a session compression config whose uncompressed-size cap is
+/// the proxy's configured `max_packet_size` (not RadCore's 8 MiB default),
+/// keeping inner/outer frame limits coherent across negotiate/restore.
+pub(super) fn compression_config(threshold: usize, max_packet_size: usize) -> CompressionConfig {
+    CompressionConfig {
+        threshold,
+        max_uncompressed_size: max_packet_size,
+    }
+}
+
 /// Validates handshake and `LoginStart` fields before RSA decryption or Mojang API calls.
 pub(crate) fn validate_login_pre_auth(
     handshake: &Handshake,
@@ -77,13 +87,16 @@ pub(super) async fn handle_login(
 
     if let Err(msg) = validate_login_pre_auth(handshake, &login) {
         let reason = TextComponent::text(msg).color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
-    if cfg.banned_ips.contains(&peer_addr.ip()) {
+    if cfg
+        .banned_ips
+        .contains(&crate::config::canonical_ip(peer_addr.ip()))
+    {
         let reason = TextComponent::text("Your IP address is banned from this proxy.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
@@ -95,7 +108,7 @@ pub(super) async fn handle_login(
                 .metrics
                 .blocked_by_radon
                 .fetch_add(1, Ordering::Relaxed);
-            send_login_disconnect(&mut client, &reason).await;
+            send_login_disconnect(&mut client, &reason, None).await;
             return;
         }
     }
@@ -107,7 +120,7 @@ pub(super) async fn handle_login(
         {
             Ok(id) => id,
             Err(reason) => {
-                send_login_disconnect(&mut client, &reason).await;
+                send_login_disconnect(&mut client, &reason, None).await;
                 return;
             }
         }
@@ -127,19 +140,19 @@ pub(super) async fn handle_login(
 
     if cfg.banned_players.contains(&lower_name) {
         let reason = TextComponent::text("You are banned from this proxy.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
     if cfg.maintenance_mode && !is_admin {
         let reason = TextComponent::text(&cfg.maintenance_kick_message).color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
     if cfg.whitelist_enabled && !is_admin && !cfg.whitelist.contains(&lower_name) {
         let reason = TextComponent::text("You are not whitelisted on this server.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
@@ -148,7 +161,7 @@ pub(super) async fn handle_login(
         && state.online_players.load(Ordering::Relaxed) >= cfg.max_players
     {
         let reason = TextComponent::text("The server is currently full.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
@@ -158,7 +171,7 @@ pub(super) async fn handle_login(
         } else {
             let reason =
                 TextComponent::text("You are already connected to this proxy.").color("red");
-            send_login_disconnect(&mut client, &reason).await;
+            send_login_disconnect(&mut client, &reason, None).await;
             return;
         }
     }
@@ -170,7 +183,7 @@ pub(super) async fn handle_login(
         let reason =
             TextComponent::text(format!("You do not have permission to join '{fh_name}'."))
                 .color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
     let Some((mut current_server, mut backend_addr)) = forced_host_match
@@ -181,7 +194,7 @@ pub(super) async fn handle_login(
         let reason = TextComponent::text("RadProxy is online! ")
             .color("aqua")
             .extra(TextComponent::text("No backend server configured yet.").color("gray"));
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     };
 
@@ -191,19 +204,27 @@ pub(super) async fn handle_login(
     let live_cfg = state.current_config();
     let cfg = &*live_cfg;
     let is_admin = cfg.admins.contains(&lower_name);
+    if cfg
+        .banned_ips
+        .contains(&crate::config::canonical_ip(peer_addr.ip()))
+    {
+        let reason = TextComponent::text("Your IP address is banned from this proxy.").color("red");
+        send_login_disconnect(&mut client, &reason, None).await;
+        return;
+    }
     if cfg.banned_players.contains(&lower_name) {
         let reason = TextComponent::text("You are banned from this proxy.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
     if cfg.maintenance_mode && !is_admin {
         let reason = TextComponent::text(&cfg.maintenance_kick_message).color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
     if cfg.whitelist_enabled && !is_admin && !cfg.whitelist.contains(&lower_name) {
         let reason = TextComponent::text("You are not whitelisted on this server.").color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     }
 
@@ -220,7 +241,13 @@ pub(super) async fn handle_login(
         mpsc::UnboundedSender<PlayerControl>,
     )> = None;
     let mut full_reject = false;
-    for attempt in 0..50 {
+    // Retry budget must exceed the kicked session's disconnect-flush
+    // deadline (10 s write timeout) or replacement logins at a full
+    // server would always lose the race.
+    let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         match state.try_register_player(
             identity.username.clone(),
@@ -229,6 +256,7 @@ pub(super) async fn handle_login(
             handshake.protocol_version.0,
             handshake.server_address.clone(),
             handshake.server_port,
+            peer_addr,
             control_tx.clone(),
             max_claim,
         ) {
@@ -241,10 +269,13 @@ pub(super) async fn handle_login(
                 break;
             }
             super::RegisterClaim::Duplicate => {
-                if attempt == 0 && cfg.kick_existing_players {
+                if attempt == 1 && cfg.kick_existing_players {
                     state.kick_player(&identity.username, "You logged in from another location.");
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                if tokio::time::Instant::now() >= claim_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
     }
@@ -255,7 +286,7 @@ pub(super) async fn handle_login(
             "You are already connected to this proxy."
         };
         let reason = TextComponent::text(msg).color("red");
-        send_login_disconnect(&mut client, &reason).await;
+        send_login_disconnect(&mut client, &reason, None).await;
         return;
     };
     state.online_players.fetch_add(1, Ordering::Relaxed);
@@ -313,6 +344,8 @@ pub(super) async fn handle_login(
                     backend_addr,
                     cfg,
                     &state.backend_probes,
+                    &state.metrics,
+                    &mut control_rx,
                 )
                 .await
                 {
@@ -361,7 +394,7 @@ pub(super) async fn handle_login(
             break;
         }
 
-        let (backend_compression, initial_backend_buf, backend_state) = if client_state
+        let (backend_compression, initial_backend_buf, mut backend_state) = if client_state
             == WireState::Configuration
         {
             let Some((backend_comp, buf)) =
@@ -403,10 +436,10 @@ pub(super) async fn handle_login(
             &mut read_buf,
             initial_backend_buf,
             &mut client_state,
-            backend_state,
+            &mut backend_state,
             client_compression,
             backend_compression,
-            pending_chat.take(),
+            &mut pending_chat,
             state,
             peer_addr,
             &identity.username,
@@ -488,6 +521,8 @@ pub(super) async fn handle_login(
                         last_pos,
                         cfg,
                         &state.backend_probes,
+                        &state.metrics,
+                        &mut control_rx,
                     )
                     .await
                     {
@@ -567,6 +602,16 @@ pub(super) async fn handle_login(
             }
             ProxyExit::Closed => break,
             ProxyExit::HotUpgradeExport { backend_buf } => {
+                // Drain retained encrypted output before exporting cipher
+                // state: encrypt_iv already advanced past pending bytes.
+                match tokio::time::timeout(std::time::Duration::from_secs(5), client.flush()).await
+                {
+                    Ok(Ok(())) if client.pending_is_empty() => {}
+                    _ => {
+                        tracing::warn!(username = %identity.username, "hot-upgrade export aborted: encrypted output could not be flushed");
+                        return;
+                    }
+                }
                 let client_cipher = client.cipher_state();
                 let client_std = client.into_inner().into_std().ok();
                 let backend_std = backend.into_std().ok();
@@ -613,12 +658,24 @@ pub(super) async fn handle_login(
                         client_cipher,
                         backend_cipher: None,
                         properties: identity.properties.clone(),
-                        client_buf: Vec::new(),
+                        client_buf: read_buf.to_vec(),
                         backend_buf: backend_buf.to_vec(),
                         client_fd,
                         backend_fd,
                         client_wsa_protocol_info,
                         backend_wsa_protocol_info,
+                        client_state: wire_state_code(client_state),
+                        backend_state: wire_state_code(backend_state),
+                        last_pos_x: last_pos.x,
+                        last_pos_y: last_pos.y,
+                        last_pos_z: last_pos.z,
+                        last_pos_yaw: last_pos.yaw,
+                        last_pos_pitch: last_pos.pitch,
+                        last_pos_valid: last_pos.valid,
+                        pending_chat: pending_chat.clone(),
+                        return_target: return_target.clone(),
+                        handshake_host: handshake.server_address.clone(),
+                        handshake_port: handshake.server_port,
                     });
                     if sent {
                         std::mem::forget(c_stream);
@@ -666,6 +723,23 @@ enum HoldResult {
     Reconnected(TcpStream),
     Timeout,
     ClientClosed,
+}
+
+/// RAII gauge for `held_sessions`: +1 on creation, -1 on drop (every
+/// hold-loop exit path).
+struct HeldSessionGuard<'a>(&'a crate::metrics::ProxyMetrics);
+
+impl<'a> HeldSessionGuard<'a> {
+    fn new(metrics: &'a crate::metrics::ProxyMetrics) -> Self {
+        metrics.held_sessions.fetch_add(1, Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for HeldSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.held_sessions.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Share only in-flight checks, so a mass disconnect doesn't open one probe per player.
@@ -869,7 +943,10 @@ async fn hold_joining_player_until_backend_ready(
     backend_addr: SocketAddr,
     cfg: &ProxyConfig,
     probes: &BackendProbes,
+    metrics: &crate::metrics::ProxyMetrics,
+    control_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
 ) -> JoinHoldResult {
+    let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
         cfg.hold.max_hold_seconds
     } else {
@@ -900,6 +977,11 @@ async fn hold_joining_player_until_backend_ready(
             return JoinHoldResult::Timeout;
         }
         tokio::select! {
+            ctrl = control_rx.recv() => {
+                if matches!(ctrl, Some(PlayerControl::Kick(_))) {
+                    return JoinHoldResult::ClientClosed;
+                }
+            }
             _ = poll_tick.tick() => {
                 if tokio::time::Instant::now() < cooldown_until {
                     continue;
@@ -960,6 +1042,7 @@ async fn hold_joining_player_until_backend_ready(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hold_player_during_restart(
     client: &mut EncryptedStream,
     read_buf: &mut BytesMut,
@@ -968,7 +1051,10 @@ async fn hold_player_during_restart(
     last_pos: PlayerHoldPos,
     cfg: &ProxyConfig,
     probes: &BackendProbes,
+    metrics: &crate::metrics::ProxyMetrics,
+    control_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
 ) -> HoldResult {
+    let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
         cfg.hold.max_hold_seconds
     } else {
@@ -1049,6 +1135,11 @@ async fn hold_player_during_restart(
             return HoldResult::Timeout;
         }
         tokio::select! {
+            ctrl = control_rx.recv() => {
+                if matches!(ctrl, Some(PlayerControl::Kick(_))) {
+                    return HoldResult::ClientClosed;
+                }
+            }
             _ = poll_tick.tick() => {
                 if tokio::time::Instant::now() < cooldown_until {
                     continue;
@@ -1166,6 +1257,22 @@ pub(super) enum WireState {
     Play,
 }
 
+fn wire_state_code(state: WireState) -> u8 {
+    match state {
+        WireState::Login => 0,
+        WireState::Configuration => 1,
+        WireState::Play => 2,
+    }
+}
+
+fn wire_state_from_code(code: u8) -> WireState {
+    match code {
+        0 => WireState::Login,
+        1 => WireState::Configuration,
+        _ => WireState::Play,
+    }
+}
+
 /// Reconstructs and immediately resumes an adopted `Play` session from a hot-upgrade snapshot.
 pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state: Arc<ProxyState>) {
     #[cfg(unix)]
@@ -1228,8 +1335,9 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
             uuid,
             sess.target_server.clone(),
             sess.protocol_version,
-            String::new(),
-            0,
+            sess.handshake_host.clone(),
+            sess.handshake_port,
+            sess.peer_addr,
             control_tx.clone(),
         );
         state.online_players.fetch_add(1, Ordering::Relaxed);
@@ -1237,25 +1345,36 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
             state.increment_server_player(server_name);
         }
 
-        let backend_addr = backend.peer_addr().ok().or_else(|| {
+        let mut backend_addr = backend.peer_addr().ok().or_else(|| {
             sess.target_server
                 .as_deref()
                 .and_then(|s| cfg.servers.get(s).copied())
         });
-        let mut client_state = WireState::Play;
-        let mut backend_state = WireState::Play;
-        let mut last_pos = PlayerHoldPos::default();
+        let mut current_server = sess.target_server.clone();
+        let mut return_target = sess.return_target.clone();
+        let mut client_state = wire_state_from_code(sess.client_state);
+        let mut backend_state = wire_state_from_code(sess.backend_state);
+        let mut last_pos = PlayerHoldPos {
+            x: sess.last_pos_x,
+            y: sess.last_pos_y,
+            z: sess.last_pos_z,
+            yaw: sess.last_pos_yaw,
+            pitch: sess.last_pos_pitch,
+            valid: sess.last_pos_valid,
+        };
         let mut player_lang = PlayerLocaleState::default();
         let mut backend_buf_cur = backend_buf;
-        let mut pending_chat: Option<String> = if cfg
-            .admins
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&sess.username))
-        {
-            state.available_update_notice()
-        } else {
-            None
-        };
+        let mut pending_chat: Option<String> = sess.pending_chat.clone().or_else(|| {
+            if cfg
+                .admins
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&sess.username))
+            {
+                state.available_update_notice()
+            } else {
+                None
+            }
+        });
 
         loop {
             let live_cfg = state.config.load();
@@ -1265,28 +1384,87 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 &mut client_buf,
                 backend_buf_cur,
                 &mut client_state,
-                backend_state,
+                &mut backend_state,
                 client_compression,
                 backend_compression,
-                pending_chat.take(),
+                &mut pending_chat,
                 &state,
                 sess.peer_addr,
                 &sess.username,
-                sess.target_server.as_deref(),
+                current_server.as_deref(),
                 &mut control_rx,
                 &mut last_pos,
                 &mut player_lang,
-                false,
+                sess.protocol_version < 764,
                 sess.protocol_version,
-                None,
+                return_target.as_ref(),
                 &live_cfg,
             )
             .await;
 
-            if let Some(ref server_name) = sess.target_server {
+            if let Some(ref server_name) = current_server {
                 state.decrement_server_player(server_name);
             }
             match exit {
+                ProxyExit::Switch { name, addr } => {
+                    state
+                        .metrics
+                        .server_switches
+                        .fetch_add(1, Ordering::Relaxed);
+                    info!(peer_addr = %sess.peer_addr, username = %sess.username, %addr, server = %name, "switching backend server");
+                    return_target = None;
+                    client_state = WireState::Configuration;
+                    let Some((conn_name, conn_addr, mut new_backend)) =
+                        connect_with_fallback(&sess.username, Some(&name), addr, &live_cfg).await
+                    else {
+                        break;
+                    };
+                    current_server = conn_name;
+                    backend_addr = Some(conn_addr);
+                    state.update_player_server(&sess.username, current_server.clone());
+                    let _ = new_backend.set_nodelay(true);
+                    let identity = PlayerIdentity {
+                        uuid,
+                        username: sess.username.clone(),
+                        properties: sess.properties.clone(),
+                    };
+                    let hs = Handshake {
+                        protocol_version: VarInt(sess.protocol_version),
+                        server_address: conn_addr.ip().to_string(),
+                        server_port: conn_addr.port(),
+                        next_state: ConnectionState::Login,
+                    };
+                    let forwarded =
+                        format_forwarded_handshake(&hs, sess.peer_addr, &identity, &live_cfg);
+                    let ls = LoginStart {
+                        username: sess.username.clone(),
+                        player_uuid: uuid,
+                    };
+                    let mut init_out = BytesMut::with_capacity(256);
+                    if encode_packet(&forwarded, &mut init_out).is_err()
+                        || encode_packet(&ls, &mut init_out).is_err()
+                        || new_backend.write_all(&init_out).await.is_err()
+                    {
+                        break;
+                    }
+                    let Some((comp, buf)) = complete_backend_login_for_switch(
+                        &mut new_backend,
+                        sess.peer_addr,
+                        &identity,
+                        &live_cfg,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    backend = new_backend;
+                    backend_compression = comp;
+                    backend_buf_cur = buf;
+                    backend_state = WireState::Configuration;
+                    if let Some(ref server_name) = current_server {
+                        state.increment_server_player(server_name);
+                    }
+                }
                 ProxyExit::BackendClosed { kick_reason } if live_cfg.seamless_restart => {
                     if let Some(b_addr) = backend_addr {
                         let reason_matches = kick_reason.as_ref().is_some_and(|r| {
@@ -1319,6 +1497,8 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                 last_pos,
                                 &live_cfg,
                                 &state.backend_probes,
+                                &state.metrics,
+                                &mut control_rx,
                             )
                             .await
                             {
@@ -1430,7 +1610,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                         player_lang.effective(),
                                         rad_core::i18n::ClientMsg::Reconnected,
                                     ));
-                                    if let Some(ref server_name) = sess.target_server {
+                                    if let Some(ref server_name) = current_server {
                                         state.increment_server_player(server_name);
                                     }
                                     continue;
@@ -1442,6 +1622,15 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                     break;
                 }
                 ProxyExit::HotUpgradeExport { backend_buf } => {
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), client.flush())
+                        .await
+                    {
+                        Ok(Ok(())) if client.pending_is_empty() => {}
+                        _ => {
+                            tracing::warn!(username = %sess.username, "hot-upgrade export aborted: encrypted output could not be flushed");
+                            return;
+                        }
+                    }
                     let client_cipher = client.cipher_state();
                     let client_std = client.into_inner().into_std().ok();
                     let backend_std = backend.into_std().ok();
@@ -1479,10 +1668,11 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             peer_addr: sess.peer_addr,
                             username: sess.username.clone(),
                             uuid: sess.uuid,
-                            target_server: sess.target_server.clone(),
+                            target_server: current_server.clone(),
                             protocol_version: sess.protocol_version,
                             client_compression_threshold: sess.client_compression_threshold,
-                            backend_compression_threshold: sess.backend_compression_threshold,
+                            backend_compression_threshold: backend_compression
+                                .map(|c| c.threshold as i32),
                             client_cipher,
                             backend_cipher: None,
                             properties: sess.properties.clone(),
@@ -1492,6 +1682,18 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                             backend_fd,
                             client_wsa_protocol_info,
                             backend_wsa_protocol_info,
+                            client_state: wire_state_code(client_state),
+                            backend_state: wire_state_code(backend_state),
+                            last_pos_x: last_pos.x,
+                            last_pos_y: last_pos.y,
+                            last_pos_z: last_pos.z,
+                            last_pos_yaw: last_pos.yaw,
+                            last_pos_pitch: last_pos.pitch,
+                            last_pos_valid: last_pos.valid,
+                            pending_chat: pending_chat.clone(),
+                            return_target: return_target.clone(),
+                            handshake_host: sess.handshake_host.clone(),
+                            handshake_port: sess.handshake_port,
                         });
                         if sent {
                             std::mem::forget(c_stream);
@@ -1747,7 +1949,10 @@ pub(super) async fn negotiate_initial_backend_login(
                     return None;
                 }
                 if pkt.threshold.0 >= 0 {
-                    let comp = Some(CompressionConfig::new(pkt.threshold.0 as usize));
+                    let comp = Some(compression_config(
+                        pkt.threshold.0 as usize,
+                        config.max_packet_size,
+                    ));
                     backend_compression = comp;
                     client_compression = comp;
                 }
@@ -1771,7 +1976,8 @@ pub(super) async fn negotiate_initial_backend_login(
                     {
                         return None;
                     }
-                    client_compression = Some(CompressionConfig::new(thresh as usize));
+                    client_compression =
+                        Some(compression_config(thresh as usize, config.max_packet_size));
                 }
                 let mut out = BytesMut::new();
                 if encode_frame_with_compression(
@@ -1801,7 +2007,8 @@ pub(super) async fn negotiate_initial_backend_login(
                     "Backend server has online-mode=true. Set online-mode=false on the backend server.",
                 )
                 .color("red");
-                send_login_disconnect(client, &reason).await;
+                send_login_disconnect(client, &reason, client_compression.map(|c| c.threshold))
+                    .await;
                 return None;
             }
             _ => {
@@ -1900,7 +2107,10 @@ async fn complete_backend_login_for_switch(
                     return None;
                 };
                 if pkt.threshold.0 >= 0 {
-                    backend_compression = Some(CompressionConfig::new(pkt.threshold.0 as usize));
+                    backend_compression = Some(compression_config(
+                        pkt.threshold.0 as usize,
+                        cfg.max_packet_size,
+                    ));
                 }
             }
             LoginSuccess::ID => {
@@ -1975,10 +2185,14 @@ pub async fn begin_server_switch(
     }
 }
 
-pub(super) async fn send_login_disconnect(client: &mut EncryptedStream, reason: &TextComponent) {
+pub(super) async fn send_login_disconnect(
+    client: &mut EncryptedStream,
+    reason: &TextComponent,
+    compression_threshold: Option<usize>,
+) {
     if let Ok(pkt) = LoginDisconnect::from_text(reason) {
         let mut out = BytesMut::new();
-        if encode_packet(&pkt, &mut out).is_ok() {
+        if encode_packet_with_compression(&pkt, &mut out, compression_threshold).is_ok() {
             let _ = client.write_all(&out).await;
         }
     }
@@ -2010,7 +2224,7 @@ pub(super) async fn send_disconnect_for_state(
         }
     };
     if encoded.is_ok() {
-        let _ = client.write_all(&out).await;
+        let _ = super::write_all_deadline(client, &out).await;
     }
 }
 
@@ -2040,7 +2254,7 @@ async fn send_component_disconnect_for_state(
         ),
     };
     if encoded.is_ok() {
-        let _ = client.write_all(&out).await;
+        let _ = super::write_all_deadline(client, &out).await;
     }
 }
 

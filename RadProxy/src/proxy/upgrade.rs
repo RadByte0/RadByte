@@ -40,7 +40,7 @@ pub struct ListenerSnapshot {
 }
 
 /// Snapshot of an active encrypted/compressed Play session.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionSnapshot {
     pub peer_addr: SocketAddr,
     pub username: String,
@@ -60,10 +60,43 @@ pub struct SessionSnapshot {
     pub backend_fd: i64,
     pub client_wsa_protocol_info: Vec<u8>,
     pub backend_wsa_protocol_info: Vec<u8>,
+    /// Wire state at export (`0`=Login, `1`=Configuration, `2`=Play).
+    #[serde(default = "default_wire_state_play")]
+    pub client_state: u8,
+    #[serde(default = "default_wire_state_play")]
+    pub backend_state: u8,
+    /// Last known player position for restart-hold freezing.
+    #[serde(default)]
+    pub last_pos_x: f64,
+    #[serde(default)]
+    pub last_pos_y: f64,
+    #[serde(default)]
+    pub last_pos_z: f64,
+    #[serde(default)]
+    pub last_pos_yaw: f32,
+    #[serde(default)]
+    pub last_pos_pitch: f32,
+    #[serde(default)]
+    pub last_pos_valid: bool,
+    /// Chat queued for delivery after the next PlayLogin.
+    #[serde(default)]
+    pub pending_chat: Option<String>,
+    /// Fallback-server return target for auto-return.
+    #[serde(default)]
+    pub return_target: Option<(String, SocketAddr)>,
+    /// Original handshake host/port for transfer fallbacks.
+    #[serde(default)]
+    pub handshake_host: String,
+    #[serde(default)]
+    pub handshake_port: u16,
+}
+
+const fn default_wire_state_play() -> u8 {
+    2
 }
 
 /// Complete serialized state handed off across a `RadProxy` binary self-upgrade.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpgradeSnapshot {
     pub listeners: Vec<ListenerSnapshot>,
     pub sessions: Vec<SessionSnapshot>,
@@ -283,6 +316,18 @@ mod tests {
                 backend_fd: 11,
                 client_wsa_protocol_info: Vec::new(),
                 backend_wsa_protocol_info: Vec::new(),
+                client_state: 2,
+                backend_state: 2,
+                last_pos_x: 1.5,
+                last_pos_y: 64.0,
+                last_pos_z: -2.5,
+                last_pos_yaw: 90.0,
+                last_pos_pitch: 0.0,
+                last_pos_valid: true,
+                pending_chat: Some("welcome back".into()),
+                return_target: Some(("lobby".into(), "127.0.0.1:25566".parse().unwrap())),
+                handshake_host: "play.example.com".into(),
+                handshake_port: 25565,
             }],
             ..Default::default()
         };

@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 use bytes::{Buf, Bytes, BytesMut};
-use rad_core::codec::{decode_raw_frame_slice, peek_raw_frame_id};
+use rad_core::codec::{
+    decode_raw_frame_slice, encode_packet_with_compression_level, peek_raw_frame_id,
+    peek_raw_frame_prefix,
+};
 use rad_core::crypto::mojang_server_hash;
 use rad_core::nbt::NbtTag;
 use rad_core::packet::configuration::{
@@ -66,8 +69,25 @@ use crate::net::haproxy::read_haproxy_peer;
 use crate::net::stream::EncryptedStream;
 use crate::radon::{RadonAction, RadonContext, RadonManager};
 
+/// Bounded outbound write: a slow or non-reading peer must not park a
+/// session task forever (kicks/transfers queued behind it would never
+/// be delivered). On expiry the caller closes the session.
+pub(crate) async fn write_all_deadline<W>(writer: &mut W, buf: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(std::time::Duration::from_secs(10), writer.write_all(buf)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "proxy write timed out",
+        )),
+    }
+}
+
 struct CachedStatus {
     online_count: i32,
+    epoch: u64,
     encoded_frame: Bytes,
 }
 
@@ -126,6 +146,7 @@ struct ActivePlayer {
     protocol_version: i32,
     handshake_host: String,
     handshake_port: u16,
+    peer_addr: SocketAddr,
     tx: mpsc::UnboundedSender<PlayerControl>,
 }
 
@@ -147,6 +168,9 @@ pub struct ProxyState {
     pub metrics: ProxyMetrics,
     /// Current number of active proxied players.
     pub online_players: AtomicI32,
+    /// Reload generation, bumped on every successful config publish.
+    /// Status-cache entries carry the epoch they were built under.
+    config_epoch: AtomicU64,
     config_path: String,
     server_players: Mutex<HashMap<String, usize>>,
     active_players: Mutex<HashMap<String, ActivePlayer>>,
@@ -206,6 +230,7 @@ impl ProxyState {
             )),
             metrics: ProxyMetrics::default(),
             online_players: AtomicI32::new(0),
+            config_epoch: AtomicU64::new(0),
             config_path,
             server_players: Mutex::new(HashMap::new()),
             active_players: Mutex::new(HashMap::new()),
@@ -279,6 +304,7 @@ impl ProxyState {
         protocol_version: i32,
         handshake_host: String,
         handshake_port: u16,
+        peer_addr: SocketAddr,
         tx: mpsc::UnboundedSender<PlayerControl>,
     ) {
         let mut guard = self.active_players.lock().expect("active_players poisoned");
@@ -291,6 +317,7 @@ impl ProxyState {
                 protocol_version,
                 handshake_host,
                 handshake_port,
+                peer_addr,
                 tx,
             },
         );
@@ -310,18 +337,21 @@ impl ProxyState {
         protocol_version: i32,
         handshake_host: String,
         handshake_port: u16,
+        peer_addr: SocketAddr,
         tx: mpsc::UnboundedSender<PlayerControl>,
         max_players: Option<i32>,
     ) -> RegisterClaim {
         let mut guard = self.active_players.lock().expect("active_players poisoned");
+        let key = username.to_ascii_lowercase();
+        // Duplicate first: a returning player at a full server must get
+        // the kick-existing replacement path, not a plain "full" reject.
+        if guard.contains_key(&key) {
+            return RegisterClaim::Duplicate;
+        }
         if let Some(max) = max_players
             && guard.len() as i32 >= max
         {
             return RegisterClaim::Full;
-        }
-        let key = username.to_ascii_lowercase();
-        if guard.contains_key(&key) {
-            return RegisterClaim::Duplicate;
         }
         guard.insert(
             key,
@@ -332,6 +362,7 @@ impl ProxyState {
                 protocol_version,
                 handshake_host,
                 handshake_port,
+                peer_addr,
                 tx,
             },
         );
@@ -584,7 +615,9 @@ impl ProxyState {
 
         let mut sessions = Vec::with_capacity(expected);
         if expected > 0 {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
+            // Above the per-session export flush guard (5 s) with margin:
+            // sessions still flushing at collection time would be lost.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
             while sessions.len() < expected {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Some(snap)) => sessions.push(snap),
@@ -793,6 +826,10 @@ impl ProxyState {
         // Serialize the whole lifecycle so neither reload disables the other's
         // newly installed Radons or publishes an older configuration last.
         let _reload_guard = self.reload_lock.lock();
+        // Serialize against admin config mutations (modify_proxy_config).
+        let _config_write_guard = crate::config::CONFIG_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let started = Instant::now();
         let prev_bind = self.config.load().bind_addr;
         let new_cfg = ProxyConfig::load_or_create(config_path)?;
@@ -809,6 +846,9 @@ impl ProxyState {
         }
 
         self.config.store(Arc::new(new_cfg.clone()));
+        self.ip_filter
+            .set_limits(new_cfg.max_connections_per_ip, new_cfg.rate_limit_per_sec);
+        self.config_epoch.fetch_add(1, Ordering::Relaxed);
         let prev_radons = self.radons.swap(Arc::new(new_radons));
         prev_radons.disable_all();
         self.status_cache
@@ -827,12 +867,18 @@ impl ProxyState {
             let guard = self.active_players.lock().expect("active_players poisoned");
             let mut kicks = Vec::new();
             for (lower_name, player) in guard.iter() {
-                let reason = if new_cfg.banned_players.contains(lower_name) {
+                let reason = if new_cfg
+                    .banned_ips
+                    .contains(&crate::config::canonical_ip(player.peer_addr.ip()))
+                {
+                    Some("Your IP address is banned from this proxy.".to_owned())
+                } else if new_cfg.banned_players.contains(lower_name) {
                     Some("You have been banned from this proxy.".to_owned())
                 } else if new_cfg.maintenance_mode && !new_cfg.admins.contains(lower_name) {
                     Some(new_cfg.maintenance_kick_message.clone())
                 } else if new_cfg.whitelist_enabled
                     && new_cfg.kick_existing_players
+                    && !new_cfg.admins.contains(lower_name)
                     && !new_cfg.whitelist.contains(lower_name)
                 {
                     Some("You are not whitelisted on this proxy.".to_owned())
@@ -885,6 +931,7 @@ impl ProxyState {
     /// Returns a pre-encoded `StatusResponse` wire frame, rebuilding when needed.
     async fn status_frame(&self, cfg: &ProxyConfig, client_protocol: i32) -> Option<Bytes> {
         let current_online = self.online_players.load(Ordering::Relaxed);
+        let epoch = self.config_epoch.load(Ordering::Relaxed);
 
         if cfg.ping_passthrough == PingPassthroughMode::None
             && cfg.motds.is_empty()
@@ -893,6 +940,7 @@ impl ProxyState {
             let guard = self.status_cache.lock().expect("status_cache poisoned");
             if let Some(cached) = guard.get(&client_protocol)
                 && cached.online_count == current_online
+                && cached.epoch == epoch
             {
                 return Some(cached.encoded_frame.clone());
             }
@@ -955,17 +1003,21 @@ impl ProxyState {
             && cfg.motds.is_empty()
             && !cfg.sample_players_in_ping
         {
-            let mut cache = self.status_cache.lock().expect("status_cache poisoned");
-            if cache.len() >= 16 && !cache.contains_key(&client_protocol) {
-                cache.clear();
+            // Only publish if the config epoch hasn't moved mid-build.
+            if self.config_epoch.load(Ordering::Relaxed) == epoch {
+                let mut cache = self.status_cache.lock().expect("status_cache poisoned");
+                if cache.len() >= 16 && !cache.contains_key(&client_protocol) {
+                    cache.clear();
+                }
+                cache.insert(
+                    client_protocol,
+                    Arc::new(CachedStatus {
+                        online_count: current_online,
+                        epoch,
+                        encoded_frame: frozen.clone(),
+                    }),
+                );
             }
-            cache.insert(
-                client_protocol,
-                Arc::new(CachedStatus {
-                    online_count: current_online,
-                    encoded_frame: frozen.clone(),
-                }),
-            );
         }
 
         Some(frozen)
@@ -1085,7 +1137,10 @@ pub async fn handle_connection(
         }
     }
 
-    if cfg.banned_ips.contains(&peer_addr.ip()) {
+    if cfg
+        .banned_ips
+        .contains(&crate::config::canonical_ip(peer_addr.ip()))
+    {
         state
             .metrics
             .blocked_by_filter
@@ -1251,7 +1306,7 @@ pub async fn handle_connection(
                     .blocked_by_radon
                     .fetch_add(1, Ordering::Relaxed);
                 if handshake.next_state == ConnectionState::Login {
-                    send_login_disconnect(&mut client, &reason).await;
+                    send_login_disconnect(&mut client, &reason, None).await;
                 }
                 return;
             }

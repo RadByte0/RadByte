@@ -585,7 +585,34 @@ fn read_bounded_snapshot_file(pipe: &str) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Verifies a pre-staged launcher update (`<current_exe>.new`) against
+/// its release `.sha256` sidecar, using the tag recorded at staging
+/// time. Missing sidecar (old releases) continues with a warning;
+/// mismatch deletes the staged file and fails closed.
+fn verify_pre_staged_update() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut staged_os = exe.as_os_str().to_owned();
+    staged_os.push(".new");
+    let staged = std::path::PathBuf::from(staged_os);
+    let Some(tag) = rad_core::auto_update::staged_binary_update_tag() else {
+        return Err("staged update has no recorded tag; refusing unverified apply".into());
+    };
+    let (target, _, _) = rad_core::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let asset = format!("rad-proxy-{target}{exe_ext}");
+    let repo = option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte");
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!("RadProxy/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    rad_core::auto_update::verify_staged_binary_checksum(&client, &url, &staged)
+}
+
 async fn try_hot_upgrade_handoff(state: &ProxyState) -> Result<(), String> {
+    verify_pre_staged_update()?;
     if let Ok(current_exe) = std::env::current_exe() {
         match rad_core::hot_upgrade::backup_current_binary(&current_exe) {
             Ok(prev) => {
@@ -676,6 +703,15 @@ async fn apply_proxy_update_and_restart(
     state.current_radons().disable_all();
     if let Err(err) = try_hot_upgrade_handoff(state).await {
         tracing::warn!(error = %err, "hot-upgrade socket handoff failed; falling back to transfer/restart");
+        // Fail closed BEFORE shutting down: if the staged binary cannot
+        // be verified (and was not already promoted+verified in this
+        // process), stay on the running binary instead of exiting.
+        if let Err(verr) = verify_pre_staged_update()
+            && !rad_core::auto_update::promoted_in_process()
+        {
+            error!(error = %verr, "staged update failed verification; staying on current binary");
+            return;
+        }
         let _ = shutdown_tx.send(true);
         if let Some(handle) = accept_handle {
             let _ = handle.await;
@@ -692,6 +728,30 @@ async fn apply_proxy_update_and_restart(
         if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
             error!(error = %e, "failed to apply staged update");
         }
+    }
+}
+
+/// Bounded grace period for kicked sessions to flush their disconnect
+/// packets and unregister before process teardown (kicks are delivered
+/// through the per-session control channels).
+async fn drain_sessions(state: &ProxyState) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while state
+        .online_players
+        .load(std::sync::atomic::Ordering::Relaxed)
+        > 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let remaining = state
+        .online_players
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            "shutdown drain timed out; closing remaining sessions on exit"
+        );
     }
 }
 
@@ -777,6 +837,7 @@ async fn run_control_loop(
                     }
                 } else if handle_console_command(cmd, &state) {
                     state.kick_all("Proxy is shutting down.");
+                    drain_sessions(&state).await;
                     state.current_radons().disable_all();
                     let _ = shutdown_tx.send(true);
                     break;
@@ -785,6 +846,7 @@ async fn run_control_loop(
             _ = tokio::signal::ctrl_c() => {
                 info!("shutting down RadProxy");
                 state.kick_all("Proxy is shutting down.");
+                drain_sessions(&state).await;
                 state.current_radons().disable_all();
                 let _ = shutdown_tx.send(true);
                 break;
@@ -1013,10 +1075,10 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
                 let ip = ip.trim();
                 if !ip.is_empty() {
                     match config::set_ip_ban(state.config_path(), ip, true) {
-                        Ok(true) => {
-                            let _ = state.reload_current();
-                            info!(ip, "banned IP and saved config");
-                        }
+                        Ok(true) => match state.reload_current() {
+                            Ok(_) => info!(ip, "banned IP and saved config"),
+                            Err(err) => error!(%err, "banned IP written but reload failed"),
+                        },
                         Ok(false) => info!(ip, "IP is already banned"),
                         Err(err) => error!(%err, "failed to ban IP"),
                     }
@@ -1027,10 +1089,10 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
                 let ip = ip.trim();
                 if !ip.is_empty() {
                     match config::set_ip_ban(state.config_path(), ip, false) {
-                        Ok(true) => {
-                            let _ = state.reload_current();
-                            info!(ip, "unbanned IP and saved config");
-                        }
+                        Ok(true) => match state.reload_current() {
+                            Ok(_) => info!(ip, "unbanned IP and saved config"),
+                            Err(err) => error!(%err, "unbanned IP written but reload failed"),
+                        },
                         Ok(false) => info!(ip, "IP was not banned"),
                         Err(err) => error!(%err, "failed to unban IP"),
                     }

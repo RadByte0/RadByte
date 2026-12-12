@@ -876,7 +876,7 @@ impl ProxyConfig {
             let ip: IpAddr = ip_str
                 .parse()
                 .map_err(|e| Error::InvalidString(format!("invalid banned_ips '{ip_str}': {e}")))?;
-            banned_ips.insert(ip);
+            banned_ips.insert(canonical_ip(ip));
         }
 
         let metrics_bind_addr = match raw.metrics_bind_addr {
@@ -1417,10 +1417,34 @@ max_packet_size = {max_packet_size}
     out
 }
 
+/// Serializes config read-modify-write cycles and proxy reloads so
+/// concurrent admin commands cannot lose each other's updates and a
+/// reload never observes a half-written file.
+pub(crate) static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Writes `content` to a temp sibling, syncs it, then renames over
+/// `path` (atomic replace on the same filesystem).
+fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
 fn modify_proxy_config(
     config_path: &str,
     mutator: impl FnOnce(&mut ProxyConfigFile) -> bool,
 ) -> Result<bool> {
+    let _write_guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = Path::new(config_path);
     let is_toml = path.extension().is_some_and(|ext| ext == "toml");
     let content = fs::read_to_string(path)?;
@@ -1435,11 +1459,11 @@ fn modify_proxy_config(
     let changed = mutator(&mut file);
     if changed {
         if is_toml {
-            fs::write(path, write_proxy_toml(&file))?;
+            write_file_atomic(path, &write_proxy_toml(&file))?;
         } else {
             let props = write_proxy_properties(&file)
                 .map_err(|e| Error::InvalidString(format!("invalid proxy config: {e}")))?;
-            fs::write(path, props)?;
+            write_file_atomic(path, &props)?;
         }
     }
     Ok(changed)
@@ -1497,10 +1521,34 @@ pub fn set_player_ban(config_path: &str, player: &str, ban: bool) -> Result<bool
     })
 }
 
+/// Canonicalizes an IP for ban-list storage/comparison: IPv4-mapped
+/// IPv6 addresses fold to their IPv4 form (peers accepted on a dual-stack
+/// socket surface as mapped v6).
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
 /// Adds or removes an IP address from `banned_ips` in the proxy config.
+/// The address is parsed and canonicalized first — an invalid IP must
+/// never be written into the config (every later load would reject it).
 pub fn set_ip_ban(config_path: &str, ip: &str, ban: bool) -> Result<bool> {
+    let canonical: IpAddr = ip
+        .trim()
+        .parse()
+        .map_err(|_| Error::InvalidString(format!("invalid IP address '{ip}'")))?;
+    let canonical = canonical_ip(canonical).to_string();
     modify_proxy_config(config_path, |file| {
-        mutate_ci_list(&mut file.banned_ips, ip, ban)
+        // Canonicalize pre-existing entries so mapped/unmapped spellings
+        // of the same address don't duplicate or hide each other.
+        for entry in &mut file.banned_ips {
+            if let Ok(parsed) = entry.parse::<IpAddr>() {
+                *entry = canonical_ip(parsed).to_string();
+            }
+        }
+        mutate_ci_list(&mut file.banned_ips, &canonical, ban)
     })
 }
 

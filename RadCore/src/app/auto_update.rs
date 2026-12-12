@@ -898,6 +898,13 @@ pub fn should_auto_restart_now(cfg_path: &Path, online_players: usize) -> bool {
 static PROMOTED_IN_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// True when this process already promoted (and thus checksum-verified)
+/// its staged binary onto the executable path.
+#[must_use]
+pub fn promoted_in_process() -> bool {
+    PROMOTED_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Atomically promotes a staged `.new` binary into the running executable path on disk,
 /// returning the updated executable path without restarting the process.
 pub fn promote_staged_binary_on_disk() -> Result<std::path::PathBuf, String> {
@@ -1107,14 +1114,28 @@ pub fn check_and_update_radons(
                 .parent()
                 .unwrap_or(radons_dir)
                 .join(&asset_name);
-            if let Ok(resp) = dl_client
+            // Download to staging and verify before replacing the
+            // installed .wasm, so a checksum failure keeps the old one.
+            let staging = wasm_dest.with_extension("download");
+            let downloaded = dl_client
                 .get(&url)
                 .send()
                 .and_then(|r| r.error_for_status())
-                && stream_reader_to_file(resp, &wasm_dest, 32 * 1024 * 1024, false).is_ok()
-                && verify_staged_binary_checksum(dl_client, &url, &wasm_dest).is_ok()
-                && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok()
-            {
+                .is_ok_and(|resp| {
+                    stream_reader_to_file(resp, &staging, 32 * 1024 * 1024, false).is_ok()
+                });
+            let verified =
+                downloaded && verify_staged_binary_checksum(dl_client, &url, &staging).is_ok();
+            // Install with backup + manifest rollback: never leave the
+            // new .wasm installed under the old manifest version.
+            let backup = wasm_dest.with_extension("bak");
+            let _ = std::fs::remove_file(&backup);
+            let had_existing = wasm_dest.exists() && std::fs::rename(&wasm_dest, &backup).is_ok();
+            let installed = verified && std::fs::rename(&staging, &wasm_dest).is_ok();
+            let manifest_ok = installed
+                && update_radon_manifest_version(&target.manifest_path, &latest_tag).is_ok();
+            if manifest_ok {
+                let _ = std::fs::remove_file(&backup);
                 updated_any = true;
                 tracing::info!(
                     radon = %target.id,
@@ -1124,6 +1145,13 @@ pub fn check_and_update_radons(
                     "auto-updated Radon from GitHub"
                 );
             } else {
+                let _ = std::fs::remove_file(&staging);
+                if installed {
+                    let _ = std::fs::remove_file(&wasm_dest);
+                }
+                if had_existing {
+                    let _ = std::fs::rename(&backup, &wasm_dest);
+                }
                 tracing::info!(
                     radon = %target.id,
                     current = %target.version,

@@ -164,10 +164,27 @@ pub fn decode_raw_frame_slice(
 /// Peeks the packet ID of a complete raw frame without copying or fully
 /// decompressing it: for compressed frames only the first bytes of the
 /// zlib stream (enough for the ID VarInt) are inflated. Returns `None`
-/// on any malformed input — callers should fall back to full decode,
-/// which surfaces the precise error. Used by proxies to decide whether
-/// a frame needs inspection at all before paying decode costs.
+/// when the ID cannot be read — callers should fall back to full decode,
+/// which surfaces the precise error. Note: a readable ID does NOT prove
+/// full frame validity (compressed checksum/output-length checks are
+/// skipped); raw-forwarding callers accept that malformed frames with a
+/// readable ID pass through for the endpoint to reject. Used by proxies
+/// to decide whether a frame needs inspection at all before paying
+/// decode costs.
 pub fn peek_raw_frame_id(raw_frame: &[u8], compression: Option<CompressionConfig>) -> Option<i32> {
+    peek_raw_frame_prefix(raw_frame, compression, 0).map(|(id, _)| id)
+}
+
+/// Peeks the packet ID plus up to `max_prefix` payload bytes of a complete
+/// raw frame, inflating only that prefix for compressed frames. Returns
+/// `None` when the ID (or the requested prefix source) cannot be read;
+/// callers fall back to full decode. The returned payload prefix may be
+/// shorter than the full payload (or empty when `max_prefix == 0`).
+pub fn peek_raw_frame_prefix(
+    raw_frame: &[u8],
+    compression: Option<CompressionConfig>,
+    max_prefix: usize,
+) -> Option<(i32, Vec<u8>)> {
     let mut peek = raw_frame;
     let frame_len = VarInt::decode(&mut peek).ok()?.0;
     if frame_len <= 0 || peek.len() < frame_len as usize {
@@ -176,30 +193,47 @@ pub fn peek_raw_frame_id(raw_frame: &[u8], compression: Option<CompressionConfig
     let frame_len = frame_len as usize;
     let Some(comp) = compression else {
         let mut id_slice = &peek[..frame_len];
-        return VarInt::decode(&mut id_slice).ok().map(|v| v.0);
+        let id = VarInt::decode(&mut id_slice).ok()?.0;
+        let take = max_prefix.min(id_slice.len());
+        return Some((id, id_slice[..take].to_vec()));
     };
+    let before_data_len = peek.len();
     let data_len = VarInt::decode(&mut peek).ok()?.0;
     if data_len < 0 {
         return None;
     }
     if data_len == 0 {
-        return VarInt::decode(&mut peek).ok().map(|v| v.0);
+        let data_len_bytes = before_data_len - peek.len();
+        let content_len = frame_len.saturating_sub(data_len_bytes);
+        let mut id_slice = &peek[..content_len.min(peek.len())];
+        let id = VarInt::decode(&mut id_slice).ok()?.0;
+        let take = max_prefix.min(id_slice.len());
+        return Some((id, id_slice[..take].to_vec()));
     }
     if (data_len as usize) > comp.max_uncompressed_size {
         return None;
     }
+    let want = 5usize.saturating_add(max_prefix);
     let mut decoder = ZlibDecoder::new(peek);
-    let mut id_bytes = [0u8; 5];
-    let mut filled = 0usize;
-    while filled < id_bytes.len() {
-        match decoder.read(&mut id_bytes[filled..]) {
+    let mut inflated = Vec::with_capacity(want.min(4096));
+    let mut chunk = [0u8; 256];
+    while inflated.len() < want {
+        match decoder.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => {
+                let take = (want - inflated.len()).min(n);
+                inflated.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    break;
+                }
+            }
             Err(_) => return None,
         }
     }
-    let mut id_slice = &id_bytes[..filled];
-    VarInt::decode(&mut id_slice).ok().map(|v| v.0)
+    let mut id_slice: &[u8] = &inflated;
+    let id = VarInt::decode(&mut id_slice).ok()?.0;
+    let take = max_prefix.min(id_slice.len());
+    Some((id, id_slice[..take].to_vec()))
 }
 
 fn decode_frame_body(
@@ -383,9 +417,20 @@ pub fn encode_packet_with_compression<P: Packet>(
     dst: &mut BytesMut,
     compression_threshold: Option<usize>,
 ) -> Result<()> {
+    encode_packet_with_compression_level(packet, dst, compression_threshold, None)
+}
+
+/// Encodes a strongly-typed [`Packet`] into `dst` with optional `zlib`
+/// compression at an explicit level (`None` = fast default).
+pub fn encode_packet_with_compression_level<P: Packet>(
+    packet: &P,
+    dst: &mut BytesMut,
+    compression_threshold: Option<usize>,
+    compression_level: Option<u32>,
+) -> Result<()> {
     let mut body = BytesMut::new();
     packet.encode_body(&mut body)?;
-    encode_frame_with_compression(P::ID, &body, dst, compression_threshold)
+    encode_frame_with_compression_level(P::ID, &body, dst, compression_threshold, compression_level)
 }
 
 #[cfg(test)]
@@ -493,6 +538,21 @@ mod tests {
         assert_eq!(peek_raw_frame_id(&[0x80], None), None);
         assert_eq!(peek_raw_frame_id(&[], None), None);
         assert_eq!(peek_raw_frame_id(&[0x7F, 0x01], None), None);
+
+        // Prefix peek: payload prefix without full inflation, and
+        // level-aware packet encoding round-trips through decode.
+        let (id, prefix) = peek_raw_frame_prefix(&cframe, Some(comp), 16).unwrap();
+        assert_eq!(id, 0x2B);
+        assert_eq!(prefix, vec![7u8; 16]);
+        let (id_u, prefix_u) = peek_raw_frame_prefix(&frame, None, 3).unwrap();
+        assert_eq!(id_u, 0x2A);
+        assert_eq!(prefix_u, b"hel".to_vec());
+
+        let mut lvl = BytesMut::new();
+        encode_frame_with_compression_level(0x2B, &payload, &mut lvl, Some(4), Some(9)).unwrap();
+        let decoded = decode_raw_frame_slice(&lvl, 1 << 20, Some(comp)).unwrap();
+        assert_eq!(decoded.id, 0x2B);
+        assert_eq!(&decoded.payload[..], &payload[..]);
     }
 
     #[test]

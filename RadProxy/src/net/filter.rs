@@ -3,7 +3,7 @@
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex as ParkingMutex;
@@ -20,8 +20,8 @@ struct IpEntry {
 
 /// Thread-safe per-IP connection filter and rate limiter.
 pub struct IpFilter {
-    max_connections_per_ip: usize,
-    rate_limit_per_sec: u32,
+    max_connections_per_ip: AtomicUsize,
+    rate_limit_per_sec: AtomicU32,
     shards: Vec<ParkingMutex<FxHashMap<IpAddr, IpEntry>>>,
     /// Gates the O(shard) prune scan to ~1 in 256 acquires.
     prune_counter: AtomicU64,
@@ -35,8 +35,8 @@ impl IpFilter {
             .map(|_| ParkingMutex::new(FxHashMap::default()))
             .collect();
         Self {
-            max_connections_per_ip,
-            rate_limit_per_sec,
+            max_connections_per_ip: AtomicUsize::new(max_connections_per_ip),
+            rate_limit_per_sec: AtomicU32::new(rate_limit_per_sec),
             shards,
             prune_counter: AtomicU64::new(0),
         }
@@ -53,8 +53,21 @@ impl IpFilter {
     ///
     /// Returns `Some(IpConnectionGuard)` on success (which automatically releases the
     /// active connection slot on drop), or `None` if rate-limited or over the concurrency cap.
+    /// Updates limits in place (hot reload): takes effect for the next
+    /// `try_acquire` on every shard without replacing the filter.
+    pub fn set_limits(&self, max_connections_per_ip: usize, rate_limit_per_sec: u32) {
+        self.max_connections_per_ip
+            .store(max_connections_per_ip, Ordering::Relaxed);
+        self.rate_limit_per_sec
+            .store(rate_limit_per_sec, Ordering::Relaxed);
+    }
+
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnectionGuard> {
-        if self.max_connections_per_ip == 0 && self.rate_limit_per_sec == 0 {
+        // Canonicalize so IPv4-mapped IPv6 peers share the IPv4 bucket.
+        let ip = crate::config::canonical_ip(ip);
+        let max_connections_per_ip = self.max_connections_per_ip.load(Ordering::Relaxed);
+        let rate_limit_per_sec = self.rate_limit_per_sec.load(Ordering::Relaxed);
+        if max_connections_per_ip == 0 && rate_limit_per_sec == 0 {
             return Some(IpConnectionGuard { filter: None, ip });
         }
 
@@ -86,11 +99,11 @@ impl IpFilter {
             entry.window_count = 0;
         }
 
-        if self.rate_limit_per_sec > 0 && entry.window_count >= self.rate_limit_per_sec {
+        if rate_limit_per_sec > 0 && entry.window_count >= rate_limit_per_sec {
             return None;
         }
 
-        if self.max_connections_per_ip > 0 && entry.active >= self.max_connections_per_ip {
+        if max_connections_per_ip > 0 && entry.active >= max_connections_per_ip {
             return None;
         }
 

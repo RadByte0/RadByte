@@ -19,6 +19,20 @@ pub struct EncryptedStream {
     /// re-encrypted the whole buffer on every retry).
     pending: Vec<u8>,
     pending_off: usize,
+    /// Plaintext length + hash of the pending batch, identifying a
+    /// legitimate retry of the same call vs. a new buffer presented
+    /// after a cancelled write (which must be encrypted, not swallowed).
+    pending_total: usize,
+    pending_hash: u64,
+}
+
+fn plaintext_hash<'a>(slices: impl Iterator<Item = &'a [u8]>) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for slice in slices {
+        hasher.write(slice);
+    }
+    hasher.finish()
 }
 
 impl EncryptedStream {
@@ -30,6 +44,8 @@ impl EncryptedStream {
             cipher: None,
             pending: Vec::new(),
             pending_off: 0,
+            pending_total: 0,
+            pending_hash: 0,
         }
     }
 
@@ -56,33 +72,56 @@ impl EncryptedStream {
             cipher: state.map(MinecraftCipher::from_snapshot),
             pending: Vec::new(),
             pending_off: 0,
+            pending_total: 0,
+            pending_hash: 0,
         }
     }
 
     /// Consumes the [`EncryptedStream`] and returns the underlying [`TcpStream`].
     #[must_use]
     pub fn into_inner(self) -> TcpStream {
+        debug_assert!(
+            self.pending_off >= self.pending.len(),
+            "into_inner discards retained encrypted output; flush first"
+        );
         self.inner
     }
 
-    /// Writes retained encrypted bytes from the pending buffer. The
-    /// cipher has already advanced past all of them; partial writes and
-    /// `Pending` simply keep the remainder for the next poll (the
-    /// `AsyncWrite` contract guarantees the caller retries the same
-    /// plaintext, whose encrypted form is exactly this buffer).
-    fn poll_write_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let remaining = &self.pending[self.pending_off..];
-        match Pin::new(&mut self.inner).poll_write(cx, remaining) {
-            Poll::Ready(Ok(n)) => {
-                self.pending_off += n;
-                if self.pending_off >= self.pending.len() {
-                    self.pending.clear();
-                    self.pending_off = 0;
+    /// True when no encrypted output is retained unsent. Hot-upgrade
+    /// export must flush first: cipher state has already advanced past
+    /// retained bytes, so exporting them separately would corrupt CFB8.
+    #[must_use]
+    pub fn pending_is_empty(&self) -> bool {
+        self.pending_off >= self.pending.len()
+    }
+
+    /// Drains retained encrypted bytes. The cipher has already advanced
+    /// past all of them; the caller has not yet received an `Ok`, so
+    /// this returns `Pending` until everything is on the socket and
+    /// only then `Ok`, never a partial plaintext count (CFB8 encrypted
+    /// streams cannot honor partial-accept + caller-resends-rest).
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_off < self.pending.len() {
+            let remaining = &self.pending[self.pending_off..];
+            match Pin::new(&mut self.inner).poll_write(cx, remaining) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write encrypted bytes to socket",
+                    )));
                 }
-                Poll::Ready(Ok(n))
+                Poll::Ready(Ok(n)) => {
+                    self.pending_off += n;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
             }
-            other => other,
         }
+        self.pending.clear();
+        self.pending_off = 0;
+        self.pending_total = 0;
+        self.pending_hash = 0;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -113,27 +152,70 @@ impl AsyncWrite for EncryptedStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        let Some(cipher) = this.cipher.as_mut() else {
+        if this.cipher.is_none() {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
-        };
-        if this.pending_off >= this.pending.len() {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
+        }
+        let total = buf.len();
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        // Since partial accepts can't be reported (the caller would
+        // re-present already-encrypted plaintext remainder), we hold
+        // `Pending` until the whole buffer is on the socket, then
+        // return `Ok(total)`. Pending at entry means an earlier call
+        // hasn't been acknowledged yet; its encrypted bytes drain first.
+        // A retry of that same call (same length + plaintext hash) is
+        // reported `Ok(total)` without re-encrypting; a DIFFERENT buffer
+        // (previous write abandoned via timeout-cancel) is then
+        // encrypted and sent normally instead of being swallowed.
+        if this.pending_off < this.pending.len() {
+            let is_retry = total == this.pending_total
+                && plaintext_hash(std::iter::once(buf)) == this.pending_hash;
+            match this.poll_drain_pending(cx) {
+                Poll::Ready(Ok(())) => {
+                    if is_retry {
+                        return Poll::Ready(Ok(total));
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
             }
-            this.pending.clear();
-            this.pending_off = 0;
-            this.pending.extend_from_slice(buf);
+        }
+        this.pending.clear();
+        this.pending_off = 0;
+        this.pending_total = total;
+        this.pending_hash = plaintext_hash(std::iter::once(buf));
+        this.pending.extend_from_slice(buf);
+        {
+            let cipher = this.cipher.as_mut().expect("checked above");
             cipher.encrypt(&mut this.pending);
         }
-        this.poll_write_pending(cx)
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        // Flush must first push any retained encrypted bytes.
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let this = &mut *self;
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 
     fn poll_write_vectored(
@@ -142,32 +224,53 @@ impl AsyncWrite for EncryptedStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        let Some(cipher) = this.cipher.as_mut() else {
+        if this.cipher.is_none() {
             return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-        };
-        // Retained encrypted bytes from an earlier partial write drain
-        // first (1:1 plaintext<->ciphertext lengths for CFB8).
-        if this.pending_off < this.pending.len() {
-            return this.poll_write_pending(cx);
         }
-        // Flatten once and encrypt in a single pass into the pending
-        // buffer (previously only the first slice was written per call,
-        // and every retry re-copied/re-encrypted the whole batch).
         let total: usize = bufs.iter().map(|b| b.len()).sum();
         if total == 0 {
             return Poll::Ready(Ok(0));
         }
+        // Pending at entry: earlier call not yet acknowledged; drain
+        // its encrypted bytes first (caller re-presents nothing).
+        if this.pending_off < this.pending.len() {
+            let is_retry = total == this.pending_total
+                && plaintext_hash(bufs.iter().map(|b| &**b)) == this.pending_hash;
+            match this.poll_drain_pending(cx) {
+                Poll::Ready(Ok(())) => {
+                    if is_retry {
+                        return Poll::Ready(Ok(total));
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        // Flatten once and encrypt in a single pass into the pending
+        // buffer (previously only the first slice was written per call,
+        // and every retry re-copied/re-encrypted the whole batch).
         this.pending.clear();
         this.pending_off = 0;
+        this.pending_total = total;
+        this.pending_hash = plaintext_hash(bufs.iter().map(|b| &**b));
         for buf in bufs {
             this.pending.extend_from_slice(buf);
         }
-        cipher.encrypt(&mut this.pending);
-        this.poll_write_pending(cx)
+        {
+            let cipher = this.cipher.as_mut().expect("checked above");
+            cipher.encrypt(&mut this.pending);
+        }
+        match this.poll_drain_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.cipher.is_none() && self.inner.is_write_vectored()
+        // Encrypted vectored writes are supported (flatten + one encrypt
+        // pass into the pending buffer).
+        true
     }
 }
 

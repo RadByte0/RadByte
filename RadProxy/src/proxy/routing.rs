@@ -41,11 +41,14 @@ pub(super) fn format_forwarded_handshake(
             let uuid_simple = identity.uuid.simple().to_string();
             if cfg.forwarding_mode == ForwardingMode::BungeeGuard {
                 let token = String::from_utf8_lossy(&cfg.forwarding_secret);
-                let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
-                out.server_address = format!(
-                    "{base_host}\0{}\0{uuid_simple}\0[{{\"name\":\"bungeeguard-token\",\"value\":\"{escaped}\"}}]",
-                    peer_addr.ip()
-                );
+                // Serialize with serde_json so quotes, backslashes and
+                // control characters in the secret cannot corrupt the
+                // NUL-delimited JSON property array.
+                let props = serde_json::json!([
+                    {"name": "bungeeguard-token", "value": token.as_ref()}
+                ]);
+                out.server_address =
+                    format!("{base_host}\0{}\0{uuid_simple}\0{props}", peer_addr.ip());
             } else {
                 out.server_address = format!("{base_host}\0{}\0{uuid_simple}", peer_addr.ip());
             }

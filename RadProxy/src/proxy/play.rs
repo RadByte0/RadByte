@@ -12,10 +12,10 @@ pub(super) async fn proxy_with_server_switch(
     client_buf: &mut BytesMut,
     mut backend_buf: BytesMut,
     client_state: &mut WireState,
-    mut backend_state: WireState,
+    backend_state: &mut WireState,
     client_compression: Option<CompressionConfig>,
     backend_compression: Option<CompressionConfig>,
-    mut pending_chat: Option<String>,
+    pending_chat: &mut Option<String>,
     state: &ProxyState,
     peer_addr: SocketAddr,
     username: &str,
@@ -41,11 +41,11 @@ pub(super) async fn proxy_with_server_switch(
             client_buf,
             &mut to_backend_out,
             client_state,
-            &mut backend_state,
+            backend_state,
             client_compression,
             backend_compression,
             &mut commands_sent,
-            &mut pending_chat,
+            pending_chat,
             state,
             username,
             current_server,
@@ -67,11 +67,11 @@ pub(super) async fn proxy_with_server_switch(
             client_buf,
             &mut backend_buf,
             &mut to_client_out,
-            &mut backend_state,
+            backend_state,
             client_compression,
             backend_compression,
             &mut commands_sent,
-            &mut pending_chat,
+            pending_chat,
             state,
             peer_addr,
             username,
@@ -132,7 +132,7 @@ pub(super) async fn proxy_with_server_switch(
                                     return ProxyExit::Closed;
                                 }
                             } else {
-                                pending_chat = Some(text);
+                                *pending_chat = Some(text);
                             }
                         }
                         PlayerControl::Kick(reason) => {
@@ -144,7 +144,7 @@ pub(super) async fn proxy_with_server_switch(
                             return ProxyExit::Closed;
                         }
                         PlayerControl::ForwardPluginMessage { channel, data } => {
-                            if backend_state == WireState::Play {
+                            if *backend_state == WireState::Play {
                                 let mut payload = BytesMut::new();
                                 write_bungee_utf(&mut payload, &channel);
                                 plugin_msg::write_bungee_bytes(&mut payload, &data);
@@ -197,11 +197,11 @@ pub(super) async fn proxy_with_server_switch(
                     client_buf,
                     &mut to_backend_out,
                     client_state,
-                    &mut backend_state,
+                    backend_state,
                     client_compression,
                     backend_compression,
                     &mut commands_sent,
-                    &mut pending_chat,
+                    pending_chat,
                     state,
                     username,
                     current_server,
@@ -227,11 +227,11 @@ pub(super) async fn proxy_with_server_switch(
                     client_buf,
                     &mut backend_buf,
                     &mut to_client_out,
-                    &mut backend_state,
+                    backend_state,
                     client_compression,
                     backend_compression,
                     &mut commands_sent,
-                    &mut pending_chat,
+                    pending_chat,
                     state,
                     peer_addr,
                     username,
@@ -250,8 +250,9 @@ pub(super) async fn proxy_with_server_switch(
     }
 }
 
-/// Clientbound packet IDs the proxy actually inspects in Play/Configuration;
-/// everything else takes the zero-copy pass-through fast path.
+/// Serverbound (client→backend) packet IDs the proxy actually inspects
+/// in Play/Configuration; everything else takes the raw pass-through
+/// fast path (output still copies into the staging buffer).
 const CLIENT_INSPECTED_IDS: &[i32] = &[
     0x00,
     0x0E,
@@ -259,6 +260,7 @@ const CLIENT_INSPECTED_IDS: &[i32] = &[
     MovePlayerPosRot::ID,
     LoginAcknowledged::ID,
     AcknowledgeFinishConfiguration::ID,
+    ConfigurationAcknowledged::ID,
     ChatCommand::ID,
     SIGNED_CHAT_COMMAND_ID,
 ];
@@ -266,6 +268,7 @@ const CLIENT_INSPECTED_IDS: &[i32] = &[
 /// Backend packet IDs the proxy actually inspects; everything else takes
 /// the zero-copy pass-through fast path.
 const BACKEND_INSPECTED_IDS: &[i32] = &[
+    StartConfiguration::ID,
     FinishConfiguration::ID,
     ConfigClientboundPluginMessage::ID,
     SynchronizePlayerPosition::ID,
@@ -298,6 +301,10 @@ async fn process_client_buf(
     cfg: &ProxyConfig,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
+    let mut frames_forwarded: u64 = 0;
+    let mut counted_frames: u64 = 0;
+    let mut counted_bytes: u64 = 0;
+    let mut command_frames: u64 = 0;
     out.clear();
     let same_compression = client_compression == backend_compression;
 
@@ -306,6 +313,7 @@ async fn process_client_buf(
             peek_frame_status(&client_buf[consumed..], cfg.max_packet_size)
         {
             consumed += rel_end;
+            frames_forwarded += 1;
         }
         if matches!(
             peek_frame_status(&client_buf[consumed..], cfg.max_packet_size),
@@ -315,10 +323,20 @@ async fn process_client_buf(
             return Err(ProxyExit::Closed);
         }
         if consumed > 0 {
-            let write_res = backend.write_all(&client_buf[..consumed]).await;
+            let write_res = super::write_all_deadline(backend, &client_buf[..consumed]).await;
             client_buf.advance(consumed);
             if write_res.is_err() {
                 return Err(ProxyExit::BackendClosed { kick_reason: None });
+            }
+            if frames_forwarded > 0 {
+                state
+                    .metrics
+                    .packets_in
+                    .fetch_add(frames_forwarded, Ordering::Relaxed);
+                state
+                    .metrics
+                    .bytes_in
+                    .fetch_add(consumed as u64, Ordering::Relaxed);
             }
         }
         return Ok(());
@@ -328,16 +346,68 @@ async fn process_client_buf(
         peek_frame_status(&client_buf[consumed..], cfg.max_packet_size)
     {
         let frame_end = consumed + rel_end;
+        frames_forwarded += 1;
         let frame = &client_buf[consumed..frame_end];
-        // Fast path: same compression and an uninspected ID — copy the
-        // raw frame straight through without decode/decompress.
+        // Fast paths (same compression): uninspected IDs are copied raw
+        // without decode/decompress; inspected packets whose handling
+        // needs only a payload prefix (moves, leading chat command) are
+        // decoded from an inflated prefix only.
         if same_compression
+            && !legacy_protocol
             && let Some(peek_id) = peek_raw_frame_id(frame, client_compression)
-            && !CLIENT_INSPECTED_IDS.contains(&peek_id)
         {
-            out.extend_from_slice(frame);
-            consumed = frame_end;
-            continue;
+            if *client_state == WireState::Play
+                && (peek_id == MovePlayerPos::ID || peek_id == MovePlayerPosRot::ID)
+                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 40)
+            {
+                let moved = if peek_id == MovePlayerPos::ID {
+                    MovePlayerPos::decode_body(&mut &prefix[..])
+                        .map(|mv| (mv.x, mv.y, mv.z, None, None))
+                        .ok()
+                } else {
+                    MovePlayerPosRot::decode_body(&mut &prefix[..])
+                        .map(|mv| (mv.x, mv.y, mv.z, Some(mv.yaw), Some(mv.pitch)))
+                        .ok()
+                };
+                if let Some((x, y, z, yaw, pitch)) = moved {
+                    last_pos.x = x;
+                    last_pos.y = y;
+                    last_pos.z = z;
+                    if let Some(yaw) = yaw {
+                        last_pos.yaw = yaw;
+                    }
+                    if let Some(pitch) = pitch {
+                        last_pos.pitch = pitch;
+                    }
+                    last_pos.valid = true;
+                    out.extend_from_slice(frame);
+                    consumed = frame_end;
+                    continue;
+                }
+            }
+            if *client_state == WireState::Play
+                && (peek_id == ChatCommand::ID
+                    || (protocol_version == rad_core::PROTOCOL_VERSION
+                        && peek_id == SIGNED_CHAT_COMMAND_ID))
+                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 512)
+            {
+                // Authoritative only when the full command string fits
+                // in the prefix; recognized proxy commands fall
+                // through to the full-decode dispatch below.
+                let mut probe: &[u8] = &prefix;
+                let fits = VarInt::decode(&mut probe)
+                    .is_ok_and(|len| len.0 >= 0 && (len.0 as usize) <= probe.len());
+                if fits && parse_proxy_command_payload(&prefix).is_none() {
+                    out.extend_from_slice(frame);
+                    consumed = frame_end;
+                    continue;
+                }
+            }
+            if !CLIENT_INSPECTED_IDS.contains(&peek_id) {
+                out.extend_from_slice(frame);
+                consumed = frame_end;
+                continue;
+            }
         }
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, client_compression) else {
             return Err(ProxyExit::Closed);
@@ -374,6 +444,9 @@ async fn process_client_buf(
             if *client_state == WireState::Login && pkt.id == LoginAcknowledged::ID {
                 *client_state = WireState::Configuration;
                 *backend_state = WireState::Configuration;
+            } else if *client_state == WireState::Play && pkt.id == ConfigurationAcknowledged::ID {
+                // Backend-initiated reconfiguration (StartConfiguration).
+                *client_state = WireState::Configuration;
             } else if *client_state == WireState::Configuration
                 && pkt.id == AcknowledgeFinishConfiguration::ID
             {
@@ -388,11 +461,23 @@ async fn process_client_buf(
                     debug!(%username, "executed proxy command");
                 }
                 if !out.is_empty() {
-                    if backend.write_all(out).await.is_err() {
+                    if super::write_all_deadline(backend, out).await.is_err() {
                         return Err(ProxyExit::BackendClosed { kick_reason: None });
                     }
                     out.clear();
                 }
+                // Record metrics for frames forwarded before this command.
+                command_frames += 1;
+                state.metrics.packets_in.fetch_add(
+                    frames_forwarded - command_frames - counted_frames,
+                    Ordering::Relaxed,
+                );
+                state
+                    .metrics
+                    .bytes_in
+                    .fetch_add(consumed as u64 - counted_bytes, Ordering::Relaxed);
+                counted_frames = frames_forwarded - command_frames;
+                counted_bytes = consumed as u64;
 
                 if let Some(exit) = handle_proxy_command(
                     cmd,
@@ -441,10 +526,22 @@ async fn process_client_buf(
 
     client_buf.advance(consumed);
 
-    if !out.is_empty() && backend.write_all(out).await.is_err() {
+    if !out.is_empty() && super::write_all_deadline(backend, out).await.is_err() {
         return Err(ProxyExit::BackendClosed { kick_reason: None });
     }
 
+    if frames_forwarded > command_frames + counted_frames {
+        state.metrics.packets_in.fetch_add(
+            frames_forwarded - command_frames - counted_frames,
+            Ordering::Relaxed,
+        );
+    }
+    if (consumed as u64) > counted_bytes {
+        state
+            .metrics
+            .bytes_in
+            .fetch_add(consumed as u64 - counted_bytes, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -664,14 +761,16 @@ async fn handle_proxy_command(
                 translate(lang, ClientMsg::NoPermission("/ban-ip"))
             } else {
                 match crate::config::set_ip_ban(state.config_path(), ip, true) {
-                    Ok(changed) => {
-                        let _ = state.reload_current();
-                        if changed {
-                            format!("Banned IP {ip}.")
-                        } else {
-                            format!("IP {ip} is already banned.")
+                    Ok(changed) => match state.reload_current() {
+                        Ok(_) => {
+                            if changed {
+                                format!("Banned IP {ip}.")
+                            } else {
+                                format!("IP {ip} is already banned.")
+                            }
                         }
-                    }
+                        Err(err) => format!("Failed to apply ban for {ip}: {err}"),
+                    },
                     Err(err) => format!("Failed to ban IP {ip}: {err}"),
                 }
             };
@@ -687,14 +786,16 @@ async fn handle_proxy_command(
                 translate(lang, ClientMsg::NoPermission("/unban-ip"))
             } else {
                 match crate::config::set_ip_ban(state.config_path(), ip, false) {
-                    Ok(changed) => {
-                        let _ = state.reload_current();
-                        if changed {
-                            format!("Unbanned IP {ip}.")
-                        } else {
-                            format!("IP {ip} was not banned.")
+                    Ok(changed) => match state.reload_current() {
+                        Ok(_) => {
+                            if changed {
+                                format!("Unbanned IP {ip}.")
+                            } else {
+                                format!("IP {ip} was not banned.")
+                            }
                         }
-                    }
+                        Err(err) => format!("Failed to apply unban for {ip}: {err}"),
+                    },
                     Err(err) => format!("Failed to unban IP {ip}: {err}"),
                 }
             };
@@ -890,21 +991,19 @@ async fn process_backend_buf(
     cfg: &ProxyConfig,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
+    let mut frames_forwarded: u64 = 0;
+    let counted_frames: u64 = 0;
+    let mut injected_packets: u64 = 0;
     out.clear();
     let same_compression = client_compression == backend_compression;
     let mut saw_play_login = false;
-    // Live admin state for DeclareCommands merging (reload may have
-    // granted/revoked admin mid-session; execution checks live too).
-    let live_is_admin = state
-        .current_config()
-        .admins
-        .contains(&username.to_ascii_lowercase());
 
     if legacy_protocol && same_compression {
         while let FramePeek::Ready(rel_end) =
             peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size)
         {
             consumed += rel_end;
+            frames_forwarded += 1;
         }
         if matches!(
             peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size),
@@ -914,10 +1013,20 @@ async fn process_backend_buf(
             return Err(ProxyExit::BackendClosed { kick_reason: None });
         }
         if consumed > 0 {
-            let write_res = client.write_all(&backend_buf[..consumed]).await;
+            let write_res = super::write_all_deadline(client, &backend_buf[..consumed]).await;
             backend_buf.advance(consumed);
             if write_res.is_err() {
                 return Err(ProxyExit::Closed);
+            }
+            if frames_forwarded > 0 {
+                state
+                    .metrics
+                    .packets_out
+                    .fetch_add(frames_forwarded, Ordering::Relaxed);
+                state
+                    .metrics
+                    .bytes_out
+                    .fetch_add(consumed as u64, Ordering::Relaxed);
             }
         }
         return Ok(());
@@ -927,14 +1036,63 @@ async fn process_backend_buf(
         peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size)
     {
         let frame_end = consumed + rel_end;
+        frames_forwarded += 1;
         let frame = &backend_buf[consumed..frame_end];
         if same_compression
+            && !legacy_protocol
             && let Some(peek_id) = peek_raw_frame_id(frame, backend_compression)
-            && !BACKEND_INSPECTED_IDS.contains(&peek_id)
         {
-            out.extend_from_slice(frame);
-            consumed = frame_end;
-            continue;
+            // PlayLogin needs no body inspection: raw-forward it and
+            // inject proxy DeclareCommands exactly as the full path does.
+            if *backend_state == WireState::Play && peek_id == rad_core::packet::play::PlayLogin::ID
+            {
+                out.extend_from_slice(frame);
+                saw_play_login = true;
+                if protocol_version == rad_core::PROTOCOL_VERSION && !*commands_sent {
+                    let live_is_admin = state
+                        .current_config()
+                        .admins
+                        .contains(&username.to_ascii_lowercase());
+                    encode_packet_with_compression_level(
+                        &build_proxy_declare_commands(live_is_admin),
+                        out,
+                        client_compression.map(|c| c.threshold),
+                        (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+                    )
+                    .map_err(|_| ProxyExit::Closed)?;
+                    *commands_sent = true;
+                    injected_packets += 1;
+                }
+                consumed = frame_end;
+                continue;
+            }
+            // Plugin messages: peek only the channel; unrelated
+            // channels raw-forward without full inflation. rp:r and
+            // Bungee channels fall through to full decode below.
+            if *backend_state == WireState::Play
+                && peek_id == PlayClientboundPluginMessage::ID
+                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, backend_compression, 256)
+                && let Some(channel) = peek_plugin_channel(&prefix)
+                && channel != "rp:r"
+                && channel != "bungeecord:main"
+                && channel != "BungeeCord"
+            {
+                out.extend_from_slice(frame);
+                consumed = frame_end;
+                continue;
+            }
+            // Conditionally uninspected: brand rewrite disabled, or
+            // kick-reason scanning disabled by configuration.
+            let dynamically_uninspected = (peek_id == ConfigClientboundPluginMessage::ID
+                && cfg.proxy_brand.is_none())
+                || ((peek_id == PlayDisconnect::ID || peek_id == ConfigurationDisconnect::ID)
+                    && cfg.try_servers.is_empty()
+                    && !cfg.seamless_restart);
+            if dynamically_uninspected || !BACKEND_INSPECTED_IDS.contains(&peek_id) {
+                out.extend_from_slice(frame);
+                consumed = frame_end;
+                continue;
+            }
         }
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, backend_compression)
         else {
@@ -942,6 +1100,10 @@ async fn process_backend_buf(
         };
 
         if !legacy_protocol {
+            if *backend_state == WireState::Play && pkt.id == StartConfiguration::ID {
+                // Backend-initiated reconfiguration.
+                *backend_state = WireState::Configuration;
+            }
             if *backend_state == WireState::Configuration && pkt.id == FinishConfiguration::ID {
                 *backend_state = WireState::Play;
             }
@@ -957,10 +1119,11 @@ async fn process_backend_buf(
                     channel: plugin_pkt.channel,
                     data: encode_brand_payload(brand),
                 };
-                if encode_packet_with_compression(
+                if encode_packet_with_compression_level(
                     &replacement,
                     out,
                     client_compression.map(|c| c.threshold),
+                    (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
                 )
                 .is_ok()
                 {
@@ -984,11 +1147,18 @@ async fn process_backend_buf(
             if *backend_state == WireState::Play && pkt.id == DeclareCommands::ID {
                 *commands_sent = true;
                 if let Ok(backend_cmds) = DeclareCommands::decode_body(&mut &pkt.payload[..]) {
+                    // Live admin state (reload may have granted/revoked
+                    // mid-session); computed only for relevant packets.
+                    let live_is_admin = state
+                        .current_config()
+                        .admins
+                        .contains(&username.to_ascii_lowercase());
                     let merged = merge_declare_commands(backend_cmds, live_is_admin);
-                    if encode_packet_with_compression(
+                    if encode_packet_with_compression_level(
                         &merged,
                         out,
                         client_compression.map(|c| c.threshold),
+                        (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
                     )
                     .is_ok()
                     {
@@ -1011,9 +1181,18 @@ async fn process_backend_buf(
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);
                 }
-                if !out.is_empty() && client.write_all(out).await.is_err() {
+                let flushed_bytes = out.len() as u64;
+                if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
                     return Err(ProxyExit::Closed);
                 }
+                state
+                    .metrics
+                    .packets_out
+                    .fetch_add(frames_forwarded - 1 - counted_frames, Ordering::Relaxed);
+                state
+                    .metrics
+                    .bytes_out
+                    .fetch_add(flushed_bytes, Ordering::Relaxed);
                 backend_buf.advance(frame_end);
                 return Err(ProxyExit::BackendClosed { kick_reason: None });
             }
@@ -1065,9 +1244,18 @@ async fn process_backend_buf(
                         None
                     };
                 if let Some(reason) = kick_reason {
-                    if !out.is_empty() && client.write_all(out).await.is_err() {
+                    let flushed_bytes = out.len() as u64;
+                    if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
                         return Err(ProxyExit::Closed);
                     }
+                    state
+                        .metrics
+                        .packets_out
+                        .fetch_add(frames_forwarded - 1 - counted_frames, Ordering::Relaxed);
+                    state
+                        .metrics
+                        .bytes_out
+                        .fetch_add(flushed_bytes, Ordering::Relaxed);
                     backend_buf.advance(frame_end);
                     return Err(ProxyExit::BackendClosed {
                         kick_reason: Some(reason),
@@ -1095,13 +1283,19 @@ async fn process_backend_buf(
         {
             saw_play_login = true;
             if !*commands_sent {
-                encode_packet_with_compression(
+                let live_is_admin = state
+                    .current_config()
+                    .admins
+                    .contains(&username.to_ascii_lowercase());
+                encode_packet_with_compression_level(
                     &build_proxy_declare_commands(live_is_admin),
                     out,
                     client_compression.map(|c| c.threshold),
+                    (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
                 )
                 .map_err(|_| ProxyExit::Closed)?;
                 *commands_sent = true;
+                injected_packets += 1;
             }
         }
         consumed = frame_end;
@@ -1117,8 +1311,22 @@ async fn process_backend_buf(
 
     backend_buf.advance(consumed);
 
-    if !out.is_empty() && client.write_all(out).await.is_err() {
+    let out_len = out.len() as u64;
+    if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
         return Err(ProxyExit::Closed);
+    }
+    let uncounted_packets = (frames_forwarded - counted_frames) + injected_packets;
+    if uncounted_packets > 0 {
+        state
+            .metrics
+            .packets_out
+            .fetch_add(uncounted_packets, Ordering::Relaxed);
+    }
+    if out_len > 0 {
+        state
+            .metrics
+            .bytes_out
+            .fetch_add(out_len, Ordering::Relaxed);
     }
 
     if saw_play_login
@@ -1177,7 +1385,7 @@ async fn dispatch_bungee_request(
         BungeeRequest::Connect { server } => {
             if let Some((name, addr)) = state.resolve_named_target_for_user(username, &server, cfg)
             {
-                if !out.is_empty() && client.write_all(out).await.is_err() {
+                if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
                     return Some(ProxyExit::Closed);
                 }
                 out.clear();
@@ -1330,7 +1538,7 @@ async fn send_transfer_for_state(
         _ => return,
     };
     if res.is_ok() {
-        let _ = client.write_all(&out).await;
+        let _ = super::write_all_deadline(client, &out).await;
     }
 }
 
@@ -1359,7 +1567,7 @@ pub(super) async fn send_bungee_reply(
     };
     let mut out = BytesMut::new();
     encode_packet_with_compression(&reply, &mut out, compression.map(|c| c.threshold))?;
-    backend.write_all(&out).await?;
+    super::write_all_deadline(backend, &out).await?;
     Ok(())
 }
 
@@ -1374,7 +1582,7 @@ pub(super) async fn send_system_chat(
     };
     let mut out = BytesMut::new();
     encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
-    client.write_all(&out).await?;
+    super::write_all_deadline(client, &out).await?;
     Ok(())
 }
 

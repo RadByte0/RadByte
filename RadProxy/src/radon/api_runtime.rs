@@ -54,11 +54,12 @@ fn download_api_library(dest: &Path, api_version: u32) -> Result<(), String> {
     }
     let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    // Verify the staged copy before it replaces anything at `dest`.
+    rad_core::auto_update::verify_staged_binary_checksum(&client, &url, &tmp)?;
     std::fs::rename(&tmp, dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
-    })?;
-    rad_core::auto_update::verify_staged_binary_checksum(&client, &url, dest)
+    })
 }
 
 fn verify_and_load_api(path: &Path, api_version: u32) -> Result<Library, String> {
