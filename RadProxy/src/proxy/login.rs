@@ -866,17 +866,12 @@ async fn probe_status_ping(addr: SocketAddr) -> bool {
 
 impl BackendProbes {
     pub(super) fn mark_restarting(&self, addr: SocketAddr) {
-        self.restarting
-            .lock()
-            .expect("restarting backends poisoned")
+        super::lock_recover(&self.restarting, "restarting backends")
             .insert(addr, std::time::Instant::now());
     }
 
     pub(super) fn is_marked_restarting(&self, addr: SocketAddr) -> bool {
-        let mut guard = self
-            .restarting
-            .lock()
-            .expect("restarting backends poisoned");
+        let mut guard = super::lock_recover(&self.restarting, "restarting backends");
         if let Some(ts) = guard.get(&addr) {
             if ts.elapsed() < Duration::from_secs(10) {
                 return true;
@@ -909,7 +904,7 @@ impl BackendProbes {
         F: std::future::Future<Output = bool> + Send + 'static,
     {
         let mut rx = {
-            let mut pending = self.pending.lock().expect("backend probes poisoned");
+            let mut pending = super::lock_recover(&self.pending, "backend probes");
             if let Some(rx) = pending.get(&addr) {
                 rx.clone()
             } else {
@@ -918,7 +913,7 @@ impl BackendProbes {
                 let pending = std::sync::Arc::clone(&self.pending);
                 tokio::spawn(async move {
                     let result = probe.await;
-                    let mut pending = pending.lock().expect("backend probes poisoned");
+                    let mut pending = super::lock_recover(&pending, "backend probes");
                     pending.remove(&addr);
                     let _ = tx.send(Some(result));
                 });
@@ -1850,9 +1845,11 @@ pub(super) async fn authenticate_online_client(
         .map_err(|_| TextComponent::text("Malformed encryption response.").color("red"))?;
 
     // RSA PKCS#1 decrypts on the blocking pool so a login flood cannot
-    // stall the connection's core thread.
+    // stall the connection's core thread. `keypair` is an
+    // `Arc<ProxyKeypair>`, so this clone is a refcount bump, not a deep
+    // copy of the private key.
     let (token_result, secret_result) = {
-        let keypair_clone = keypair.clone();
+        let keypair_clone = std::sync::Arc::clone(keypair);
         let verify_ciphertext = enc_resp.verify_token.clone();
         let secret_ciphertext = enc_resp.shared_secret.clone();
         tokio::task::spawn_blocking(move || {

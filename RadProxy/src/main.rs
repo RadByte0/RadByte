@@ -157,7 +157,7 @@ fn main() {
         .as_ref()
         .and_then(|s| s.favicon_data_uri.clone())
     {
-        config.favicon = Some(fav);
+        config.favicon = Some(Arc::from(fav));
     }
     info!(config_version = config.config_version, config = %cfg_path.display(), "loaded config");
 
@@ -174,17 +174,17 @@ fn main() {
             match ProxyKeypair::from_pkcs8_der(der) {
                 Ok(kp) => {
                     info!("restored 1024-bit RSA keypair from hot-upgrade snapshot");
-                    Some(kp)
+                    Some(Arc::new(kp))
                 }
                 Err(err) => {
                     tracing::warn!(%err, "failed to restore RSA keypair from snapshot; regenerating");
-                    ProxyKeypair::generate().ok()
+                    ProxyKeypair::generate().ok().map(Arc::new)
                 }
             }
         } else {
             info!("generating 1024-bit RSA keypair for online-mode");
             match ProxyKeypair::generate() {
-                Ok(kp) => Some(kp),
+                Ok(kp) => Some(Arc::new(kp)),
                 Err(err) => {
                     error!(%err, "failed to generate RSA keypair");
                     exit_with_pause(1);

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rad_core::prelude::*;
@@ -612,7 +613,9 @@ pub struct ProxyConfig {
     /// Optional rotating MOTD components.
     pub motds: Vec<TextComponent>,
     /// Pre-encoded `data:image/png;base64,...` favicon if `server-icon.png` exists.
-    pub favicon: Option<String>,
+    /// `Arc<str>` so config clones/reloads and per-status-ping reads share
+    /// the one allocation made at load time instead of copying the string.
+    pub favicon: Option<Arc<str>>,
     /// Maximum player count advertised in `StatusResponse`.
     pub max_players: i32,
     /// Reject new logins once `online_players >= max_players` (admins bypass).
@@ -1101,12 +1104,12 @@ impl ProxyConfig {
     }
 }
 
-fn load_favicon(path_str: &str) -> Option<String> {
+fn load_favicon(path_str: &str) -> Option<Arc<str>> {
     let encoded = rad_core::load_favicon_data_uri(path_str);
     if encoded.is_some() {
         info!(path = %path_str, "loaded server favicon");
     }
-    encoded
+    encoded.map(Arc::from)
 }
 
 fn parse_proxy_toml(raw: &str) -> std::result::Result<ProxyConfigFile, String> {

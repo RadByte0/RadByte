@@ -1,6 +1,25 @@
 //! Active Play-state forwarding, server switching, commands, and BungeeCord channel.
 
+use rad_core::codec::peek_raw_frame_prefix_into;
+
 use super::*;
+
+/// Initial spare capacity for per-session read buffers (item 8.6):
+/// 8 KiB covers the common small-frame case immediately; larger
+/// frames grow the buffer once via the read reserve logic, after
+/// which the grown capacity is retained across batches.
+const SESSION_READ_BUF_INITIAL: usize = 8 * 1024;
+/// Initial capacity for the per-session staging buffers used only
+/// when a batch must be rewritten/transcoded (clean batches are
+/// written straight from the read buffer, item 8.11).
+const SESSION_STAGING_BUF_INITIAL: usize = 8 * 1024;
+/// Single-peek prefix depth for client->backend frames: the largest
+/// inspection any clientbound handler needs (chat command, 512;
+/// movement 40 and keepalive 16 fit inside it).
+const CLIENT_PEEK_PREFIX: usize = 512;
+/// Single-peek prefix depth for backend->client frames: plugin
+/// channel peek (256, keepalive 16 fits inside it).
+const BACKEND_PEEK_PREFIX: usize = 256;
 
 /// Proxies traffic with zero-decompress raw frame pass-through when compression matches
 /// (and bounded transcoding when compression differs), while tracking protocol state transitions,
@@ -31,10 +50,17 @@ pub(super) async fn proxy_with_server_switch(
     let mut commands_sent = false;
     let mut last_keepalive: Option<(i64, tokio::time::Instant)> = None;
     let mut client_rate_limiter = ClientRateLimiter::new(tokio::time::Instant::now());
-    client_buf.reserve(64 * 1024);
-    backend_buf.reserve(64 * 1024);
-    let mut to_backend_out = BytesMut::with_capacity(64 * 1024);
-    let mut to_client_out = BytesMut::with_capacity(64 * 1024);
+    // Session buffers start small (8 KiB, item 8.6): most sessions only
+    // ever carry small frames, and the buffers grow on demand via the
+    // read path's reserve logic and are then retained (with their
+    // grown capacity) for the rest of the session. The peek scratch
+    // likewise grows once to the largest requested prefix (<= 512)
+    // and is reused for every frame in both directions.
+    client_buf.reserve(SESSION_READ_BUF_INITIAL);
+    backend_buf.reserve(SESSION_READ_BUF_INITIAL);
+    let mut to_backend_out = BytesMut::with_capacity(SESSION_STAGING_BUF_INITIAL);
+    let mut to_client_out = BytesMut::with_capacity(SESSION_STAGING_BUF_INITIAL);
+    let mut peek_scratch: Vec<u8> = Vec::with_capacity(512);
 
     if !client_buf.is_empty()
         && let Err(exit) = process_client_buf(
@@ -58,6 +84,7 @@ pub(super) async fn proxy_with_server_switch(
             cfg,
             &mut last_keepalive,
             &mut client_rate_limiter,
+            &mut peek_scratch,
         )
         .await
     {
@@ -85,6 +112,7 @@ pub(super) async fn proxy_with_server_switch(
             protocol_version,
             cfg,
             &mut last_keepalive,
+            &mut peek_scratch,
         )
         .await
     {
@@ -217,6 +245,7 @@ pub(super) async fn proxy_with_server_switch(
                     cfg,
                     &mut last_keepalive,
                     &mut client_rate_limiter,
+                    &mut peek_scratch,
                 )
                 .await
                 {
@@ -248,6 +277,7 @@ pub(super) async fn proxy_with_server_switch(
                     protocol_version,
                     cfg,
                     &mut last_keepalive,
+                    &mut peek_scratch,
                 )
                 .await
                 {
@@ -260,7 +290,7 @@ pub(super) async fn proxy_with_server_switch(
 
 /// Serverbound (client→backend) packet IDs the proxy actually inspects
 /// in Play/Configuration; everything else takes the raw pass-through
-/// fast path (output still copies into the staging buffer).
+/// fast path.
 const CLIENT_INSPECTED_IDS: &[i32] = &[
     0x00,
     0x0E,
@@ -415,6 +445,7 @@ async fn process_client_buf(
     cfg: &ProxyConfig,
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
     rate_limiter: &mut ClientRateLimiter,
+    peek_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -422,6 +453,16 @@ async fn process_client_buf(
     let mut counted_bytes: u64 = 0;
     let mut command_frames: u64 = 0;
     out.clear();
+    // Direct-write segment (item 8.11): while `dirty` is false, every
+    // frame in `client_buf[seg_start..consumed]` is forwarded verbatim
+    // and in order, so the pending output is exactly that slice and is
+    // written with one `write_all_deadline` — no staging copy. The
+    // first event that breaks contiguity (rate-limit drop, transcode,
+    // rewrite, or an inserted packet) copies the clean prefix into
+    // `out` once, sets `dirty`, and the rest of the segment is staged
+    // in `out` as before. Flushes reset `seg_start`.
+    let mut seg_start = 0usize;
+    let mut dirty = false;
     let same_compression = client_compression == backend_compression;
 
     if legacy_protocol && same_compression {
@@ -473,29 +514,43 @@ async fn process_client_buf(
         // Per-connection flood guard: excess frames are dropped (counted,
         // rarely logged inside the limiter), never disconnected on.
         if !rate_limiter.try_acquire(rel_end) {
+            // Dropping this frame breaks the contiguous verbatim
+            // segment: stage the clean prefix, then drop as before.
+            if !dirty {
+                out.extend_from_slice(&client_buf[seg_start..consumed]);
+                dirty = true;
+            }
             consumed = frame_end;
             continue;
         }
         frames_forwarded += 1;
         let frame = &client_buf[consumed..frame_end];
-        // Fast paths (same compression): uninspected IDs are copied raw
-        // without decode/decompress; inspected packets whose handling
-        // needs only a payload prefix (moves, leading chat command) are
-        // decoded from an inflated prefix only.
+        // Fast paths (same compression): uninspected IDs are forwarded
+        // raw without decode/decompress; inspected packets whose
+        // handling needs only a payload prefix (moves, leading chat
+        // command) are decoded from an inflated prefix only. One
+        // combined peek (512 = largest prefix any handler needs)
+        // supplies both the ID and the prefix in a single inflate,
+        // reusing `peek_scratch`; verbatim forwards stay in the
+        // direct-write segment (staged into `out` only once dirty).
         if same_compression
             && !legacy_protocol
-            && let Some(peek_id) = peek_raw_frame_id(frame, client_compression)
+            && let Some(peek_id) = peek_raw_frame_prefix_into(
+                frame,
+                client_compression,
+                CLIENT_PEEK_PREFIX,
+                peek_scratch,
+            )
         {
             if *client_state == WireState::Play
                 && (peek_id == MovePlayerPos::ID || peek_id == MovePlayerPosRot::ID)
-                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 40)
             {
                 let moved = if peek_id == MovePlayerPos::ID {
-                    MovePlayerPos::decode_body(&mut &prefix[..])
+                    MovePlayerPos::decode_body(&mut &peek_scratch[..])
                         .map(|mv| (mv.x, mv.y, mv.z, None, None))
                         .ok()
                 } else {
-                    MovePlayerPosRot::decode_body(&mut &prefix[..])
+                    MovePlayerPosRot::decode_body(&mut &peek_scratch[..])
                         .map(|mv| (mv.x, mv.y, mv.z, Some(mv.yaw), Some(mv.pitch)))
                         .ok()
                 };
@@ -510,7 +565,9 @@ async fn process_client_buf(
                         last_pos.pitch = pitch;
                     }
                     last_pos.valid = true;
-                    out.extend_from_slice(frame);
+                    if dirty {
+                        out.extend_from_slice(frame);
+                    }
                     consumed = frame_end;
                     continue;
                 }
@@ -519,16 +576,17 @@ async fn process_client_buf(
                 && (peek_id == ChatCommand::ID
                     || (protocol_version == rad_core::PROTOCOL_VERSION
                         && peek_id == SIGNED_CHAT_COMMAND_ID))
-                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 512)
             {
                 // Authoritative only when the full command string fits
                 // in the prefix; recognized proxy commands fall
                 // through to the full-decode dispatch below.
-                let mut probe: &[u8] = &prefix;
+                let mut probe: &[u8] = peek_scratch;
                 let fits = VarInt::decode(&mut probe)
                     .is_ok_and(|len| len.0 >= 0 && (len.0 as usize) <= probe.len());
-                if fits && parse_proxy_command_payload(&prefix).is_none() {
-                    out.extend_from_slice(frame);
+                if fits && parse_proxy_command_payload(peek_scratch).is_none() {
+                    if dirty {
+                        out.extend_from_slice(frame);
+                    }
                     consumed = frame_end;
                     continue;
                 }
@@ -537,24 +595,29 @@ async fn process_client_buf(
             // sent token; other protocols raw-forward (IDs differ).
             if *client_state == WireState::Play && peek_id == KeepAliveServerbound::ID {
                 if protocol_version != rad_core::PROTOCOL_VERSION {
-                    out.extend_from_slice(frame);
+                    if dirty {
+                        out.extend_from_slice(frame);
+                    }
                     consumed = frame_end;
                     continue;
                 }
-                if let Some((_, prefix)) = peek_raw_frame_prefix(frame, client_compression, 16)
-                    && let Ok(ka) = KeepAliveServerbound::decode_body(&mut &prefix[..])
+                if let Ok(ka) = KeepAliveServerbound::decode_body(&mut &peek_scratch[..])
                     && let Some(sent_at) = take_keepalive_rtt(last_keepalive, ka.id)
                 {
                     state.metrics.record_rtt_ms(
                         u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
                     );
-                    out.extend_from_slice(frame);
+                    if dirty {
+                        out.extend_from_slice(frame);
+                    }
                     consumed = frame_end;
                     continue;
                 }
             }
             if !CLIENT_INSPECTED_IDS.contains(&peek_id) {
-                out.extend_from_slice(frame);
+                if dirty {
+                    out.extend_from_slice(frame);
+                }
                 consumed = frame_end;
                 continue;
             }
@@ -618,12 +681,23 @@ async fn process_client_buf(
                 if cfg.log_command_executions {
                     debug!(%username, "executed proxy command");
                 }
-                if !out.is_empty() {
-                    if super::write_all_deadline(backend, out).await.is_err() {
+                // Flush everything forwarded before this command (the
+                // command frame itself is consumed, breaking the
+                // segment): direct slice when clean, staged `out`
+                // when dirty. The segment restarts after the command.
+                if dirty {
+                    if !out.is_empty() && super::write_all_deadline(backend, out).await.is_err() {
                         return Err(ProxyExit::BackendClosed { kick_reason: None });
                     }
                     out.clear();
+                } else if consumed > seg_start
+                    && super::write_all_deadline(backend, &client_buf[seg_start..consumed])
+                        .await
+                        .is_err()
+                {
+                    return Err(ProxyExit::BackendClosed { kick_reason: None });
                 }
+                dirty = false;
                 // Record metrics for frames forwarded before this command.
                 command_frames += 1;
                 state.metrics.packets_in.fetch_add(
@@ -654,22 +728,35 @@ async fn process_client_buf(
                     return Err(exit);
                 }
                 consumed = frame_end;
+                seg_start = frame_end;
                 continue;
             }
         }
 
         if same_compression {
-            out.extend_from_slice(frame);
-        } else if encode_frame_with_compression_level(
-            pkt.id,
-            &pkt.payload,
-            out,
-            backend_compression.map(|c| c.threshold),
-            (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
-        )
-        .is_err()
-        {
-            return Err(ProxyExit::Closed);
+            // Verbatim forward: stays in the direct segment when
+            // clean; staged only when the segment is already dirty.
+            if dirty {
+                out.extend_from_slice(frame);
+            }
+        } else {
+            // Transcoding rewrites this frame: stage the clean prefix
+            // once, then encode into `out` as before.
+            if !dirty {
+                out.extend_from_slice(&client_buf[seg_start..consumed]);
+                dirty = true;
+            }
+            if encode_frame_with_compression_level(
+                pkt.id,
+                &pkt.payload,
+                out,
+                backend_compression.map(|c| c.threshold),
+                (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+            )
+            .is_err()
+            {
+                return Err(ProxyExit::Closed);
+            }
         }
         consumed = frame_end;
     }
@@ -682,9 +769,19 @@ async fn process_client_buf(
         return Err(ProxyExit::Closed);
     }
 
+    // One write for the whole batch: the verbatim segment straight
+    // from the read buffer when clean, the staged buffer when dirty.
+    let write_res = if dirty {
+        if out.is_empty() {
+            Ok(())
+        } else {
+            super::write_all_deadline(backend, out).await
+        }
+    } else {
+        super::write_all_deadline(backend, &client_buf[seg_start..consumed]).await
+    };
     client_buf.advance(consumed);
-
-    if !out.is_empty() && super::write_all_deadline(backend, out).await.is_err() {
+    if write_res.is_err() {
         return Err(ProxyExit::BackendClosed { kick_reason: None });
     }
 
@@ -1148,12 +1245,28 @@ async fn process_backend_buf(
     protocol_version: i32,
     cfg: &ProxyConfig,
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
+    peek_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
     let counted_frames: u64 = 0;
     let mut injected_packets: u64 = 0;
     out.clear();
+    // Direct-write segment (item 8.11), as in `process_client_buf`:
+    // while `dirty` is false the pending output is exactly
+    // `backend_buf[seg_start..consumed]` verbatim and is written
+    // straight to the (encrypted) client stream with no staging
+    // copy — the stream's own pending buffer still copies per write,
+    // so per-frame slices here are fine. The first segment-breaking
+    // event (DeclareCommands merge, brand rewrite, injected proxy
+    // commands after PlayLogin, transcoding) stages the clean prefix
+    // into `out` once and sets `dirty`; flushes reset `seg_start`.
+    let mut seg_start = 0usize;
+    let mut dirty = false;
+    // Bytes flushed mid-batch ahead of bungee dispatch (which may
+    // switch servers); added to the final `bytes_out` accounting so
+    // metrics match the pre-direct-write behaviour.
+    let mut pre_flushed_bytes: u64 = 0;
     let same_compression = client_compression == backend_compression;
     let mut saw_play_login = false;
 
@@ -1197,17 +1310,33 @@ async fn process_backend_buf(
         let frame_end = consumed + rel_end;
         frames_forwarded += 1;
         let frame = &backend_buf[consumed..frame_end];
+        // One combined peek (256 = largest prefix any handler needs:
+        // plugin channel; keepalive fits inside) supplies ID + prefix
+        // in a single inflate, reusing `peek_scratch`.
         if same_compression
             && !legacy_protocol
-            && let Some(peek_id) = peek_raw_frame_id(frame, backend_compression)
+            && let Some(peek_id) = peek_raw_frame_prefix_into(
+                frame,
+                backend_compression,
+                BACKEND_PEEK_PREFIX,
+                peek_scratch,
+            )
         {
             // PlayLogin needs no body inspection: raw-forward it and
             // inject proxy DeclareCommands exactly as the full path does.
             if *backend_state == WireState::Play && peek_id == rad_core::packet::play::PlayLogin::ID
             {
-                out.extend_from_slice(frame);
                 saw_play_login = true;
                 if protocol_version == rad_core::PROTOCOL_VERSION && !*commands_sent {
+                    // Injection breaks the verbatim segment: stage the
+                    // clean prefix *including* this frame, then append
+                    // the injected packet after it, preserving order.
+                    if !dirty {
+                        out.extend_from_slice(&backend_buf[seg_start..frame_end]);
+                        dirty = true;
+                    } else {
+                        out.extend_from_slice(frame);
+                    }
                     let live_is_admin = state
                         .current_config()
                         .admins
@@ -1221,6 +1350,8 @@ async fn process_backend_buf(
                     .map_err(|_| ProxyExit::Closed)?;
                     *commands_sent = true;
                     injected_packets += 1;
+                } else if dirty {
+                    out.extend_from_slice(frame);
                 }
                 consumed = frame_end;
                 continue;
@@ -1230,13 +1361,14 @@ async fn process_backend_buf(
             // Bungee channels fall through to full decode below.
             if *backend_state == WireState::Play
                 && peek_id == PlayClientboundPluginMessage::ID
-                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, backend_compression, 256)
-                && let Some(channel) = peek_plugin_channel(&prefix)
+                && let Some(channel) = peek_plugin_channel(peek_scratch)
                 && channel != "rp:r"
                 && channel != "bungeecord:main"
                 && channel != "BungeeCord"
             {
-                out.extend_from_slice(frame);
+                if dirty {
+                    out.extend_from_slice(frame);
+                }
                 consumed = frame_end;
                 continue;
             }
@@ -1245,11 +1377,12 @@ async fn process_backend_buf(
             if *backend_state == WireState::Play
                 && peek_id == KeepAliveClientbound::ID
                 && protocol_version == rad_core::PROTOCOL_VERSION
-                && let Some((_, prefix)) = peek_raw_frame_prefix(frame, backend_compression, 16)
-                && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &prefix[..])
+                && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &peek_scratch[..])
             {
                 *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
-                out.extend_from_slice(frame);
+                if dirty {
+                    out.extend_from_slice(frame);
+                }
                 consumed = frame_end;
                 continue;
             }
@@ -1264,7 +1397,9 @@ async fn process_backend_buf(
                 || (peek_id == KeepAliveClientbound::ID
                     && protocol_version != rad_core::PROTOCOL_VERSION);
             if dynamically_uninspected || !BACKEND_INSPECTED_IDS.contains(&peek_id) {
-                out.extend_from_slice(frame);
+                if dirty {
+                    out.extend_from_slice(frame);
+                }
                 consumed = frame_end;
                 continue;
             }
@@ -1294,6 +1429,12 @@ async fn process_backend_buf(
                     channel: plugin_pkt.channel,
                     data: encode_brand_payload(brand),
                 };
+                // Rewrite breaks the segment: stage the clean prefix
+                // before encoding the replacement into `out`.
+                if !dirty {
+                    out.extend_from_slice(&backend_buf[seg_start..consumed]);
+                    dirty = true;
+                }
                 if encode_packet_with_compression_level(
                     &replacement,
                     out,
@@ -1337,6 +1478,11 @@ async fn process_backend_buf(
                         .admins
                         .contains(&username.to_ascii_lowercase());
                     let merged = merge_declare_commands(backend_cmds, live_is_admin);
+                    // Merged replacement breaks the segment (see brand).
+                    if !dirty {
+                        out.extend_from_slice(&backend_buf[seg_start..consumed]);
+                        dirty = true;
+                    }
                     if encode_packet_with_compression_level(
                         &merged,
                         out,
@@ -1364,8 +1510,21 @@ async fn process_backend_buf(
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);
                 }
-                let flushed_bytes = out.len() as u64;
-                if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
+                let flushed_bytes = if dirty {
+                    out.len() as u64
+                } else {
+                    (consumed - seg_start) as u64
+                };
+                let write_res = if dirty {
+                    if out.is_empty() {
+                        Ok(())
+                    } else {
+                        super::write_all_deadline(client, out).await
+                    }
+                } else {
+                    super::write_all_deadline(client, &backend_buf[seg_start..consumed]).await
+                };
+                if write_res.is_err() {
                     return Err(ProxyExit::Closed);
                 }
                 state
@@ -1387,6 +1546,31 @@ async fn process_backend_buf(
                     PlayClientboundPluginMessage::decode_body(&mut &pkt.payload[..])
                 && let Some(req) = parse_bungee_request(&plugin_pkt.data)
             {
+                // `dispatch_bungee_request` may flush `out` itself
+                // before a server switch; flush the pending segment
+                // first (direct slice when clean, `out` when dirty)
+                // so ordering is preserved either way. The bungee
+                // frame is consumed by the handler, restarting the
+                // segment after it.
+                let pre_flush = if dirty {
+                    if out.is_empty() {
+                        Ok(())
+                    } else {
+                        super::write_all_deadline(client, out).await
+                    }
+                } else {
+                    super::write_all_deadline(client, &backend_buf[seg_start..consumed]).await
+                };
+                if pre_flush.is_err() {
+                    return Err(ProxyExit::Closed);
+                }
+                pre_flushed_bytes += if dirty {
+                    out.len() as u64
+                } else {
+                    (consumed - seg_start) as u64
+                };
+                out.clear();
+                dirty = false;
                 if let Some(exit) = dispatch_bungee_request(
                     req,
                     &plugin_pkt.channel,
@@ -1407,6 +1591,7 @@ async fn process_backend_buf(
                     return Err(exit);
                 }
                 consumed = frame_end;
+                seg_start = frame_end;
                 continue;
             }
 
@@ -1426,8 +1611,21 @@ async fn process_backend_buf(
                         None
                     };
                 if let Some(reason) = kick_reason {
-                    let flushed_bytes = out.len() as u64;
-                    if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
+                    let flushed_bytes = if dirty {
+                        out.len() as u64
+                    } else {
+                        (consumed - seg_start) as u64
+                    };
+                    let write_res = if dirty {
+                        if out.is_empty() {
+                            Ok(())
+                        } else {
+                            super::write_all_deadline(client, out).await
+                        }
+                    } else {
+                        super::write_all_deadline(client, &backend_buf[seg_start..consumed]).await
+                    };
+                    if write_res.is_err() {
                         return Err(ProxyExit::Closed);
                     }
                     state
@@ -1447,17 +1645,25 @@ async fn process_backend_buf(
         }
 
         if same_compression {
-            out.extend_from_slice(frame);
-        } else if encode_frame_with_compression_level(
-            pkt.id,
-            &pkt.payload,
-            out,
-            client_compression.map(|c| c.threshold),
-            (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
-        )
-        .is_err()
-        {
-            return Err(ProxyExit::Closed);
+            if dirty {
+                out.extend_from_slice(frame);
+            }
+        } else {
+            if !dirty {
+                out.extend_from_slice(&backend_buf[seg_start..consumed]);
+                dirty = true;
+            }
+            if encode_frame_with_compression_level(
+                pkt.id,
+                &pkt.payload,
+                out,
+                client_compression.map(|c| c.threshold),
+                (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+            )
+            .is_err()
+            {
+                return Err(ProxyExit::Closed);
+            }
         }
         if protocol_version == rad_core::PROTOCOL_VERSION
             && *backend_state == WireState::Play
@@ -1465,6 +1671,13 @@ async fn process_backend_buf(
         {
             saw_play_login = true;
             if !*commands_sent {
+                // Injection must follow this frame in `out`: when the
+                // frame is still only in the clean segment, stage the
+                // segment including it first.
+                if !dirty {
+                    out.extend_from_slice(&backend_buf[seg_start..frame_end]);
+                    dirty = true;
+                }
                 let live_is_admin = state
                     .current_config()
                     .admins
@@ -1491,10 +1704,27 @@ async fn process_backend_buf(
         return Err(ProxyExit::BackendClosed { kick_reason: None });
     }
 
+    // One write for the batch: verbatim segment straight from the
+    // read buffer to the client stream when clean (the stream copies
+    // into its encrypted pending buffer per write, as before), or
+    // the staged buffer when dirty.
+    let out_len = pre_flushed_bytes
+        + if dirty {
+            out.len() as u64
+        } else {
+            (consumed - seg_start) as u64
+        };
+    let write_res = if dirty {
+        if out.is_empty() {
+            Ok(())
+        } else {
+            super::write_all_deadline(client, out).await
+        }
+    } else {
+        super::write_all_deadline(client, &backend_buf[seg_start..consumed]).await
+    };
     backend_buf.advance(consumed);
-
-    let out_len = out.len() as u64;
-    if !out.is_empty() && super::write_all_deadline(client, out).await.is_err() {
+    if write_res.is_err() {
         return Err(ProxyExit::Closed);
     }
     let uncounted_packets = (frames_forwarded - counted_frames) + injected_packets;
@@ -1641,11 +1871,9 @@ pub(super) async fn dispatch_bungee_request(
         BungeeRequest::Message { player, message } => {
             if player.eq_ignore_ascii_case("ALL") {
                 state.alert_all(&message);
-            } else if let Some(p) = state
-                .active_players
-                .lock()
-                .expect("active_players poisoned")
-                .get(&player.to_ascii_lowercase())
+            } else if let Some(p) =
+                super::lock_recover(&state.active_players, "active_players")
+                    .get(&player.to_ascii_lowercase())
             {
                 let _ = p.tx.send(PlayerControl::SystemChat(message));
             }

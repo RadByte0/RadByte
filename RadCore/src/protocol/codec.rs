@@ -138,6 +138,11 @@ pub fn decode_frame_with_compression(
 
 /// Decodes a single complete raw frame slice (including leading length VarInt) without consuming
 /// a `BytesMut`, applying bounded zlib decompression if `compression` is enabled.
+///
+/// This copies the frame body once (`Bytes::copy_from_slice`): callers
+/// (e.g. the proxy's inspected-packet path) need an owned [`Bytes`]
+/// that stays valid after the receive buffer is advanced/reused, so a
+/// zero-copy borrow of `raw_frame` cannot satisfy them.
 pub fn decode_raw_frame_slice(
     raw_frame: &[u8],
     max_packet_size: usize,
@@ -172,7 +177,10 @@ pub fn decode_raw_frame_slice(
 /// to decide whether a frame needs inspection at all before paying
 /// decode costs.
 pub fn peek_raw_frame_id(raw_frame: &[u8], compression: Option<CompressionConfig>) -> Option<i32> {
-    peek_raw_frame_prefix(raw_frame, compression, 0).map(|(id, _)| id)
+    // `max_prefix == 0`: the scratch stays empty (no allocation) and
+    // compressed frames inflate into a 5-byte stack buffer only.
+    let mut scratch = Vec::new();
+    peek_raw_frame_prefix_into(raw_frame, compression, 0, &mut scratch)
 }
 
 /// Peeks the packet ID plus up to `max_prefix` payload bytes of a complete
@@ -180,60 +188,125 @@ pub fn peek_raw_frame_id(raw_frame: &[u8], compression: Option<CompressionConfig
 /// `None` when the ID (or the requested prefix source) cannot be read;
 /// callers fall back to full decode. The returned payload prefix may be
 /// shorter than the full payload (or empty when `max_prefix == 0`).
+///
+/// This allocating convenience wrapper delegates to
+/// [`peek_raw_frame_prefix_into`]; hot paths should reuse a scratch
+/// buffer instead of paying an allocation per frame.
 pub fn peek_raw_frame_prefix(
     raw_frame: &[u8],
     compression: Option<CompressionConfig>,
     max_prefix: usize,
 ) -> Option<(i32, Vec<u8>)> {
+    let mut prefix = Vec::new();
+    let id = peek_raw_frame_prefix_into(raw_frame, compression, max_prefix, &mut prefix)?;
+    Some((id, prefix))
+}
+
+/// Combined single-pass peek: decodes the packet ID and up to
+/// `max_prefix` payload bytes of a complete raw frame in one inflate
+/// (replacing a `peek_raw_frame_id` + `peek_raw_frame_prefix` pair,
+/// which inflated the zlib prefix twice for inspected frames).
+///
+/// On `Some(id)`, `out` (cleared first) holds the payload prefix that
+/// follows the ID VarInt — at most `max_prefix` bytes, possibly fewer
+/// for short payloads (empty when `max_prefix == 0`). On `None` the
+/// contents of `out` are unspecified. Passing a retained scratch
+/// `Vec` across frames reuses its allocation: capacity grows to the
+/// largest prefix ever requested and is then kept. For compressed
+/// frames with `max_prefix == 0` only the ID VarInt (<= 5 bytes) is
+/// inflated into a stack buffer and `out` is left empty.
+pub fn peek_raw_frame_prefix_into(
+    raw_frame: &[u8],
+    compression: Option<CompressionConfig>,
+    max_prefix: usize,
+    out: &mut Vec<u8>,
+) -> Option<i32> {
     let mut peek = raw_frame;
     let frame_len = VarInt::decode(&mut peek).ok()?.0;
     if frame_len <= 0 || peek.len() < frame_len as usize {
+        out.clear();
         return None;
     }
     let frame_len = frame_len as usize;
     let Some(comp) = compression else {
         let mut id_slice = &peek[..frame_len];
         let id = VarInt::decode(&mut id_slice).ok()?.0;
+        out.clear();
         let take = max_prefix.min(id_slice.len());
-        return Some((id, id_slice[..take].to_vec()));
+        out.extend_from_slice(&id_slice[..take]);
+        return Some(id);
     };
     let before_data_len = peek.len();
     let data_len = VarInt::decode(&mut peek).ok()?.0;
     if data_len < 0 {
+        out.clear();
         return None;
     }
     if data_len == 0 {
         let data_len_bytes = before_data_len - peek.len();
         let content_len = frame_len.saturating_sub(data_len_bytes);
         let mut id_slice = &peek[..content_len.min(peek.len())];
-        let id = VarInt::decode(&mut id_slice).ok()?.0;
+        let id_result = VarInt::decode(&mut id_slice).ok();
+        out.clear();
+        let id = id_result?.0;
         let take = max_prefix.min(id_slice.len());
-        return Some((id, id_slice[..take].to_vec()));
+        out.extend_from_slice(&id_slice[..take]);
+        return Some(id);
     }
     if (data_len as usize) > comp.max_uncompressed_size {
+        out.clear();
         return None;
     }
-    let want = 5usize.saturating_add(max_prefix);
     let mut decoder = ZlibDecoder::new(peek);
-    let mut inflated = Vec::with_capacity(want.min(4096));
+    if max_prefix == 0 {
+        // ID-only peek: a VarInt is at most 5 bytes, so a stack buffer
+        // suffices and `out` (possibly a fresh empty Vec) never allocates.
+        let mut buf = [0u8; VarInt::MAX_BYTES];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match decoder.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => {
+                    out.clear();
+                    return None;
+                }
+            }
+        }
+        let mut id_slice: &[u8] = &buf[..filled];
+        let id_result = VarInt::decode(&mut id_slice).ok();
+        out.clear();
+        return Some(id_result?.0);
+    }
+    let want = VarInt::MAX_BYTES.saturating_add(max_prefix);
+    out.clear();
+    if out.capacity() < want {
+        out.reserve(want - out.len());
+    }
     let mut chunk = [0u8; 256];
-    while inflated.len() < want {
+    while out.len() < want {
         match decoder.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let take = (want - inflated.len()).min(n);
-                inflated.extend_from_slice(&chunk[..take]);
+                let take = (want - out.len()).min(n);
+                out.extend_from_slice(&chunk[..take]);
                 if take < n {
                     break;
                 }
             }
-            Err(_) => return None,
+            Err(_) => {
+                out.clear();
+                return None;
+            }
         }
     }
-    let mut id_slice: &[u8] = &inflated;
+    let mut id_slice: &[u8] = &out[..];
     let id = VarInt::decode(&mut id_slice).ok()?.0;
-    let take = max_prefix.min(id_slice.len());
-    Some((id, id_slice[..take].to_vec()))
+    let id_len = out.len() - id_slice.len();
+    let prefix_len = max_prefix.min(id_slice.len());
+    out.copy_within(id_len..id_len + prefix_len, 0);
+    out.truncate(prefix_len);
+    Some(id)
 }
 
 fn decode_frame_body(
@@ -420,6 +493,227 @@ pub fn encode_packet_with_compression<P: Packet>(
     encode_packet_with_compression_level(packet, dst, compression_threshold, None)
 }
 
+/// `BufMut` sink that streams a packet body (packet-ID VarInt first,
+/// then the encoded body) either into a small bounded pre-threshold
+/// buffer or — once the running uncompressed length proves the
+/// compression threshold is met — directly into a
+/// `ZlibEncoder<Vec<u8>>`.
+///
+/// This removes the intermediate body `BytesMut` that
+/// `encode_packet_with_compression_level` used to allocate and copy
+/// from before compression (body -> temp -> compressor -> `dst`):
+/// large packets now go body -> compressor -> `dst` (one copy of the
+/// compressed bytes into `dst` remains, unavoidable because the
+/// length prefixes must precede the compressed stream whose length is
+/// only known after compression finishes). Packets that never reach
+/// the threshold keep the old shape (body in the buffer -> `dst`),
+/// which needs no compressor at all.
+struct PacketCompressionWriter {
+    threshold: usize,
+    level: Compression,
+    /// Total uncompressed bytes seen (ID VarInt + body).
+    total: usize,
+    /// Pre-threshold bytes. Invariant while `encoder.is_none()`:
+    /// `buffered.len() == total`. Drained (and its allocation recycled
+    /// as `scratch`) when the encoder is created.
+    buffered: Vec<u8>,
+    encoder: Option<ZlibEncoder<Vec<u8>>>,
+    /// `chunk_mut` staging once spilled to the encoder (`len` stays 0;
+    /// callers write into spare capacity and `advance_mut` commits).
+    scratch: Vec<u8>,
+}
+
+/// Minimum spare capacity `chunk_mut` guarantees, so scalar
+/// `put_*` defaults and small manual `chunk_mut` users always fit.
+const COMPRESSOR_CHUNK_MIN: usize = 512;
+
+enum PacketCompressionFinish {
+    /// `(compressed bytes, uncompressed length incl. ID VarInt)`.
+    Compressed(Vec<u8>, usize),
+    /// ID VarInt + body, total length below the threshold.
+    Plain(Vec<u8>),
+}
+
+impl PacketCompressionWriter {
+    fn new(threshold: usize, level: Compression) -> Self {
+        Self {
+            threshold,
+            level,
+            total: 0,
+            // Bounded by the threshold: once full the writer spills to
+            // the encoder, so this allocation never grows past it
+            // (capped here to avoid preallocating a huge threshold).
+            buffered: Vec::with_capacity(threshold.min(256)),
+            encoder: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Creates the zlib encoder, feeding it the buffered prefix plus
+    /// `src` (the slice that crossed the threshold, written straight
+    /// to the encoder instead of via `buffered`).
+    fn spill_with(&mut self, src: &[u8]) {
+        debug_assert!(self.encoder.is_none());
+        let capacity = self.buffered.len() + src.len();
+        let mut encoder = ZlibEncoder::new(Vec::with_capacity(capacity), self.level);
+        // Writing to a `Vec<u8>`-backed encoder cannot fail short of OOM.
+        encoder
+            .write_all(&self.buffered)
+            .expect("zlib encoder over Vec<u8> must not fail");
+        encoder
+            .write_all(src)
+            .expect("zlib encoder over Vec<u8> must not fail");
+        self.buffered.clear();
+        // Recycle the (threshold-bounded) allocation as scratch space
+        // instead of freeing it and allocating a new staging buffer.
+        self.scratch = std::mem::take(&mut self.buffered);
+        self.encoder = Some(encoder);
+    }
+
+    fn write_direct(&mut self, src: &[u8]) {
+        self.total = self.total.saturating_add(src.len());
+        if let Some(encoder) = &mut self.encoder {
+            encoder
+                .write_all(src)
+                .expect("zlib encoder over Vec<u8> must not fail");
+            return;
+        }
+        if self.total < self.threshold {
+            self.buffered.extend_from_slice(src);
+        } else {
+            self.spill_with(src);
+        }
+    }
+
+    fn finish(mut self) -> Result<PacketCompressionFinish> {
+        match self.encoder.take() {
+            Some(encoder) => {
+                let compressed = encoder
+                    .finish()
+                    .map_err(|e| Error::Compression(e.to_string()))?;
+                Ok(PacketCompressionFinish::Compressed(compressed, self.total))
+            }
+            None => Ok(PacketCompressionFinish::Plain(self.buffered)),
+        }
+    }
+}
+
+// SAFETY: `advance_mut(cnt)` is only called with `cnt` bounded by the
+// spare capacity handed out by `chunk_mut`, and both `put_slice` and
+// the scalar `put_*` overrides commit exactly the bytes they were
+// given — the invariants `BufMut` requires (no uninitialized or
+// doubly-committed bytes becoming part of the stream).
+unsafe impl BufMut for PacketCompressionWriter {
+    fn remaining_mut(&self) -> usize {
+        // `chunk_mut` grows its backing store to at least
+        // `COMPRESSOR_CHUNK_MIN` spare bytes on demand, and `put_slice`
+        // / scalar `put_*` below bypass `chunk_mut` entirely, so
+        // reporting that floor is honest for both phases.
+        if self.encoder.is_some() {
+            COMPRESSOR_CHUNK_MIN.max(self.scratch.capacity() - self.scratch.len())
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+        // The returned slice covers only the spare-capacity region of
+        // the backing Vec; `advance_mut(cnt)` is the only way those
+        // bytes become part of the logical stream. The store is grown
+        // first so the slice is at least `COMPRESSOR_CHUNK_MIN` long.
+        if self.encoder.is_some() {
+            if self.scratch.capacity() - self.scratch.len() < COMPRESSOR_CHUNK_MIN {
+                self.scratch.reserve(COMPRESSOR_CHUNK_MIN);
+            }
+            self.scratch.spare_capacity_mut().into()
+        } else {
+            if self.buffered.capacity() - self.buffered.len() < COMPRESSOR_CHUNK_MIN {
+                self.buffered.reserve(COMPRESSOR_CHUNK_MIN);
+            }
+            self.buffered.spare_capacity_mut().into()
+        }
+    }
+
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        if self.encoder.is_some() {
+            assert!(
+                cnt <= self.scratch.capacity() - self.scratch.len(),
+                "advance_mut exceeds chunk_mut spare capacity"
+            );
+            let mut encoder = self.encoder.take().expect("encoder checked above");
+            {
+                let spare = self.scratch.spare_capacity_mut();
+                // SAFETY: `cnt` was just bounded by the spare capacity
+                // and the caller wrote those bytes via `chunk_mut`.
+                let committed =
+                    unsafe { &*(spare as *const [std::mem::MaybeUninit<u8>] as *const [u8]) };
+                encoder
+                    .write_all(&committed[..cnt])
+                    .expect("zlib encoder over Vec<u8> must not fail");
+            }
+            self.encoder = Some(encoder);
+            self.total = self.total.saturating_add(cnt);
+            return;
+        }
+        assert!(
+            cnt <= self.buffered.capacity() - self.buffered.len(),
+            "advance_mut exceeds chunk_mut spare capacity"
+        );
+        // SAFETY: `cnt` bounded by spare capacity above; the caller
+        // filled those bytes via `chunk_mut`.
+        let new_len = self.buffered.len() + cnt;
+        unsafe { self.buffered.set_len(new_len) };
+        self.total = new_len;
+        if self.total >= self.threshold {
+            self.spill_with(&[]);
+        }
+    }
+
+    fn put_slice(&mut self, src: &[u8]) {
+        self.write_direct(src);
+    }
+
+    fn put_u8(&mut self, v: u8) {
+        self.write_direct(&[v]);
+    }
+
+    fn put_u16(&mut self, v: u16) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_u32(&mut self, v: u32) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_u64(&mut self, v: u64) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_i8(&mut self, v: i8) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_i16(&mut self, v: i16) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_i32(&mut self, v: i32) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_i64(&mut self, v: i64) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_f32(&mut self, v: f32) {
+        self.write_direct(&v.to_be_bytes());
+    }
+
+    fn put_f64(&mut self, v: f64) {
+        self.write_direct(&v.to_be_bytes());
+    }
+}
+
 /// Encodes a strongly-typed [`Packet`] into `dst` with optional `zlib`
 /// compression at an explicit level (`None` = fast default).
 pub fn encode_packet_with_compression_level<P: Packet>(
@@ -428,9 +722,63 @@ pub fn encode_packet_with_compression_level<P: Packet>(
     compression_threshold: Option<usize>,
     compression_level: Option<u32>,
 ) -> Result<()> {
-    let mut body = BytesMut::new();
-    packet.encode_body(&mut body)?;
-    encode_frame_with_compression_level(P::ID, &body, dst, compression_threshold, compression_level)
+    let Some(threshold) = compression_threshold else {
+        // No compression configured: the frame length prefix must
+        // precede the body, so the body is encoded into a temp buffer
+        // first (one copy into `dst`, inherent to length-prefixed
+        // framing) and then framed directly.
+        let mut body = BytesMut::new();
+        packet.encode_body(&mut body)?;
+        return encode_frame(P::ID, &body, dst);
+    };
+
+    // Stream ID + body through the compressor when the threshold is
+    // met (see `PacketCompressionWriter`): no temp body buffer, and
+    // `dst` stays untouched until encoding has fully succeeded.
+    let level = compression_level.map_or_else(Compression::fast, |l| Compression::new(l.min(9)));
+    let mut writer = PacketCompressionWriter::new(threshold, level);
+    let id = VarInt(P::ID);
+    let mut id_buf = [0u8; VarInt::MAX_BYTES];
+    let mut id_slice = &mut id_buf[..];
+    id.encode(&mut id_slice)?;
+    writer.put_slice(&id_buf[..id.encoded_size()]);
+    packet.encode_body(&mut writer)?;
+
+    match writer.finish()? {
+        PacketCompressionFinish::Compressed(compressed, uncompressed_len) => {
+            let data_len_i32 =
+                i32::try_from(uncompressed_len).map_err(|_| Error::InvalidPacketLength {
+                    length: i32::MAX,
+                    max: DEFAULT_MAX_PACKET_SIZE,
+                })?;
+            let data_len = VarInt(data_len_i32);
+            let frame_len = data_len.encoded_size() + compressed.len();
+            let frame_len_i32 =
+                i32::try_from(frame_len).map_err(|_| Error::InvalidPacketLength {
+                    length: i32::MAX,
+                    max: DEFAULT_MAX_PACKET_SIZE,
+                })?;
+            dst.reserve(VarInt(frame_len_i32).encoded_size() + frame_len);
+            VarInt(frame_len_i32).encode(dst)?;
+            data_len.encode(dst)?;
+            dst.put_slice(&compressed);
+        }
+        PacketCompressionFinish::Plain(buffered) => {
+            // Below threshold: Data Length = 0 framing, body already
+            // contains the ID VarInt.
+            let frame_len = VarInt(0).encoded_size() + buffered.len();
+            let frame_len_i32 =
+                i32::try_from(frame_len).map_err(|_| Error::InvalidPacketLength {
+                    length: i32::MAX,
+                    max: DEFAULT_MAX_PACKET_SIZE,
+                })?;
+            dst.reserve(VarInt(frame_len_i32).encoded_size() + frame_len);
+            VarInt(frame_len_i32).encode(dst)?;
+            VarInt(0).encode(dst)?;
+            dst.put_slice(&buffered);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -633,5 +981,155 @@ mod tests {
             decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
             Err(Error::Compression(_))
         ));
+    }
+
+    #[test]
+    fn peek_into_matches_two_call_sequence() {
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 1_048_576,
+        };
+        let payload = vec![7u8; 512];
+        let mut cframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2B, &payload, &mut cframe, Some(4), None).unwrap();
+        let mut uframe = BytesMut::new();
+        encode_frame(0x2A, b"hello movement", &mut uframe).unwrap();
+        let mut sframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2C, b"hi", &mut sframe, Some(256), None).unwrap();
+
+        let mut scratch = Vec::new();
+        for (frame, compression) in [
+            (&cframe[..], Some(comp)),
+            (&uframe[..], None),
+            (&sframe[..], Some(comp)),
+        ] {
+            // Split across reads: an incomplete frame (as a partial
+            // read would present) peeks as None, never a wrong ID.
+            assert_eq!(
+                peek_raw_frame_prefix_into(
+                    &frame[..frame.len() - 1],
+                    compression,
+                    16,
+                    &mut scratch
+                ),
+                None
+            );
+            for max_prefix in [0usize, 1, 16, 512, 1024] {
+                let expected = peek_raw_frame_prefix(frame, compression, max_prefix);
+                let got = peek_raw_frame_prefix_into(frame, compression, max_prefix, &mut scratch);
+                assert_eq!(got, peek_raw_frame_id(frame, compression));
+                assert_eq!(got, expected.as_ref().map(|(id, _)| *id));
+                if let Some((_, prefix)) = &expected {
+                    assert_eq!(&scratch[..], &prefix[..]);
+                }
+            }
+        }
+
+        // Scratch allocation is retained and reused across calls.
+        assert!(scratch.capacity() >= 512);
+        let cap = scratch.capacity();
+        assert_eq!(
+            peek_raw_frame_prefix_into(&uframe, None, 3, &mut scratch),
+            Some(0x2A)
+        );
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(&scratch[..], b"hel");
+
+        // Malformed inputs still peek as None with a scratch buffer.
+        assert_eq!(
+            peek_raw_frame_prefix_into(&[0x80], None, 16, &mut scratch),
+            None
+        );
+        assert_eq!(
+            peek_raw_frame_prefix_into(&[], Some(comp), 16, &mut scratch),
+            None
+        );
+    }
+
+    /// Packet whose body encoding mixes `chunk_mut`/`advance_mut`,
+    /// per-byte `put_u8`, and a bulk `put_slice`, to exercise every
+    /// `BufMut` path of the streaming compression writer.
+    struct ChunkyBodyPacket {
+        data: Vec<u8>,
+    }
+
+    impl Packet for ChunkyBodyPacket {
+        const ID: i32 = 0x7E;
+        const STATE: crate::state::ConnectionState = crate::state::ConnectionState::Play;
+        const DIRECTION: crate::packet::PacketDirection =
+            crate::packet::PacketDirection::Clientbound;
+
+        fn decode_body(buf: &mut impl bytes::Buf) -> Result<Self> {
+            let mut marker = [0u8; 2];
+            buf.copy_to_slice(&mut marker);
+            assert_eq!(marker, [0xAB, 0xCD]);
+            let len = VarInt::decode(buf)?.0 as usize;
+            let mut data = vec![0u8; len];
+            buf.copy_to_slice(&mut data);
+            Ok(Self { data })
+        }
+
+        fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+            {
+                let chunk = buf.chunk_mut();
+                chunk.write_byte(0, 0xAB);
+                chunk.write_byte(1, 0xCD);
+                // SAFETY: 2 initialized bytes were written above.
+                unsafe { buf.advance_mut(2) };
+            }
+            VarInt(i32::try_from(self.data.len()).unwrap()).encode(buf)?;
+            let (head, tail) = self.data.split_at(self.data.len() / 2);
+            for &b in head {
+                buf.put_u8(b);
+            }
+            buf.put_slice(tail);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encode_packet_streaming_matches_threshold_boundaries() {
+        let comp = CompressionConfig::new(32);
+        // (payload size, expect compressed?) — body is marker(2) +
+        // VarInt(len) + data; with the 1-byte ID the uncompressed
+        // length for data=27 is 1+2+1+27 = 31 (< 32, plain) and for
+        // data=28 it is 32 (>= threshold, compressed).
+        for (data_len, expect_compressed) in [(0usize, false), (27, false), (28, true), (512, true)]
+        {
+            for level in [None, Some(9)] {
+                let pkt = ChunkyBodyPacket {
+                    data: vec![0x5A; data_len],
+                };
+                let mut wire = BytesMut::new();
+                encode_packet_with_compression_level(&pkt, &mut wire, Some(comp.threshold), level)
+                    .unwrap();
+
+                // Inspect Data Length directly: 0 means plain framing.
+                let mut peek: &[u8] = &wire;
+                let _frame_len = VarInt::decode(&mut peek).unwrap().0;
+                let data_len_wire = VarInt::decode(&mut peek).unwrap().0;
+                assert_eq!(
+                    data_len_wire != 0,
+                    expect_compressed,
+                    "data_len={data_len} level={level:?}"
+                );
+
+                let raw = decode_raw_frame_slice(&wire, 1 << 20, Some(comp)).unwrap();
+                assert_eq!(raw.id, ChunkyBodyPacket::ID);
+                let decoded: ChunkyBodyPacket = raw.decode_as().unwrap();
+                assert_eq!(decoded.data, pkt.data);
+            }
+        }
+
+        // Uncompressed (no threshold) path still round-trips.
+        let pkt = ChunkyBodyPacket {
+            data: vec![1, 2, 3],
+        };
+        let mut wire = BytesMut::new();
+        encode_packet_with_compression_level(&pkt, &mut wire, None, None).unwrap();
+        let raw = decode_frame(&mut wire, DEFAULT_MAX_PACKET_SIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.decode_as::<ChunkyBodyPacket>().unwrap().data, pkt.data);
     }
 }

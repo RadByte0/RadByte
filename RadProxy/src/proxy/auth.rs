@@ -23,7 +23,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 1024-bit RSA keypair used for `EncryptionRequest` / `EncryptionResponse`.
-#[derive(Clone)]
+///
+/// Stored as `Arc<ProxyKeypair>` in `ProxyState`: sharing it with the
+/// RSA-decrypt blocking task is then a refcount bump, not a deep clone of
+/// the private key. Intentionally not `Clone` so the deep copy stays
+/// impossible to reach for by accident.
 pub struct ProxyKeypair {
     private_key: RsaPrivateKey,
     /// DER-encoded SubjectPublicKeyInfo bytes sent to clients.

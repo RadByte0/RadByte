@@ -1,8 +1,11 @@
 //! Async TCP stream wrapper with optional `AES-128-CFB8` Minecraft encryption.
 
+use std::hash::Hasher;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+
+use rustc_hash::FxHasher;
 
 use rad_core::crypto::MinecraftCipher;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -27,16 +30,32 @@ pub struct EncryptedStream<S = TcpStream> {
 }
 
 fn plaintext_hash<'a>(slices: impl Iterator<Item = &'a [u8]>) -> u64 {
-    // FNV-1a: deterministic across calls (DefaultHasher is randomly
-    // keyed per instance and must NOT be used for retry matching).
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    // FxHasher with its fixed seed is deterministic across calls (unlike
+    // `DefaultHasher`, which is randomly keyed per instance and must NOT
+    // be used for retry matching). `FxHasher::write` hashes each call
+    // independently, so feed it fixed-size chunks: the result then depends
+    // only on the concatenated content, not on how the caller sliced it
+    // (`poll_write` vs `poll_write_vectored` retries must still match).
+    let mut hasher = FxHasher::default();
+    let mut stage = [0u8; 64];
+    let mut staged = 0usize;
     for slice in slices {
-        for &byte in slice {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut rest = slice;
+        while !rest.is_empty() {
+            let n = rest.len().min(stage.len() - staged);
+            stage[staged..staged + n].copy_from_slice(&rest[..n]);
+            staged += n;
+            rest = &rest[n..];
+            if staged == stage.len() {
+                hasher.write(&stage);
+                staged = 0;
+            }
         }
     }
-    hash
+    if staged > 0 {
+        hasher.write(&stage[..staged]);
+    }
+    hasher.finish()
 }
 
 impl<S> EncryptedStream<S> {
@@ -284,6 +303,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn plaintext_hash_is_slice_boundary_independent_and_deterministic() {
+        let whole = plaintext_hash(std::iter::once(b"hello world, fxhash!".as_slice()));
+        let split =
+            plaintext_hash([b"hello ".as_slice(), b"", b"world, fxhash!".as_slice()].into_iter());
+        let bytewise = plaintext_hash(b"hello world, fxhash!".iter().map(std::slice::from_ref));
+        assert_eq!(whole, split);
+        assert_eq!(whole, bytewise);
+        // Deterministic across calls (retry matching relies on it) and
+        // content-sensitive.
+        assert_eq!(
+            whole,
+            plaintext_hash(std::iter::once(b"hello world, fxhash!".as_slice()))
+        );
+        assert_ne!(
+            whole,
+            plaintext_hash(std::iter::once(b"hello world, fxhash?".as_slice()))
+        );
+    }
 
     #[tokio::test]
     async fn encrypted_vectored_write_sends_all_buffers() {

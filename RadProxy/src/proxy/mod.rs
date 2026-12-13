@@ -24,10 +24,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 use bytes::{Buf, Bytes, BytesMut};
-use rad_core::codec::{
-    decode_raw_frame_slice, encode_packet_with_compression_level, peek_raw_frame_id,
-    peek_raw_frame_prefix,
-};
+use rad_core::codec::{decode_raw_frame_slice, encode_packet_with_compression_level};
 use rad_core::crypto::mojang_server_hash;
 use rad_core::nbt::NbtTag;
 use rad_core::packet::configuration::{
@@ -53,7 +50,7 @@ use rad_core::prelude::*;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -86,6 +83,20 @@ where
     }
 }
 
+/// Locks `mutex`, recovering from poison instead of panicking: a panicked
+/// holder must not cascade into every later access to shared proxy state
+/// (plan 5.5). The recovered guard carries the (possibly inconsistent)
+/// state as-is; the warning makes the degradation visible in logs.
+pub(crate) fn lock_recover<'a, T>(mutex: &'a Mutex<T>, ctx: &str) -> std::sync::MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!(lock = ctx, "mutex poisoned; recovering shared state");
+            poisoned.into_inner()
+        }
+    }
+}
+
 struct CachedStatus {
     online_count: i32,
     epoch: u64,
@@ -93,9 +104,118 @@ struct CachedStatus {
 }
 
 struct CachedPassthrough {
-    protocol_version: i32,
     fetched_at: Instant,
     payload: StatusPayload,
+}
+
+/// How long a fetched backend status payload may be reused.
+const PASSTHROUGH_TTL: Duration = Duration::from_secs(3);
+/// Bound on simultaneously cached protocol versions (real deployments see
+/// a handful); overflow prunes expired entries, then clears.
+const PASSTHROUGH_MAX_PROTOCOLS: usize = 16;
+
+/// Per-protocol-version backend status cache (plan 8.20/7.7).
+///
+/// Replaces the former single-slot cache that thrashed whenever clients of
+/// different protocol versions pinged alternately. Concurrent fetches for
+/// the same protocol coalesce onto one in-flight fetch via a per-protocol
+/// [`OnceCell`]: every caller supplies its fetch future, but only one is
+/// polled to completion and the rest await the same result. Failed fetches
+/// (`None`) are evicted immediately so the next ping retries the backend.
+/// An entry expires `PASSTHROUGH_TTL` after its fetch completed; expiry is
+/// pruned lazily on access (the cell is replaced, racers converge on the
+/// replacement). If the driving caller is cancelled mid-fetch the cell
+/// simply stays uninitialized and the next caller drives a fresh fetch.
+/// One coalescing slot in [`PassthroughCache`]: uninitialized while the
+/// fetch is in flight, `Some(None)` after a failed fetch, `Some(Some(_))`
+/// after a successful one.
+type PassthroughCell = Arc<OnceCell<Option<Arc<CachedPassthrough>>>>;
+
+#[derive(Default)]
+struct PassthroughCache {
+    entries: Mutex<rustc_hash::FxHashMap<i32, PassthroughCell>>,
+}
+
+impl PassthroughCache {
+    fn clear(&self) {
+        lock_recover(&self.entries, "passthrough_cache").clear();
+    }
+
+    /// Returns the live cell for `protocol_version`, pruning an expired or
+    /// failed entry for that protocol (and bounding the map size).
+    fn cell_for(&self, protocol_version: i32) -> PassthroughCell {
+        let mut entries = lock_recover(&self.entries, "passthrough_cache");
+        if let Some(existing) = entries.get(&protocol_version) {
+            match existing.get() {
+                None => return Arc::clone(existing),
+                Some(Some(cached)) if cached.fetched_at.elapsed() < PASSTHROUGH_TTL => {
+                    return Arc::clone(existing);
+                }
+                // Expired (or a failed fetch nobody evicted): replace it.
+                Some(_) => {
+                    entries.remove(&protocol_version);
+                }
+            }
+        }
+        if entries.len() >= PASSTHROUGH_MAX_PROTOCOLS {
+            entries.retain(|_, cell| match cell.get() {
+                None => true,
+                Some(Some(cached)) => cached.fetched_at.elapsed() < PASSTHROUGH_TTL,
+                Some(None) => false,
+            });
+            if entries.len() >= PASSTHROUGH_MAX_PROTOCOLS {
+                entries.clear();
+            }
+        }
+        let cell = Arc::new(OnceCell::new());
+        entries.insert(protocol_version, Arc::clone(&cell));
+        cell
+    }
+
+    fn remove_if_same(&self, protocol_version: i32, cell: &PassthroughCell) {
+        let mut entries = lock_recover(&self.entries, "passthrough_cache");
+        if entries
+            .get(&protocol_version)
+            .is_some_and(|current| Arc::ptr_eq(current, cell))
+        {
+            entries.remove(&protocol_version);
+        }
+    }
+
+    /// Returns the cached payload for `protocol_version`, fetching (and
+    /// coalescing concurrent callers) on a miss/expiry via `fetch`.
+    async fn get_or_fetch<Fut>(
+        &self,
+        protocol_version: i32,
+        fetch: impl FnOnce() -> Fut,
+    ) -> Option<Arc<CachedPassthrough>>
+    where
+        Fut: std::future::Future<Output = Option<StatusPayload>>,
+    {
+        let cell = self.cell_for(protocol_version);
+        // `cell_for` only returns a fresh-initialized or uninitialized
+        // cell, so an initialized value here is a cache hit.
+        if let Some(Some(cached)) = cell.get() {
+            return Some(Arc::clone(cached));
+        }
+        let fetched = cell
+            .get_or_init(move || async move {
+                fetch().await.map(|payload| {
+                    Arc::new(CachedPassthrough {
+                        fetched_at: Instant::now(),
+                        payload,
+                    })
+                })
+            })
+            .await;
+        match fetched {
+            Some(cached) => Some(Arc::clone(cached)),
+            None => {
+                self.remove_if_same(protocol_version, &cell);
+                None
+            }
+        }
+    }
 }
 
 /// Control message sent to an active player session (`/send`, `/alert`, `/kick`, shutdown).
@@ -159,8 +279,9 @@ pub struct ProxyState {
     pub ip_filter: Arc<IpFilter>,
     /// Loaded proxy radons (hot-reloadable, lock-free reads).
     pub radons: ArcSwap<RadonManager>,
-    /// Optional RSA keypair for `online-mode`.
-    pub keypair: Option<ProxyKeypair>,
+    /// Optional RSA keypair for `online-mode`, shared behind `Arc` so the
+    /// decrypt blocking task clones a refcount, not the private key.
+    pub keypair: Option<Arc<ProxyKeypair>>,
     /// Shared HTTP client for Mojang session verification.
     pub http: reqwest::Client,
     /// Persistent profiles from successful online authentication.
@@ -179,7 +300,7 @@ pub struct ProxyState {
     /// Per-protocol status frames (single-entry cache thrashed when
     /// clients of different protocol versions ping alternately).
     status_cache: Mutex<rustc_hash::FxHashMap<i32, Arc<CachedStatus>>>,
-    passthrough_cache: Mutex<Option<CachedPassthrough>>,
+    passthrough_cache: PassthroughCache,
     backend_probes: login::BackendProbes,
     /// Lowercased username -> when a `kick_existing` forced disconnect was
     /// last issued for it. Login attempts inside the cooldown window are
@@ -202,7 +323,11 @@ impl ProxyState {
     /// it leaked the first cache's writer thread.
     #[must_use]
     #[allow(dead_code)]
-    pub fn new(config: ProxyConfig, radons: RadonManager, keypair: Option<ProxyKeypair>) -> Self {
+    pub fn new(
+        config: ProxyConfig,
+        radons: RadonManager,
+        keypair: Option<Arc<ProxyKeypair>>,
+    ) -> Self {
         Self::new_with_config_path(config, radons, keypair, "radproxy.toml")
     }
 
@@ -212,7 +337,7 @@ impl ProxyState {
     pub fn new_with_config_path(
         config: ProxyConfig,
         radons: RadonManager,
-        keypair: Option<ProxyKeypair>,
+        keypair: Option<Arc<ProxyKeypair>>,
         config_path: impl Into<String>,
     ) -> Self {
         let config_path = config_path.into();
@@ -249,7 +374,7 @@ impl ProxyState {
             active_players: Mutex::new(HashMap::new()),
             reload_lock: Mutex::new(()),
             status_cache: Mutex::new(rustc_hash::FxHashMap::default()),
-            passthrough_cache: Mutex::new(None),
+            passthrough_cache: PassthroughCache::default(),
             backend_probes: login::BackendProbes::default(),
             duplicate_login_kicks: Mutex::new(HashMap::new()),
             backend_restarting: std::sync::atomic::AtomicBool::new(false),
@@ -299,12 +424,12 @@ impl ProxyState {
     }
 
     fn increment_server_player(&self, name: &str) {
-        let mut guard = self.server_players.lock().expect("server_players poisoned");
+        let mut guard = lock_recover(&self.server_players, "server_players");
         *guard.entry(name.to_string()).or_insert(0) += 1;
     }
 
     fn decrement_server_player(&self, name: &str) {
-        let mut guard = self.server_players.lock().expect("server_players poisoned");
+        let mut guard = lock_recover(&self.server_players, "server_players");
         if let Some(count) = guard.get_mut(name) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -314,10 +439,7 @@ impl ProxyState {
     }
 
     fn server_player_counts(&self) -> HashMap<String, usize> {
-        self.server_players
-            .lock()
-            .expect("server_players poisoned")
-            .clone()
+        lock_recover(&self.server_players, "server_players").clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,7 +454,7 @@ impl ProxyState {
         peer_addr: SocketAddr,
         tx: mpsc::UnboundedSender<PlayerControl>,
     ) {
-        let mut guard = self.active_players.lock().expect("active_players poisoned");
+        let mut guard = lock_recover(&self.active_players, "active_players");
         guard.insert(
             username.to_ascii_lowercase(),
             ActivePlayer {
@@ -366,7 +488,7 @@ impl ProxyState {
         tx: mpsc::UnboundedSender<PlayerControl>,
         max_players: Option<i32>,
     ) -> RegisterClaim {
-        let mut guard = self.active_players.lock().expect("active_players poisoned");
+        let mut guard = lock_recover(&self.active_players, "active_players");
         let key = username.to_ascii_lowercase();
         // Duplicate first: a returning player at a full server must get
         // the kick-existing replacement path, not a plain "full" reject.
@@ -395,7 +517,7 @@ impl ProxyState {
     }
 
     fn unregister_player(&self, username: &str, tx: &mpsc::UnboundedSender<PlayerControl>) {
-        let mut guard = self.active_players.lock().expect("active_players poisoned");
+        let mut guard = lock_recover(&self.active_players, "active_players");
         let key = username.to_ascii_lowercase();
         if let Some(existing) = guard.get(&key)
             && existing.tx.same_channel(tx)
@@ -405,7 +527,7 @@ impl ProxyState {
     }
 
     fn update_player_server(&self, username: &str, server: Option<String>) {
-        let mut guard = self.active_players.lock().expect("active_players poisoned");
+        let mut guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get_mut(&username.to_ascii_lowercase()) {
             player.server = server;
         }
@@ -476,7 +598,7 @@ impl ProxyState {
     /// Finds an online player's display name and current server name.
     #[must_use]
     pub fn find_player(&self, username: &str) -> Option<(String, Option<String>)> {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         guard
             .get(&username.to_ascii_lowercase())
             .map(|p| (p.username.clone(), p.server.clone()))
@@ -484,7 +606,7 @@ impl ProxyState {
 
     /// Sends a single player to `server_name` (`addr`). Returns `true` if the player is online.
     pub fn send_player(&self, username: &str, server_name: &str, addr: SocketAddr) -> bool {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
             let _ = player.tx.send(PlayerControl::Switch {
                 name: server_name.to_owned(),
@@ -499,7 +621,7 @@ impl ProxyState {
     pub fn send_all(&self, server_name: &str, addr: SocketAddr) -> usize {
         // Collect senders under the lock, send after dropping it.
         let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
         let mut count = 0;
@@ -520,7 +642,7 @@ impl ProxyState {
     /// Broadcasts a system chat alert to all online players. Returns the number of recipients.
     pub fn alert_all(&self, message: &str) -> usize {
         let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
         let mut count = 0;
@@ -537,7 +659,7 @@ impl ProxyState {
 
     /// Kicks a specific online player with `reason`. Returns `true` if found.
     pub fn kick_player(&self, username: &str, reason: &str) -> bool {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
             let _ = player.tx.send(PlayerControl::Kick(reason.to_owned()));
             return true;
@@ -549,10 +671,7 @@ impl ProxyState {
     /// `lower_name` within [`DUPLICATE_LOGIN_COOLDOWN`]. Expired entries
     /// for the queried name are dropped.
     pub(super) fn duplicate_login_cooling_down(&self, lower_name: &str) -> bool {
-        let mut guard = self
-            .duplicate_login_kicks
-            .lock()
-            .expect("duplicate_login_kicks poisoned");
+        let mut guard = lock_recover(&self.duplicate_login_kicks, "duplicate_login_kicks");
         match guard.get(lower_name) {
             Some(ts) if ts.elapsed() < DUPLICATE_LOGIN_COOLDOWN => true,
             Some(_) => {
@@ -569,10 +688,7 @@ impl ProxyState {
     /// grow it without limit.
     pub(super) fn record_duplicate_login_kick(&self, lower_name: &str) {
         let now = Instant::now();
-        let mut guard = self
-            .duplicate_login_kicks
-            .lock()
-            .expect("duplicate_login_kicks poisoned");
+        let mut guard = lock_recover(&self.duplicate_login_kicks, "duplicate_login_kicks");
         if guard.len() >= 1024 {
             guard.retain(|_, ts| ts.elapsed() < DUPLICATE_LOGIN_COOLDOWN);
         }
@@ -582,7 +698,7 @@ impl ProxyState {
     /// Kicks all online players (e.g. during graceful proxy shutdown).
     pub fn kick_all(&self, reason: &str) {
         let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
         for tx in txs {
@@ -594,7 +710,7 @@ impl ProxyState {
     pub fn transfer_or_kick_all(&self, kick_reason: &str) -> (usize, usize) {
         let cfg = self.current_config();
         let targets: Vec<(mpsc::UnboundedSender<PlayerControl>, i32, String, u16)> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             guard
                 .values()
                 .map(|p| {
@@ -626,10 +742,7 @@ impl ProxyState {
     /// Registers a bound [`tokio::net::TcpListener`] for zero-disconnect hot-upgrade handoff.
     #[allow(dead_code)]
     pub fn register_upgrade_listener(&self, listener: Arc<tokio::net::TcpListener>) {
-        self.upgrade_listeners
-            .lock()
-            .expect("upgrade_listeners poisoned")
-            .push(listener);
+        lock_recover(&self.upgrade_listeners, "upgrade_listeners").push(listener);
     }
 
     /// Subscribes to the hot-upgrade quiesce signal.
@@ -642,12 +755,7 @@ impl ProxyState {
     /// closed) — callers must only `mem::forget` the live sockets after a
     /// successful send, otherwise the fds leak in this process.
     pub(crate) fn send_upgrade_session(&self, snap: upgrade::SessionSnapshot) -> bool {
-        if let Some(tx) = self
-            .upgrade_snapshot_tx
-            .lock()
-            .expect("upgrade_snapshot_tx poisoned")
-            .as_ref()
-        {
+        if let Some(tx) = lock_recover(&self.upgrade_snapshot_tx, "upgrade_snapshot_tx").as_ref() {
             return tx.send(snap).is_ok();
         }
         false
@@ -660,16 +768,9 @@ impl ProxyState {
         #[allow(unused_variables)] target_pid: Option<u32>,
     ) -> upgrade::UpgradeSnapshot {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *self
-            .upgrade_snapshot_tx
-            .lock()
-            .expect("upgrade_snapshot_tx poisoned") = Some(tx);
+        *lock_recover(&self.upgrade_snapshot_tx, "upgrade_snapshot_tx") = Some(tx);
 
-        let expected = self
-            .active_players
-            .lock()
-            .expect("active_players poisoned")
-            .len();
+        let expected = lock_recover(&self.active_players, "active_players").len();
         let _ = self.quiesce_tx.send(true);
 
         let mut sessions = Vec::with_capacity(expected);
@@ -694,15 +795,9 @@ impl ProxyState {
                 );
             }
         }
-        *self
-            .upgrade_snapshot_tx
-            .lock()
-            .expect("upgrade_snapshot_tx poisoned") = None;
+        *lock_recover(&self.upgrade_snapshot_tx, "upgrade_snapshot_tx") = None;
 
-        let listeners_guard = self
-            .upgrade_listeners
-            .lock()
-            .expect("upgrade_listeners poisoned");
+        let listeners_guard = lock_recover(&self.upgrade_listeners, "upgrade_listeners");
         let mut listeners = Vec::with_capacity(listeners_guard.len());
         for listener in listeners_guard.iter() {
             let Ok(addr) = listener.local_addr() else {
@@ -732,7 +827,7 @@ impl ProxyState {
         }
 
         let rsa_pkcs8_der = self.keypair.as_ref().and_then(|kp| kp.to_pkcs8_der().ok());
-        let favicon_data_uri = self.config.load().favicon.clone();
+        let favicon_data_uri = self.config.load().favicon.as_deref().map(str::to_owned);
 
         upgrade::UpgradeSnapshot {
             listeners,
@@ -744,10 +839,7 @@ impl ProxyState {
 
     /// Records a newly detected `RadProxy` release tag and notifies online admins once per tag.
     pub fn set_available_update(&self, tag: &str) -> bool {
-        let mut guard = self
-            .latest_available_update
-            .lock()
-            .expect("latest_available_update poisoned");
+        let mut guard = lock_recover(&self.latest_available_update, "latest_available_update");
         if guard.as_deref() == Some(tag) {
             return false;
         }
@@ -764,10 +856,7 @@ impl ProxyState {
     /// Returns the formatted in-game update notice if a newer release tag is known.
     #[must_use]
     pub fn available_update_notice(&self) -> Option<String> {
-        let guard = self
-            .latest_available_update
-            .lock()
-            .expect("latest_available_update poisoned");
+        let guard = lock_recover(&self.latest_available_update, "latest_available_update");
         guard.as_deref().map(|tag| {
             format!(
                 "§b[RadProxy] §eДоступне оновлення §a{tag} §7(поточна: v{})§e! Напишіть §b/rp update §eдля оновлення без кіку.",
@@ -785,7 +874,7 @@ impl ProxyState {
         // `admins` and the map keys are both lowercased: O(1) lookup,
         // and sends happen after the registry lock is dropped.
         let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             guard
                 .iter()
                 .filter(|(lower_name, _)| cfg.admins.contains(*lower_name))
@@ -798,12 +887,12 @@ impl ProxyState {
     }
 
     fn player_uuid(&self, username: &str) -> Option<Uuid> {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         guard.get(&username.to_ascii_lowercase()).map(|p| p.uuid)
     }
 
     fn forward_to_player(&self, username: &str, channel: &str, data: &[u8]) -> bool {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
             let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
                 channel: channel.to_owned(),
@@ -817,7 +906,7 @@ impl ProxyState {
     fn forward_to_server(&self, server: &str, channel: &str, data: &[u8]) -> usize {
         let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(data);
         let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             let all = server.eq_ignore_ascii_case("ALL") || server.eq_ignore_ascii_case("ONLINE");
             let mut sent_servers = std::collections::HashSet::new();
             let mut txs = Vec::new();
@@ -847,7 +936,7 @@ impl ProxyState {
     }
 
     fn sample_players(&self, limit: usize) -> Vec<PlayerSample> {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         guard
             .values()
             .take(limit)
@@ -859,7 +948,7 @@ impl ProxyState {
     }
 
     fn online_player_names(&self, server_filter: Option<&str>) -> Vec<String> {
-        let guard = self.active_players.lock().expect("active_players poisoned");
+        let guard = lock_recover(&self.active_players, "active_players");
         guard
             .values()
             .filter(|p| server_filter.is_none_or(|srv| p.server.as_deref() == Some(srv)))
@@ -884,11 +973,10 @@ impl ProxyState {
         // A watcher and an operator can request reload at the same time.
         // Serialize the whole lifecycle so neither reload disables the other's
         // newly installed Radons or publishes an older configuration last.
-        let _reload_guard = self.reload_lock.lock();
+        let _reload_guard = lock_recover(&self.reload_lock, "reload_lock");
         // Serialize against admin config mutations (modify_proxy_config).
-        let _config_write_guard = crate::config::CONFIG_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _config_write_guard =
+            lock_recover(&crate::config::CONFIG_WRITE_LOCK, "CONFIG_WRITE_LOCK");
         let started = Instant::now();
         let prev_bind = self.config.load().bind_addr;
         let new_cfg = ProxyConfig::load_or_create(config_path)?;
@@ -910,20 +998,14 @@ impl ProxyState {
         self.config_epoch.fetch_add(1, Ordering::Relaxed);
         let prev_radons = self.radons.swap(Arc::new(new_radons));
         prev_radons.disable_all();
-        self.status_cache
-            .lock()
-            .expect("status_cache poisoned")
-            .clear();
-        *self
-            .passthrough_cache
-            .lock()
-            .expect("passthrough_cache poisoned") = None;
+        lock_recover(&self.status_cache, "status_cache").clear();
+        self.passthrough_cache.clear();
 
         // Immediately enforce newly added bans / whitelist / maintenance.
         // Sets are stored lowercased and map keys are lowercased: O(1)
         // lookups, and kicks are sent after the registry lock is dropped.
         let kicks: Vec<(mpsc::UnboundedSender<PlayerControl>, String)> = {
-            let guard = self.active_players.lock().expect("active_players poisoned");
+            let guard = lock_recover(&self.active_players, "active_players");
             let mut kicks = Vec::new();
             for (lower_name, player) in guard.iter() {
                 let reason = if new_cfg
@@ -996,7 +1078,7 @@ impl ProxyState {
             && cfg.motds.is_empty()
             && !cfg.sample_players_in_ping
         {
-            let guard = self.status_cache.lock().expect("status_cache poisoned");
+            let guard = lock_recover(&self.status_cache, "status_cache");
             if let Some(cached) = guard.get(&client_protocol)
                 && cached.online_count == current_online
                 && cached.epoch == epoch
@@ -1029,7 +1111,7 @@ impl ProxyState {
                 sample,
             }),
             description: self.pick_motd(cfg),
-            favicon: cfg.favicon.clone(),
+            favicon: cfg.favicon.as_deref().map(str::to_owned),
             enforces_secure_chat: Some(cfg.online_mode),
             modinfo: cfg
                 .announce_forge
@@ -1064,7 +1146,7 @@ impl ProxyState {
         {
             // Only publish if the config epoch hasn't moved mid-build.
             if self.config_epoch.load(Ordering::Relaxed) == epoch {
-                let mut cache = self.status_cache.lock().expect("status_cache poisoned");
+                let mut cache = lock_recover(&self.status_cache, "status_cache");
                 if cache.len() >= 16 && !cache.contains_key(&client_protocol) {
                     cache.clear();
                 }
@@ -1087,25 +1169,35 @@ impl ProxyState {
         cfg: &ProxyConfig,
         client_protocol: i32,
     ) -> Option<StatusPayload> {
-        {
-            let guard = self
-                .passthrough_cache
-                .lock()
-                .expect("passthrough_cache poisoned");
-            if let Some(cached) = guard.as_ref()
-                && cached.protocol_version == client_protocol
-                && cached.fetched_at.elapsed() < Duration::from_secs(3)
-            {
-                return Some(cached.payload.clone());
-            }
-        }
-
         let target = cfg.backend_addr.or_else(|| {
             cfg.try_servers
                 .iter()
                 .find_map(|n| cfg.servers.get(n).copied())
         })?;
-        let mut stream = timeout(cfg.connect_timeout, TcpStream::connect(target))
+        let connect_timeout = cfg.connect_timeout;
+        let max_packet_size = cfg.max_packet_size;
+        self.passthrough_cache
+            .get_or_fetch(client_protocol, || async move {
+                Self::fetch_passthrough_from_backend(
+                    target,
+                    client_protocol,
+                    connect_timeout,
+                    max_packet_size,
+                )
+                .await
+            })
+            .await
+            .map(|cached| cached.payload.clone())
+    }
+
+    /// One backend status-ping round trip (handshake + status request).
+    async fn fetch_passthrough_from_backend(
+        target: SocketAddr,
+        client_protocol: i32,
+        connect_timeout: Duration,
+        max_packet_size: usize,
+    ) -> Option<StatusPayload> {
+        let mut stream = timeout(connect_timeout, TcpStream::connect(target))
             .await
             .ok()?
             .ok()?;
@@ -1126,25 +1218,14 @@ impl ProxyState {
 
         let mut in_buf = BytesMut::with_capacity(1024);
         let frame = timeout(
-            cfg.connect_timeout,
-            read_next_frame(&mut stream, &mut in_buf, cfg.max_packet_size),
+            connect_timeout,
+            read_next_frame(&mut stream, &mut in_buf, max_packet_size),
         )
         .await
         .ok()?
         .ok()??;
         let resp = frame.decode_as::<StatusResponse>().ok()?;
-        let parsed: StatusPayload = serde_json::from_str(&resp.json).ok()?;
-
-        let mut guard = self
-            .passthrough_cache
-            .lock()
-            .expect("passthrough_cache poisoned");
-        *guard = Some(CachedPassthrough {
-            protocol_version: client_protocol,
-            fetched_at: Instant::now(),
-            payload: parsed.clone(),
-        });
-        Some(parsed)
+        serde_json::from_str(&resp.json).ok()
     }
 }
 
@@ -1632,24 +1713,16 @@ pub(crate) struct ResourcePackCache {
 #[allow(dead_code)]
 impl ResourcePackCache {
     pub(crate) fn record_loaded(&self, pack_id: Uuid, hash: String) {
-        self.loaded
-            .lock()
-            .expect("resource pack cache poisoned")
-            .insert(pack_id, hash);
+        lock_recover(&self.loaded, "resource pack cache").insert(pack_id, hash);
     }
 
     pub(crate) fn is_already_loaded(&self, pack_id: Uuid, hash: &str) -> bool {
-        self.loaded
-            .lock()
-            .expect("resource pack cache poisoned")
+        lock_recover(&self.loaded, "resource pack cache")
             .get(&pack_id)
             .is_some_and(|h| h == hash)
     }
 
     pub(crate) fn remove(&self, pack_id: Uuid) {
-        self.loaded
-            .lock()
-            .expect("resource pack cache poisoned")
-            .remove(&pack_id);
+        lock_recover(&self.loaded, "resource pack cache").remove(&pack_id);
     }
 }

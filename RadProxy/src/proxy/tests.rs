@@ -2762,12 +2762,12 @@ async fn hot_upgrade_snapshot_restores_rsa_and_favicon_under_5ms() {
     ));
     let _ = std::fs::remove_file(&tmp);
     let mut cfg = ProxyConfig::load_or_create(&tmp).expect("initial config");
-    cfg.favicon = Some("data:image/png;base64,AAAA".to_owned());
+    cfg.favicon = Some(Arc::from("data:image/png;base64,AAAA"));
     let _ = std::fs::remove_file(&tmp);
 
     let keypair = crate::proxy::auth::ProxyKeypair::generate().expect("generate RSA keypair");
     let expected_pub = keypair.public_key_der.clone();
-    let state = ProxyState::new(cfg, RadonManager::new(), Some(keypair));
+    let state = ProxyState::new(cfg, RadonManager::new(), Some(Arc::new(keypair)));
 
     let snap = state.quiesce_and_export_upgrade(None).await;
     let encoded = snap.encode().expect("encode UpgradeSnapshot");
@@ -3540,4 +3540,108 @@ fn constant_time_eq_and_generic_login_failure_message() {
 
     // All RSA decrypt/token failures share this one reason.
     assert_eq!(LOGIN_VERIFY_FAILED_MESSAGE, "Failed to verify login");
+}
+
+fn status_payload_for(protocol: i32) -> StatusPayload {
+    StatusPayload {
+        version: StatusVersion {
+            name: format!("v{protocol}"),
+            protocol,
+        },
+        players: None,
+        description: TextComponent::text(format!("proto {protocol}")),
+        favicon: None,
+        enforces_secure_chat: None,
+        modinfo: None,
+    }
+}
+
+#[tokio::test]
+async fn passthrough_cache_keeps_protocols_separate_and_coalesces() {
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = Arc::new(PassthroughCache::default());
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counting_fetch = |protocol: i32, fetches: Arc<AtomicUsize>| {
+        move || {
+            let fetches = Arc::clone(&fetches);
+            async move {
+                fetches.fetch_add(1, Ordering::Relaxed);
+                Some(status_payload_for(protocol))
+            }
+        }
+    };
+
+    // Two protocols coexist: fetching 764 must not evict 47 (the old
+    // single-slot cache thrashed on alternating-protocol pings).
+    let a = cache
+        .get_or_fetch(47, counting_fetch(47, Arc::clone(&fetches)))
+        .await
+        .unwrap();
+    let b = cache
+        .get_or_fetch(764, counting_fetch(764, Arc::clone(&fetches)))
+        .await
+        .unwrap();
+    assert_eq!(a.payload.version.protocol, 47);
+    assert_eq!(b.payload.version.protocol, 764);
+
+    // A repeat fetch for 47 within the TTL is served from cache.
+    let a2 = cache
+        .get_or_fetch(47, || async { panic!("must not refetch within TTL") })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&a, &a2));
+    assert_eq!(fetches.load(Ordering::Relaxed), 2);
+
+    // Concurrent same-protocol fetches coalesce onto one in-flight fetch.
+    let cache = Arc::new(PassthroughCache::default());
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let spawn_fetch = |cache: Arc<PassthroughCache>, fetches: Arc<AtomicUsize>| {
+        tokio::spawn(async move {
+            cache
+                .get_or_fetch(763, move || {
+                    let fetches = Arc::clone(&fetches);
+                    async move {
+                        fetches.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Some(status_payload_for(763))
+                    }
+                })
+                .await
+        })
+    };
+    let (r1, r2) = tokio::join!(
+        spawn_fetch(Arc::clone(&cache), Arc::clone(&fetches)),
+        spawn_fetch(Arc::clone(&cache), Arc::clone(&fetches)),
+    );
+    let r1 = r1.unwrap().unwrap();
+    let r2 = r2.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&r1, &r2));
+    assert_eq!(fetches.load(Ordering::Relaxed), 1);
+
+    // A failed fetch is not cached: the next caller retries the backend.
+    let failed = cache.get_or_fetch(999, || async { None }).await;
+    assert!(failed.is_none());
+    let retried = cache
+        .get_or_fetch(999, || async { Some(status_payload_for(999)) })
+        .await
+        .unwrap();
+    assert_eq!(retried.payload.version.protocol, 999);
+}
+
+#[test]
+fn lock_recover_recovers_poisoned_mutex() {
+    let mutex = Arc::new(Mutex::new(1usize));
+    let holder = Arc::clone(&mutex);
+    let _ = std::thread::spawn(move || {
+        let _guard = holder.lock().unwrap();
+        panic!("poison on purpose");
+    })
+    .join();
+    // Poisoned: lock_recover hands back the guard instead of panicking.
+    // (The mutex stays poisoned for plain `lock()`; recovery is per-access
+    // through the helper, which is the point of routing every site via it.)
+    assert_eq!(*lock_recover(&mutex, "test"), 1);
+    *lock_recover(&mutex, "test") = 2;
+    assert_eq!(*lock_recover(&mutex, "test"), 2);
 }
