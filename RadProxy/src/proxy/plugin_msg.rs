@@ -81,9 +81,10 @@ pub enum BungeeRequest {
 }
 
 impl BungeeRequest {
-    /// True for backend requests that affect players other than the
-    /// sender (or every server): kicking/moving/messaging others or
-    /// injecting plugin messages across the network. Gated by
+    /// True for backend requests that are privileged regardless of which
+    /// session sent them: kicking/moving/messaging others, injecting plugin
+    /// messages across the network, enumerating every online player, or
+    /// disclosing a backend's internal address. Gated by
     /// `backend_privileged_actions` so untrusted backends cannot
     /// weaponize the proxy against the whole network.
     #[must_use]
@@ -92,9 +93,36 @@ impl BungeeRequest {
             BungeeRequest::KickPlayer { .. }
             | BungeeRequest::ConnectOther { .. }
             | BungeeRequest::Forward { .. }
-            | BungeeRequest::ForwardToPlayer { .. } => true,
+            | BungeeRequest::ForwardToPlayer { .. }
+            | BungeeRequest::ServerIp { .. } => true,
             BungeeRequest::Message { player, .. } => player.eq_ignore_ascii_case("ALL"),
+            BungeeRequest::PlayerList { server } => server.eq_ignore_ascii_case("ALL"),
             _ => false,
+        }
+    }
+
+    /// Session-scoped privilege check used when
+    /// `backend_privileged_actions = false`.
+    ///
+    /// Behaviour for an unprivileged backend:
+    /// - `KickPlayer`, `ConnectOther`, `Forward`, `ForwardToPlayer`,
+    ///   `ServerIp`, broadcast `Message` (`ALL`) and `PlayerList` (`ALL`)
+    ///   are always blocked;
+    /// - `Message` to a specific player is allowed only when the target is
+    ///   this session's own player;
+    /// - `UuidOther` is allowed only when the queried name is this
+    ///   session's own player;
+    /// - everything else (`Connect` for the sender's own session, `IP`,
+    ///   `UUID`, `PlayerCount`, single-server `PlayerList`, `GetServers`)
+    ///   remains allowed, as before.
+    #[must_use]
+    pub fn is_privileged_for(&self, session_username: &str) -> bool {
+        match self {
+            BungeeRequest::Message { player, .. } => {
+                player.eq_ignore_ascii_case("ALL") || !player.eq_ignore_ascii_case(session_username)
+            }
+            BungeeRequest::UuidOther { player } => !player.eq_ignore_ascii_case(session_username),
+            _ => self.is_privileged(),
         }
     }
 
@@ -559,10 +587,80 @@ mod tests {
             .is_privileged()
         );
         assert!(
-            !BungeeRequest::PlayerList {
+            BungeeRequest::PlayerList {
                 server: "ALL".into()
             }
             .is_privileged()
         );
+        assert!(
+            !BungeeRequest::PlayerList {
+                server: "lobby".into()
+            }
+            .is_privileged()
+        );
+        assert!(
+            BungeeRequest::ServerIp {
+                server: "lobby".into()
+            }
+            .is_privileged()
+        );
+    }
+
+    #[test]
+    fn privileged_actions_are_session_scoped_for_message_and_uuid_other() {
+        // Unprivileged backend serving Alice may only message/identify Alice.
+        assert!(
+            !BungeeRequest::Message {
+                player: "alice".into(),
+                message: "hi".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            BungeeRequest::Message {
+                player: "Bob".into(),
+                message: "hi".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            BungeeRequest::Message {
+                player: "ALL".into(),
+                message: "hi".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            !BungeeRequest::UuidOther {
+                player: "ALICE".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            BungeeRequest::UuidOther {
+                player: "Bob".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        // Session-own requests stay unprivileged.
+        assert!(
+            !BungeeRequest::Connect {
+                server: "lobby".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            !BungeeRequest::PlayerCount {
+                server: "ALL".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(
+            !BungeeRequest::PlayerList {
+                server: "lobby".into()
+            }
+            .is_privileged_for("Alice")
+        );
+        assert!(!BungeeRequest::GetServers.is_privileged_for("Alice"));
     }
 }

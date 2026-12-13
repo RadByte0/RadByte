@@ -203,6 +203,13 @@ pub struct ProxyConfigFile {
     pub forwarding_secret: String,
     /// Whether to authenticate players against Mojang's session servers (`AES-128-CFB8` + RSA).
     pub online_mode: bool,
+    /// Explicit acknowledgement of the offline-mode admin-takeover risk:
+    /// with `online_mode = false`, identity (and therefore `admins` rights)
+    /// is derived from the freely chosen username, so anyone who knows an
+    /// admin's name can claim it. Startup/reload fails closed when admins
+    /// are configured on a non-loopback bind unless this is `true`.
+    #[serde(default)]
+    pub allow_offline_admin_risk: bool,
     /// Server list MOTD text.
     pub motd: String,
     /// Optional list of rotating/random MOTDs (overrides `motd` when non-empty).
@@ -308,9 +315,11 @@ pub struct ProxyConfigFile {
     pub bungeecord_messaging: bool,
     /// Allow backend-initiated privileged BungeeCord actions affecting
     /// other players or all servers (`KickPlayer`, broadcast `Message`,
-    /// `ConnectOther`, `Forward`/`ForwardToPlayer`). Set `false` when
-    /// backends are not fully trusted.
-    #[serde(default = "default_true")]
+    /// `ConnectOther`, `Forward`/`ForwardToPlayer`, `ServerIp`,
+    /// `PlayerList` with `ALL`). Defaults to `false`: unprivileged
+    /// backends may still message/identify only their own session player.
+    /// Set `true` only for fully trusted backends.
+    #[serde(default)]
     pub backend_privileged_actions: bool,
     /// Optional `minecraft:brand` override shown in F3 (e.g., `"RadProxy"`).
     #[serde(default)]
@@ -500,6 +509,7 @@ impl Default for ProxyConfigFile {
             forwarding_mode: ForwardingMode::None,
             forwarding_secret: "change-me-radbyte-secret".into(),
             online_mode: true,
+            allow_offline_admin_risk: false,
             motd: "RadProxy".into(),
             motds: Vec::new(),
             favicon_path: "server-icon.png".into(),
@@ -537,7 +547,7 @@ impl Default for ProxyConfigFile {
             load_balance_strategy: LoadBalanceStrategy::LeastPlayers,
             server_groups: HashMap::new(),
             bungeecord_messaging: true,
-            backend_privileged_actions: true,
+            backend_privileged_actions: false,
             proxy_brand: Some("RadProxy".into()),
             seamless_restart: true,
             seamless_restart_timeout_secs: default_seamless_restart_timeout_secs(),
@@ -951,6 +961,30 @@ impl ProxyConfig {
                     .to_owned(),
             ));
         }
+        // Fail closed: in offline mode anyone can claim any username (and
+        // therefore admin rights) without authentication. Refuse a public
+        // bind with admins unless the operator explicitly acknowledged it.
+        if !raw.online_mode
+            && raw.admins.iter().any(|a| !a.trim().is_empty())
+            && !bind_addr.ip().is_loopback()
+        {
+            if raw.allow_offline_admin_risk {
+                warn!(
+                    bind_addr = %bind_addr,
+                    "online_mode=false with admins on a non-loopback bind: anyone who knows \
+                     an admin username can take over the proxy (allow_offline_admin_risk=true)"
+                );
+            } else {
+                return Err(Error::InvalidString(format!(
+                    "online_mode=false with non-empty admins on a non-loopback bind ({bind_addr}) \
+                     is unsafe: offline identity and admin rights come from the freely chosen \
+                     username, so anyone who knows an admin's name can take over the proxy. \
+                     Use online_mode=true, bind to loopback, remove admins, or set \
+                     allow_offline_admin_risk=true only if this bind is protected by a trusted \
+                     firewall/authenticating reverse proxy"
+                )));
+            }
+        }
 
         Ok(Self {
             config_version: raw.config_version,
@@ -1160,6 +1194,8 @@ server_ip = {server_ip:?}
 server_port = {server_port}
 # Verify players with Mojang (true = licensed only, false = offline/cracked).
 online_mode = {online_mode}
+# Acknowledge offline-mode admin takeover risk (required to start with online_mode=false + admins on a non-loopback bind).
+allow_offline_admin_risk = {allow_offline_admin_risk}
 # Pass client IP to Mojang hasJoined to block VPN/proxy connections (when online_mode = true).
 prevent_client_proxy_connections = {prevent_proxy}
 # Parse HAProxy PROXY v1/v2 headers (for TCPShield / nginx / Cloudflare Spectrum).
@@ -1183,6 +1219,7 @@ forwarding_secret = {forwarding_secret:?}
         server_ip = server_ip,
         server_port = server_port,
         online_mode = file.online_mode,
+        allow_offline_admin_risk = file.allow_offline_admin_risk,
         prevent_proxy = file.prevent_client_proxy_connections,
         haproxy_protocol = file.haproxy_protocol,
         haproxy_allow_untrusted = file.haproxy_allow_untrusted,
@@ -1216,7 +1253,7 @@ forwarding_secret = {forwarding_secret:?}
         file.bungeecord_messaging
     ));
     out.push_str(&format!(
-        "backend_privileged_actions = {}  # Allow backend KickPlayer/broadcast Message/ConnectOther/Forward actions\n\n",
+        "backend_privileged_actions = {}  # Allow backend KickPlayer/broadcast Message/ConnectOther/Forward/ServerIp actions\n\n",
         file.backend_privileged_actions
     ));
 
@@ -1444,6 +1481,14 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
+        // The written config may contain secrets (forwarding secret,
+        // webhook URL); keep the temp (and thus the renamed file)
+        // owner-only on unix, mirroring `write_secret_file` (plan §1.6).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
     }
@@ -1643,6 +1688,10 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
     out.push_str(&format!("server-ip={}\n", addr.ip()));
     out.push_str(&format!("server-port={}\n", addr.port()));
     out.push_str(&format!("online-mode={}\n", file.online_mode));
+    out.push_str(&format!(
+        "allow-offline-admin-risk={}\n",
+        file.allow_offline_admin_risk
+    ));
     out.push_str(&format!("haproxy-protocol={}\n", file.haproxy_protocol));
     out.push_str(&format!(
         "haproxy-allow-untrusted={}\n",
@@ -1990,6 +2039,11 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
                 cfg.online_mode = val
                     .parse()
                     .map_err(|_| format!("line {}: invalid online-mode", idx + 1))?;
+            }
+            "allow-offline-admin-risk" => {
+                cfg.allow_offline_admin_risk = val
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid allow-offline-admin-risk", idx + 1))?;
             }
             "motd" => cfg.motd = val.to_owned(),
             "motds" => {
@@ -2481,6 +2535,64 @@ admins = ["AnarchByte", "lihtaryk"]
         assert!(cfg.admins.contains("anarchbyte"));
         assert!(cfg.admins.contains("lihtaryk"));
         assert!(cfg.restricted_servers["creative"].contains("builder"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_mode_with_admins_on_public_bind_is_rejected_without_ack() {
+        let dir = std::env::temp_dir().join(format!(
+            "radproxy-offline-admin-risk-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("proxy.toml");
+
+        let write = |server_ip: &str, ack: Option<bool>| {
+            let ack_line =
+                ack.map_or_else(String::new, |v| format!("allow_offline_admin_risk = {v}\n"));
+            format!(
+                "config_version = 2\n\
+                 [network]\n\
+                 server_ip = \"{server_ip}\"\n\
+                 server_port = 30000\n\
+                 online_mode = false\n\
+                 {ack_line}\
+                 [forwarding]\n\
+                 forwarding_mode = \"none\"\n\
+                 [servers.server]\n\
+                 ip = \"127.0.0.1\"\n\
+                 port = 25566\n\
+                 [security]\n\
+                 admins = [\"AnarchByte\"]\n"
+            )
+        };
+
+        // Public bind + offline + admins + no acknowledgement: fail closed.
+        fs::write(&toml_path, write("0.0.0.0", None)).unwrap();
+        let err = ProxyConfig::load_or_create(&toml_path)
+            .expect_err("offline+admins on a public bind must be rejected");
+        assert!(
+            format!("{err:?}").contains("allow_offline_admin_risk"),
+            "rejection must name the acknowledgement flag: {err:?}"
+        );
+
+        // Explicit acknowledgement accepts the risky configuration.
+        fs::write(&toml_path, write("0.0.0.0", Some(true))).unwrap();
+        let cfg = ProxyConfig::load_or_create(&toml_path)
+            .expect("acknowledged offline+admins config must load");
+        assert!(!cfg.online_mode);
+        assert!(cfg.admins.contains("anarchbyte"));
+
+        // Loopback bind needs no acknowledgement.
+        fs::write(&toml_path, write("127.0.0.1", None)).unwrap();
+        let cfg = ProxyConfig::load_or_create(&toml_path)
+            .expect("offline+admins on loopback must load without acknowledgement");
+        // Unspecified backend_privileged_actions defaults to false (TOML
+        // deserialization and the properties base default alike).
+        assert!(!cfg.backend_privileged_actions);
+        assert!(!ProxyConfigFile::default().backend_privileged_actions);
 
         let _ = fs::remove_dir_all(&dir);
     }

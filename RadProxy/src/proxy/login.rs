@@ -380,15 +380,30 @@ pub(super) async fn handle_login(
         if encode_packet(&forwarded_handshake, &mut initial_out).is_err() {
             break;
         }
+        // Replay the verified identity, never the client-supplied
+        // LoginStart fields: a modded client can claim any UUID in its
+        // packet, and backends trusting `LoginStart.player_uuid` must see
+        // the UUID the proxy authenticated/derived. Mirrors the
+        // server-switch path. Legacy (<1.20.2) LoginStart carries no UUID
+        // field on the wire, so replay only the verified username there.
+        let verified_login = LoginStart {
+            username: identity.username.clone(),
+            player_uuid: identity.uuid,
+        };
         let login_encoded = if legacy_protocol {
-            encode_frame_with_compression(
-                LoginStart::ID,
-                &login_frame.payload,
-                &mut initial_out,
-                None,
-            )
+            let mut payload = BytesMut::new();
+            match rad_core::types::write_string(
+                &mut payload,
+                &verified_login.username,
+                LoginStart::MAX_USERNAME_LEN,
+            ) {
+                Ok(()) => {
+                    encode_frame_with_compression(LoginStart::ID, &payload, &mut initial_out, None)
+                }
+                Err(e) => Err(e),
+            }
         } else {
-            encode_packet(&login, &mut initial_out)
+            encode_packet(&verified_login, &mut initial_out)
         };
         if login_encoded.is_err()
             || super::write_all_deadline(&mut backend, &initial_out)

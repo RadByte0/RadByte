@@ -9,11 +9,14 @@ try_servers = ["server"]
 forwarding_mode = "modern"
 forwarding_secret = "change-me-radbyte-secret"
 
-online_mode = false
+online_mode = true
+# allow_offline_admin_risk = false  # Only set true to acknowledge: with online_mode=false anyone can claim an admin username on a public bind.
 motd = "RadProxy 26.3"
 max_players = 1000
 proxy_brand = "RadProxy"
 bungeecord_messaging = true
+# Allow backend KickPlayer/ConnectOther/Forward/Message(ALL)/ServerIp actions; keep false for untrusted backends.
+backend_privileged_actions = false
 
 radons_dir = "radons"
 radonfigs_dir = "radonfigs"

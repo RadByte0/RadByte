@@ -1293,7 +1293,6 @@ async fn process_backend_buf(
                     peer_addr,
                     username,
                     current_server,
-                    cfg,
                 )
                 .await
                 {
@@ -1442,7 +1441,7 @@ pub(super) fn format_nbt_reason(reason: &NbtTag) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_bungee_request(
+pub(super) async fn dispatch_bungee_request(
     req: BungeeRequest,
     channel: &str,
     client: &mut EncryptedStream,
@@ -1455,10 +1454,16 @@ async fn dispatch_bungee_request(
     peer_addr: SocketAddr,
     username: &str,
     current_server: Option<&str>,
-    cfg: &ProxyConfig,
 ) -> Option<ProxyExit> {
-    if !cfg.backend_privileged_actions && req.is_privileged() {
-        warn!(%username, kind = req.name(), "blocked privileged backend BungeeCord action (backend_privileged_actions = false)");
+    // Read the LIVE config per backend plugin message (dispatch is
+    // per-plugin-message, not per-packet, so this is cheap): revoking
+    // `backend_privileged_actions` via reload must apply to sessions that
+    // are already connected, matching admin commands. The `cfg` snapshot
+    // captured when the session started is deliberately not used here.
+    let live_cfg = state.current_config();
+    let cfg = &*live_cfg;
+    if !cfg.backend_privileged_actions && req.is_privileged_for(username) {
+        warn!(%username, kind = req.name(), "blocked backend BungeeCord action requiring backend_privileged_actions (backend_privileged_actions = false)");
         return None;
     }
     match req {

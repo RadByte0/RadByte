@@ -92,7 +92,7 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         load_balance_strategy: LoadBalanceStrategy::LeastPlayers,
         server_groups: HashMap::new(),
         bungeecord_messaging: true,
-        backend_privileged_actions: true,
+        backend_privileged_actions: false,
         proxy_brand: Some("RadProxy".into()),
         seamless_restart: false,
         seamless_restart_timeout_secs: 5,
@@ -3147,4 +3147,323 @@ fn resource_pack_cache_deduplicates_matching_uuid_and_hash() {
     assert!(!cache.is_already_loaded(id, "different"));
     cache.remove(id);
     assert!(!cache.is_already_loaded(id, "abc123"));
+}
+
+/// Connected pair of plain TCP sockets: `(test_side, proxy_side)`.
+async fn bungee_test_tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let test_side = TcpStream::connect(addr).await.unwrap();
+    let (proxy_side, _) = listener.accept().await.unwrap();
+    (test_side, proxy_side)
+}
+
+#[tokio::test]
+async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
+    let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.backend_privileged_actions = true;
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+
+    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+    state.register_player(
+        "Alice".into(),
+        offline_player_uuid("Alice"),
+        Some("lobby".into()),
+        PROTOCOL_VERSION,
+        "127.0.0.1".into(),
+        25565,
+        peer,
+        alice_tx,
+    );
+
+    let (_client_peer, client_side) = bungee_test_tcp_pair().await;
+    let mut client_enc = EncryptedStream::new(client_side);
+    let (_backend_peer, mut backend_sock) = bungee_test_tcp_pair().await;
+
+    let kick = || BungeeRequest::KickPlayer {
+        player: "Alice".into(),
+        reason: "bye".into(),
+    };
+
+    // Privileged backend: KickPlayer reaches the session.
+    let exit = super::play::dispatch_bungee_request(
+        kick(),
+        "bungeecord:main",
+        &mut client_enc,
+        &mut backend_sock,
+        &mut BytesMut::new(),
+        &mut BytesMut::new(),
+        None,
+        None,
+        &state,
+        peer,
+        "Alice",
+        Some("lobby"),
+    )
+    .await;
+    assert!(exit.is_none());
+    assert!(matches!(
+        alice_rx.try_recv().expect("kick must be delivered while privileged"),
+        PlayerControl::Kick(ref reason) if reason == "bye"
+    ));
+
+    // Operator revokes privileged actions mid-session (what a config
+    // reload publishes); the already-connected session must observe it.
+    let mut revoked = (*state.current_config()).clone();
+    revoked.backend_privileged_actions = false;
+    state.config.store(Arc::new(revoked));
+
+    let exit = super::play::dispatch_bungee_request(
+        kick(),
+        "bungeecord:main",
+        &mut client_enc,
+        &mut backend_sock,
+        &mut BytesMut::new(),
+        &mut BytesMut::new(),
+        None,
+        None,
+        &state,
+        peer,
+        "Alice",
+        Some("lobby"),
+    )
+    .await;
+    assert!(exit.is_none());
+    assert!(
+        alice_rx.try_recv().is_err(),
+        "KickPlayer must be blocked after mid-session revocation"
+    );
+}
+
+#[tokio::test]
+async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
+    let peer: SocketAddr = "127.0.0.1:41235".parse().unwrap();
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.backend_privileged_actions = false;
+    cfg.servers
+        .insert("lobby".into(), "127.0.0.1:25566".parse().unwrap());
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+
+    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+    state.register_player(
+        "Alice".into(),
+        offline_player_uuid("Alice"),
+        Some("lobby".into()),
+        PROTOCOL_VERSION,
+        "127.0.0.1".into(),
+        25565,
+        peer,
+        alice_tx,
+    );
+    let (bob_tx, mut bob_rx) = mpsc::unbounded_channel();
+    state.register_player(
+        "Bob".into(),
+        offline_player_uuid("Bob"),
+        Some("lobby".into()),
+        PROTOCOL_VERSION,
+        "127.0.0.1".into(),
+        25566,
+        peer,
+        bob_tx,
+    );
+
+    let (_client_peer, client_side) = bungee_test_tcp_pair().await;
+    let mut client_enc = EncryptedStream::new(client_side);
+    let (mut backend_peer, mut backend_sock) = bungee_test_tcp_pair().await;
+    let mut backend_buf = BytesMut::new();
+
+    macro_rules! dispatch {
+        ($req:expr) => {
+            super::play::dispatch_bungee_request(
+                $req,
+                "bungeecord:main",
+                &mut client_enc,
+                &mut backend_sock,
+                &mut BytesMut::new(),
+                &mut BytesMut::new(),
+                None,
+                None,
+                &state,
+                peer,
+                "Alice",
+                Some("lobby"),
+            )
+            .await
+        };
+    }
+
+    // Message to another player: blocked.
+    assert!(
+        dispatch!(BungeeRequest::Message {
+            player: "Bob".into(),
+            message: "secret".into()
+        })
+        .is_none()
+    );
+    assert!(bob_rx.try_recv().is_err());
+
+    // Message to the session's own player (case-insensitive): allowed.
+    assert!(
+        dispatch!(BungeeRequest::Message {
+            player: "alice".into(),
+            message: "hello own".into()
+        })
+        .is_none()
+    );
+    assert!(matches!(
+        alice_rx.try_recv().expect("own-player message must be delivered"),
+        PlayerControl::SystemChat(ref msg) if msg == "hello own"
+    ));
+
+    // PlayerList ALL, ServerIp and UuidOther for another player: blocked,
+    // so no reply is written back to the backend.
+    for req in [
+        BungeeRequest::PlayerList {
+            server: "ALL".into(),
+        },
+        BungeeRequest::ServerIp {
+            server: "lobby".into(),
+        },
+        BungeeRequest::UuidOther {
+            player: "Bob".into(),
+        },
+    ] {
+        assert!(dispatch!(req.clone()).is_none());
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(150),
+            read_next_frame(&mut backend_peer, &mut backend_buf, 65536),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "unprivileged request must not produce a reply: {req:?}"
+        );
+    }
+
+    // Single-server PlayerList and UuidOther for the own player: allowed.
+    assert!(
+        dispatch!(BungeeRequest::PlayerList {
+            server: "lobby".into()
+        })
+        .is_none()
+    );
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_next_frame(&mut backend_peer, &mut backend_buf, 65536),
+    )
+    .await
+    .expect("PlayerList reply must arrive")
+    .unwrap()
+    .expect("PlayerList reply frame");
+    let reply: PlayServerboundPluginMessage = frame.decode_as().unwrap();
+    assert!(matches!(
+        super::plugin_msg::parse_bungee_request(&reply.data),
+        Some(BungeeRequest::PlayerList { .. })
+    ));
+
+    assert!(
+        dispatch!(BungeeRequest::UuidOther {
+            player: "Alice".into()
+        })
+        .is_none()
+    );
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_next_frame(&mut backend_peer, &mut backend_buf, 65536),
+    )
+    .await
+    .expect("UuidOther reply must arrive")
+    .unwrap()
+    .expect("UuidOther reply frame");
+    let reply: PlayServerboundPluginMessage = frame.decode_as().unwrap();
+    assert!(matches!(
+        super::plugin_msg::parse_bungee_request(&reply.data),
+        Some(BungeeRequest::UuidOther { .. })
+    ));
+}
+
+#[tokio::test]
+async fn e2e_initial_login_start_carries_verified_identity_uuid() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<Handshake>()
+            .unwrap();
+        let login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<LoginStart>()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: login.player_uuid,
+                username: login.username.clone(),
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+        login.player_uuid
+    });
+
+    let cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    // Offline mode: identity UUID is derived from the username by the
+    // proxy; the client-supplied UUID below must not reach the backend.
+    let bogus_uuid = Uuid::from_u128(0xdead_beef);
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: proxy_addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "VerifiedUser".into(),
+            player_uuid: bogus_uuid,
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let backend_uuid = backend_task.await.unwrap();
+    let verified_uuid = offline_player_uuid("VerifiedUser");
+    assert_eq!(backend_uuid, verified_uuid);
+    assert_ne!(backend_uuid, bogus_uuid);
+
+    let mut in_buf = BytesMut::new();
+    let success = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    assert_eq!(success.uuid, verified_uuid);
 }
