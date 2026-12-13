@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 
 use super::density::DensityFunction;
@@ -71,6 +72,10 @@ pub enum SurfaceRule {
     Bandlands {
         /// Resolved block states indexed by band colour digit.
         palette: [u16; 7],
+        /// `minecraft:clay_bands_offset`, resolved once by
+        /// [`SurfaceRule::resolve`] so the block pass does not hit the
+        /// noise-name map per block.
+        offset_noise: Option<std::sync::Arc<NormalNoise>>,
     },
     /// `ore_vein`: a density-driven vein of ore inside the terrain.
     ///
@@ -103,8 +108,9 @@ pub enum SurfaceRule {
 pub enum SurfaceCondition {
     /// `y >= preliminary surface level`.
     AbovePreliminarySurface,
-    /// The column biome is one of these resource names.
-    BiomeIs(Vec<String>),
+    /// The column biome is one of these resource names (a hash set, resolved
+    /// at parse time so the block pass does no linear name scan).
+    BiomeIs(FxHashSet<String>),
     /// Cave hole test (`surface_depth == 0`).
     Hole,
     /// Named noise value within `[min, max)`.
@@ -117,6 +123,9 @@ pub enum SurfaceCondition {
         max: f64,
         /// Whether the noise is sampled at the block Y (`true`) or at Y `0` (`false`).
         is_3d: bool,
+        /// Noise resolved once by [`SurfaceRule::resolve`]; `None` falls back
+        /// to looking `noise` up in the context map (tests, other dimensions).
+        resolved_noise: Option<std::sync::Arc<NormalNoise>>,
     },
     /// Logical negation.
     Not(Box<SurfaceCondition>),
@@ -146,6 +155,10 @@ pub enum SurfaceCondition {
         true_at_and_below: Anchor,
         /// Always false at and above this anchor.
         false_at_and_above: Anchor,
+        /// `random_factory.fork_with_name(random_name)`, resolved once by
+        /// [`SurfaceRule::resolve`] so the block pass does not run MD5 per
+        /// block. `None` falls back to forking the context factory.
+        resolved_factory: Option<Xoroshiro128PlusPlus>,
     },
     /// Water depth test.
     ///
@@ -220,15 +233,6 @@ impl SurfaceContext<'_> {
             .get(name)
             .map(|noise| noise.sample(f64::from(self.x), y, f64::from(self.z)))
     }
-
-    /// Forks the positional random at the block position and draws one float.
-    fn gradient_random(&self, random_name: &str) -> f64 {
-        let mut rng = self
-            .random_factory
-            .fork_with_name(random_name)
-            .fork_positional(self.x, self.y, self.z);
-        rng.next_float() as f64
-    }
 }
 
 impl SurfaceRule {
@@ -248,8 +252,14 @@ impl SurfaceRule {
                 }
             }
             Self::Block(state) => Some(*state),
-            Self::Bandlands { palette } => {
-                let offset_noise = ctx.noise_at(BAND_OFFSET_NOISE, 0.0)?;
+            Self::Bandlands {
+                palette,
+                offset_noise,
+            } => {
+                let offset_noise = match offset_noise {
+                    Some(noise) => noise.sample(f64::from(ctx.x), 0.0, f64::from(ctx.z)),
+                    None => ctx.noise_at(BAND_OFFSET_NOISE, 0.0)?,
+                };
                 let index = bandlands_index(ctx.y, offset_noise);
                 Some(palette[usize::from(BAND_TABLE[index])])
             }
@@ -284,6 +294,41 @@ impl SurfaceRule {
             }
         }
     }
+
+    /// Resolves the noise and positional-random references used by this rule
+    /// once, so the per-block pass does not repeat map lookups or MD5 forks.
+    ///
+    /// Values are unchanged: the resolved noise and factory are exactly what
+    /// the context would provide at each block.
+    pub fn resolve(
+        &mut self,
+        noises: &BTreeMap<String, NormalNoise>,
+        random_factory: Xoroshiro128PlusPlus,
+    ) {
+        match self {
+            Self::Sequence(rules) => {
+                for rule in rules {
+                    rule.resolve(noises, random_factory);
+                }
+            }
+            Self::Condition {
+                condition,
+                then_run,
+            } => {
+                condition.resolve(noises, random_factory);
+                then_run.resolve(noises, random_factory);
+            }
+            Self::Bandlands { offset_noise, .. } => {
+                if offset_noise.is_none() {
+                    *offset_noise = noises
+                        .get(BAND_OFFSET_NOISE)
+                        .cloned()
+                        .map(std::sync::Arc::new);
+                }
+            }
+            Self::OreVein { .. } | Self::Block(_) => {}
+        }
+    }
 }
 
 impl SurfaceCondition {
@@ -292,17 +337,21 @@ impl SurfaceCondition {
     pub fn test(&self, ctx: &SurfaceContext<'_>) -> bool {
         match self {
             Self::AbovePreliminarySurface => ctx.y >= ctx.min_surface_level,
-            Self::BiomeIs(names) => names.iter().any(|name| name == ctx.biome),
+            Self::BiomeIs(names) => names.contains(ctx.biome),
             Self::Hole => ctx.surface_depth == 0,
             Self::NoiseThreshold {
                 noise,
                 min,
                 max,
                 is_3d,
+                resolved_noise,
             } => {
                 let y = if *is_3d { f64::from(ctx.y) } else { 0.0 };
-                ctx.noise_at(noise, y)
-                    .is_some_and(|value| value >= *min && value < *max)
+                let value = match resolved_noise {
+                    Some(resolved) => Some(resolved.sample(f64::from(ctx.x), y, f64::from(ctx.z))),
+                    None => ctx.noise_at(noise, y),
+                };
+                value.is_some_and(|value| value >= *min && value < *max)
             }
             Self::Not(inner) => !inner.test(ctx),
             Self::Steep => ctx.steep,
@@ -331,6 +380,7 @@ impl SurfaceCondition {
                 random_name,
                 true_at_and_below,
                 false_at_and_above,
+                resolved_factory,
             } => {
                 let true_y = true_at_and_below.resolve(ctx.min_y, ctx.height);
                 let false_y = false_at_and_above.resolve(ctx.min_y, ctx.height);
@@ -340,7 +390,10 @@ impl SurfaceCondition {
                     false
                 } else {
                     let fraction = f64::from(false_y - ctx.y) / f64::from(false_y - true_y);
-                    ctx.gradient_random(random_name) < fraction
+                    let mut factory = resolved_factory
+                        .unwrap_or_else(|| ctx.random_factory.fork_with_name(random_name));
+                    let mut rng = factory.fork_positional(ctx.x, ctx.y, ctx.z);
+                    f64::from(rng.next_float()) < fraction
                 }
             }
             Self::Water {
@@ -375,6 +428,43 @@ impl SurfaceCondition {
                     >= anchor.resolve(ctx.min_y, ctx.height)
                         + surface_depth_multiplier * ctx.surface_depth
             }
+        }
+    }
+
+    /// Resolves this condition's noise or positional-random reference once.
+    fn resolve(
+        &mut self,
+        noises: &BTreeMap<String, NormalNoise>,
+        random_factory: Xoroshiro128PlusPlus,
+    ) {
+        match self {
+            Self::NoiseThreshold {
+                noise,
+                resolved_noise,
+                ..
+            } => {
+                if resolved_noise.is_none() {
+                    *resolved_noise = noises.get(noise).cloned().map(std::sync::Arc::new);
+                }
+            }
+            Self::Not(inner) => inner.resolve(noises, random_factory),
+            Self::VerticalGradient {
+                random_name,
+                resolved_factory,
+                ..
+            } => {
+                if resolved_factory.is_none() {
+                    *resolved_factory = Some(random_factory.fork_with_name(random_name));
+                }
+            }
+            Self::AbovePreliminarySurface
+            | Self::BiomeIs(_)
+            | Self::Hole
+            | Self::Steep
+            | Self::Temperature
+            | Self::StoneDepth { .. }
+            | Self::Water { .. }
+            | Self::YAbove { .. } => {}
         }
     }
 }
@@ -510,7 +600,10 @@ impl<'a> SurfaceRuleParser<'a> {
                         .map(|entry| entry.default_state)
                         .ok_or_else(|| format!("unknown block '{name}' in bandlands palette"))?;
                 }
-                Ok(SurfaceRule::Bandlands { palette })
+                Ok(SurfaceRule::Bandlands {
+                    palette,
+                    offset_noise: None,
+                })
             }
             "minecraft:ore_vein" => {
                 let ore_block = self.block_state(&json["ore_block"], "ore_vein 'ore_block'")?;
@@ -572,7 +665,7 @@ impl<'a> SurfaceRuleParser<'a> {
             "minecraft:above_preliminary_surface" => SurfaceCondition::AbovePreliminarySurface,
             "minecraft:biome" => {
                 let names = match &json["biome_is"] {
-                    Value::String(name) => vec![name.clone()],
+                    Value::String(name) => std::iter::once(name.clone()).collect(),
                     Value::Array(list) => list
                         .iter()
                         .filter_map(|value| value.as_str().map(str::to_owned))
@@ -594,6 +687,7 @@ impl<'a> SurfaceRuleParser<'a> {
                     .as_f64()
                     .ok_or("noise_threshold is missing 'max_threshold'")?,
                 is_3d: json["is_3d"].as_bool().unwrap_or(false),
+                resolved_noise: None,
             },
             "minecraft:not" => {
                 SurfaceCondition::Not(Box::new(self.parse_condition(&json["invert"])?))
@@ -619,6 +713,7 @@ impl<'a> SurfaceRuleParser<'a> {
                     .to_owned(),
                 true_at_and_below: parse_anchor(&json["true_at_and_below"])?,
                 false_at_and_above: parse_anchor(&json["false_at_and_above"])?,
+                resolved_factory: None,
             },
             "minecraft:water" => SurfaceCondition::Water {
                 offset: json["offset"].as_i64().unwrap_or(0) as i32,
@@ -967,7 +1062,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(biome, SurfaceCondition::BiomeIs(names) if names == ["minecraft:desert", "minecraft:badlands"])
+            matches!(biome, SurfaceCondition::BiomeIs(names) if names.len() == 2 && names.contains("minecraft:desert") && names.contains("minecraft:badlands"))
         );
 
         let depth = parse_condition_json(
@@ -1257,7 +1352,7 @@ mod tests {
     fn bandlands_places_the_palette_colour_from_the_clay_bands_noise() {
         let empty = BTreeMap::new();
         let bandlands = parse(r#"{ "type": "minecraft:bandlands" }"#);
-        let SurfaceRule::Bandlands { palette } = &bandlands else {
+        let SurfaceRule::Bandlands { palette, .. } = &bandlands else {
             panic!("expected a bandlands rule, got {bandlands:?}");
         };
         assert_eq!(*palette, [100, 101, 102, 103, 104, 105, 106]);

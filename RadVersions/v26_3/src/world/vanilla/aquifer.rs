@@ -42,6 +42,8 @@
 //!   the RNG fork used for the cell centers. All are documented at their
 //!   definitions.
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashMap;
 
 use super::density::DensityFunction;
@@ -94,16 +96,20 @@ const SURFACE_CHUNK_MIN_Z: i32 = -1;
 const SURFACE_CHUNK_MAX_Z: i32 = 1;
 
 /// The four `NormalNoise` fields an Overworld aquifer reads.
+///
+/// Borrowed from the generator in production ([`Cow::Borrowed`]) so building
+/// an aquifer per chunk does not deep-clone the noises; owned values are still
+/// accepted for tests and standalone construction.
 #[derive(Debug, Clone)]
-pub struct AquiferNoises {
+pub struct AquiferNoises<'a> {
     /// `minecraft:aquifer_barrier` (random component of the barrier pressure).
-    pub barrier: NormalNoise,
+    pub barrier: Cow<'a, NormalNoise>,
     /// `minecraft:aquifer_fluid_level_floodedness` (cell flooding probability).
-    pub fluid_level_floodedness: NormalNoise,
+    pub fluid_level_floodedness: Cow<'a, NormalNoise>,
     /// `minecraft:aquifer_fluid_level_spread` (partial flood level).
-    pub fluid_level_spread: NormalNoise,
+    pub fluid_level_spread: Cow<'a, NormalNoise>,
     /// `minecraft:aquifer_lava` (lava instead of water below Y=-10).
-    pub lava: NormalNoise,
+    pub lava: Cow<'a, NormalNoise>,
 }
 
 /// Substance chosen by the aquifer for a position.
@@ -150,16 +156,18 @@ struct CellState {
 /// Noise-based Overworld aquifer with a per-chunk cell cache.
 ///
 /// Centers and statuses are cached for the lifetime of the instance, which the
-/// generator creates once per generated chunk.
+/// generator creates once per generated chunk. The density function and the
+/// four noises are borrowed from the generator (via [`Cow`]) so per-chunk
+/// construction does not deep-clone them.
 #[derive(Debug, Clone)]
-pub struct Aquifer {
+pub struct Aquifer<'a> {
     sea_level: i32,
-    barrier: NormalNoise,
-    floodedness: NormalNoise,
-    spread: NormalNoise,
-    lava: NormalNoise,
-    surface_level: DensityFunction,
-    exclusion: Option<(DensityFunction, DensityFunction)>,
+    barrier: Cow<'a, NormalNoise>,
+    floodedness: Cow<'a, NormalNoise>,
+    spread: Cow<'a, NormalNoise>,
+    lava: Cow<'a, NormalNoise>,
+    surface_level: Cow<'a, DensityFunction>,
+    exclusion: Option<(Cow<'a, DensityFunction>, Cow<'a, DensityFunction>)>,
     random: Xoroshiro128PlusPlus,
     cells: FxHashMap<(i32, i32, i32), CellState>,
     surfaces: FxHashMap<(i32, i32), f64>,
@@ -173,7 +181,7 @@ pub struct Aquifer {
     last_neighborhood: Option<((i32, i32, i32), [CellState; 12])>,
 }
 
-impl Aquifer {
+impl<'a> Aquifer<'a> {
     /// Builds an aquifer for the Overworld.
     ///
     /// `surface_level` is the `aquifers.surface_level` density function
@@ -184,9 +192,9 @@ impl Aquifer {
     #[must_use]
     pub fn new(
         sea_level: i32,
-        noises: AquiferNoises,
-        surface_level: DensityFunction,
-        exclusion: Option<(DensityFunction, DensityFunction)>,
+        noises: AquiferNoises<'a>,
+        surface_level: Cow<'a, DensityFunction>,
+        exclusion: Option<(Cow<'a, DensityFunction>, Cow<'a, DensityFunction>)>,
         random: Xoroshiro128PlusPlus,
     ) -> Self {
         Self {
@@ -639,7 +647,7 @@ mod tests {
         NormalNoise::new(&mut forked, first_octave, amplitudes)
     }
 
-    fn test_aquifer(seed: i64, surface: f64) -> Aquifer {
+    fn test_aquifer(seed: i64, surface: f64) -> Aquifer<'static> {
         aquifer_with(seed, surface, None)
     }
 
@@ -647,38 +655,43 @@ mod tests {
         seed: i64,
         surface: f64,
         exclusion: Option<(DensityFunction, DensityFunction)>,
-    ) -> Aquifer {
+    ) -> Aquifer<'static> {
         let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
         let noises = AquiferNoises {
-            barrier: test_noise(&mut rng, "barrier", -6, &[1.0, 0.5]),
-            fluid_level_floodedness: test_noise(&mut rng, "floodedness", -6, &[1.0, 1.0]),
-            fluid_level_spread: test_noise(&mut rng, "spread", -6, &[1.0, 1.0]),
-            lava: test_noise(&mut rng, "lava", -4, &[1.0]),
+            barrier: Cow::Owned(test_noise(&mut rng, "barrier", -6, &[1.0, 0.5])),
+            fluid_level_floodedness: Cow::Owned(test_noise(
+                &mut rng,
+                "floodedness",
+                -6,
+                &[1.0, 1.0],
+            )),
+            fluid_level_spread: Cow::Owned(test_noise(&mut rng, "spread", -6, &[1.0, 1.0])),
+            lava: Cow::Owned(test_noise(&mut rng, "lava", -4, &[1.0])),
         };
         let mut factory = Xoroshiro128PlusPlus::from_seed(seed);
         Aquifer::new(
             63,
             noises,
-            DensityFunction::Constant(surface),
-            exclusion,
+            Cow::Owned(DensityFunction::Constant(surface)),
+            exclusion.map(|(erosion, depth)| (Cow::Owned(erosion), Cow::Owned(depth))),
             factory.fork_positional_factory(),
         )
     }
 
     /// Aquifer whose noises are all silent, so statuses are fully predictable.
-    fn silent_aquifer(seed: i64, surface: f64) -> Aquifer {
+    fn silent_aquifer(seed: i64, surface: f64) -> Aquifer<'static> {
         let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
         let noises = AquiferNoises {
-            barrier: test_noise(&mut rng, "barrier", -6, &[0.0]),
-            fluid_level_floodedness: test_noise(&mut rng, "floodedness", -6, &[0.0]),
-            fluid_level_spread: test_noise(&mut rng, "spread", -6, &[0.0]),
-            lava: test_noise(&mut rng, "lava", -4, &[0.0]),
+            barrier: Cow::Owned(test_noise(&mut rng, "barrier", -6, &[0.0])),
+            fluid_level_floodedness: Cow::Owned(test_noise(&mut rng, "floodedness", -6, &[0.0])),
+            fluid_level_spread: Cow::Owned(test_noise(&mut rng, "spread", -6, &[0.0])),
+            lava: Cow::Owned(test_noise(&mut rng, "lava", -4, &[0.0])),
         };
         let mut factory = Xoroshiro128PlusPlus::from_seed(seed);
         Aquifer::new(
             63,
             noises,
-            DensityFunction::Constant(surface),
+            Cow::Owned(DensityFunction::Constant(surface)),
             None,
             factory.fork_positional_factory(),
         )

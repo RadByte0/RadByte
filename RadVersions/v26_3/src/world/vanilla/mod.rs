@@ -31,6 +31,54 @@ pub const SEA_LEVEL: i32 = 63;
 /// Number of vertical blocks in an Overworld column (`height`).
 const COLUMN_HEIGHT: usize = OVERWORLD_SECTIONS * 16;
 
+/// Horizontal lattice extent of the 3D blended-noise cache (`16 / 4 + 1`).
+const BLENDED_LATTICE_XZ: usize = 5;
+/// Vertical lattice extent of the 3D blended-noise cache (`384 / 8 + 1`).
+const BLENDED_LATTICE_Y: usize = 49;
+
+/// Chunk-sized lattice of the 3D blended-noise term, sampled on the same
+/// `4 x 8 x 4` cell grid as [`NoiseChunk`] and trilinearly interpolated per
+/// block. Grid-aligned positions reproduce the direct sample exactly.
+struct BlendedLattice {
+    values: Box<[f64; BLENDED_LATTICE_XZ * BLENDED_LATTICE_XZ * BLENDED_LATTICE_Y]>,
+}
+
+impl BlendedLattice {
+    fn index(gx: usize, gy: usize, gz: usize) -> usize {
+        (gx * BLENDED_LATTICE_XZ + gz) * BLENDED_LATTICE_Y + gy
+    }
+
+    /// Trilinearly interpolates the lattice at chunk-local `(lx, wy, lz)`.
+    fn sample(&self, lx: usize, wy: i32, lz: usize) -> f64 {
+        let gx = lx / 4;
+        let gz = lz / 4;
+        let fx = (lx % 4) as f64 / 4.0;
+        let fz = (lz % 4) as f64 / 4.0;
+        let dy = (wy - MIN_WORLD_Y).max(0) as usize;
+        let gy = (dy / 8).min(BLENDED_LATTICE_Y - 2);
+        let fy = (dy % 8) as f64 / 8.0;
+
+        let at = |x: usize, y: usize, z: usize| self.values[Self::index(x, y, z)];
+        let c000 = at(gx, gy, gz);
+        let c100 = at(gx + 1, gy, gz);
+        let c010 = at(gx, gy + 1, gz);
+        let c110 = at(gx + 1, gy + 1, gz);
+        let c001 = at(gx, gy, gz + 1);
+        let c101 = at(gx + 1, gy, gz + 1);
+        let c011 = at(gx, gy + 1, gz + 1);
+        let c111 = at(gx + 1, gy + 1, gz + 1);
+
+        let x00 = c000 + fx * (c100 - c000);
+        let x10 = c010 + fx * (c110 - c010);
+        let x01 = c001 + fx * (c101 - c001);
+        let x11 = c011 + fx * (c111 - c011);
+
+        let y0 = x00 + fy * (x10 - x00);
+        let y1 = x01 + fy * (x11 - x01);
+        y0 + fz * (y1 - y0)
+    }
+}
+
 thread_local! {
     /// Free-list of per-chunk column-density scratch buffers (8.19), one
     /// stack per thread so rayon workers reuse their own allocation
@@ -219,6 +267,41 @@ struct ClimateRouter {
     erosion: DensityFunction,
     depth: DensityFunction,
     weirdness: DensityFunction,
+}
+
+/// Y-independent climate components of one column, sampled once and reused
+/// for every Y in that column. Only `depth` depends on Y, so it stays
+/// per-position.
+#[derive(Clone, Copy)]
+struct Climate2D {
+    temperature: f64,
+    humidity: f64,
+    continentalness: f64,
+    erosion: f64,
+    weirdness: f64,
+}
+
+impl Climate2D {
+    fn sample(router: &ClimateRouter, wx: i32, wy: i32, wz: i32) -> Self {
+        Self {
+            temperature: router.temperature.compute(wx, wy, wz),
+            humidity: router.humidity.compute(wx, wy, wz),
+            continentalness: router.continentalness.compute(wx, wy, wz),
+            erosion: router.erosion.compute(wx, wy, wz),
+            weirdness: router.weirdness.compute(wx, wy, wz),
+        }
+    }
+
+    fn with_depth(self, router: &ClimateRouter, wx: i32, wy: i32, wz: i32) -> ClimatePoint {
+        ClimatePoint {
+            temperature: self.temperature,
+            humidity: self.humidity,
+            continentalness: self.continentalness,
+            erosion: self.erosion,
+            depth: router.depth.compute(wx, wy, wz),
+            weirdness: self.weirdness,
+        }
+    }
 }
 
 /// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `64`).
@@ -569,6 +652,15 @@ impl VanillaOverworldGenerator {
             .keys()
             .filter_map(|name| noise(name).map(|noise| (name.clone(), noise)))
             .collect();
+        let mut surface_rule = surface_rule;
+        if let Some(rule) = &mut surface_rule {
+            // Pre-resolve noise fields and positional-random factories so the
+            // per-block surface pass does no map lookups or MD5 forks.
+            rule.resolve(
+                &surface_noises,
+                Xoroshiro128PlusPlus::from_seed(seed).fork_positional_factory(),
+            );
+        }
         // `pack.biomes` keys are raw paths (for example `plains`), while surface
         // rules compare against resource names (`minecraft:plains`).
         let biome_temperatures: std::collections::BTreeMap<String, f32> = pack
@@ -685,10 +777,35 @@ impl VanillaOverworldGenerator {
         }
     }
 
-    /// Computes 3D multi-noise density offset combining continentalness, erosion,
-    /// weirdness ridges/valleys, and true 3D blended noise for cliffs and overhangs.
-    #[must_use]
-    pub fn compute_3d_density_offset(&self, wx: i32, wy: i32, wz: i32) -> f64 {
+    /// [`Self::sample_climate`] with the Y-independent components cached for
+    /// one column: the first call fills `cache`, later calls only evaluate
+    /// `depth`. Values are identical to the uncached sampling for the vanilla
+    /// router, whose other components do not read Y.
+    fn sample_climate_cached(
+        &self,
+        cache: &mut Option<Climate2D>,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+    ) -> ClimatePoint {
+        match &self.climate_router {
+            Some(router) => {
+                let two_d = *cache.get_or_insert_with(|| Climate2D::sample(router, wx, wy, wz));
+                two_d.with_depth(router, wx, wy, wz)
+            }
+            None => self.sample_climate(wx, wy, wz),
+        }
+    }
+
+    /// Computes the Y-independent part of [`Self::compute_3d_density_offset`]
+    /// for one column: continentalness/erosion/weirdness boosts and river carve.
+    /// The climate splines do not depend on Y, so the per-column block pass
+    /// evaluates them once instead of once per block.
+    ///
+    /// The final `- 0.35` is deliberately left to the caller: adding it after
+    /// the 3D noise keeps the floating-point evaluation order identical to the
+    /// original single expression at every position.
+    fn compute_2d_density_column_base(&self, wx: i32, wz: i32) -> f64 {
         let fx = f64::from(wx) * 0.25;
         let fz = f64::from(wz) * 0.25;
         let cont = self.continentalness.sample(fx, 0.0, fz);
@@ -705,13 +822,43 @@ impl VanillaOverworldGenerator {
             cont,
             &[(-1.0, -0.75), (-0.2, -0.25), (0.2, 0.05), (1.0, 0.45)],
         );
+        cont_boost + ridge_boost + river_carve
+    }
+
+    /// Computes 3D multi-noise density offset combining continentalness, erosion,
+    /// weirdness ridges/valleys, and true 3D blended noise for cliffs and overhangs.
+    #[must_use]
+    pub fn compute_3d_density_offset(&self, wx: i32, wy: i32, wz: i32) -> f64 {
         let noise_3d = self.blended.sample(
             f64::from(wx) * 0.024,
             f64::from(wy) * 0.030,
             f64::from(wz) * 0.024,
         ) * 0.32;
 
-        cont_boost + ridge_boost + river_carve + noise_3d - 0.35
+        self.compute_2d_density_column_base(wx, wz) + noise_3d - 0.35
+    }
+
+    /// Samples the 3D blended-noise term on the chunk's `5 x 49 x 5` lattice
+    /// (`4 x 8 x 4` cells, matching [`NoiseChunk`] extents) so the per-block
+    /// pass can trilinearly interpolate instead of evaluating the noise per Y.
+    fn blended_lattice(&self, base_x: i32, base_z: i32) -> BlendedLattice {
+        let mut values =
+            Box::new([0.0; BLENDED_LATTICE_XZ * BLENDED_LATTICE_XZ * BLENDED_LATTICE_Y]);
+        for gx in 0..BLENDED_LATTICE_XZ {
+            for gz in 0..BLENDED_LATTICE_XZ {
+                for gy in 0..BLENDED_LATTICE_Y {
+                    let wx = base_x + (gx as i32) * 4;
+                    let wy = MIN_WORLD_Y + (gy as i32) * 8;
+                    let wz = base_z + (gz as i32) * 4;
+                    values[BlendedLattice::index(gx, gy, gz)] = self.blended.sample(
+                        f64::from(wx) * 0.024,
+                        f64::from(wy) * 0.030,
+                        f64::from(wz) * 0.024,
+                    );
+                }
+            }
+        }
+        BlendedLattice { values }
     }
 
     /// Computes the surface Y height at world `(wx, wz)` using `final_density` (+ fallback 3D offset).
@@ -792,6 +939,9 @@ impl VanillaOverworldGenerator {
     /// Generates a full `16x384x16` Overworld [`ChunkColumn`] at `(cx, cz)`.
     #[must_use]
     pub fn generate_chunk(&self, cx: i32, cz: i32, palette: &VanillaBlockPalette) -> ChunkColumn {
+        // Per-thread density caches are scoped to one chunk: drop the previous
+        // chunk's entries before the noise chunk samples the density tree.
+        density::reset_thread_cache();
         let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
         // Noise-based aquifer for this chunk; `None` keeps the heuristic fluid
         // selection as the documented fallback.
@@ -803,6 +953,13 @@ impl VanillaOverworldGenerator {
         let mut biome_names = ["minecraft:plains"; 256];
         let base_x = cx * 16;
         let base_z = cz * 16;
+        // The 3D blended-noise term on the chunk lattice: interpolating it per
+        // block is exact at lattice points and replaces a per-Y noise sample.
+        let blended_lattice = if self.datapack_density {
+            None
+        } else {
+            Some(self.blended_lattice(base_x, base_z))
+        };
         // The data-driven ore pass is opt-in and only replaces the heuristic
         // ore noise when it resolved features; trees/flora heuristics always run.
         let data_driven_ores = self.data_driven_features && !self.feature_set.by_biome.is_empty();
@@ -810,6 +967,24 @@ impl VanillaOverworldGenerator {
 
         let table = &self.biome_table;
         let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
+        // Biome cells are sampled once for the whole chunk on the 4x4x4 grid.
+        // Only `depth` depends on Y, so each 16-column samples the other five
+        // climate components once and evaluates depth per Y level.
+        if self.climate_router.is_some() {
+            for bx in 0..4 {
+                for bz in 0..4 {
+                    let wx = base_x + (bx as i32) * 4;
+                    let wz = base_z + (bz as i32) * 4;
+                    let mut climate_2d = None;
+                    for world_by in 0..(OVERWORLD_SECTIONS * 4) {
+                        let wy = MIN_WORLD_Y + (world_by as i32) * 4;
+                        let climate = self.sample_climate_cached(&mut climate_2d, wx, wy, wz);
+                        let biome_id = palette.biomes.by_name(table.lookup_name(climate));
+                        col.set_biome_cell(bx, world_by, bz, biome_id);
+                    }
+                }
+            }
+        }
         // Surface heights are needed for the whole chunk before the per-column
         // pass, because the steepness test reads the west and south neighbours.
         // The refined density of every column is computed here once and reused
@@ -833,16 +1008,22 @@ impl VanillaOverworldGenerator {
                         }
                     }
                 }
+                let column_base = if self.datapack_density {
+                    0.0
+                } else {
+                    self.compute_2d_density_column_base(wx, wz)
+                };
                 let mut surface_y = MIN_WORLD_Y;
                 let mut found_surface = false;
                 for wy in (MIN_WORLD_Y..320).rev() {
                     let index = (wy - MIN_WORLD_Y) as usize;
                     let density =
                         self.refined_density(&noise_chunk, lx, wy, lz, wx, wz, surface_hint)
-                            + if self.datapack_density {
-                                0.0
-                            } else {
-                                self.compute_3d_density_offset(wx, wy, wz)
+                            + match &blended_lattice {
+                                Some(lattice) => {
+                                    column_base + lattice.sample(lx, wy, lz) * 0.32 - 0.35
+                                }
+                                None => 0.0,
                             };
                     column[index] = density;
                     if !found_surface && density > 0.0 {
@@ -881,6 +1062,14 @@ impl VanillaOverworldGenerator {
                 };
 
                 if self.surface_rule.is_none() {
+                    // Sky sections are already Uniform(0): above the surface
+                    // (and sea level, the highest possible fluid) only a
+                    // zero air state can be written, so skip those writes.
+                    let skip_air_above = if palette.air == 0 {
+                        surface_y.max(SEA_LEVEL)
+                    } else {
+                        i32::MAX
+                    };
                     for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
                         let block = if wy == MIN_WORLD_Y {
                             palette.bedrock
@@ -934,7 +1123,11 @@ impl VanillaOverworldGenerator {
                             }
                         };
 
-                        col.set_block_generated(lx, wy, lz, block);
+                        // Above the surface and sea level only air is written;
+                        // the section is already Uniform(0), so skip it.
+                        if block != palette.air || wy <= skip_air_above {
+                            col.set_block_generated(lx, wy, lz, block);
+                        }
                     }
                     continue;
                 }
@@ -1010,13 +1203,23 @@ impl VanillaOverworldGenerator {
                     .unwrap_or(0.5);
                 // (biome name, biome temperature) per 4-block Y band: the biome
                 // is sampled once per band and its temperature resolved with it.
+                // The Y-independent climate components are sampled once for the
+                // column; only `depth` is evaluated per band.
                 let mut band_cache: [Option<(&'static str, f32)>; COLUMN_HEIGHT / 4] =
                     [None; COLUMN_HEIGHT / 4];
+                let mut band_climate_2d = None;
+                let skip_air_above = if palette.air == 0 {
+                    surface_y.max(SEA_LEVEL)
+                } else {
+                    i32::MAX
+                };
                 for (index, wy) in (MIN_WORLD_Y..320).enumerate() {
                     let block = if solid[index] {
                         let (biome, biome_temperature) = if self.climate_router.is_some() {
                             *band_cache[index / 4].get_or_insert_with(|| {
-                                let name = table.lookup_name(self.sample_climate(wx, wy, wz));
+                                let climate =
+                                    self.sample_climate_cached(&mut band_climate_2d, wx, wy, wz);
+                                let name = table.lookup_name(climate);
                                 let temperature =
                                     self.biome_temperatures.get(name).copied().unwrap_or(0.5);
                                 (name, temperature)
@@ -1051,33 +1254,17 @@ impl VanillaOverworldGenerator {
                     } else {
                         blocks[index]
                     };
-                    col.set_block_generated(lx, wy, lz, block);
+                    // Above the surface and sea level only air is written; the
+                    // section is already Uniform(0), so skip it.
+                    if block != palette.air || wy <= skip_air_above {
+                        col.set_block_generated(lx, wy, lz, block);
+                    }
                 }
             }
         }
         // Last use of the column densities: hand the scratch buffer back
         // to this thread's free-list for the next chunk (8.19).
         return_column_density_scratch(column_densities);
-
-        // Biome cells are sampled at each cell's band-start Y. They are
-        // deliberately not reused from the per-column `band_cache` above
-        // (8.19 audit): that cache is keyed by the first *solid* Y in the
-        // band, and climate may depend on Y (e.g. `depth`), so the inputs
-        // are not provably identical.
-        if self.climate_router.is_some() {
-            for bx in 0..4 {
-                for bz in 0..4 {
-                    let wx = base_x + (bx as i32) * 4;
-                    let wz = base_z + (bz as i32) * 4;
-                    for world_by in 0..(OVERWORLD_SECTIONS * 4) {
-                        let wy = MIN_WORLD_Y + (world_by as i32) * 4;
-                        let climate = self.sample_climate(wx, wy, wz);
-                        let biome_id = palette.biomes.by_name(table.lookup_name(climate));
-                        col.set_biome_cell(bx, world_by, bz, biome_id);
-                    }
-                }
-            }
-        }
 
         if self.statistical_carvers && !self.configured_carvers.is_empty() {
             self.apply_statistical_carvers(cx, cz, &mut col, palette);
@@ -1110,7 +1297,15 @@ impl VanillaOverworldGenerator {
             self.biome_table
                 .lookup_name(self.sample_climate(wx, SEA_LEVEL, wz))
         };
-        let height_at = |wx: i32, wz: i32| self.surface_height_at(wx, wz);
+        let height_at = |wx: i32, wz: i32| {
+            let lx = wx - base_x;
+            let lz = wz - base_z;
+            if (0..16).contains(&lx) && (0..16).contains(&lz) {
+                surface_ys[(lx as usize) * 16 + lz as usize]
+            } else {
+                self.surface_height_at(wx, wz)
+            }
+        };
         structures::place_structures_in_chunk_with_templates(
             self.seed,
             cx,
@@ -1181,21 +1376,25 @@ impl VanillaOverworldGenerator {
     /// the surface level function is unavailable (for example on the legacy
     /// no-datapack path), in which case generation keeps the heuristic fluid
     /// selection of [`Self::aquifer_is_water`].
-    fn build_aquifer(&self) -> Option<aquifer::Aquifer> {
-        let surface_level = self.preliminary_surface_level.clone()?;
-        let exclusion = self
-            .climate_router
-            .as_ref()
-            .map(|router| (router.erosion.clone(), router.depth.clone()));
+    fn build_aquifer(&self) -> Option<aquifer::Aquifer<'_>> {
+        let surface_level = self.preliminary_surface_level.as_ref()?;
+        let exclusion = self.climate_router.as_ref().map(|router| {
+            (
+                std::borrow::Cow::Borrowed(&router.erosion),
+                std::borrow::Cow::Borrowed(&router.depth),
+            )
+        });
         Some(aquifer::Aquifer::new(
             SEA_LEVEL,
             aquifer::AquiferNoises {
-                barrier: self.aquifer_barrier.clone(),
-                fluid_level_floodedness: self.aquifer_fluid_level_floodedness.clone(),
-                fluid_level_spread: self.aquifer_fluid_level_spread.clone(),
-                lava: self.aquifer_lava.clone(),
+                barrier: std::borrow::Cow::Borrowed(&self.aquifer_barrier),
+                fluid_level_floodedness: std::borrow::Cow::Borrowed(
+                    &self.aquifer_fluid_level_floodedness,
+                ),
+                fluid_level_spread: std::borrow::Cow::Borrowed(&self.aquifer_fluid_level_spread),
+                lava: std::borrow::Cow::Borrowed(&self.aquifer_lava),
             },
-            surface_level,
+            std::borrow::Cow::Borrowed(surface_level),
             exclusion,
             Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory(),
         ))
@@ -1486,6 +1685,29 @@ mod tests {
         let flat = [64_i32; 256];
         assert!(!steep_column(&flat, 0, 15));
         assert!(!steep_column(&flat, 15, 0));
+    }
+
+    #[test]
+    fn blended_lattice_is_exact_at_grid_points() {
+        // Interpolating a lattice sampled at the NoiseChunk grid must return
+        // the direct blended-noise sample exactly on every grid point.
+        let generator = VanillaOverworldGenerator::new(42);
+        let (base_x, base_z) = (16, -32);
+        let lattice = generator.blended_lattice(base_x, base_z);
+        for lx in (0..16).step_by(4) {
+            for lz in (0..16).step_by(4) {
+                for wy in (MIN_WORLD_Y..320).step_by(8) {
+                    let wx = base_x + lx as i32;
+                    let wz = base_z + lz as i32;
+                    let direct = generator.blended.sample(
+                        f64::from(wx) * 0.024,
+                        f64::from(wy) * 0.030,
+                        f64::from(wz) * 0.024,
+                    );
+                    assert_eq!(lattice.sample(lx, wy, lz), direct, "at ({wx}, {wy}, {wz})");
+                }
+            }
+        }
     }
 
     #[test]

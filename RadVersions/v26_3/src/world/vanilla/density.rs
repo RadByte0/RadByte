@@ -4,18 +4,55 @@
 #![allow(clippy::missing_const_for_thread_local)]
 #![allow(clippy::collapsible_if)]
 
+use std::cell::RefCell;
 use std::sync::{Arc, RwLock};
 
 use rustc_hash::FxHashMap;
 
-/// Upper bound for the shared flat/2D density caches. Keys are
-/// chunk-scoped, so without a bound they grow for the generator's whole
-/// lifetime; past this many entries the cache is cleared wholesale
-/// (recomputed values may then differ from first-caller-wins cells,
-/// which is already schedule-dependent under parallel generation).
+use super::noise::{BlendedNoise, NormalNoise};
+
+/// Upper bound for one node's per-thread flat/2D density cache. Entries are
+/// cleared at the start of every chunk, so the bound only matters for
+/// `compute` calls outside chunk generation (tests, structure heights);
+/// past it the node's cache is cleared wholesale.
 const MAX_DENSITY_CACHE_ENTRIES: usize = 1 << 16;
 
-use super::noise::{BlendedNoise, NormalNoise};
+/// Per-thread cache storage for the memoizing density nodes.
+///
+/// The `Arc<RwLock<..>>` fields on [`DensityFunction`]'s cache variants are
+/// kept as the node's stable identity (and for source compatibility), but
+/// values live here: rayon workers no longer contend on one lock per node.
+/// Node identity is the address of the cache allocation, and the context is
+/// cleared at the start of every chunk so entries cannot outlive the chunk
+/// (or the density tree) they were computed for.
+#[derive(Default)]
+struct DensityCacheContext {
+    flat: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32, i32), f64>>,
+    column: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32), f64>>,
+    once: FxHashMap<usize, (i32, i32, i32, f64)>,
+}
+
+thread_local! {
+    static DENSITY_CACHE: RefCell<DensityCacheContext> =
+        RefCell::new(DensityCacheContext::default());
+}
+
+/// Clears this thread's density cache. Called at the start of every chunk
+/// generation so cached values never outlive the chunk they belong to.
+pub(crate) fn reset_thread_cache() {
+    DENSITY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.flat.clear();
+        cache.column.clear();
+        cache.once.clear();
+    });
+}
+
+/// Stable identity of a memoizing node: the address of its cache
+/// allocation, which is unique while the node is alive.
+fn cache_node_id<T>(cache: &Arc<RwLock<T>>) -> usize {
+    Arc::as_ptr(cache) as usize
+}
 
 /// Piecewise cubic Hermite spline used for Overworld `offset`, `factor`, and `jaggedness`.
 #[derive(Debug, Clone)]
@@ -370,81 +407,92 @@ impl DensityFunction {
                 let cell_z = z.div_euclid(4);
 
                 let key = (x >> 4, z >> 4, cell_x, cell_y, cell_z); // chunk-relative
-                if let Ok(cache_guard) = cache.read() {
-                    if let Some(&v) = cache_guard.get(&key) {
-                        return v;
-                    }
+                let node = cache_node_id(cache);
+                if let Some(value) = DENSITY_CACHE.with(|ctx| {
+                    ctx.borrow()
+                        .flat
+                        .get(&node)
+                        .and_then(|entries| entries.get(&key).copied())
+                }) {
+                    return value;
                 }
-                // Compute off-lock (8.13) at the cell origin so every caller
-                // in the same cell computes the identical value and race
-                // losers can safely discard theirs (first-wins insert below).
+                // Compute off-cache (8.13) at the cell origin so every caller
+                // in the same cell computes the identical value and the
+                // first-wins insert below can safely discard the rest.
                 let snapped_x = cell_x * 4;
                 let snapped_y = cell_y * 8;
                 let snapped_z = cell_z * 4;
-                let v = inner.compute(snapped_x, snapped_y, snapped_z);
-                if let Ok(mut cache_guard) = cache.write() {
-                    if let Some(&stored) = cache_guard.get(&key) {
+                let value = inner.compute(snapped_x, snapped_y, snapped_z);
+                DENSITY_CACHE.with(|ctx| {
+                    let mut ctx = ctx.borrow_mut();
+                    let entries = ctx.flat.entry(node).or_default();
+                    if let Some(&stored) = entries.get(&key) {
                         return stored;
                     }
-                    if cache_guard.len() >= MAX_DENSITY_CACHE_ENTRIES {
-                        cache_guard.clear();
+                    if entries.len() >= MAX_DENSITY_CACHE_ENTRIES {
+                        entries.clear();
                     }
-                    cache_guard.insert(key, v);
-                }
-                v
+                    entries.insert(key, value);
+                    value
+                })
             }
             Self::Cache2D { inner, cache } => {
-                // Cache column at (x, z) for vertical stack. The key ignores
-                // Y, so this is only value-correct for Y-independent inputs
-                // (vanilla `cache_2d`); datapack resolution applies it
-                // generically, so no cell snap can make off-lock compute
-                // deterministic here without changing first-caller values.
-                // Compute therefore stays under the write lock (8.13 audit).
+                // Cache column at (x, z) for the vertical stack. The key
+                // ignores Y, so this is only value-correct for Y-independent
+                // inputs (vanilla `cache_2d`); datapack resolution applies it
+                // generically, so the first caller's Y still wins per column
+                // exactly as it did under the shared lock.
                 let key = (x >> 4, z >> 4, x & 0xF, z & 0xF);
-                if let Ok(cache_guard) = cache.read() {
-                    if let Some(&v) = cache_guard.get(&key) {
-                        return v;
-                    }
-                }
-                if let Ok(mut cache_guard) = cache.write() {
-                    if let Some(&v) = cache_guard.get(&key) {
-                        return v;
-                    }
-                    let v = inner.compute(x, y, z);
-                    if cache_guard.len() >= MAX_DENSITY_CACHE_ENTRIES {
-                        cache_guard.clear();
-                    }
-                    cache_guard.insert(key, v);
-                    v
-                } else {
-                    inner.compute(x, y, z)
-                }
-            }
-            Self::CacheOnce { inner, cache } => {
-                // The key is the exact coordinate triple, so (unlike
-                // `Cache2D`) the computed value is a pure function of the
-                // key and compute can safely run off-lock (8.13). Racing
-                // callers for the same key discard theirs for the stored
-                // value; a different key overwrites the single slot exactly
-                // as the previous under-lock implementation did.
-                let key = (x, y, z);
-                if let Ok(guard) = cache.read() {
-                    if let Some((cx, cy, cz, value)) = *guard {
-                        if (cx, cy, cz) == key {
-                            return value;
-                        }
-                    }
+                let node = cache_node_id(cache);
+                if let Some(value) = DENSITY_CACHE.with(|ctx| {
+                    ctx.borrow()
+                        .column
+                        .get(&node)
+                        .and_then(|entries| entries.get(&key).copied())
+                }) {
+                    return value;
                 }
                 let value = inner.compute(x, y, z);
-                if let Ok(mut guard) = cache.write() {
-                    if let Some((cx, cy, cz, stored)) = *guard {
+                DENSITY_CACHE.with(|ctx| {
+                    let mut ctx = ctx.borrow_mut();
+                    let entries = ctx.column.entry(node).or_default();
+                    if let Some(&stored) = entries.get(&key) {
+                        return stored;
+                    }
+                    if entries.len() >= MAX_DENSITY_CACHE_ENTRIES {
+                        entries.clear();
+                    }
+                    entries.insert(key, value);
+                    value
+                })
+            }
+            Self::CacheOnce { inner, cache } => {
+                // The key is the exact coordinate triple, so the computed
+                // value is a pure function of the key. A different key
+                // overwrites the single slot exactly as before; per-thread
+                // slots remove the cross-thread contention without changing
+                // any returned value.
+                let key = (x, y, z);
+                let node = cache_node_id(cache);
+                if let Some(value) = DENSITY_CACHE.with(|ctx| {
+                    ctx.borrow()
+                        .once
+                        .get(&node)
+                        .and_then(|&(cx, cy, cz, value)| ((cx, cy, cz) == key).then_some(value))
+                }) {
+                    return value;
+                }
+                let value = inner.compute(x, y, z);
+                DENSITY_CACHE.with(|ctx| {
+                    let mut ctx = ctx.borrow_mut();
+                    if let Some(&(cx, cy, cz, stored)) = ctx.once.get(&node) {
                         if (cx, cy, cz) == key {
                             return stored;
                         }
                     }
-                    *guard = Some((x, y, z, value));
-                }
-                value
+                    ctx.once.insert(node, (x, y, z, value));
+                    value
+                })
             }
             Self::Interpolated(inner) => inner.compute(x, y, z),
             Self::SplineTree(tree) => tree.eval(x, y, z),
