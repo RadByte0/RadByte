@@ -14,12 +14,14 @@ yanked = "deny"
 # Revisit when the toolchain pin moves past 1.100.1.
 ignore = [
     { id = "RUSTSEC-2026-0592", reason = "url 2.5.9 needs newer rustc than pinned 1.100.1; Url::origin() is never called on untrusted input (hardcoded reqwest endpoints only); revisit on toolchain bump" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend scalar multiplication bug; we do not enable the AVX-512 backend (no `--cfg curve25519_dalek_backend=\"avx512\"` and no `target-cpu=native` on AVX-512 hardware), so this advisory does not apply to our builds" },
 ]
 
 [licenses]
 allow = [
     "MIT",
     "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
     "Unicode-3.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
