@@ -19,6 +19,144 @@ fn actor_inactive(dead: bool, game_mode: u8) -> bool {
     dead || game_mode == 3
 }
 
+/// Eye offset above the feet position for interaction reach (plan 6.2).
+const EYE_HEIGHT: f64 = 1.62;
+
+/// Vanilla interaction reach (plan 6.2): creative (mode 1) reaches 5.0
+/// blocks; survival/adventure/spectator use 3.0. Measured from the eye to
+/// the closest point of the target AABB (reach-to-face model), not to the
+/// block/entity center.
+fn interaction_reach(game_mode: u8) -> f64 {
+    if game_mode == 1 { 5.0 } else { 3.0 }
+}
+
+/// Unit look vector from yaw/pitch degrees (same convention as item drops).
+fn look_direction(yaw_deg: f32, pitch_deg: f32) -> [f64; 3] {
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    [
+        -yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        yaw.cos() * pitch.cos(),
+    ]
+}
+
+fn closest_point_on_box(point: [f64; 3], min: [f64; 3], max: [f64; 3]) -> [f64; 3] {
+    [
+        point[0].clamp(min[0], max[0]),
+        point[1].clamp(min[1], max[1]),
+        point[2].clamp(min[2], max[2]),
+    ]
+}
+
+/// Full-block AABB bounds `[min, max]` for block cell `(x, y, z)`.
+fn block_box_bounds(x: i32, y: i32, z: i32) -> ([f64; 3], [f64; 3]) {
+    (
+        [f64::from(x), f64::from(y), f64::from(z)],
+        [f64::from(x) + 1.0, f64::from(y) + 1.0, f64::from(z) + 1.0],
+    )
+}
+
+/// Entity AABB bounds `[min, max]` centered on `(x, z)` with base at `y`.
+fn entity_box_bounds(x: f64, y: f64, z: f64, half_width: f64, height: f64) -> ([f64; 3], [f64; 3]) {
+    (
+        [x - half_width, y, z - half_width],
+        [x + half_width, y + height, z + half_width],
+    )
+}
+
+/// Reach + look predicate shared by block/entity interactions (plan 6.2).
+///
+/// This is deliberately *not* a strict crosshair raycast (no voxel
+/// raycast helper exists in the codebase, and automated clients send
+/// interactions without a preceding rotation packet): the target AABB
+/// must be within mode reach of the eye, and its closest point must not
+/// lie behind the eye plane (`dot(closest - eye, look) >= 0`; targets
+/// exactly perpendicular to or containing the eye pass, so a rotation
+/// packet landing a tick after an interact packet cannot cause false
+/// rejects). Walls are handled separately by [`interaction_los_blocked`],
+/// which samples the eye-to-closest-point segment against solid cells.
+fn interaction_in_reach(
+    eye: [f64; 3],
+    look: [f64; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+    game_mode: u8,
+) -> bool {
+    let closest = closest_point_on_box(eye, min, max);
+    let to = [
+        closest[0] - eye[0],
+        closest[1] - eye[1],
+        closest[2] - eye[2],
+    ];
+    let reach = interaction_reach(game_mode);
+    to[0] * to[0] + to[1] * to[1] + to[2] * to[2] <= reach * reach
+        && to[0] * look[0] + to[1] * look[1] + to[2] * look[2] >= 0.0
+}
+
+/// Returns `true` when any interior sample of segment `from -> to` lands
+/// in a blocking cell. The eye cell and `exclude` cell never block, and
+/// the endpoint itself is not sampled.
+fn segment_crosses_blocking<F: Fn(i32, i32, i32) -> bool>(
+    from: [f64; 3],
+    to: [f64; 3],
+    exclude: Option<(i32, i32, i32)>,
+    is_blocking: F,
+) -> bool {
+    let dist =
+        ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
+    let steps = (dist / 0.1).ceil().max(1.0) as i32;
+    let eye_cell = (
+        from[0].floor() as i32,
+        from[1].floor() as i32,
+        from[2].floor() as i32,
+    );
+    for step in 1..steps {
+        let t = f64::from(step) / f64::from(steps);
+        let cell = (
+            (from[0] + (to[0] - from[0]) * t).floor() as i32,
+            (from[1] + (to[1] - from[1]) * t).floor() as i32,
+            (from[2] + (to[2] - from[2]) * t).floor() as i32,
+        );
+        if Some(cell) == exclude || cell == eye_cell {
+            continue;
+        }
+        if is_blocking(cell.0, cell.1, cell.2) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Line-of-sight check for [`interaction_in_reach`]: samples the segment
+/// from the eye to the target AABB's closest point and reports whether a
+/// solid collision cell (air/fluids never block; `exclude` is the target
+/// block cell for block interactions) intervenes. Uses a world *read*
+/// lock with cached chunks only (no generation), so callers must not
+/// hold the world lock; at most ~50 samples for creative reach.
+fn interaction_los_blocked(
+    state: &ServerState,
+    dim: crate::world::worldgen::DimensionId,
+    eye: [f64; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+    exclude: Option<(i32, i32, i32)>,
+) -> bool {
+    let closest = closest_point_on_box(eye, min, max);
+    let world = state.world.read();
+    let registries = &state.registries;
+    segment_crosses_blocking(eye, closest, exclude, |x, y, z| {
+        let block_state = world.cached_block_in(dim, x, y, z).unwrap_or(0);
+        !registries.is_air_state(block_state)
+            && !registries.is_fluid_state(block_state)
+            && crate::world::physics::block_collision_boxes_with(
+                block_state,
+                registries.provider().as_ref(),
+            )
+            .is_none_or(|boxes| !boxes.is_empty())
+    })
+}
+
 /// Re-verifies ban/whitelist at play registration (plan 2.13), mirroring
 /// the login-time checks in `net/login.rs`. Returns `(is_op, deny_reason)`.
 /// Untrusted identities get the generic reason (plan 2.9); trusted ones
@@ -671,6 +809,17 @@ pub(super) async fn run_play(
     let mut cur_yaw = init_yaw;
     let mut cur_pitch = init_pitch;
     let mut last_move_at = Instant::now();
+    // Token-bucket movement credit, refilled by wall-clock elapsed between
+    // position packets (see `MovementBudget`). Deliberately not reset on
+    // teleport confirmation / snapback, which would refund the burst.
+    let mut move_budget = rad_version::physics::MovementBudget::new();
+    // Per-session play rate limits (plan 6.4), all generous vs. human play:
+    // chat bursts 3 then 1 msg/0.5s (vanilla-like); commands burst 5 then
+    // 2/s (typing plus short admin bursts); suggestions burst/refill 20/s
+    // (a request per keystroke while typing fast is ~10/s).
+    let mut chat_bucket = super::outbound::TokenBucket::new(3.0, 2.0);
+    let mut command_bucket = super::outbound::TokenBucket::new(5.0, 2.0);
+    let mut suggestions_bucket = super::outbound::TokenBucket::new(20.0, 20.0);
     let mut mining_target = mining::MiningAttempt::default();
     let disconnect_reason;
 
@@ -823,6 +972,7 @@ pub(super) async fn run_play(
                     Some((mv.x, mv.y, mv.z)),
                     None,
                     elapsed,
+                    &mut move_budget,
                     effective_view_distance,
                 )
                 .await;
@@ -844,14 +994,16 @@ pub(super) async fn run_play(
                     Some((mv.x, mv.y, mv.z)),
                     Some((mv.yaw, mv.pitch)),
                     elapsed,
+                    &mut move_budget,
                     effective_view_distance,
                 )
                 .await;
             }
         } else if frame.id == MovePlayerRot::ID {
             if let Ok(mv) = frame.decode_as::<MovePlayerRot>() {
-                let elapsed = last_move_at.elapsed().as_secs_f64();
-                last_move_at = Instant::now();
+                // Rotation-only: no position to budget, and advancing
+                // `last_move_at` here would steal elapsed time from the
+                // next position packet's credit accrual.
                 handle_player_move(
                     &state,
                     entity_id,
@@ -864,15 +1016,16 @@ pub(super) async fn run_play(
                     &mut cur_pitch,
                     None,
                     Some((mv.yaw, mv.pitch)),
-                    elapsed,
+                    0.0,
+                    &mut move_budget,
                     effective_view_distance,
                 )
                 .await;
             }
         } else if frame.id == MovePlayerStatusOnly::ID {
             if let Ok(_mv) = frame.decode_as::<MovePlayerStatusOnly>() {
-                let elapsed = last_move_at.elapsed().as_secs_f64();
-                last_move_at = Instant::now();
+                // Status-only: no position to budget; leave `last_move_at`
+                // untouched so the next position packet accrues full credit.
                 handle_player_move(
                     &state,
                     entity_id,
@@ -885,7 +1038,8 @@ pub(super) async fn run_play(
                     &mut cur_pitch,
                     None,
                     None,
-                    elapsed,
+                    0.0,
+                    &mut move_budget,
                     effective_view_distance,
                 )
                 .await;
@@ -939,22 +1093,44 @@ pub(super) async fn run_play(
                     && !actor_inactive(actor_dead, game_mode)
                     && let Some(item_name) = state.registries.item_name_by_id(held_id)
                 {
-                    let fed = {
+                    // Plan 6.2: mode reach (eye -> mob AABB) + not-behind
+                    // look + LOS, evaluated on a read-lock snapshot before
+                    // the entities write lock (no nested world lock).
+                    let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
+                    let look = look_direction(cur_yaw, cur_pitch);
+                    let mob_snapshot = {
+                        let entities = state.entities.read();
+                        entities
+                            .get(interact.entity_id.0)
+                            .filter(|mob| mob.dimension == cur_dim)
+                            .map(|mob| (mob.x, mob.y, mob.z, mob.kind))
+                    };
+                    let los_clear = mob_snapshot.is_some_and(|(x, y, z, kind)| {
+                        let (half_width, height) = kind.dimensions();
+                        let (min, max) = entity_box_bounds(x, y, z, half_width, height);
+                        interaction_in_reach(eye, look, min, max, game_mode)
+                            && !interaction_los_blocked(&state, cur_dim, eye, min, max, None)
+                    });
+                    let fed = if los_clear {
                         let mut entities = state.entities.write();
-                        if let Some(mob) = entities.get(interact.entity_id.0)
-                            && mob.dimension == cur_dim
+                        match entities
+                            .get(interact.entity_id.0)
+                            .filter(|mob| mob.dimension == cur_dim)
                         {
-                            let dx = mob.x - cur_x;
-                            let dy = mob.y - cur_y;
-                            let dz = mob.z - cur_z;
-                            if dx * dx + dy * dy + dz * dz <= 36.0 {
-                                entities.try_feed_mob(interact.entity_id.0, item_name)
-                            } else {
-                                false
+                            Some(mob) => {
+                                let (half_width, height) = mob.kind.dimensions();
+                                let (min, max) =
+                                    entity_box_bounds(mob.x, mob.y, mob.z, half_width, height);
+                                if interaction_in_reach(eye, look, min, max, game_mode) {
+                                    entities.try_feed_mob(interact.entity_id.0, item_name)
+                                } else {
+                                    false
+                                }
                             }
-                        } else {
-                            false
+                            None => false,
                         }
+                    } else {
+                        false
                     };
                     if fed && game_mode != 1 {
                         let (state_id, updated_slot) = {
@@ -983,11 +1159,12 @@ pub(super) async fn run_play(
         } else if frame.id == Attack::ID {
             // Dead/spectator actors cannot attack (plan 6.6); covers both
             // the mob and PvP branches below.
-            let attacker_inactive = state
-                .players
-                .read()
-                .get(&entity_id)
-                .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
+            let (attacker_inactive, attacker_mode) = {
+                let players = state.players.read();
+                players.get(&entity_id).map_or((true, 0), |p| {
+                    (actor_inactive(p.dead, p.game_mode), p.game_mode)
+                })
+            };
             let target_id = frame.decode_as::<Attack>().ok().map(|a| a.entity_id.0);
             if !attacker_inactive
                 && let Some(target_id) = target_id
@@ -1003,6 +1180,26 @@ pub(super) async fn run_play(
                     inventory.lock().unwrap().held_item().item_id,
                     &state.registries.items,
                 );
+                // Plan 6.2: mode reach (eye -> mob AABB) + not-behind look
+                // + LOS on a read-lock snapshot, before the entities
+                // write lock; reach/look is re-checked on the fresh
+                // position inside the write lock. Knockback direction
+                // stays feet-relative as before.
+                let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
+                let look = look_direction(cur_yaw, cur_pitch);
+                let mob_snapshot = {
+                    let entities = state.entities.read();
+                    entities
+                        .get(target_id)
+                        .filter(|mob| mob.dimension == cur_dim)
+                        .map(|mob| (mob.x, mob.y, mob.z, mob.kind))
+                };
+                let mob_los_clear = mob_snapshot.is_some_and(|(x, y, z, kind)| {
+                    let (half_width, height) = kind.dimensions();
+                    let (min, max) = entity_box_bounds(x, y, z, half_width, height);
+                    interaction_in_reach(eye, look, min, max, attacker_mode)
+                        && !interaction_los_blocked(&state, cur_dim, eye, min, max, None)
+                });
                 // Check mob attack first (must be in same dimension)
                 let (mob_kind, mob_hit) = {
                     let mut entities = state.entities.write();
@@ -1011,9 +1208,13 @@ pub(super) async fn run_play(
                     {
                         let kind = mob.kind;
                         let dx = mob.x - cur_x;
-                        let dy = mob.y - cur_y;
                         let dz = mob.z - cur_z;
-                        let hit = if dx * dx + dy * dy + dz * dz <= 36.0 {
+                        let (half_width, height) = kind.dimensions();
+                        let (min, max) =
+                            entity_box_bounds(mob.x, mob.y, mob.z, half_width, height);
+                        let hit = if mob_los_clear
+                            && interaction_in_reach(eye, look, min, max, attacker_mode)
+                        {
                             entities.damage_mob(target_id, attack_dmg, dx, dz)
                         } else {
                             None
@@ -1104,23 +1305,40 @@ pub(super) async fn run_play(
                             .await;
                     }
                 } else if target_id != entity_id && state.config.pvp {
-                    // PvP attack (must be in same dimension)
-                    let kb = {
+                    // PvP attack (must be in same dimension). Plan 6.2:
+                    // mode reach (eye -> player AABB) + not-behind look +
+                    // LOS on a snapshot, then re-check reach/look on the
+                    // fresh position under the players read lock.
+                    let target_snapshot = {
+                        let players = state.players.read();
+                        players
+                            .get(&target_id)
+                            .filter(|t| t.dimension == cur_dim)
+                            .map(|t| (t.x, t.y, t.z))
+                    };
+                    let pvp_los_clear = target_snapshot.is_some_and(|(x, y, z)| {
+                        let (min, max) = entity_box_bounds(x, y, z, 0.3, 1.8);
+                        interaction_in_reach(eye, look, min, max, attacker_mode)
+                            && !interaction_los_blocked(&state, cur_dim, eye, min, max, None)
+                    });
+                    let kb = if pvp_los_clear {
                         let players = state.players.read();
                         players.get(&target_id).and_then(|t| {
                             if t.dimension != cur_dim {
                                 return None;
                             }
-                            let dx = t.x - cur_x;
-                            let dy = t.y - cur_y;
-                            let dz = t.z - cur_z;
-                            if dx * dx + dy * dy + dz * dz <= 36.0 {
+                            let (min, max) = entity_box_bounds(t.x, t.y, t.z, 0.3, 1.8);
+                            if interaction_in_reach(eye, look, min, max, attacker_mode) {
+                                let dx = t.x - cur_x;
+                                let dz = t.z - cur_z;
                                 let len = (dx * dx + dz * dz).sqrt().max(0.001);
                                 Some(((dx / len) * 0.35, 0.28, (dz / len) * 0.35))
                             } else {
                                 None
                             }
                         })
+                    } else {
+                        None
                     };
                     if let Some(kb) = kb {
                         apply_player_damage(&state, target_id, 4.0, cur_yaw, Some(kb)).await;
@@ -1341,16 +1559,33 @@ pub(super) async fn run_play(
                     }
                 } else if action.status.0 == 0 || action.status.0 == 1 || action.status.0 == 2 {
                     let pos = action.location;
-                    let (dead, mode, hp) = {
+                    let (dead, mode, hp, mine_dim) = {
                         let players = state.players.read();
-                        players
-                            .get(&entity_id)
-                            .map_or((true, cfg.game_mode, 0.0), |p| (p.dead, p.game_mode, p.hp))
+                        players.get(&entity_id).map_or(
+                            (
+                                true,
+                                cfg.game_mode,
+                                0.0,
+                                crate::world::worldgen::DimensionId::Overworld,
+                            ),
+                            |p| (p.dead, p.game_mode, p.hp, p.dimension),
+                        )
                     };
-                    let dx = f64::from(pos.x) + 0.5 - cur_x;
-                    let dy = f64::from(pos.y) + 0.5 - (cur_y + 1.62);
-                    let dz = f64::from(pos.z) + 0.5 - cur_z;
-                    let within_reach = dx * dx + dy * dy + dz * dz <= 36.0
+                    // Plan 6.2: mode reach (eye -> block AABB) + not-behind
+                    // look + LOS. No locks are held here; the LOS check
+                    // takes a brief world read lock on cached chunks.
+                    let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
+                    let look = look_direction(cur_yaw, cur_pitch);
+                    let (block_min, block_max) = block_box_bounds(pos.x, pos.y, pos.z);
+                    let within_reach = interaction_in_reach(eye, look, block_min, block_max, mode)
+                        && !interaction_los_blocked(
+                            &state,
+                            mine_dim,
+                            eye,
+                            block_min,
+                            block_max,
+                            Some((pos.x, pos.y, pos.z)),
+                        )
                         && pos.x.abs() <= cfg.max_world_size
                         && pos.z.abs() <= cfg.max_world_size;
                     let can_break = !dead && mode != 2 && mode != 3 && within_reach;
@@ -1856,10 +2091,19 @@ pub(super) async fn run_play(
                     .get(&entity_id)
                     .map(|p| (p.dimension, p.game_mode, p.dead));
                 if let Some((dim, mode, false)) = player {
-                    let dx = f64::from(pick.location.x) + 0.5 - cur_x;
-                    let dy = f64::from(pick.location.y) + 0.5 - (cur_y + 1.62);
-                    let dz = f64::from(pick.location.z) + 0.5 - cur_z;
-                    if dx * dx + dy * dy + dz * dz <= 36.0 {
+                    // Same mode-based eye->AABB reach + look check as
+                    // other block interactions (plan 6.2); was a fixed
+                    // 6-block center sphere.
+                    let (bmin, bmax) =
+                        block_box_bounds(pick.location.x, pick.location.y, pick.location.z);
+                    let in_reach = interaction_in_reach(
+                        [cur_x, cur_y + EYE_HEIGHT, cur_z],
+                        look_direction(cur_yaw, cur_pitch),
+                        bmin,
+                        bmax,
+                        mode,
+                    );
+                    if in_reach {
                         let block = state.world.write().get_block_in(
                             dim,
                             pick.location.x,
@@ -2077,20 +2321,40 @@ pub(super) async fn run_play(
             }
         } else if frame.id == ServerboundChat::ID {
             if let Ok(chat) = frame.decode_as::<ServerboundChat>() {
-                let text = chat.message.trim();
+                // The wire allows far longer strings than vanilla's 256-char
+                // chat limit; clamp (on a char boundary) before dispatch and
+                // broadcast so overlong input cannot amplify into every
+                // connected client's chat packet.
+                const MAX_SERVERBOUND_CHAT_CHARS: usize = 256;
+                let trimmed = chat.message.trim();
+                let text = match trimmed.char_indices().nth(MAX_SERVERBOUND_CHAT_CHARS) {
+                    Some((byte_idx, _)) => &trimmed[..byte_idx],
+                    None => trimmed,
+                };
                 if !text.is_empty() {
-                    let p_ctx = ServerPlayerContext {
-                        entity_id,
-                        username: username.clone(),
-                        x: cur_x,
-                        y: cur_y,
-                        z: cur_z,
-                        hp: 20.0,
-                    };
-                    let (res, actions) = state.radons.read().dispatch_chat(&p_ctx, text);
-                    state.execute_radon_actions(actions).await;
-                    if res == ServerEventResult::Allow {
-                        state.broadcast_chat(format!("<{username}> {text}")).await;
+                    if chat_bucket.try_take() {
+                        let p_ctx = ServerPlayerContext {
+                            entity_id,
+                            username: username.clone(),
+                            x: cur_x,
+                            y: cur_y,
+                            z: cur_z,
+                            hp: 20.0,
+                        };
+                        let (res, actions) = state.radons.read().dispatch_chat(&p_ctx, text);
+                        state.execute_radon_actions(actions).await;
+                        if res == ServerEventResult::Allow {
+                            state.broadcast_chat(format!("<{username}> {text}")).await;
+                        }
+                    } else {
+                        let denied = chat_bucket.denied();
+                        if denied == 1 || denied.is_multiple_of(100) {
+                            tracing::warn!(
+                                %username,
+                                denied,
+                                "chat rate limit exceeded; dropping message"
+                            );
+                        }
                     }
                 }
             }
@@ -2110,7 +2374,9 @@ pub(super) async fn run_play(
             }
         } else if frame.id == ChatCommand::ID
             && let Ok(cmd) = frame.decode_as::<ChatCommand>()
+            && command_bucket.try_take()
         {
+            // Rate-limited commands are dropped silently (no reply).
             let trimmed = cmd.command.trim();
             if trimmed == "lang" || trimmed.starts_with("lang ") {
                 let arg = trimmed.strip_prefix("lang").unwrap_or("").trim();
@@ -2142,12 +2408,24 @@ pub(super) async fn run_play(
                 let mut slice = frame.payload.as_ref();
                 String::decode(&mut slice)
             }
+            && command_bucket.try_take()
         {
             handle_server_command(&state, &tx, &username, &command, Some(&inventory)).await;
         } else if frame.id == CommandSuggestionsRequest::ID
             && let Ok(req) = frame.decode_as::<CommandSuggestionsRequest>()
         {
-            commands::handle_command_suggestions(&state, &tx, &username, &req).await;
+            if suggestions_bucket.try_take() {
+                commands::handle_command_suggestions(&state, &tx, &username, &req).await;
+            } else if let Ok(bytes) = encode_to_bytes(&CommandSuggestions {
+                id: req.id,
+                start: VarInt(0),
+                length: VarInt(0),
+                matches: Vec::new(),
+            }) {
+                // Over the suggestions rate limit: answer with empty
+                // matches instead of doing the suggestion work.
+                let _ = tx.try_send(bytes);
+            }
         }
                 Some(())
             }.await;
@@ -2164,6 +2442,7 @@ pub(super) async fn run_play(
                     cur_yaw,
                     cur_pitch,
                     last_move_at,
+                    move_budget,
                     mining_target,
                 )
             })
@@ -2182,6 +2461,7 @@ pub(super) async fn run_play(
                     cur_yaw,
                     cur_pitch,
                     last_move_at,
+                    move_budget,
                     mining_target,
                 ) = next
             }
@@ -2368,6 +2648,70 @@ mod block_drop_tests {
         let (is_op, reason) = registration_access_recheck(&open, "Eve", uuid, false, true);
         assert!(is_op);
         assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn interaction_reach_is_mode_based_eye_to_aabb() {
+        // Plan 6.2: survival/adventure 3.0, creative 5.0, eye -> AABB.
+        assert_eq!(interaction_reach(0), 3.0);
+        assert_eq!(interaction_reach(1), 5.0);
+        assert_eq!(interaction_reach(2), 3.0);
+        assert_eq!(interaction_reach(3), 3.0);
+
+        let eye = [0.5, 64.0 + EYE_HEIGHT, 0.5];
+        let look = look_direction(0.0, 0.0); // +Z
+        // Block (2,64,2): closest point (2,65,2) is ~2.2 from the eye.
+        let (min, max) = block_box_bounds(2, 64, 2);
+        assert!(interaction_in_reach(eye, look, min, max, 0));
+        // Block (4,64,2): closest point (4,65,2) is ~3.9 from the eye:
+        // out of survival reach, inside creative reach.
+        let (min, max) = block_box_bounds(4, 64, 2);
+        assert!(!interaction_in_reach(eye, look, min, max, 0));
+        assert!(interaction_in_reach(eye, look, min, max, 1));
+    }
+
+    #[test]
+    fn interaction_behind_player_is_rejected() {
+        let eye = [0.5, 64.0 + EYE_HEIGHT, 0.5];
+        let look = look_direction(0.0, 0.0); // +Z, so -Z is behind
+        let (min, max) = block_box_bounds(0, 64, -3);
+        assert!(!interaction_in_reach(eye, look, min, max, 0));
+        assert!(!interaction_in_reach(eye, look, min, max, 1));
+        // Same cell in front (+Z) is accepted.
+        let (min, max) = block_box_bounds(0, 64, 2);
+        assert!(interaction_in_reach(eye, look, min, max, 0));
+    }
+
+    #[test]
+    fn entity_aabb_reach_uses_entity_bounds_not_center() {
+        let eye = [0.5, 64.0 + EYE_HEIGHT, 0.5];
+        let look = look_direction(0.0, 0.0); // +Z
+        // Zombie-sized box (half-width 0.3) three blocks east of the eye
+        // along +Z: AABB face is within survival reach even though the
+        // center-to-eye distance would also be measured from the eye.
+        let (min, max) = entity_box_bounds(0.5, 64.0, 3.5, 0.3, 1.95);
+        assert!(interaction_in_reach(eye, look, min, max, 0));
+        // Center 4.5 away: AABB face at 4.2 > 3.0 survival, < 5.0 creative.
+        let (min, max) = entity_box_bounds(0.5, 64.0, 5.0, 0.3, 1.95);
+        assert!(!interaction_in_reach(eye, look, min, max, 0));
+        assert!(interaction_in_reach(eye, look, min, max, 1));
+    }
+
+    #[test]
+    fn segment_los_is_blocked_by_intervening_wall_cell() {
+        let eye = [0.5, 65.0, 0.5];
+        let wall = |x: i32, y: i32, z: i32| x == 2 && y == 65 && z == 0;
+        // Segment to a target face at x=3 crosses the wall cell (2,65,0).
+        assert!(segment_crosses_blocking(eye, [3.0, 65.0, 0.5], None, wall));
+        // Excluding the wall cell (it is the target) clears the segment.
+        assert!(!segment_crosses_blocking(
+            eye,
+            [3.0, 65.0, 0.5],
+            Some((2, 65, 0)),
+            wall
+        ));
+        // A clear segment is never blocked.
+        assert!(!segment_crosses_blocking(eye, [0.5, 65.0, 3.0], None, wall));
     }
 
     #[test]

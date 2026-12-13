@@ -1442,12 +1442,17 @@ impl ServerState {
             }
         }
 
-        let (world_dir, dirty) = {
+        // Clone dirty columns under the world read lock, then drop the
+        // guard: the full NBT + zlib encode runs later, off-lock, in a
+        // `spawn_blocking` below. The clones are a point-in-time snapshot;
+        // `mark_chunks_saved`'s revision guard keeps any chunk mutated in
+        // the meantime dirty.
+        let (world_dir, dirty_columns) = {
             let world = self.world.read();
             let Some(dir) = world.world_dir().map(std::path::Path::to_path_buf) else {
                 return Ok(0);
             };
-            (dir, world.snapshot_dirty_chunks()?)
+            (dir, world.snapshot_dirty_chunk_columns())
         };
 
         if let Some(rev) = c_rev {
@@ -1516,9 +1521,38 @@ impl ServerState {
         .await
         .map_err(|e| std::io::Error::other(format!("entities save task failed: {e}")))??;
 
-        if dirty.is_empty() {
+        if dirty_columns.is_empty() {
             return Ok(0);
         }
+
+        // Encode every snapshotted column off-lock in one blocking task
+        // (no world/player guards are held here). An encode failure aborts
+        // the whole save before anything is written or marked saved,
+        // matching the previous all-under-lock snapshot behaviour.
+        let provider = self.registries.provider().clone();
+        let dirty: Vec<crate::world::DirtyChunkSnapshot> = tokio::task::spawn_blocking(
+            move || -> std::io::Result<Vec<crate::world::DirtyChunkSnapshot>> {
+                dirty_columns
+                    .iter()
+                    .map(|(dim, cx, cz, rev, col)| {
+                        Ok((
+                            *dim,
+                            *cx,
+                            *cz,
+                            *rev,
+                            crate::world::encode_chunk_column_for_storage(
+                                col,
+                                *cx,
+                                *cz,
+                                provider.as_ref(),
+                            )?,
+                        ))
+                    })
+                    .collect()
+            },
+        )
+        .await
+        .map_err(|e| std::io::Error::other(format!("chunk encode task failed: {e}")))??;
 
         let dir_clone = world_dir.clone();
         let saved_revs = tokio::task::spawn_blocking(
@@ -1864,15 +1898,18 @@ pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
     }
 }
 
-pub(super) fn offset_block_pos(pos: BlockPos, face: i32) -> BlockPos {
+/// Returns the block position adjacent to `pos` on `face` (`0..=5`), or
+/// `None` for an invalid face so callers drop the interaction (plan 6.2)
+/// instead of silently targeting `pos` itself.
+pub(super) fn offset_block_pos(pos: BlockPos, face: i32) -> Option<BlockPos> {
     match face {
-        0 => BlockPos::new(pos.x, pos.y - 1, pos.z),
-        1 => BlockPos::new(pos.x, pos.y + 1, pos.z),
-        2 => BlockPos::new(pos.x, pos.y, pos.z - 1),
-        3 => BlockPos::new(pos.x, pos.y, pos.z + 1),
-        4 => BlockPos::new(pos.x - 1, pos.y, pos.z),
-        5 => BlockPos::new(pos.x + 1, pos.y, pos.z),
-        _ => pos,
+        0 => Some(BlockPos::new(pos.x, pos.y - 1, pos.z)),
+        1 => Some(BlockPos::new(pos.x, pos.y + 1, pos.z)),
+        2 => Some(BlockPos::new(pos.x, pos.y, pos.z - 1)),
+        3 => Some(BlockPos::new(pos.x, pos.y, pos.z + 1)),
+        4 => Some(BlockPos::new(pos.x - 1, pos.y, pos.z)),
+        5 => Some(BlockPos::new(pos.x + 1, pos.y, pos.z)),
+        _ => None,
     }
 }
 

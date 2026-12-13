@@ -13,17 +13,20 @@
 //! Backpressure / failure semantics (channel level):
 //! - [`OutboundSender::try_send`] exceeding either budget rejects the frame and
 //!   disconnects the session (the existing per-player overflow semantics,
-//!   extended to the global budget).
-//! - [`OutboundSender::send_wait`] waits, cancellably, for both budgets; it
-//!   never holds a reservation while waiting. A single frame larger than
-//!   either budget can never fit, so it disconnects and returns `false`.
-//!
-//! Limitation: there is no per-packet-class separation yet (important packets
-//! vs. droppable chunk packets share this one queue/budget). Chunk streaming
-//! predominantly uses `send_wait`, so under global pressure it backpressures
-//! instead of disconnecting; `try_send` callers (broadcasts, etc.) disconnect
-//! the unlucky session when the global budget is exhausted. Splitting
-//! droppable chunk traffic into its own budget is future work.
+//!   extended to the global budget) -- with one fairness exception: a frame
+//!   that keeps the sender at or under its guaranteed fair-floor share of the
+//!   global budget is admitted even when the global budget is full, so one
+//!   slow client's queue cannot starve every other player (see
+//!   [`GlobalOutboundBudget::fair_floor_bytes`]).
+//! - [`OutboundSender::send_wait`] waits, cancellably, for both budgets (with
+//!   the same fair-floor admission); it never holds a reservation while
+//!   waiting. A single frame larger than either budget can never fit, so it
+//!   disconnects and returns `false`.
+//! - [`OutboundSender::try_send_droppable`] is the droppable packet class
+//!   (e.g. chunk-streaming batches that can be re-sent later): exceeding
+//!   either budget drops the frame silently -- counted and logged rarely --
+//!   and never disconnects the session. Droppable frames do not use the
+//!   fair-floor guarantee; that reserve is for important traffic only.
 
 use super::*;
 
@@ -41,9 +44,88 @@ pub const MAX_PLAYER_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
 /// clients rather than a limit hit in normal LAN play.
 pub const DEFAULT_GLOBAL_OUTBOUND_BYTES: usize = 256 * 1024 * 1024;
 
+/// Divisor for the per-player guaranteed fair-floor share of a global budget:
+/// a budget's floor is `max_bytes / GLOBAL_FAIR_FLOOR_DIVISOR` (16 MiB for
+/// the default 256 MiB budget). Rationale: at the default 20-player scale
+/// this guarantees every player ample queued space for important packets
+/// (entity spawns, teleports, chat) even while a few slow clients saturate
+/// the global budget, while still bounding the over-admission a full set of
+/// players can force to roughly one extra floor per active player.
+pub const GLOBAL_FAIR_FLOOR_DIVISOR: usize = 16;
+
+/// Token bucket with burst capacity and steady refill, for per-player
+/// chat/command/suggestion rate limits in the play loop.
+///
+/// Starts full. [`TokenBucket::try_take_at`] refills by elapsed time (from
+/// the caller-supplied monotonic instant, so tests are deterministic), then
+/// deducts `cost` tokens iff affordable; denied attempts deduct nothing and
+/// only bump the [`TokenBucket::denied`] counter used for rare logging.
+#[derive(Debug)]
+pub struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: std::time::Instant,
+    denied: u64,
+}
+
+impl TokenBucket {
+    /// Creates a full bucket allowing bursts of `capacity` tokens and a
+    /// steady refill of `refill_per_sec` tokens per second.
+    pub fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: std::time::Instant::now(),
+            denied: 0,
+        }
+    }
+
+    fn refill(&mut self, now: std::time::Instant) {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            self.tokens =
+                (self.tokens + elapsed.as_secs_f64() * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+    }
+
+    /// Deducts `cost` tokens at instant `now` if affordable.
+    pub fn try_take_at(&mut self, cost: f64, now: std::time::Instant) -> bool {
+        self.refill(now);
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            self.denied = self.denied.saturating_add(1);
+            false
+        }
+    }
+
+    /// Deducts one token at the current instant if affordable.
+    pub fn try_take(&mut self) -> bool {
+        self.try_take_at(1.0, std::time::Instant::now())
+    }
+
+    /// Tokens currently available at instant `now` (after refill accounting,
+    /// without deducting).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn available_at(&mut self, now: std::time::Instant) -> f64 {
+        self.refill(now);
+        self.tokens
+    }
+
+    /// Total denied `try_take*` attempts since creation.
+    pub fn denied(&self) -> u64 {
+        self.denied
+    }
+}
+
 struct GlobalBudgetInner {
     used_bytes: AtomicUsize,
     max_bytes: usize,
+    fair_floor_bytes: usize,
     space_available: Arc<tokio::sync::Notify>,
 }
 
@@ -52,6 +134,7 @@ impl std::fmt::Debug for GlobalBudgetInner {
         f.debug_struct("GlobalBudgetInner")
             .field("used_bytes", &self.used_bytes.load(Ordering::Relaxed))
             .field("max_bytes", &self.max_bytes)
+            .field("fair_floor_bytes", &self.fair_floor_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -64,6 +147,30 @@ impl GlobalBudgetInner {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(len)
                     .filter(|&total| total <= self.max_bytes)
+            })
+            .ok()?;
+        Some(GlobalOutboundPermit {
+            budget: Arc::clone(self),
+            len,
+        })
+    }
+
+    /// Fair-floor acquisition: admits `len` bytes when they fit the global
+    /// budget as usual, or when the sender's total queued bytes after this
+    /// frame (`player_total_bytes`, a snapshot the caller took while holding
+    /// its per-player reservation) stay within the guaranteed fair floor.
+    /// The floor path may push `used_bytes` past `max_bytes` by design --
+    /// that overshoot is the guarantee being honoured.
+    fn try_acquire_fair(
+        self: &Arc<Self>,
+        len: usize,
+        player_total_bytes: usize,
+    ) -> Option<GlobalOutboundPermit> {
+        let within_floor = player_total_bytes <= self.fair_floor_bytes;
+        self.used_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(len)
+                    .filter(|&total| total <= self.max_bytes || within_floor)
             })
             .ok()?;
         Some(GlobalOutboundPermit {
@@ -139,13 +246,21 @@ pub struct GlobalOutboundBudget {
 }
 
 impl GlobalOutboundBudget {
-    /// Creates a budget admitting at most `max_bytes` queued bytes in total.
-    /// `usize::MAX` effectively disables the global cap.
+    /// Creates a budget admitting at most `max_bytes` queued bytes in total
+    /// (`usize::MAX` effectively disables the global cap), with the default
+    /// guaranteed fair floor of `max_bytes / GLOBAL_FAIR_FLOOR_DIVISOR` per
+    /// player (see [`GlobalOutboundBudget::fair_floor_bytes`]).
     pub fn new(max_bytes: usize) -> Self {
+        Self::new_with_fair_floor(max_bytes, max_bytes / GLOBAL_FAIR_FLOOR_DIVISOR)
+    }
+
+    /// Creates a budget with an explicit per-player fair-floor guarantee.
+    pub fn new_with_fair_floor(max_bytes: usize, fair_floor_bytes: usize) -> Self {
         Self {
             inner: Arc::new(GlobalBudgetInner {
                 used_bytes: AtomicUsize::new(0),
                 max_bytes,
+                fair_floor_bytes,
                 space_available: Arc::new(tokio::sync::Notify::new()),
             }),
         }
@@ -154,6 +269,14 @@ impl GlobalOutboundBudget {
     /// Maximum total queued bytes this budget admits.
     pub fn max_bytes(&self) -> usize {
         self.inner.max_bytes
+    }
+
+    /// Per-player guaranteed floor: a sender whose queued bytes (including
+    /// the frame being admitted) stay at or under this many bytes is
+    /// admitted even when the global budget is full. Prevents one slow
+    /// client's queue from starving honest players' important packets.
+    pub fn fair_floor_bytes(&self) -> usize {
+        self.inner.fair_floor_bytes
     }
 
     /// Bytes currently reserved against this budget.
@@ -217,6 +340,7 @@ pub struct OutboundSender {
     space_available: Arc<tokio::sync::Notify>,
     global_budget: Option<Arc<GlobalBudgetInner>>,
     global_space_available: Arc<tokio::sync::Notify>,
+    droppable_dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Receiving half of [`outbound_channel`] that releases byte budget on dequeue.
@@ -285,6 +409,7 @@ fn outbound_channel_inner(
             space_available: Arc::clone(&space_available),
             global_budget,
             global_space_available,
+            droppable_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         },
         OutboundReceiver {
             rx,
@@ -337,8 +462,12 @@ impl OutboundSender {
                 .is_ok()
             {
                 let mut global_failed = false;
+                // Fair-floor admission: this caller's queued total (snapshot
+                // taken while holding its own reservation) at/under the
+                // floor is admitted even if the global budget is full.
+                let player_total = self.queued_bytes.load(Ordering::Relaxed);
                 let permit = match &self.global_budget {
-                    Some(global) => match Arc::clone(global).try_acquire(len) {
+                    Some(global) => match Arc::clone(global).try_acquire_fair(len, player_total) {
                         Some(permit) => Some(permit),
                         None => {
                             global_failed = true;
@@ -378,14 +507,61 @@ impl OutboundSender {
     }
 
     /// Queues `bytes` if within both message and byte budgets; on overflow, disconnects the session.
+    ///
+    /// Fair-floor exception: if the global budget is full but this sender's
+    /// queued bytes including this frame stay within the budget's
+    /// [`GlobalOutboundBudget::fair_floor_bytes`], the frame is admitted
+    /// anyway (see module docs).
     pub fn try_send(&self, bytes: Bytes) -> bool {
+        self.try_send_inner(bytes, false)
+    }
+
+    /// Queues a droppable frame (e.g. a chunk-streaming batch that will be
+    /// re-sent when the client catches up) if within both budgets.
+    ///
+    /// On overflow the frame is dropped -- counted in
+    /// [`OutboundSender::droppable_dropped`] and logged rarely -- and the
+    /// session is NOT disconnected. Droppable frames never use the fair-floor
+    /// guarantee; that reserve exists for important traffic.
+    pub fn try_send_droppable(&self, bytes: Bytes) -> bool {
+        self.try_send_inner(bytes, true)
+    }
+
+    /// Number of droppable frames dropped by [`OutboundSender::try_send_droppable`]
+    /// on this channel due to budget pressure.
+    pub fn droppable_dropped(&self) -> u64 {
+        self.droppable_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_droppable_drop(&self, incoming_bytes: usize, reason: &'static str) {
+        let dropped = self
+            .droppable_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if dropped == 1 || dropped.is_multiple_of(1024) {
+            tracing::warn!(
+                incoming_bytes,
+                reason,
+                droppable_dropped = dropped,
+                "droppable outbound packet dropped under budget pressure"
+            );
+        }
+    }
+
+    fn try_send_inner(&self, bytes: Bytes, droppable: bool) -> bool {
         if *self.cancel_tx.borrow() {
             return false;
         }
         let len = bytes.len();
         let prev = self.queued_bytes.fetch_add(len, Ordering::Relaxed);
-        if prev.saturating_add(len) > self.max_bytes {
+        let player_total = prev.saturating_add(len);
+        if player_total > self.max_bytes {
             self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+            if droppable {
+                self.note_droppable_drop(len, "per_player_byte_budget");
+                return false;
+            }
             tracing::warn!(
                 queued_bytes = prev,
                 incoming_bytes = len,
@@ -396,22 +572,35 @@ impl OutboundSender {
             return false;
         }
         let permit = match &self.global_budget {
-            Some(global) => match Arc::clone(global).try_acquire(len) {
-                Some(permit) => Some(permit),
-                None => {
-                    self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-                    tracing::warn!(
-                        queued_bytes = prev,
-                        incoming_bytes = len,
-                        max_bytes = self.max_bytes,
-                        global_used_bytes = global.used_bytes.load(Ordering::Relaxed),
-                        global_max_bytes = global.max_bytes,
-                        "global outbound byte budget exceeded; disconnecting player"
-                    );
-                    self.disconnect();
-                    return false;
+            Some(global) => {
+                // Important frames may use the fair-floor guarantee;
+                // droppable frames only fit within the plain global cap.
+                let acquired = if droppable {
+                    Arc::clone(global).try_acquire(len)
+                } else {
+                    Arc::clone(global).try_acquire_fair(len, player_total)
+                };
+                match acquired {
+                    Some(permit) => Some(permit),
+                    None => {
+                        self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+                        if droppable {
+                            self.note_droppable_drop(len, "global_byte_budget");
+                            return false;
+                        }
+                        tracing::warn!(
+                            queued_bytes = prev,
+                            incoming_bytes = len,
+                            max_bytes = self.max_bytes,
+                            global_used_bytes = global.used_bytes.load(Ordering::Relaxed),
+                            global_max_bytes = global.max_bytes,
+                            "global outbound byte budget exceeded; disconnecting player"
+                        );
+                        self.disconnect();
+                        return false;
+                    }
                 }
-            },
+            }
             None => None,
         };
         match self.tx.try_send(QueuedFrame {
@@ -426,6 +615,14 @@ impl OutboundSender {
                 };
                 let returned_len = frame.bytes.len();
                 self.queued_bytes.fetch_sub(returned_len, Ordering::Relaxed);
+                if droppable {
+                    if is_full {
+                        self.note_droppable_drop(returned_len, "message_queue_full");
+                    }
+                    // `frame` (and its global permit) drops here, releasing
+                    // the global reservation exactly once.
+                    return false;
+                }
                 if is_full {
                     tracing::warn!(
                         incoming_bytes = returned_len,
@@ -661,5 +858,112 @@ mod tests {
         assert_eq!(rx_large.recv().await.unwrap().len(), 10);
         assert_eq!(small.used_bytes(), 0);
         assert_eq!(large.used_bytes(), 0);
+    }
+
+    #[test]
+    fn default_fair_floor_is_global_over_sixteen() {
+        assert_eq!(GlobalOutboundBudget::new(1600).fair_floor_bytes(), 100);
+        assert_eq!(
+            GlobalOutboundBudget::new(DEFAULT_GLOBAL_OUTBOUND_BYTES).fair_floor_bytes(),
+            16 * 1024 * 1024
+        );
+        assert_eq!(GlobalOutboundBudget::new(10).fair_floor_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn fair_floor_admits_honest_player_when_global_full() {
+        let budget = GlobalOutboundBudget::new_with_fair_floor(100, 25);
+        let (tx_slow, _rx_slow, _c_slow) = outbound_channel_with_global(16, 1_000, &budget);
+        let (tx_honest, mut rx_honest, _c2) = outbound_channel_with_global(16, 1_000, &budget);
+
+        // A slow client fills the entire global budget.
+        assert!(tx_slow.try_send(Bytes::from(vec![1u8; 100])));
+        assert_eq!(budget.used_bytes(), 100);
+
+        // The honest player's important packet stays within its 25-byte
+        // fair floor, so it is admitted over the full global budget instead
+        // of disconnecting the honest player for the slow one's backlog.
+        assert!(tx_honest.try_send(Bytes::from(vec![2u8; 20])));
+        assert!(!tx_honest.is_cancelled());
+        assert_eq!(budget.used_bytes(), 120, "floor admission overshoots cap");
+        assert_eq!(tx_honest.queued_bytes(), 20);
+
+        // Above the floor the guarantee ends: another 10 bytes (total 30)
+        // no longer fits and the important path disconnects as before.
+        assert!(!tx_honest.try_send(Bytes::from(vec![3u8; 10])));
+        assert!(tx_honest.is_cancelled());
+        assert_eq!(tx_honest.queued_bytes(), 20, "rejected frame rolled back");
+        assert_eq!(budget.used_bytes(), 120);
+
+        assert_eq!(rx_honest.recv().await.unwrap().len(), 20);
+        assert_eq!(budget.used_bytes(), 100);
+    }
+
+    #[tokio::test]
+    async fn droppable_dropped_without_disconnect_under_pressure() {
+        let budget = GlobalOutboundBudget::new_with_fair_floor(100, 25);
+        let (tx_blocker, mut rx_blocker, _c1) = outbound_channel_with_global(16, 1_000, &budget);
+        let (tx, mut rx, _c2) = outbound_channel_with_global(16, 1_000, &budget);
+
+        assert!(tx_blocker.try_send(Bytes::from(vec![1u8; 100])));
+        // Global budget full: a droppable chunk batch is dropped, counted,
+        // and the session stays alive (important traffic still flows).
+        assert!(!tx.try_send_droppable(Bytes::from(vec![2u8; 10])));
+        assert!(!tx.is_cancelled());
+        assert_eq!(tx.droppable_dropped(), 1);
+        assert_eq!(tx.queued_bytes(), 0, "dropped frame reserves nothing");
+        assert_eq!(budget.used_bytes(), 100);
+
+        // Even a tiny droppable frame does not consume the fair floor.
+        assert!(!tx.try_send_droppable(Bytes::from(vec![3u8; 1])));
+        assert_eq!(tx.droppable_dropped(), 2);
+
+        // After the blocker drains, droppable traffic flows again.
+        assert_eq!(rx_blocker.recv().await.unwrap().len(), 100);
+        assert!(tx.try_send_droppable(Bytes::from(vec![4u8; 40])));
+        assert_eq!(rx.recv().await.unwrap().len(), 40);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn droppable_over_per_player_cap_drops_without_disconnect() {
+        let (tx, _rx, _c) = outbound_channel(16, 10);
+        assert!(!tx.try_send_droppable(Bytes::from(vec![1u8; 11])));
+        assert!(!tx.is_cancelled());
+        assert_eq!(tx.droppable_dropped(), 1);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn chat_bucket_burst_then_refill() {
+        // Chat-shaped bucket (see play loop): burst 3, refill 2/s.
+        // (Bucket first: its refill epoch must not postdate `t0`.)
+        let mut bucket = TokenBucket::new(3.0, 2.0);
+        let t0 = std::time::Instant::now();
+        assert!(bucket.try_take_at(1.0, t0));
+        assert!(bucket.try_take_at(1.0, t0));
+        assert!(bucket.try_take_at(1.0, t0));
+        assert!(!bucket.try_take_at(1.0, t0), "burst exhausted");
+        assert_eq!(bucket.denied(), 1);
+
+        // Half a second refills exactly one message.
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        assert!(bucket.try_take_at(1.0, t1));
+        assert!(!bucket.try_take_at(1.0, t1));
+
+        // A long idle does not accumulate beyond the burst capacity.
+        let t2 = t1 + std::time::Duration::from_secs(60);
+        assert_eq!(bucket.available_at(t2), 3.0);
+        assert!(bucket.try_take_at(3.0, t2));
+    }
+
+    #[test]
+    fn token_bucket_denied_attempt_deducts_nothing() {
+        let t0 = std::time::Instant::now();
+        let mut bucket = TokenBucket::new(2.0, 1.0);
+        assert!(!bucket.try_take_at(3.0, t0), "cost above capacity");
+        assert_eq!(bucket.available_at(t0), 2.0);
+        assert!(bucket.try_take_at(2.0, t0));
+        assert_eq!(bucket.denied(), 1);
     }
 }

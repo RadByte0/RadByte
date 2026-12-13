@@ -1320,20 +1320,42 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
         .unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // 4. Alice dies from lethal fall (within speed cap) and respawns via ClientCommand(0); chest items must remain conserved.
-        for &(y, flags) in &[
-            (69.0, 0x00),
-            (74.0, 0x00),
-            (79.0, 0x00),
-            (84.0, 0x00),
-            (89.0, 0x00),
-            (84.0, 0x00),
-            (79.0, 0x00),
-            (74.0, 0x00),
-            (69.0, 0x00),
-            (64.0, 0x01),
-        ] {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+        // 4. Alice dies from lethal fall and respawns via ClientCommand(0); chest items must remain conserved.
+        // Peak height is staged server-side via a pending teleport +
+        // ConfirmTeleportation (packet-climbing is what the survival
+        // movement budget, plan 6.1, rejects); descent at 20 Hz.
+        {
+            let mut players = state.players.write();
+            let p = players
+                .values_mut()
+                .find(|p| p.username == "comp_alice")
+                .expect("Alice session registered");
+            p.x = 0.5;
+            p.y = 89.0;
+            p.z = 0.5;
+            p.fall_start_y = Some(89.0);
+            p.on_ground = false;
+            p.pending_teleport_id = Some(77);
+        }
+        send_packet(
+            &mut alice,
+            &ConfirmTeleportation {
+                teleport_id: VarInt(77),
+                x: 0.5,
+                y: 89.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 0.5 blocks per 50 ms = 10 b/s descent, inside the 12 b/s budget.
+        for step in 1..=50 {
+            let y = 89.0 - f64::from(step) * 0.5;
+            let flags = if step == 50 { 0x01 } else { 0x00 };
+            tokio::time::sleep(Duration::from_millis(50)).await;
             send_packet(
                 &mut alice,
                 &MovePlayerPos {

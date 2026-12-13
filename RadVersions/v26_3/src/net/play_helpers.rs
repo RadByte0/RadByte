@@ -39,6 +39,21 @@ pub(super) async fn sync_player_inventory(
     }
 }
 
+/// [`rad_version::physics::BlockCollisionLookup`] over the live world in one
+/// dimension, for the budget-aware common movement validator. (The
+/// `crate::world::physics` adapter only exposes the stateless validator,
+/// which cannot accumulate credit across packets.)
+struct WorldMoveLookup<'a> {
+    world: &'a mut crate::world::WorldState,
+    dim: crate::world::worldgen::DimensionId,
+}
+
+impl rad_version::physics::BlockCollisionLookup for WorldMoveLookup<'_> {
+    fn get_block_state(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        self.world.get_block_in(self.dim, x, y, z)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_player_move(
     state: &ServerState,
@@ -53,6 +68,7 @@ pub(super) async fn handle_player_move(
     new_pos: Option<(f64, f64, f64)>,
     new_rot: Option<(f32, f32)>,
     elapsed_secs: f64,
+    budget: &mut rad_version::physics::MovementBudget,
     effective_view_distance: i32,
 ) {
     // Ignore stale client movement packets while a server-initiated teleport is unconfirmed.
@@ -80,17 +96,23 @@ pub(super) async fn handle_player_move(
             let within_world = nx.abs() <= max_world && nz.abs() <= max_world;
             let allow_flight = player_mode == 1 || player_mode == 3;
             let noclip = player_mode == 3;
-            let validation = crate::world::physics::validate_player_move_with_pose_in_with(
-                &mut world,
-                cur_dim,
-                (*cur_x, *cur_y, *cur_z),
-                (nx, ny, nz),
-                elapsed_secs,
-                allow_flight,
-                noclip,
-                1.8,
-                state.registries.provider().as_ref(),
-            );
+            let mut lookup = WorldMoveLookup {
+                world: &mut world,
+                dim: cur_dim,
+            };
+            let validation =
+                rad_version::physics::validate_player_move_with_pose_lookup_with_budget(
+                    &mut lookup,
+                    crate::world::anvil::MIN_WORLD_Y,
+                    (*cur_x, *cur_y, *cur_z),
+                    (nx, ny, nz),
+                    elapsed_secs,
+                    allow_flight,
+                    noclip,
+                    1.8,
+                    state.registries.provider().as_ref(),
+                    budget,
+                );
             if !within_world || validation != MoveValidation::Accepted {
                 if let Some(p) = state.players.write().get_mut(&entity_id) {
                     p.pending_teleport_id = Some(99);

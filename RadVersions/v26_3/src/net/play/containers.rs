@@ -19,11 +19,12 @@ pub(super) async fn handle_container_click(
 ) {
     // Dead/spectator actors cannot manipulate containers (plan 6.6,
     // same predicate as mining/attack guards in play/mod.rs).
-    let actor_inactive = state
-        .players
-        .read()
-        .get(&entity_id)
-        .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
+    let (actor_inactive, game_mode) = {
+        let players = state.players.read();
+        players.get(&entity_id).map_or((true, 0), |p| {
+            (actor_inactive(p.dead, p.game_mode), p.game_mode)
+        })
+    };
     if actor_inactive {
         return;
     }
@@ -36,14 +37,20 @@ pub(super) async fn handle_container_click(
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
         });
-    // Reach check (same convention as UseItemOn): a container left open
-    // must stay within reach of the player's eyes, else clicks are
-    // dropped and the open position is forgotten.
+    // Reach check (plan 6.2, same convention as UseItemOn): a container
+    // left open must stay within mode reach (eye -> container AABB) of
+    // the player, else clicks are dropped and the open position is
+    // forgotten. No look/LOS check here: an open GUI legitimately stays
+    // usable while looking away, as in vanilla.
+    let container_reach_sq = interaction_reach(game_mode).powi(2);
+    let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
     let container_within_reach = |pos: (DimensionId, i32, i32, i32)| {
-        let dx = f64::from(pos.1) + 0.5 - cur_x;
-        let dy = f64::from(pos.2) + 0.5 - (cur_y + 1.62);
-        let dz = f64::from(pos.3) + 0.5 - cur_z;
-        dx * dx + dy * dy + dz * dz <= 36.0
+        let (min, max) = block_box_bounds(pos.1, pos.2, pos.3);
+        let closest = closest_point_on_box(eye, min, max);
+        let dx = closest[0] - eye[0];
+        let dy = closest[1] - eye[1];
+        let dz = closest[2] - eye[2];
+        dx * dx + dy * dy + dz * dz <= container_reach_sq
     };
     // When a container closes by distance below, clicks on the player's
     // own inventory section are translated to window 0 instead of being

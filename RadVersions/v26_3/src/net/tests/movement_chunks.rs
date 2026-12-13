@@ -432,6 +432,7 @@ async fn max_world_size_rejects_out_of_bounds_movement() {
         Some((11.5, 65.0, 0.0)),
         None,
         0.05,
+        &mut rad_version::physics::MovementBudget::new(),
         state.config.view_distance,
     )
     .await;
@@ -443,6 +444,105 @@ async fn max_world_size_rejects_out_of_bounds_movement() {
             .is_ok_and(|frame| frame.is_some()),
         "must send SynchronizePlayerPosition snap-back"
     );
+}
+
+#[tokio::test]
+async fn survival_sustained_upward_movement_is_rejected_by_movement_budget() {
+    let cfg = test_server_config(ServerForwardingMode::Modern);
+    let state = Arc::new(test_state(cfg));
+    let (tx, _rx, _cancel_rx) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+    state.players.write().insert(
+        1,
+        PlayerSession {
+            entity_id: 1,
+            uuid: Uuid::from_u128(202),
+            username: "RisingPlayer".into(),
+            properties: Vec::new(),
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            hp: 20.0,
+            food: 20,
+            saturation: 5.0,
+            on_ground: false,
+            fall_start_y: None,
+            dead: false,
+            game_mode: 0,
+            dimension: crate::world::worldgen::DimensionId::Overworld,
+            open_chest: None,
+            chest_sync_tx: None,
+            pending_teleport_id: None,
+            pending_keep_alive: None,
+            last_activity: Instant::now(),
+            inventory: Vec::new(),
+            selected_hotbar: 0,
+            tx: tx.clone(),
+            xp: crate::gameplay::xp::PlayerXpState::default(),
+            chunk_batch_state: ChunkBatchState::default(),
+            pending_chunks: std::collections::VecDeque::new(),
+        },
+    );
+    let streamer = ChunkStreamerHandle::spawn(
+        Arc::clone(&state),
+        tx.clone(),
+        ChunkSyncRequest {
+            dim: crate::world::worldgen::DimensionId::Overworld,
+            cx: 0,
+            cz: 0,
+            view_distance: state.config.view_distance,
+            force: false,
+        },
+        HashSet::new(),
+    );
+
+    let (mut cx, mut cy, mut cz) = (0.5, 65.0, 0.5);
+    let (mut cyaw, mut cpitch) = (0.0, 0.0);
+    let mut budget = rad_version::physics::MovementBudget::new();
+    let start_y = cy;
+    let mut rejected = false;
+    // Straight-line ascent at 8 blocks/sec (0.4 blocks per 50ms packet) --
+    // the signature of survival flight. The vertical budget grants a small
+    // burst (a jump's worth) plus 4 blocks/sec of refill, then rejects.
+    for _ in 0..30 {
+        let target_y = cy + 0.4;
+        let target = (cx, target_y, cz);
+        handle_player_move(
+            &state,
+            1,
+            &tx,
+            &streamer,
+            &mut cx,
+            &mut cy,
+            &mut cz,
+            &mut cyaw,
+            &mut cpitch,
+            Some(target),
+            None,
+            0.05,
+            &mut budget,
+            state.config.view_distance,
+        )
+        .await;
+        if cy == start_y || (cy - target_y).abs() > 1e-9 {
+            // `cy` did not advance to the target: this packet was rejected
+            // (snapback) rather than accepted. (Once a snapback teleport is
+            // pending, later packets are ignored, so stop here.)
+            if (cy - target_y).abs() > 1e-9 {
+                rejected = true;
+                break;
+            }
+        }
+    }
+    assert!(rejected, "sustained upward flight must be rejected");
+    assert!(
+        cy - start_y <= 6.5,
+        "ascent gained {} blocks before rejection, expected only the vertical burst plus refill",
+        cy - start_y
+    );
+    assert_eq!(cx, 0.5);
+    assert_eq!(cz, 0.5);
 }
 
 #[tokio::test]

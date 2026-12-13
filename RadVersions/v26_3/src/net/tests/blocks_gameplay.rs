@@ -210,18 +210,44 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     let (mut p1, mut buf1) = connect_test_player(addr, "Survivor").await;
     wait_for_player(&state, "Survivor").await;
 
-    // 1. Fall 10 blocks within time-budgeted speed cap: rise 10 above the
-    // resolved spawn surface, then land back on it (7.0 damage -> 13.0 HP).
+    // 1. Fall 10 blocks back onto the resolved spawn surface
+    // (7.0 damage -> 13.0 HP). The peak height is staged server-side
+    // via a pending teleport + ConfirmTeleportation: packet-climbing
+    // to the peak is exactly what the survival movement budget
+    // (plan 6.1) rejects, so staging must not use movement packets.
+    // The descent itself uses 20 Hz movement packets.
     // (Anchored to the session's spawn Y: the flat surface top is at the
     // spawn feet-block, so absolute Y=64 would collide with the surface.)
     let ground_y = state.players.read().values().next().unwrap().y;
-    for &(y, flags) in &[
-        (ground_y + 5.0, 0x00),
-        (ground_y + 10.0, 0x00),
-        (ground_y + 5.0, 0x00),
-        (ground_y, 0x01),
-    ] {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+    let peak_y = ground_y + 10.0;
+    {
+        let mut players = state.players.write();
+        let p = players.values_mut().next().unwrap();
+        p.x = 0.5;
+        p.y = peak_y;
+        p.z = 0.5;
+        p.fall_start_y = Some(peak_y);
+        p.on_ground = false;
+        p.pending_teleport_id = Some(77);
+    }
+    send_packet(
+        &mut p1,
+        &ConfirmTeleportation {
+            teleport_id: VarInt(77),
+            x: 0.5,
+            y: peak_y,
+            z: 0.5,
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for step in 1..=10 {
+        let y = peak_y - f64::from(step);
+        let flags = if step == 10 { 0x01 } else { 0x00 };
+        tokio::time::sleep(Duration::from_millis(50)).await;
         send_packet(
             &mut p1,
             &MovePlayerPos {
@@ -277,18 +303,40 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     }
     assert!(saw_mob_removed);
 
-    // 3. Lethal fall within time-budgeted speed cap -> death (0.0 HP) -> ClientCommand(0) respawn -> 20.0 HP
-    for &(y, flags) in &[
-        (69.0, 0x00),
-        (74.0, 0x00),
-        (79.0, 0x00),
-        (84.0, 0x00),
-        (79.0, 0x00),
-        (74.0, 0x00),
-        (69.0, 0x00),
-        (64.0, 0x01),
-    ] {
-        tokio::time::sleep(Duration::from_millis(450)).await;
+    // 3. Lethal fall -> death (0.0 HP) -> ClientCommand(0) respawn -> 20.0 HP.
+    // Same teleport staging as step 1 (plan 6.1): peak is set server-side,
+    // descent uses 20 Hz movement packets. 20-block fall = 17 damage,
+    // lethal from the 13.0 HP left after step 1.
+    let lethal_peak_y = ground_y + 20.0;
+    {
+        let mut players = state.players.write();
+        let p = players.values_mut().next().unwrap();
+        p.x = 0.5;
+        p.y = lethal_peak_y;
+        p.z = 0.5;
+        p.fall_start_y = Some(lethal_peak_y);
+        p.on_ground = false;
+        p.pending_teleport_id = Some(78);
+    }
+    send_packet(
+        &mut p1,
+        &ConfirmTeleportation {
+            teleport_id: VarInt(78),
+            x: 0.5,
+            y: lethal_peak_y,
+            z: 0.5,
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // 0.5 blocks per 50 ms = 10 b/s descent, inside the 12 b/s budget.
+    for step in 1..=40 {
+        let y = lethal_peak_y - f64::from(step) * 0.5;
+        let flags = if step == 40 { 0x01 } else { 0x00 };
+        tokio::time::sleep(Duration::from_millis(50)).await;
         send_packet(
             &mut p1,
             &MovePlayerPos {

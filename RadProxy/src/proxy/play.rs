@@ -30,6 +30,7 @@ pub(super) async fn proxy_with_server_switch(
 ) -> ProxyExit {
     let mut commands_sent = false;
     let mut last_keepalive: Option<(i64, tokio::time::Instant)> = None;
+    let mut client_rate_limiter = ClientRateLimiter::new(tokio::time::Instant::now());
     client_buf.reserve(64 * 1024);
     backend_buf.reserve(64 * 1024);
     let mut to_backend_out = BytesMut::with_capacity(64 * 1024);
@@ -56,6 +57,7 @@ pub(super) async fn proxy_with_server_switch(
             protocol_version,
             cfg,
             &mut last_keepalive,
+            &mut client_rate_limiter,
         )
         .await
     {
@@ -214,6 +216,7 @@ pub(super) async fn proxy_with_server_switch(
                     protocol_version,
                     cfg,
                     &mut last_keepalive,
+                    &mut client_rate_limiter,
                 )
                 .await
                 {
@@ -286,6 +289,95 @@ const BACKEND_INSPECTED_IDS: &[i32] = &[
     rad_core::packet::play::PlayLogin::ID,
 ];
 
+/// Sustained client→proxy packet-rate allowance. Legitimate vanilla
+/// traffic is ~20 movement packets/s plus keepalives, chunk-batch acks,
+/// inventory clicks and occasional plugin messages/resource-pack replies
+/// -- orders of magnitude below this. 2000/s only trips on floods (tens
+/// of thousands of tiny frames/s), and the 4000 burst absorbs legit
+/// spikes (e.g. a burst of pending packets flushed after a teleport).
+const CLIENT_PACKET_RATE_PER_SEC: f64 = 2000.0;
+const CLIENT_PACKET_BURST: f64 = 4000.0;
+/// Sustained client→proxy byte-rate allowance (8 MiB/s, 16 MiB burst).
+/// Clientbound traffic is normally tiny (movement/chat are tens of
+/// bytes); large legit uploads are plugin messages and resource-pack
+/// status payloads, still far below this. Catches byte floods that stay
+/// under the packet-rate cap by using jumbo frames.
+const CLIENT_BYTE_RATE_PER_SEC: f64 = 8.0 * 1024.0 * 1024.0;
+const CLIENT_BYTE_BURST: f64 = 16.0 * 1024.0 * 1024.0;
+
+/// Per-connection token bucket for the client→proxy direction only
+/// (backend→client traffic is server-paced and needs no policing here).
+/// Excess frames are dropped, never disconnected on: bursts over the
+/// sustained rate are transient for legit clients, and a dropped
+/// movement/plugin frame self-heals with the next one. Drops are counted
+/// and warned about at most once a minute, never per frame.
+struct ClientRateLimiter {
+    packet_tokens: f64,
+    byte_tokens: f64,
+    last_refill: tokio::time::Instant,
+    dropped_frames: u64,
+    last_warn: tokio::time::Instant,
+}
+
+impl ClientRateLimiter {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            packet_tokens: CLIENT_PACKET_BURST,
+            byte_tokens: CLIENT_BYTE_BURST,
+            last_refill: now,
+            dropped_frames: 0,
+            last_warn: now,
+        }
+    }
+
+    fn refill(&mut self, now: tokio::time::Instant) {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            self.packet_tokens = (self.packet_tokens
+                + elapsed.as_secs_f64() * CLIENT_PACKET_RATE_PER_SEC)
+                .min(CLIENT_PACKET_BURST);
+            self.byte_tokens = (self.byte_tokens
+                + elapsed.as_secs_f64() * CLIENT_BYTE_RATE_PER_SEC)
+                .min(CLIENT_BYTE_BURST);
+            self.last_refill = now;
+        }
+    }
+
+    /// Admits one frame of `frame_len` bytes at instant `now` if both
+    /// buckets afford it; denied frames deduct nothing.
+    fn try_acquire_at(&mut self, frame_len: usize, now: tokio::time::Instant) -> bool {
+        self.refill(now);
+        let len = frame_len as f64;
+        if self.packet_tokens >= 1.0 && self.byte_tokens >= len {
+            self.packet_tokens -= 1.0;
+            self.byte_tokens -= len;
+            return true;
+        }
+        self.dropped_frames = self.dropped_frames.saturating_add(1);
+        if self.dropped_frames == 1
+            || now.saturating_duration_since(self.last_warn) >= Duration::from_secs(60)
+        {
+            self.last_warn = now;
+            warn!(
+                dropped_frames = self.dropped_frames,
+                packet_tokens = self.packet_tokens,
+                byte_tokens = self.byte_tokens,
+                "client->proxy rate limit: dropping excess frames"
+            );
+        }
+        false
+    }
+
+    fn try_acquire(&mut self, frame_len: usize) -> bool {
+        self.try_acquire_at(frame_len, tokio::time::Instant::now())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
+    }
+}
+
 /// If `slot` holds token `id`, clears it and returns the send instant;
 /// mismatched/stale echoes leave the pending token untouched.
 fn take_keepalive_rtt(
@@ -322,6 +414,7 @@ async fn process_client_buf(
     protocol_version: i32,
     cfg: &ProxyConfig,
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
+    rate_limiter: &mut ClientRateLimiter,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -332,11 +425,19 @@ async fn process_client_buf(
     let same_compression = client_compression == backend_compression;
 
     if legacy_protocol && same_compression {
+        // Rate-limited legacy fast path: only the contiguous admitted
+        // prefix is forwarded; once a frame is dropped the rest of this
+        // batch is dropped too (frames cannot be spliced out of the
+        // contiguous buffer), resuming next batch once tokens refill.
+        let mut forwarded_end = 0usize;
         while let FramePeek::Ready(rel_end) =
             peek_frame_status(&client_buf[consumed..], cfg.max_packet_size)
         {
             consumed += rel_end;
-            frames_forwarded += 1;
+            if forwarded_end == consumed - rel_end && rate_limiter.try_acquire(rel_end) {
+                forwarded_end = consumed;
+                frames_forwarded += 1;
+            }
         }
         if matches!(
             peek_frame_status(&client_buf[consumed..], cfg.max_packet_size),
@@ -346,7 +447,7 @@ async fn process_client_buf(
             return Err(ProxyExit::Closed);
         }
         if consumed > 0 {
-            let write_res = super::write_all_deadline(backend, &client_buf[..consumed]).await;
+            let write_res = super::write_all_deadline(backend, &client_buf[..forwarded_end]).await;
             client_buf.advance(consumed);
             if write_res.is_err() {
                 return Err(ProxyExit::BackendClosed { kick_reason: None });
@@ -359,7 +460,7 @@ async fn process_client_buf(
                 state
                     .metrics
                     .bytes_in
-                    .fetch_add(consumed as u64, Ordering::Relaxed);
+                    .fetch_add(forwarded_end as u64, Ordering::Relaxed);
             }
         }
         return Ok(());
@@ -369,6 +470,12 @@ async fn process_client_buf(
         peek_frame_status(&client_buf[consumed..], cfg.max_packet_size)
     {
         let frame_end = consumed + rel_end;
+        // Per-connection flood guard: excess frames are dropped (counted,
+        // rarely logged inside the limiter), never disconnected on.
+        if !rate_limiter.try_acquire(rel_end) {
+            consumed = frame_end;
+            continue;
+        }
         frames_forwarded += 1;
         let frame = &client_buf[consumed..frame_end];
         // Fast paths (same compression): uninspected IDs are copied raw
@@ -1942,5 +2049,55 @@ mod keepalive_rtt_tests {
         assert_eq!(take_keepalive_rtt(&mut slot, 7), Some(sent_at));
         assert_eq!(slot, None);
         assert_eq!(take_keepalive_rtt(&mut slot, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::ClientRateLimiter;
+    use std::time::Duration;
+
+    #[test]
+    fn burst_then_packet_rate_deny_then_refill() {
+        let mut limiter = ClientRateLimiter::new(tokio::time::Instant::now());
+        let t0 = limiter.last_refill;
+        // Full burst of 4000 tiny frames is admitted at the same instant.
+        for _ in 0..4000 {
+            assert!(limiter.try_acquire_at(10, t0));
+        }
+        // Packet burst exhausted: denied, counted, deducts nothing.
+        assert!(!limiter.try_acquire_at(10, t0));
+        assert_eq!(limiter.dropped_frames(), 1);
+
+        // Half a second refills 1000 packets (2000/s).
+        let t1 = t0 + Duration::from_millis(500);
+        for _ in 0..1000 {
+            assert!(limiter.try_acquire_at(10, t1));
+        }
+        assert!(!limiter.try_acquire_at(10, t1));
+        assert_eq!(limiter.dropped_frames(), 2);
+    }
+
+    #[test]
+    fn byte_bucket_denies_jumbo_frames() {
+        let mut limiter = ClientRateLimiter::new(tokio::time::Instant::now());
+        let t0 = limiter.last_refill;
+        // One frame larger than the whole byte burst can never be admitted.
+        assert!(!limiter.try_acquire_at(17 * 1024 * 1024, t0));
+        // Denied frame deducted nothing: a normal frame still fits.
+        assert!(limiter.try_acquire_at(100, t0));
+        assert_eq!(limiter.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn refill_caps_at_burst_after_idle() {
+        let mut limiter = ClientRateLimiter::new(tokio::time::Instant::now());
+        let t0 = limiter.last_refill;
+        assert!(limiter.try_acquire_at(10, t0));
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(limiter.packet_tokens, 3999.0);
+        limiter.refill(later);
+        assert_eq!(limiter.packet_tokens, super::CLIENT_PACKET_BURST);
+        assert_eq!(limiter.byte_tokens, super::CLIENT_BYTE_BURST);
     }
 }

@@ -20,6 +20,16 @@ pub(super) async fn handle_use_item_on(
     open_furnace_pos: &mut Option<(DimensionId, i32, i32, i32)>,
     use_on: UseItemOn,
 ) {
+    // Invalid face (plan 6.2): drop the interaction entirely (ack only)
+    // instead of silently targeting the clicked position itself.
+    let Some(place_pos) = offset_block_pos(use_on.location, use_on.face.0) else {
+        if let Ok(ack_bytes) = encode_to_bytes(&AcknowledgeBlockChange {
+            sequence: use_on.sequence,
+        }) {
+            let _ = tx.try_send(ack_bytes);
+        }
+        return;
+    };
     let cfg = &state.config;
     let (dead, mode, hp) = {
         let players = state.players.read();
@@ -27,16 +37,6 @@ pub(super) async fn handle_use_item_on(
             .get(&entity_id)
             .map_or((true, cfg.game_mode, 0.0), |p| (p.dead, p.game_mode, p.hp))
     };
-    let place_pos = offset_block_pos(use_on.location, use_on.face.0);
-    let dx = f64::from(place_pos.x) + 0.5 - cur_x;
-    let dy = f64::from(place_pos.y) + 0.5 - (cur_y + 1.62);
-    let dz = f64::from(place_pos.z) + 0.5 - cur_z;
-    let within_reach = dx * dx + dy * dy + dz * dz <= 36.0
-        && place_pos.x.abs() <= cfg.max_world_size
-        && place_pos.z.abs() <= cfg.max_world_size;
-    let held = inventory.lock().unwrap().held_item();
-    let player_box = Aabb::from_player(cur_x, cur_y, cur_z);
-
     let cur_dim = state
         .players
         .read()
@@ -44,6 +44,25 @@ pub(super) async fn handle_use_item_on(
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
         });
+    // Mode-based eye-to-AABB reach plus not-behind look check and
+    // eye-to-target line-of-sight (plan 6.2); see `interaction_in_reach`.
+    let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
+    let look = look_direction(cur_yaw, cur_pitch);
+    let (place_min, place_max) = block_box_bounds(place_pos.x, place_pos.y, place_pos.z);
+    let within_reach = interaction_in_reach(eye, look, place_min, place_max, mode)
+        && !interaction_los_blocked(
+            state,
+            cur_dim,
+            eye,
+            place_min,
+            place_max,
+            Some((place_pos.x, place_pos.y, place_pos.z)),
+        )
+        && place_pos.x.abs() <= cfg.max_world_size
+        && place_pos.z.abs() <= cfg.max_world_size;
+    let held = inventory.lock().unwrap().held_item();
+    let player_box = Aabb::from_player(cur_x, cur_y, cur_z);
+
     let clicked_state = {
         let mut world = state.world.write();
         world.get_block_in(
@@ -53,10 +72,17 @@ pub(super) async fn handle_use_item_on(
             use_on.location.z,
         )
     };
-    let cdx = f64::from(use_on.location.x) + 0.5 - cur_x;
-    let cdy = f64::from(use_on.location.y) + 0.5 - (cur_y + 1.62);
-    let cdz = f64::from(use_on.location.z) + 0.5 - cur_z;
-    let clicked_within_reach = cdx * cdx + cdy * cdy + cdz * cdz <= 36.0
+    let (clicked_min, clicked_max) =
+        block_box_bounds(use_on.location.x, use_on.location.y, use_on.location.z);
+    let clicked_within_reach = interaction_in_reach(eye, look, clicked_min, clicked_max, mode)
+        && !interaction_los_blocked(
+            state,
+            cur_dim,
+            eye,
+            clicked_min,
+            clicked_max,
+            Some((use_on.location.x, use_on.location.y, use_on.location.z)),
+        )
         && use_on.location.x.abs() <= cfg.max_world_size
         && use_on.location.z.abs() <= cfg.max_world_size;
 
@@ -1068,7 +1094,7 @@ fn is_water_source(state: u16, registries: &crate::registries::Version26_3Regist
 
 #[cfg(test)]
 mod tests {
-    use super::{bonemeal_crop_next_state, is_water_source};
+    use super::{BlockPos, bonemeal_crop_next_state, is_water_source, offset_block_pos};
     use crate::registries::{Version26_3Registries, synthetic_26_3_test_provider};
     use std::sync::Arc;
 
@@ -1077,6 +1103,22 @@ mod tests {
         assert_eq!(bonemeal_crop_next_state(100, 100, 107), Some(102));
         assert_eq!(bonemeal_crop_next_state(106, 100, 107), Some(107));
         assert_eq!(bonemeal_crop_next_state(107, 100, 107), None);
+    }
+
+    #[test]
+    fn invalid_face_offsets_to_none_so_interaction_is_dropped() {
+        // Plan 6.2: face must be 0..=5; anything else is rejected rather
+        // than silently targeting the clicked position.
+        let pos = BlockPos::new(1, 64, 2);
+        assert_eq!(offset_block_pos(pos, 0), Some(BlockPos::new(1, 63, 2)));
+        assert_eq!(offset_block_pos(pos, 1), Some(BlockPos::new(1, 65, 2)));
+        assert_eq!(offset_block_pos(pos, 2), Some(BlockPos::new(1, 64, 1)));
+        assert_eq!(offset_block_pos(pos, 3), Some(BlockPos::new(1, 64, 3)));
+        assert_eq!(offset_block_pos(pos, 4), Some(BlockPos::new(0, 64, 2)));
+        assert_eq!(offset_block_pos(pos, 5), Some(BlockPos::new(2, 64, 2)));
+        assert_eq!(offset_block_pos(pos, 6), None);
+        assert_eq!(offset_block_pos(pos, -1), None);
+        assert_eq!(offset_block_pos(pos, i32::MAX), None);
     }
 
     #[test]

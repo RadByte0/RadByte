@@ -397,7 +397,11 @@ pub(crate) fn spawn_tick_loop_with_hook(
                                     },
                                     &mut chunk_batch,
                                 );
-                                tx.try_send(chunk_batch.freeze())
+                                // Droppable (plan 6.3): on budget overflow the
+                                // frame is dropped without disconnecting, and
+                                // attempt_front_pending_chunk retains the chunk
+                                // for a later tick.
+                                tx.try_send_droppable(chunk_batch.freeze())
                             },
                         );
                     }
