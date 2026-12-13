@@ -30,11 +30,28 @@ fn vtable_is_supported(vtable: *const RadonHostVTable) -> bool {
     if vtable.is_null() {
         return false;
     }
-    // SAFETY: the caller guarantees `vtable` is readable for at least the
-    // leading `struct_size`/`api_version` fields (offsets 0 and 4).
-    let vtable = unsafe { &*vtable };
-    (vtable.struct_size as usize) >= std::mem::size_of::<RadonHostVTable>()
-        && vtable.api_version == RAD_API_VERSION
+    // Read the leading fields through raw field pointers only: forming
+    // `&*vtable` here would require the *whole* struct to be valid
+    // and aligned, which is exactly what validation is trying to
+    // establish — a host that allocated only the prefix would make
+    // that reference UB before the size check could reject it.
+    //
+    // SAFETY: the caller guarantees `vtable` is readable for at least
+    // the leading `struct_size` field (offset 0); `addr_of!` plus
+    // `read_unaligned` needs neither alignment nor a reference to the
+    // full struct.
+    let struct_size = unsafe { std::ptr::addr_of!((*vtable).struct_size).read_unaligned() };
+    if (struct_size as usize) < std::mem::size_of::<RadonHostVTable>() {
+        return false;
+    }
+    // SAFETY: `struct_size` (trusted per the caller contract for the
+    // allocation behind `vtable`) covers the whole struct, so the
+    // `api_version` field at offset 4 lies inside it; still read via
+    // `addr_of!`/`read_unaligned` so no `&RadonHostVTable` is formed
+    // merely for validation. References are formed only by
+    // `vtable_ref`, after this check has passed.
+    let api_version = unsafe { std::ptr::addr_of!((*vtable).api_version).read_unaligned() };
+    api_version == RAD_API_VERSION
 }
 
 impl RadonHost {
@@ -359,5 +376,35 @@ mod tests {
         // None of the inert hosts above reached the mock host.
         let g = mock.lock().unwrap();
         assert!(g.commands.is_empty() && g.chats.is_empty() && g.logs.is_empty());
+    }
+
+    #[test]
+    fn from_raw_rejects_prefix_only_vtable_buffers() {
+        let handle = RadonHostHandle {
+            ptr: std::ptr::null_mut(),
+        };
+
+        // Buffer sized for exactly the first field (`struct_size`,
+        // claiming only itself). Validation must reject it from that
+        // field alone — without reading `api_version` past the buffer
+        // and without forming a `&RadonHostVTable` over the prefix.
+        let mut prefix4 = [0u8; 4];
+        prefix4[..4].copy_from_slice(&4u32.to_ne_bytes());
+        let ptr4 = prefix4.as_ptr().cast::<RadonHostVTable>();
+        assert!(unsafe { RadonHost::try_from_raw(handle, ptr4) }.is_none());
+        let inert = unsafe { RadonHost::from_raw(handle, ptr4) };
+        assert_eq!(inert.capabilities(), 0);
+
+        // Buffer sized for the first two fields, both plausible, but
+        // `struct_size` still smaller than the full vtable: rejected
+        // on size regardless of the matching `api_version`.
+        let mut prefix8 = [0u8; 8];
+        prefix8[..4].copy_from_slice(&8u32.to_ne_bytes());
+        prefix8[4..8].copy_from_slice(&RAD_API_VERSION.to_ne_bytes());
+        let ptr8 = prefix8.as_ptr().cast::<RadonHostVTable>();
+        assert!(unsafe { RadonHost::try_from_raw(handle, ptr8) }.is_none());
+        let inert = unsafe { RadonHost::from_raw(handle, ptr8) };
+        assert_eq!(inert.capabilities(), 0);
+        inert.send_chat("PI3AHUHA", "must not reach host");
     }
 }
