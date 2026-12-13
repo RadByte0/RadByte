@@ -37,7 +37,7 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 libc.workspace = true
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 
 [[bench]]
 name = "proxy_hot_path"
