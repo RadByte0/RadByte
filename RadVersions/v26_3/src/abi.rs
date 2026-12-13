@@ -68,12 +68,34 @@ fn write_fixed_cstr(dst: &mut [u8], s: &str) {
     dst[..n].copy_from_slice(&bytes[..n]);
 }
 
+/// Maximum byte length accepted by [`read_utf8_slice`] (`16 MiB`). Longer
+/// inputs are rejected as `None` (callers map that to
+/// `RAD_VERSION_ERR_INVALID_ARG`) before any bytes are dereferenced, so an
+/// oversized claimed length can never drive an out-of-bounds read here.
+const MAX_UTF8_SLICE_LEN: usize = 16 * 1024 * 1024;
+
 unsafe fn read_utf8_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > MAX_UTF8_SLICE_LEN {
         return None;
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     std::str::from_utf8(slice).ok()
+}
+
+/// Runs an FFI entry-point body under `catch_unwind`, converting a panic
+/// into `RAD_VERSION_ERR_INTERNAL` instead of unwinding across the C ABI
+/// (which is undefined behaviour).
+///
+/// Interim note: if the panic occurs while a `DLL_GAMEPLAY` mutex guard is
+/// held, the guard drops during unwinding and poisons the `std` mutex.
+/// All lock sites in this module already recover via
+/// `Err(poisoned) => poisoned.into_inner()`, so later calls keep working
+/// (full poison-recovery policy is tracked separately).
+fn ffi_guard<F: FnOnce() -> i32>(body: F) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(code) => code,
+        Err(_) => RAD_VERSION_ERR_INTERNAL,
+    }
 }
 
 unsafe fn write_out_str(s: &str, out_ptr: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
@@ -108,6 +130,10 @@ pub extern "C" fn rad_version_protocol_version() -> i32 {
 /// `out` must be a valid, non-null, properly aligned pointer to [`RadVersionInfo`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_info(out: *mut RadVersionInfo) -> i32 {
+    ffi_guard(|| unsafe { rad_version_info_inner(out) })
+}
+
+unsafe fn rad_version_info_inner(out: *mut RadVersionInfo) -> i32 {
     if out.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -170,6 +196,10 @@ pub unsafe extern "C" fn rad_version_run_server(opts: *const RadServerStartOptio
 /// `name_ptr` must be valid for `name_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_item_id(name_ptr: *const u8, name_len: usize) -> i32 {
+    ffi_guard(|| unsafe { rad_version_item_id_inner(name_ptr, name_len) })
+}
+
+unsafe fn rad_version_item_id_inner(name_ptr: *const u8, name_len: usize) -> i32 {
     let Some(name) = (unsafe { read_utf8_slice(name_ptr, name_len) }) else {
         return RAD_VERSION_ERR_INVALID_ARG;
     };
@@ -184,6 +214,15 @@ pub unsafe extern "C" fn rad_version_item_id(name_ptr: *const u8, name_len: usiz
 /// `out_ptr` (if non-null) must be valid for `out_cap` bytes; `out_len` (if non-null) must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_item_name(
+    id: i32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| unsafe { rad_version_item_name_inner(id, out_ptr, out_cap, out_len) })
+}
+
+unsafe fn rad_version_item_name_inner(
     id: i32,
     out_ptr: *mut u8,
     out_cap: usize,
@@ -204,6 +243,10 @@ pub unsafe extern "C" fn rad_version_block_default_state(
     name_ptr: *const u8,
     name_len: usize,
 ) -> i32 {
+    ffi_guard(|| unsafe { rad_version_block_default_state_inner(name_ptr, name_len) })
+}
+
+unsafe fn rad_version_block_default_state_inner(name_ptr: *const u8, name_len: usize) -> i32 {
     let Some(name) = (unsafe { read_utf8_slice(name_ptr, name_len) }) else {
         return RAD_VERSION_ERR_INVALID_ARG;
     };
@@ -224,6 +267,17 @@ pub unsafe extern "C" fn rad_version_block_name_by_state(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
+    ffi_guard(|| unsafe {
+        rad_version_block_name_by_state_inner(state_id, out_ptr, out_cap, out_len)
+    })
+}
+
+unsafe fn rad_version_block_name_by_state_inner(
+    state_id: u16,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
     let Some(name) = active_pkg().and_then(|pkg| pkg.block_name_by_state(state_id)) else {
         return RAD_VERSION_ERR_NOT_FOUND;
     };
@@ -236,6 +290,10 @@ pub unsafe extern "C" fn rad_version_block_name_by_state(
 /// `name_ptr` must be valid for `name_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_entity_id(name_ptr: *const u8, name_len: usize) -> i32 {
+    ffi_guard(|| unsafe { rad_version_entity_id_inner(name_ptr, name_len) })
+}
+
+unsafe fn rad_version_entity_id_inner(name_ptr: *const u8, name_len: usize) -> i32 {
     let Some(name) = (unsafe { read_utf8_slice(name_ptr, name_len) }) else {
         return RAD_VERSION_ERR_INVALID_ARG;
     };
@@ -250,6 +308,10 @@ pub unsafe extern "C" fn rad_version_entity_id(name_ptr: *const u8, name_len: us
 /// `name_ptr` must be valid for `name_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_menu_id(name_ptr: *const u8, name_len: usize) -> i32 {
+    ffi_guard(|| unsafe { rad_version_menu_id_inner(name_ptr, name_len) })
+}
+
+unsafe fn rad_version_menu_id_inner(name_ptr: *const u8, name_len: usize) -> i32 {
     let Some(name) = (unsafe { read_utf8_slice(name_ptr, name_len) }) else {
         return RAD_VERSION_ERR_INVALID_ARG;
     };
@@ -264,6 +326,29 @@ pub unsafe extern "C" fn rad_version_menu_id(name_ptr: *const u8, name_len: usiz
 /// `motd_ptr` must be valid for `motd_len` bytes; `out_ptr`/`out_len` must be valid if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_version_format_status_json(
+    motd_ptr: *const u8,
+    motd_len: usize,
+    online: i32,
+    max_players: i32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard(|| unsafe {
+        rad_version_format_status_json_inner(
+            motd_ptr,
+            motd_len,
+            online,
+            max_players,
+            out_ptr,
+            out_cap,
+            out_len,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn rad_version_format_status_json_inner(
     motd_ptr: *const u8,
     motd_len: usize,
     online: i32,
@@ -291,6 +376,10 @@ pub unsafe extern "C" fn rad_version_format_status_json(
 }
 
 unsafe extern "C" fn v26_3_on_load(_host: *const std::ffi::c_void) -> i32 {
+    ffi_guard(|| unsafe { v26_3_on_load_inner(_host) })
+}
+
+unsafe fn v26_3_on_load_inner(_host: *const std::ffi::c_void) -> i32 {
     let mut guard = match DLL_GAMEPLAY.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -315,6 +404,10 @@ unsafe extern "C" fn v26_3_on_load(_host: *const std::ffi::c_void) -> i32 {
 }
 
 unsafe extern "C" fn v26_3_on_unload(_host: *const std::ffi::c_void) -> i32 {
+    ffi_guard(|| unsafe { v26_3_on_unload_inner(_host) })
+}
+
+unsafe fn v26_3_on_unload_inner(_host: *const std::ffi::c_void) -> i32 {
     let mut guard = match DLL_GAMEPLAY.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -324,6 +417,14 @@ unsafe extern "C" fn v26_3_on_unload(_host: *const std::ffi::c_void) -> i32 {
 }
 
 unsafe extern "C" fn v26_3_tick(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    tick_number: u64,
+) -> i32 {
+    ffi_guard(|| unsafe { v26_3_tick_inner(_state, host, tick_number) })
+}
+
+unsafe fn v26_3_tick_inner(
     _state: *mut std::ffi::c_void,
     host: *const HostContext,
     tick_number: u64,
@@ -351,6 +452,14 @@ unsafe extern "C" fn v26_3_tick(
 }
 
 unsafe extern "C" fn v26_3_on_session_joined(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    init: *const PlaySessionInit,
+) -> i32 {
+    ffi_guard(|| unsafe { v26_3_on_session_joined_inner(_state, host, init) })
+}
+
+unsafe fn v26_3_on_session_joined_inner(
     _state: *mut std::ffi::c_void,
     host: *const HostContext,
     init: *const PlaySessionInit,
@@ -394,6 +503,16 @@ unsafe extern "C" fn v26_3_on_play_frame(
     seq: u64,
     frame: ByteView,
 ) -> i32 {
+    ffi_guard(|| unsafe { v26_3_on_play_frame_inner(_state, host, session_id, seq, frame) })
+}
+
+unsafe fn v26_3_on_play_frame_inner(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    session_id: u64,
+    seq: u64,
+    frame: ByteView,
+) -> i32 {
     if host.is_null() || frame.ptr.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -425,6 +544,14 @@ unsafe extern "C" fn v26_3_on_session_left(
     host: *const HostContext,
     session_id: u64,
 ) -> i32 {
+    ffi_guard(|| unsafe { v26_3_on_session_left_inner(_state, host, session_id) })
+}
+
+unsafe fn v26_3_on_session_left_inner(
+    _state: *mut std::ffi::c_void,
+    host: *const HostContext,
+    session_id: u64,
+) -> i32 {
     if host.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -443,6 +570,10 @@ unsafe extern "C" fn v26_3_on_session_left(
 }
 
 unsafe extern "C" fn v26_3_save_state(host: *const HostContext) -> i32 {
+    ffi_guard(|| unsafe { v26_3_save_state_inner(host) })
+}
+
+unsafe fn v26_3_save_state_inner(host: *const HostContext) -> i32 {
     if host.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -461,6 +592,10 @@ unsafe extern "C" fn v26_3_save_state(host: *const HostContext) -> i32 {
 }
 
 unsafe extern "C" fn v26_3_restore_state(host: *const HostContext) -> i32 {
+    ffi_guard(|| unsafe { v26_3_restore_state_inner(host) })
+}
+
+unsafe fn v26_3_restore_state_inner(host: *const HostContext) -> i32 {
     if host.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -485,6 +620,10 @@ unsafe extern "C" fn v26_3_restore_state(host: *const HostContext) -> i32 {
 /// with `size == size_of::<LogicVTable>()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rad_logic_get_vtable(out: *mut LogicVTable, size: usize) -> i32 {
+    ffi_guard(|| unsafe { rad_logic_get_vtable_inner(out, size) })
+}
+
+unsafe fn rad_logic_get_vtable_inner(out: *mut LogicVTable, size: usize) -> i32 {
     if out.is_null() || size != std::mem::size_of::<LogicVTable>() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
@@ -608,6 +747,41 @@ mod boundary_tests {
         }
         assert_eq!(output, [0xAB; 8]);
         assert_eq!(written, 99);
+    }
+
+    #[test]
+    fn ffi_guard_converts_panics_to_internal_error() {
+        assert_eq!(ffi_guard(|| 7), 7);
+        assert_eq!(
+            ffi_guard(|| panic!("simulated FFI panic")),
+            RAD_VERSION_ERR_INTERNAL
+        );
+        // Wrapped entry points still surface their normal error codes.
+        unsafe {
+            assert_eq!(
+                v26_3_tick(std::ptr::null_mut(), std::ptr::null(), 0,),
+                RAD_VERSION_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                v26_3_save_state(std::ptr::null()),
+                RAD_VERSION_ERR_INVALID_ARG
+            );
+        }
+    }
+
+    #[test]
+    fn read_utf8_slice_rejects_oversized_len_without_dereferencing() {
+        let input = b"stone";
+        // The claimed length exceeds the cap, so the helper must reject it
+        // before forming a slice from the (much shorter) real buffer.
+        unsafe {
+            assert!(read_utf8_slice(input.as_ptr(), MAX_UTF8_SLICE_LEN + 1).is_none());
+            assert_eq!(
+                rad_version_item_id(input.as_ptr(), MAX_UTF8_SLICE_LEN + 1),
+                RAD_VERSION_ERR_INVALID_ARG
+            );
+            assert_eq!(read_utf8_slice(input.as_ptr(), input.len()), Some("stone"));
+        }
     }
 
     /// Hot swap keeps the world state continuous and the pause bounded.

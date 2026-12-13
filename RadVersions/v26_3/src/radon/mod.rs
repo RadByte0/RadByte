@@ -54,6 +54,40 @@ fn is_valid_block_coords(x: i32, y: i32, z: i32) -> bool {
         && i64::from(y) < MAX_WORLD_Y_EXCLUSIVE as i64
 }
 
+/// Environment variable that enables fail-closed hook errors globally
+/// (`RADBYTE_RADON_FAIL_CLOSED=1` or `=true`).
+const FAIL_CLOSED_ENV_VAR: &str = "RADBYTE_RADON_FAIL_CLOSED";
+
+/// Whether a `radonfigs/<name>.toml` string opts this radon into
+/// fail-closed hooks via a top-level `fail_closed_hooks = true` line
+/// (`fail_closed = true` is accepted as an alias). The config string is
+/// otherwise opaque to the host (forwarded to the guest via
+/// `rad_get_config`), so this is a deliberately small line scan.
+fn config_requests_fail_closed(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        let value = value.trim().trim_matches('"');
+        matches!(key.trim(), "fail_closed_hooks" | "fail_closed")
+            && (value.eq_ignore_ascii_case("true") || value == "1")
+    })
+}
+
+fn env_requests_fail_closed() -> bool {
+    matches!(
+        std::env::var(FAIL_CLOSED_ENV_VAR).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
+/// Fail-closed is opt-in per radon (its radonfig key) or globally (the
+/// env var); the default remains fail-open for backwards compatibility.
+fn radon_fail_closed(config: &str) -> bool {
+    config_requests_fail_closed(config) || env_requests_fail_closed()
+}
+
 fn default_wasm_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(WASM_MAX_MEMORY_BYTES)
@@ -139,6 +173,12 @@ impl WasmServerState {
 pub struct WasmServerRadon {
     name: String,
     config: String,
+    /// When `true`, a cancellable hook that traps, exhausts fuel, or
+    /// fails to start cancels the event (`ServerEventResult::Cancel`)
+    /// instead of allowing it; queued actions from a failed hook are
+    /// always dropped. A hook the guest does not export is not an error
+    /// and still allows. See [`radon_fail_closed`].
+    fail_closed_hooks: bool,
     engine: Engine,
     module: Module,
 }
@@ -160,12 +200,37 @@ impl WasmServerRadon {
         cfg.consume_fuel(true);
         let engine = Engine::new(&cfg);
         let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
+        let fail_closed_hooks = radon_fail_closed(&config);
         Ok(Self {
             name: name.into(),
             config,
+            fail_closed_hooks,
             engine,
             module,
         })
+    }
+
+    /// Logs a hook failure at warn level when fail-closed is enabled
+    /// (the failure is otherwise the historical silent fall-through).
+    fn warn_hook_error(&self, hook: &str) {
+        if self.fail_closed_hooks {
+            warn!(
+                radon = %self.name,
+                hook,
+                "wasm radon hook errored (fail-closed)"
+            );
+        }
+    }
+
+    /// Result for a cancellable hook that could not run: `Cancel` when
+    /// fail-closed is opted in, `Allow` (historical behaviour) otherwise.
+    fn hook_error_result(&self, hook: &str) -> ServerEventResult {
+        self.warn_hook_error(hook);
+        if self.fail_closed_hooks {
+            ServerEventResult::Cancel
+        } else {
+            ServerEventResult::Allow
+        }
     }
 
     fn build_store_and_instance(
@@ -308,16 +373,24 @@ impl ServerRadon for WasmServerRadon {
     }
 
     fn on_player_join(&self, player: &ServerPlayerContext, actions: &mut Vec<ServerCommandAction>) {
+        // Non-cancellable hook: there is no Deny channel, so fail-closed
+        // here means the hook's queued actions are dropped (already the
+        // behaviour on error) plus a warn log. See hook_error_result for
+        // the cancellable hooks.
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            self.warn_hook_error("radon_on_player_join");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_join")
-            && let Ok(typed) = func.typed::<i32, ()>(&store)
-            && typed.call(&mut store, player.entity_id).is_ok()
-        {
-            actions.extend(store.into_data().actions);
+        if let Some(func) = instance.get_func(&store, "radon_on_player_join") {
+            match func.typed::<i32, ()>(&store) {
+                Ok(typed) => match typed.call(&mut store, player.entity_id) {
+                    Ok(()) => actions.extend(store.into_data().actions),
+                    Err(_) => self.warn_hook_error("radon_on_player_join"),
+                },
+                Err(_) => self.warn_hook_error("radon_on_player_join"),
+            }
         }
     }
 
@@ -325,13 +398,17 @@ impl ServerRadon for WasmServerRadon {
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            self.warn_hook_error("radon_on_player_quit");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_quit")
-            && let Ok(typed) = func.typed::<i32, ()>(&store)
-            && typed.call(&mut store, player.entity_id).is_ok()
-        {
-            actions.extend(store.into_data().actions);
+        if let Some(func) = instance.get_func(&store, "radon_on_player_quit") {
+            match func.typed::<i32, ()>(&store) {
+                Ok(typed) => match typed.call(&mut store, player.entity_id) {
+                    Ok(()) => actions.extend(store.into_data().actions),
+                    Err(_) => self.warn_hook_error("radon_on_player_quit"),
+                },
+                Err(_) => self.warn_hook_error("radon_on_player_quit"),
+            }
         }
     }
 
@@ -344,20 +421,25 @@ impl ServerRadon for WasmServerRadon {
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            return self.hook_error_result("radon_on_player_chat");
+        };
+        let Some(func) = instance.get_func(&store, "radon_on_player_chat") else {
             return ServerEventResult::Allow;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_chat")
-            && let Ok(typed) = func.typed::<i32, i32>(&store)
-            && let Ok(res) = typed.call(&mut store, player.entity_id)
-        {
-            actions.extend(store.into_data().actions);
-            return if res == ACTION_CANCEL {
-                ServerEventResult::Cancel
-            } else {
-                ServerEventResult::Allow
-            };
+        let Ok(typed) = func.typed::<i32, i32>(&store) else {
+            return self.hook_error_result("radon_on_player_chat");
+        };
+        match typed.call(&mut store, player.entity_id) {
+            Ok(res) => {
+                actions.extend(store.into_data().actions);
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => self.hook_error_result("radon_on_player_chat"),
         }
-        ServerEventResult::Allow
     }
 
     fn on_block_break(
@@ -372,20 +454,25 @@ impl ServerRadon for WasmServerRadon {
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            return self.hook_error_result("radon_on_block_break");
+        };
+        let Some(func) = instance.get_func(&store, "radon_on_block_break") else {
             return ServerEventResult::Allow;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_block_break")
-            && let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store)
-            && let Ok(res) = typed.call(&mut store, (x, y, z, i32::from(state_id)))
-        {
-            actions.extend(store.into_data().actions);
-            return if res == ACTION_CANCEL {
-                ServerEventResult::Cancel
-            } else {
-                ServerEventResult::Allow
-            };
+        let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store) else {
+            return self.hook_error_result("radon_on_block_break");
+        };
+        match typed.call(&mut store, (x, y, z, i32::from(state_id))) {
+            Ok(res) => {
+                actions.extend(store.into_data().actions);
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => self.hook_error_result("radon_on_block_break"),
         }
-        ServerEventResult::Allow
     }
 
     fn on_block_place(
@@ -400,20 +487,25 @@ impl ServerRadon for WasmServerRadon {
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            return self.hook_error_result("radon_on_block_place");
+        };
+        let Some(func) = instance.get_func(&store, "radon_on_block_place") else {
             return ServerEventResult::Allow;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_block_place")
-            && let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store)
-            && let Ok(res) = typed.call(&mut store, (x, y, z, i32::from(state_id)))
-        {
-            actions.extend(store.into_data().actions);
-            return if res == ACTION_CANCEL {
-                ServerEventResult::Cancel
-            } else {
-                ServerEventResult::Allow
-            };
+        let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store) else {
+            return self.hook_error_result("radon_on_block_place");
+        };
+        match typed.call(&mut store, (x, y, z, i32::from(state_id))) {
+            Ok(res) => {
+                actions.extend(store.into_data().actions);
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => self.hook_error_result("radon_on_block_place"),
         }
-        ServerEventResult::Allow
     }
 
     fn on_player_damage(
@@ -425,31 +517,40 @@ impl ServerRadon for WasmServerRadon {
         let Ok((mut store, instance)) =
             self.build_store_and_instance(player.entity_id, player.username.clone())
         else {
+            return self.hook_error_result("radon_on_player_damage");
+        };
+        let Some(func) = instance.get_func(&store, "radon_on_player_damage") else {
             return ServerEventResult::Allow;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_damage")
-            && let Ok(typed) = func.typed::<(i32, f32), i32>(&store)
-            && let Ok(res) = typed.call(&mut store, (player.entity_id, amount))
-        {
-            actions.extend(store.into_data().actions);
-            return if res == ACTION_CANCEL {
-                ServerEventResult::Cancel
-            } else {
-                ServerEventResult::Allow
-            };
+        let Ok(typed) = func.typed::<(i32, f32), i32>(&store) else {
+            return self.hook_error_result("radon_on_player_damage");
+        };
+        match typed.call(&mut store, (player.entity_id, amount)) {
+            Ok(res) => {
+                actions.extend(store.into_data().actions);
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => self.hook_error_result("radon_on_player_damage"),
         }
-        ServerEventResult::Allow
     }
 
     fn on_server_tick(&self, tick: u64, actions: &mut Vec<ServerCommandAction>) {
         let Ok((mut store, instance)) = self.build_store_and_instance(0, String::new()) else {
+            self.warn_hook_error("radon_on_server_tick");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_server_tick")
-            && let Ok(typed) = func.typed::<i64, ()>(&store)
-            && typed.call(&mut store, tick as i64).is_ok()
-        {
-            actions.extend(store.into_data().actions);
+        if let Some(func) = instance.get_func(&store, "radon_on_server_tick") {
+            match func.typed::<i64, ()>(&store) {
+                Ok(typed) => match typed.call(&mut store, tick as i64) {
+                    Ok(()) => actions.extend(store.into_data().actions),
+                    Err(_) => self.warn_hook_error("radon_on_server_tick"),
+                },
+                Err(_) => self.warn_hook_error("radon_on_server_tick"),
+            }
         }
     }
 }
@@ -1042,5 +1143,71 @@ mod tests {
         let (res_allowed, actions_allowed) = mgr.dispatch_block_break(&ctx, 5, 64, 0, 1);
         assert_eq!(res_allowed, ServerEventResult::Allow);
         assert!(actions_allowed.is_empty());
+    }
+
+    /// Module exporting only `radon_on_block_break(i32, i32, i32, i32) -> i32`
+    /// whose body is `unreachable` (always traps).
+    fn trapping_block_break_wasm() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut push_sec = |id: u8, body: &[u8]| {
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        };
+        push_sec(1, &[1, 0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 0x01, 0x7F]);
+        push_sec(3, &[1, 0]);
+        let mut exp = vec![1, 20];
+        exp.extend_from_slice(b"radon_on_block_break");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_sec(7, &exp);
+        push_sec(10, &[1, 3, 0x00, 0x00, 0x0B]); // 1 body: locals=0, unreachable, end
+        out
+    }
+
+    #[test]
+    fn fail_closed_config_key_parsing() {
+        assert!(config_requests_fail_closed("fail_closed_hooks = true"));
+        assert!(config_requests_fail_closed("fail_closed = true\n"));
+        assert!(!config_requests_fail_closed("fail_closed_hooks = false"));
+        assert!(!config_requests_fail_closed("# fail_closed_hooks = true"));
+        assert!(!config_requests_fail_closed(""));
+    }
+
+    #[test]
+    fn wasm_server_radon_fail_closed_cancels_on_trap_only_when_opted_in() {
+        let ctx = ServerPlayerContext {
+            entity_id: 7,
+            username: "Steve".into(),
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            hp: 20.0,
+        };
+
+        // Default (fail-open): a trapping hook falls through to Allow.
+        let open = WasmServerRadon::from_bytes("trap-open", &trapping_block_break_wasm()).unwrap();
+        assert!(!open.fail_closed_hooks);
+        let mut mgr = ServerRadonManager::new();
+        mgr.register(Arc::new(open));
+        let (res, _) = mgr.dispatch_block_break(&ctx, 0, 64, 0, 1);
+        assert_eq!(res, ServerEventResult::Allow);
+
+        // Opted in via its radonfig string: the same trap cancels.
+        let closed = WasmServerRadon::from_bytes_with_config(
+            "trap-closed",
+            &trapping_block_break_wasm(),
+            "fail_closed_hooks = true".into(),
+        )
+        .unwrap();
+        assert!(closed.fail_closed_hooks);
+        let mut mgr = ServerRadonManager::new();
+        mgr.register(Arc::new(closed));
+        let (res, _) = mgr.dispatch_block_break(&ctx, 0, 64, 0, 1);
+        assert_eq!(res, ServerEventResult::Cancel);
+
+        // A hook the guest does not export is not an error: still Allow
+        // (this radon has no radon_on_player_chat export).
+        let (res, _) = mgr.dispatch_chat(&ctx, "hello");
+        assert_eq!(res, ServerEventResult::Allow);
     }
 }

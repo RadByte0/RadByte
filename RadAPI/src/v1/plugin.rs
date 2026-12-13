@@ -6,6 +6,14 @@ pub use rad_core::radon_abi::{
 };
 
 /// Safe Rust wrapper around the versioned [`RadonHostVTable`].
+///
+/// `Send`/`Sync` contract: this wrapper is `Clone + Copy` and the
+/// `unsafe impl Send/Sync` below promise that the host behind
+/// `handle`/`vtable` is safe to share and call from any thread — every
+/// vtable function reachable through a shared `&RadonHost` may be invoked
+/// concurrently. Hosts whose backing state is not thread-safe must not be
+/// wrapped (or must synchronize internally) before handing the vtable to
+/// a radon. The vtable must also outlive every clone of this wrapper.
 #[derive(Clone, Copy)]
 pub struct RadonHost {
     handle: RadonHostHandle,
@@ -15,25 +23,83 @@ pub struct RadonHost {
 unsafe impl Send for RadonHost {}
 unsafe impl Sync for RadonHost {}
 
+/// Returns `true` when `vtable` is non-null, was allocated for at least
+/// [`size_of::<RadonHostVTable>()`] bytes, and targets this crate's
+/// `RAD_API_VERSION`.
+fn vtable_is_supported(vtable: *const RadonHostVTable) -> bool {
+    if vtable.is_null() {
+        return false;
+    }
+    // SAFETY: the caller guarantees `vtable` is readable for at least the
+    // leading `struct_size`/`api_version` fields (offsets 0 and 4).
+    let vtable = unsafe { &*vtable };
+    (vtable.struct_size as usize) >= std::mem::size_of::<RadonHostVTable>()
+        && vtable.api_version == RAD_API_VERSION
+}
+
 impl RadonHost {
-    /// Wraps a raw host handle and vtable pointer.
+    /// Wraps a raw host handle and vtable pointer after validation.
+    ///
+    /// Returns `None` when `vtable` is null, advertises a
+    /// `struct_size` smaller than [`size_of::<RadonHostVTable>()`], or
+    /// targets an unsupported `api_version` (see [`RAD_API_VERSION`]).
+    /// Prefer this over the infallible [`from_raw`](Self::from_raw) when
+    /// the caller can handle rejection.
     ///
     /// # Safety
-    /// `vtable` must be non-null and valid for the lifetime of `self`.
+    /// `vtable` (when non-null) must be valid for the lifetime of the
+    /// returned wrapper, and the host behind `handle` must honour the
+    /// `Send`/`Sync` contract documented on the struct.
     #[must_use]
-    pub const unsafe fn from_raw(handle: RadonHostHandle, vtable: *const RadonHostVTable) -> Self {
-        Self { handle, vtable }
+    pub unsafe fn try_from_raw(
+        handle: RadonHostHandle,
+        vtable: *const RadonHostVTable,
+    ) -> Option<Self> {
+        vtable_is_supported(vtable).then_some(Self { handle, vtable })
     }
 
-    /// Returns the host capability bitflags (`capabilities::*`).
+    /// Wraps a raw host handle and vtable pointer.
+    ///
+    /// The vtable is validated exactly as in
+    /// [`try_from_raw`](Self::try_from_raw); when validation fails the
+    /// returned host is *inert* — `capabilities()` is `0` and every host
+    /// function is a no-op — rather than dereferencing a bad vtable. This
+    /// keeps the historical infallible signature for existing callers;
+    /// new code should prefer `try_from_raw` and reject bad hosts
+    /// explicitly. (No longer `const`: validation reads the vtable.)
+    ///
+    /// # Safety
+    /// `vtable` (when non-null) must be valid for the lifetime of `self`,
+    /// and the host behind `handle` must honour the `Send`/`Sync` contract
+    /// documented on the struct.
+    #[must_use]
+    pub unsafe fn from_raw(handle: RadonHostHandle, vtable: *const RadonHostVTable) -> Self {
+        if vtable_is_supported(vtable) {
+            Self { handle, vtable }
+        } else {
+            Self {
+                handle,
+                vtable: std::ptr::null(),
+            }
+        }
+    }
+
+    /// Returns the validated vtable, or `None` for an inert host
+    /// (see [`from_raw`](Self::from_raw)).
+    fn vtable_ref(&self) -> Option<&RadonHostVTable> {
+        vtable_is_supported(self.vtable).then(|| unsafe { &*self.vtable })
+    }
+
+    /// Returns the host capability bitflags (`capabilities::*`), or `0`
+    /// for an inert host built from an invalid vtable.
     #[must_use]
     pub fn capabilities(&self) -> u32 {
-        unsafe { (*self.vtable).capabilities }
+        self.vtable_ref().map_or(0, |vtable| vtable.capabilities)
     }
 
     /// Sends a chat message to `player` (or broadcasts if `player` is empty).
     pub fn send_chat(&self, player: &str, msg: &str) {
-        if let Some(f) = unsafe { (*self.vtable).send_chat } {
+        if let Some(f) = self.vtable_ref().and_then(|vtable| vtable.send_chat) {
             unsafe {
                 f(
                     self.handle,
@@ -46,7 +112,7 @@ impl RadonHost {
 
     /// Kicks `player` with `reason`.
     pub fn kick_player(&self, player: &str, reason: &str) {
-        if let Some(f) = unsafe { (*self.vtable).kick_player } {
+        if let Some(f) = self.vtable_ref().and_then(|vtable| vtable.kick_player) {
             unsafe {
                 f(
                     self.handle,
@@ -59,7 +125,7 @@ impl RadonHost {
 
     /// Registers a chat command name with the host.
     pub fn register_command(&self, command: &str) {
-        if let Some(f) = unsafe { (*self.vtable).register_command } {
+        if let Some(f) = self.vtable_ref().and_then(|vtable| vtable.register_command) {
             unsafe { f(self.handle, RadonStrView::from_str(command)) };
         }
     }
@@ -67,7 +133,7 @@ impl RadonHost {
     /// Reads `radonfigs/<name>.toml` into a UTF-8 `String`, if present.
     #[must_use]
     pub fn read_radonfig(&self, name: &str) -> Option<String> {
-        let f = unsafe { (*self.vtable).read_radonfig }?;
+        let f = self.vtable_ref()?.read_radonfig?;
         let mut buf = vec![0u8; 64 * 1024];
         let written = unsafe {
             f(
@@ -100,7 +166,7 @@ impl RadonHost {
     }
 
     fn log(&self, level: u8, msg: &str) {
-        if let Some(f) = unsafe { (*self.vtable).log } {
+        if let Some(f) = self.vtable_ref().and_then(|vtable| vtable.log) {
             unsafe { f(self.handle, level, RadonStrView::from_str(msg)) };
         }
     }
@@ -235,5 +301,63 @@ mod tests {
         assert_eq!(g.commands, vec!["hello"]);
         assert_eq!(g.chats, vec![("PI3AHUHA".to_owned(), "hi".to_owned())]);
         assert_eq!(g.logs, vec![(0, "loaded".to_owned())]);
+    }
+
+    fn bare_vtable() -> RadonHostVTable {
+        RadonHostVTable {
+            struct_size: std::mem::size_of::<RadonHostVTable>() as u32,
+            api_version: RAD_API_VERSION,
+            capabilities: capabilities::SERVER,
+            send_chat: Some(mock_send_chat),
+            kick_player: None,
+            register_command: Some(mock_register_command),
+            read_radonfig: None,
+            log: Some(mock_log),
+        }
+    }
+
+    #[test]
+    fn from_raw_rejects_null_small_and_wrong_version_vtables() {
+        let mock = Mutex::new(MockHostState::default());
+        let handle = RadonHostHandle {
+            ptr: (&raw const mock).cast::<c_void>().cast_mut(),
+        };
+
+        // Null vtable: hard rejection via try_from_raw, inert via from_raw.
+        assert!(unsafe { RadonHost::try_from_raw(handle, std::ptr::null()) }.is_none());
+        let inert = unsafe { RadonHost::from_raw(handle, std::ptr::null()) };
+        assert_eq!(inert.capabilities(), 0);
+        inert.send_chat("PI3AHUHA", "must not reach host");
+        inert.register_command("must not reach host");
+        assert_eq!(inert.read_radonfig("template"), None);
+
+        // Undersized struct: the host may only have allocated the prefix.
+        let small = RadonHostVTable {
+            struct_size: 4,
+            ..bare_vtable()
+        };
+        assert!(unsafe { RadonHost::try_from_raw(handle, &raw const small) }.is_none());
+        let inert = unsafe { RadonHost::from_raw(handle, &raw const small) };
+        assert_eq!(inert.capabilities(), 0);
+
+        // Wrong API version.
+        let future = RadonHostVTable {
+            api_version: RAD_API_VERSION + 1,
+            ..bare_vtable()
+        };
+        assert!(unsafe { RadonHost::try_from_raw(handle, &raw const future) }.is_none());
+
+        // A larger (append-only future) struct_size remains acceptable.
+        let grown = RadonHostVTable {
+            struct_size: (std::mem::size_of::<RadonHostVTable>() + 16) as u32,
+            ..bare_vtable()
+        };
+        let host = unsafe { RadonHost::try_from_raw(handle, &raw const grown) }
+            .expect("append-only larger vtable should validate");
+        assert_eq!(host.capabilities(), capabilities::SERVER);
+
+        // None of the inert hosts above reached the mock host.
+        let g = mock.lock().unwrap();
+        assert!(g.commands.is_empty() && g.chats.is_empty() && g.logs.is_empty());
     }
 }

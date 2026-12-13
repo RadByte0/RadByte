@@ -49,7 +49,10 @@ impl RadonStrView {
     /// `self.ptr` must be valid for `self.len` bytes for the returned lifetime.
     #[must_use]
     pub unsafe fn as_str<'a>(&self) -> &'a str {
-        if self.ptr.is_null() || self.len == 0 {
+        // Sanity cap mirroring v26_3 `read_utf8_slice` / RadON abi:
+        // a corrupt length must never form a huge slice (plan 3.10).
+        const MAX_RADON_STR_VIEW_LEN: usize = 16 * 1024 * 1024;
+        if self.ptr.is_null() || self.len == 0 || self.len > MAX_RADON_STR_VIEW_LEN {
             return "";
         }
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };

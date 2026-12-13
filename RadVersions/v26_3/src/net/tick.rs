@@ -117,9 +117,27 @@ pub enum TickPhase {
 /// Synchronous callback for the active tick and its trailing boundary.
 pub type TickHook = Box<dyn FnMut(TickPhase, u64, Option<&HostContext>) + Send>;
 
+/// Total byte budget for the host state-blob store across all keys
+/// (`256 MiB`, matching the per-value cap in `set_state_blob` and the
+/// documented blob-store size in `logic_abi`). Puts that would push the
+/// cumulative total over this budget are rejected.
+const MAX_BLOB_STORE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Returns the blob-store total after replacing `old_len` bytes under a key
+/// with `new_len` bytes, or `None` when that would exceed `cap`.
+fn blob_total_after_put(total: usize, old_len: usize, new_len: usize, cap: usize) -> Option<usize> {
+    total
+        .checked_sub(old_len)?
+        .checked_add(new_len)
+        .filter(|new_total| *new_total <= cap)
+}
+
 struct HostServices<'a> {
     players: &'a FxHashMap<i32, PlayerSession>,
     blobs: &'a mut rustc_hash::FxHashMap<Vec<u8>, Vec<u8>>,
+    /// Cumulative bytes currently held in `blobs` (kept in sync by
+    /// `set_state_blob` so the total quota is O(1) per put).
+    blobs_total_bytes: &'a mut usize,
 }
 
 unsafe extern "C" fn get_state_blob(
@@ -157,12 +175,23 @@ unsafe extern "C" fn set_state_blob(context: *mut c_void, key: ByteView, value: 
     // trusted DLL lends readable, non-retained key and value slices.
     let services = unsafe { &mut *context.cast::<HostServices<'_>>() };
     let key = unsafe { std::slice::from_raw_parts(key.ptr, key.len) };
+    // Enforce the cumulative store quota before copying the value in.
+    let old_len = services.blobs.get(key).map_or(0, Vec::len);
+    let Some(new_total) = blob_total_after_put(
+        *services.blobs_total_bytes,
+        old_len,
+        value.len,
+        MAX_BLOB_STORE_BYTES,
+    ) else {
+        return false;
+    };
     let value = if value.len == 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(value.ptr, value.len) }
     };
     services.blobs.insert(key.to_vec(), value.to_vec());
+    *services.blobs_total_bytes = new_total;
     true
 }
 
@@ -234,6 +263,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ka_seq: i64 = 1;
         let mut blobs = FxHashMap::default();
+        let mut blobs_total_bytes = 0usize;
 
         loop {
             tokio::select! {
@@ -306,6 +336,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 let mut services = HostServices {
                     players: &players,
                     blobs: &mut blobs,
+                    blobs_total_bytes: &mut blobs_total_bytes,
                 };
                 let context = HostContext {
                     ctx: std::ptr::from_mut(&mut services).cast(),
@@ -616,9 +647,12 @@ pub(crate) fn spawn_tick_loop_with_hook(
             if let Some(hook) = hook.as_mut() {
                 // Isolate checkpoint writes and prevent failed candidates
                 // from emitting packets or disconnecting live sessions.
+                let mut scratch_blobs = FxHashMap::default();
+                let mut scratch_blobs_total_bytes = 0usize;
                 let mut services = HostServices {
                     players: &FxHashMap::default(),
-                    blobs: &mut FxHashMap::default(),
+                    blobs: &mut scratch_blobs,
+                    blobs_total_bytes: &mut scratch_blobs_total_bytes,
                 };
                 let context = HostContext {
                     ctx: std::ptr::from_mut(&mut services).cast(),
@@ -1809,5 +1843,55 @@ mod tests {
                 "packet id {id:#x} must not produce a tick input"
             );
         }
+    }
+
+    #[test]
+    fn blob_store_quota_accounts_for_replacements() {
+        // Pure accounting: replacing a key frees its old length first.
+        assert_eq!(blob_total_after_put(0, 0, 10, 100), Some(10));
+        assert_eq!(blob_total_after_put(10, 10, 25, 100), Some(25));
+        assert_eq!(blob_total_after_put(90, 0, 10, 100), Some(100));
+        assert_eq!(blob_total_after_put(90, 0, 11, 100), None);
+        assert_eq!(blob_total_after_put(100, 40, 40, 100), Some(100));
+        assert_eq!(blob_total_after_put(100, 40, 41, 100), None);
+
+        // End-to-end through the FFI setter with a pre-filled total (no
+        // 256 MiB allocation needed to exercise the rejection path).
+        let players = FxHashMap::default();
+        let mut blobs = FxHashMap::default();
+        let mut total = MAX_BLOB_STORE_BYTES;
+        let key = b"k";
+        let value = b"v";
+        let view = |s: &[u8]| ByteView {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        };
+        {
+            let mut services = HostServices {
+                players: &players,
+                blobs: &mut blobs,
+                blobs_total_bytes: &mut total,
+            };
+            let ctx = std::ptr::from_mut(&mut services).cast::<c_void>();
+            assert!(!unsafe { set_state_blob(ctx, view(key), view(value)) });
+            assert!(services.blobs.is_empty());
+        }
+
+        // Once under quota the same put succeeds and updates the total.
+        total = MAX_BLOB_STORE_BYTES - 1;
+        {
+            let mut services = HostServices {
+                players: &players,
+                blobs: &mut blobs,
+                blobs_total_bytes: &mut total,
+            };
+            let ctx = std::ptr::from_mut(&mut services).cast::<c_void>();
+            assert!(unsafe { set_state_blob(ctx, view(key), view(value)) });
+            assert_eq!(
+                services.blobs.get(key.as_slice()).map(Vec::as_slice),
+                Some(value.as_slice())
+            );
+        }
+        assert_eq!(total, MAX_BLOB_STORE_BYTES);
     }
 }

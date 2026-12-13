@@ -43,6 +43,42 @@ fn default_wasm_limits() -> StoreLimits {
         .build()
 }
 
+/// Environment variable that enables fail-closed hook errors globally
+/// (`RADBYTE_RADON_FAIL_CLOSED=1` or `=true`), for operators who cannot
+/// edit individual radonfigs.
+const FAIL_CLOSED_ENV_VAR: &str = "RADBYTE_RADON_FAIL_CLOSED";
+
+/// Whether a `radonfigs/<name>.toml` string opts this radon into
+/// fail-closed hooks via a top-level `fail_closed_hooks = true` line
+/// (`fail_closed = true` is accepted as an alias). The config string is
+/// otherwise opaque to the host (it is forwarded to the guest via
+/// `rad_get_config`), so this is a deliberately small line scan instead
+/// of a schema change to the shared manifest type.
+fn config_requests_fail_closed(config: &str) -> bool {
+    config.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        let value = value.trim().trim_matches('"');
+        matches!(key.trim(), "fail_closed_hooks" | "fail_closed")
+            && (value.eq_ignore_ascii_case("true") || value == "1")
+    })
+}
+
+fn env_requests_fail_closed() -> bool {
+    matches!(
+        std::env::var(FAIL_CLOSED_ENV_VAR).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
+/// Fail-closed is opt-in per radon (its radonfig key) or globally (the
+/// env var); the default remains fail-open for backwards compatibility.
+fn radon_fail_closed(config: &str) -> bool {
+    config_requests_fail_closed(config) || env_requests_fail_closed()
+}
+
 /// Built-in declarative host-routing radon loaded from `radons/*.toml` manifests.
 struct HostRouteRadon {
     name: String,
@@ -95,6 +131,11 @@ struct WasmHostState {
 pub struct WasmRadon {
     name: String,
     config: String,
+    /// When `true`, a hook that traps, exhausts fuel, or fails to start
+    /// denies the connection instead of falling through to `Continue`.
+    /// A hook the guest simply does not export is not an error and still
+    /// continues. See [`radon_fail_closed`].
+    fail_closed_hooks: bool,
     engine: Engine,
     module: Module,
     /// Host-function linker built once at load; `instantiate` takes
@@ -122,10 +163,12 @@ impl WasmRadon {
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
         let linker = Self::build_linker(&engine);
+        let fail_closed_hooks = radon_fail_closed(&config);
 
         Ok(Self {
             name: name.into(),
             config,
+            fail_closed_hooks,
             engine,
             module,
             linker,
@@ -180,24 +223,30 @@ impl WasmRadon {
         linker
     }
 
+    /// Runs one hook and returns `(code, deny_reason, errored)`.
+    /// `errored` distinguishes "the guest exported this hook but it
+    /// trapped / ran out of fuel / failed to start" from "the guest does
+    /// not export this hook at all" (`code == None`, `errored == false`),
+    /// which is what makes fail-closed denial safe for partial radons.
     fn call_hook(
         &self,
         host_state: WasmHostState,
         fn_name: &str,
         args: &[i32],
-    ) -> (Option<i32>, Option<String>) {
+    ) -> (Option<i32>, Option<String>, bool) {
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.limits);
         if store.set_fuel(WASM_HOOK_FUEL).is_err() {
-            return (None, None);
+            return (None, None, true);
         }
         let Ok(pre) = self.linker.instantiate(&mut store, &self.module) else {
-            return (None, None);
+            return (None, None, true);
         };
         let Ok(instance) = pre.start(&mut store) else {
-            return (None, None);
+            return (None, None, true);
         };
 
+        let present = instance.get_func(&store, fn_name).is_some();
         let code = match args.len() {
             1 => instance
                 .get_typed_func::<i32, i32>(&store, fn_name)
@@ -209,8 +258,9 @@ impl WasmRadon {
                 .and_then(|f| f.call(&mut store, (args[0], args[1], args[2])).ok()),
             _ => None,
         };
+        let errored = present && code.is_none();
 
-        (code, store.into_data().deny_reason)
+        (code, store.into_data().deny_reason, errored)
     }
 }
 
@@ -280,7 +330,7 @@ impl ProxyRadon for WasmRadon {
             deny_reason: None,
             limits: default_wasm_limits(),
         };
-        let (code, reason) = self.call_hook(
+        let (code, reason, errored) = self.call_hook(
             state,
             "radon_on_handshake",
             &[
@@ -296,6 +346,19 @@ impl ProxyRadon for WasmRadon {
                 )
                 .color("red"),
             ),
+            _ if errored && self.fail_closed_hooks => {
+                warn!(
+                    radon = %self.name,
+                    hook = "radon_on_handshake",
+                    "wasm radon hook errored; denying connection (fail-closed)"
+                );
+                RadonAction::Deny(
+                    TextComponent::text(
+                        reason.unwrap_or_else(|| "Connection rejected: radon hook failed.".into()),
+                    )
+                    .color("red"),
+                )
+            }
             _ => RadonAction::Continue,
         }
     }
@@ -314,7 +377,8 @@ impl ProxyRadon for WasmRadon {
             deny_reason: None,
             limits: default_wasm_limits(),
         };
-        let (code, reason) = self.call_hook(state, "radon_on_login", &[ctx.online_players]);
+        let (code, reason, errored) =
+            self.call_hook(state, "radon_on_login", &[ctx.online_players]);
         match code {
             Some(1) => RadonAction::Deny(
                 TextComponent::text(
@@ -322,6 +386,19 @@ impl ProxyRadon for WasmRadon {
                 )
                 .color("red"),
             ),
+            _ if errored && self.fail_closed_hooks => {
+                warn!(
+                    radon = %self.name,
+                    hook = "radon_on_login",
+                    "wasm radon hook errored; denying login (fail-closed)"
+                );
+                RadonAction::Deny(
+                    TextComponent::text(
+                        reason.unwrap_or_else(|| "Login rejected: radon hook failed.".into()),
+                    )
+                    .color("red"),
+                )
+            }
             _ => RadonAction::Continue,
         }
     }
@@ -803,5 +880,87 @@ mod tests {
             manager.dispatch_handshake(ctx, &ok_hs),
             RadonAction::Continue
         );
+    }
+
+    /// Module exporting only `radon_on_handshake(i32, i32, i32) -> i32`
+    /// whose body is `unreachable` (always traps).
+    fn trapping_handshake_wasm() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut push_sec = |id: u8, body: &[u8]| {
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        };
+        push_sec(1, &[1, 0x60, 3, 0x7F, 0x7F, 0x7F, 0x01, 0x7F]);
+        push_sec(3, &[1, 0]);
+        let mut exp = vec![1, 18];
+        exp.extend_from_slice(b"radon_on_handshake");
+        exp.extend_from_slice(&[0x00, 0x00]);
+        push_sec(7, &exp);
+        push_sec(10, &[1, 3, 0x00, 0x00, 0x0B]); // 1 body: locals=0, unreachable, end
+        out
+    }
+
+    #[test]
+    fn fail_closed_config_key_parsing() {
+        assert!(config_requests_fail_closed("fail_closed_hooks = true"));
+        assert!(config_requests_fail_closed("fail_closed = true\n"));
+        assert!(config_requests_fail_closed(
+            "greeting = \"hi\"\nfail_closed_hooks=true # enforce"
+        ));
+        assert!(!config_requests_fail_closed("fail_closed_hooks = false"));
+        assert!(!config_requests_fail_closed("# fail_closed_hooks = true"));
+        assert!(!config_requests_fail_closed("other_key = true"));
+        assert!(!config_requests_fail_closed(""));
+    }
+
+    #[test]
+    fn wasm_radon_fail_closed_denies_on_trap_only_when_opted_in() {
+        let ctx = RadonContext {
+            peer_addr: "127.0.0.1:50000".parse().unwrap(),
+            online_players: 0,
+        };
+        let hs = Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "play.radbyte.xyz".into(),
+            server_port: 25565,
+            next_state: ConnectionState::Login,
+        };
+
+        // Default (fail-open): a trapping hook falls through to Continue.
+        let open = WasmRadon::from_bytes("trap-open", &trapping_handshake_wasm()).unwrap();
+        assert!(!open.fail_closed_hooks);
+        let mut manager = RadonManager::new();
+        manager.register(open);
+        assert!(matches!(
+            manager.dispatch_handshake(ctx, &hs),
+            RadonAction::Continue
+        ));
+
+        // Opted in via its radonfig string: the same trap denies.
+        let closed = WasmRadon::from_bytes_with_config(
+            "trap-closed",
+            &trapping_handshake_wasm(),
+            "fail_closed_hooks = true".into(),
+        )
+        .unwrap();
+        assert!(closed.fail_closed_hooks);
+        let mut manager = RadonManager::new();
+        manager.register(closed);
+        assert!(matches!(
+            manager.dispatch_handshake(ctx, &hs),
+            RadonAction::Deny(_)
+        ));
+
+        // A hook the guest does not export is not an error: still Continue
+        // (this radon has no radon_on_login export).
+        let login = LoginStart {
+            username: "Steve".into(),
+            player_uuid: uuid::Uuid::nil(),
+        };
+        assert!(matches!(
+            manager.dispatch_login(ctx, &hs, &login),
+            RadonAction::Continue
+        ));
     }
 }

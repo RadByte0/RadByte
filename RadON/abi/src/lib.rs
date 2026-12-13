@@ -34,11 +34,16 @@ impl RadSlice {
 
     /// Converts this slice to `&str` if non-null and valid UTF-8.
     ///
+    /// Slices longer than `16 MiB` are treated as empty without being
+    /// dereferenced, mirroring the `read_utf8_slice` sanity cap in the
+    /// version-library ABI so a bogus claimed length cannot drive an
+    /// out-of-bounds read.
+    ///
     /// # Safety
     /// `self.ptr` must be valid for `self.len` bytes for the returned lifetime.
     #[must_use]
     pub unsafe fn as_str<'a>(&self) -> &'a str {
-        if self.ptr.is_null() || self.len == 0 {
+        if self.ptr.is_null() || self.len == 0 || self.len > 16 * 1024 * 1024 {
             return "";
         }
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
@@ -214,5 +219,17 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn slice_as_str_rejects_oversized_len_without_dereferencing() {
+        let slice = RadSlice {
+            ptr: b"x".as_ptr(),
+            len: 16 * 1024 * 1024 + 1,
+        };
+        // SAFETY: the oversized length is rejected before any dereference.
+        assert_eq!(unsafe { slice.as_str() }, "");
+        let ok = RadSlice::from_str("demo");
+        assert_eq!(unsafe { ok.as_str() }, "demo");
     }
 }
