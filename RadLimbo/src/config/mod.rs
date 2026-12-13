@@ -127,7 +127,7 @@ impl Default for LimboConfigFile {
     fn default() -> Self {
         Self {
             config_version: LIMBO_CONFIG_VERSION,
-            bind_addr: "0.0.0.0:25566".into(),
+            bind_addr: "127.0.0.1:25566".into(),
             server_ip: None,
             server_port: None,
             tcp_fast_open: false,
@@ -157,6 +157,22 @@ impl Default for LimboConfigFile {
             schematic_path: String::new(),
         }
     }
+}
+
+/// True when `addr` is loopback (incl. IPv4-mapped IPv6 loopback).
+fn is_loopback_bind(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// True when direct logins are unverified (`forwarding_mode = none`) yet
+/// reachable from non-local peers, so any username can be impersonated.
+fn should_warn_direct_login(bind_addr: SocketAddr, mode: LimboForwardingMode) -> bool {
+    mode == LimboForwardingMode::None && !is_loopback_bind(bind_addr)
 }
 
 /// Validated runtime configuration for `RadLimbo`.
@@ -261,6 +277,12 @@ impl LimboConfig {
         };
         let port = file.server_port.unwrap_or_else(|| base_addr.port());
         let bind_addr = SocketAddr::new(ip, port);
+        if should_warn_direct_login(bind_addr, file.forwarding_mode) {
+            tracing::warn!(
+                %bind_addr,
+                "forwarding_mode=none on a non-loopback bind: anyone who can reach this port can log in directly with any username (the offline UUID is derived from the name), impersonating any player. Keep RadLimbo behind RadProxy/a private network or set a forwarding mode; backend ports must never be public."
+            );
+        }
         let metrics_bind_addr = match file
             .metrics_bind_addr
             .as_deref()
@@ -388,7 +410,7 @@ fn write_limbo_toml(file: &LimboConfigFile) -> String {
     let base_addr: SocketAddr = file
         .bind_addr
         .parse()
-        .unwrap_or_else(|_| "0.0.0.0:25566".parse().unwrap());
+        .unwrap_or_else(|_| "127.0.0.1:25566".parse().unwrap());
     let server_ip = file
         .server_ip
         .as_deref()
@@ -648,7 +670,7 @@ fn read_limbo_properties(raw: &str) -> Result<LimboConfigFile, String> {
         let default_addr: SocketAddr = cfg
             .bind_addr
             .parse()
-            .unwrap_or_else(|_| "0.0.0.0:25566".parse().unwrap());
+            .unwrap_or_else(|_| "127.0.0.1:25566".parse().unwrap());
         let ip = server_ip
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_addr.ip().to_string());
@@ -681,9 +703,33 @@ mod tests {
     #[test]
     fn default_limbo_config_validates() {
         let cfg = LimboConfig::from_file_struct(LimboConfigFile::default()).unwrap();
-        assert_eq!(cfg.bind_addr, "0.0.0.0:25566".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "127.0.0.1:25566".parse().unwrap());
         assert_eq!(cfg.forwarding_mode, LimboForwardingMode::None);
         assert_eq!(cfg.game_mode, 3);
+    }
+
+    #[test]
+    fn direct_login_warning_only_for_none_on_non_loopback_bind() {
+        assert!(should_warn_direct_login(
+            "0.0.0.0:25566".parse().unwrap(),
+            LimboForwardingMode::None
+        ));
+        assert!(should_warn_direct_login(
+            "192.168.1.10:25566".parse().unwrap(),
+            LimboForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "127.0.0.1:25566".parse().unwrap(),
+            LimboForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "[::1]:25566".parse().unwrap(),
+            LimboForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "0.0.0.0:25566".parse().unwrap(),
+            LimboForwardingMode::Modern
+        ));
     }
 
     #[test]
@@ -692,7 +738,7 @@ mod tests {
         let props = write_limbo_properties(&defaults).unwrap();
         let parsed = read_limbo_properties(&props).unwrap();
         let cfg = LimboConfig::from_file_struct(parsed).unwrap();
-        assert_eq!(cfg.bind_addr, "0.0.0.0:25566".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "127.0.0.1:25566".parse().unwrap());
         assert_eq!(cfg.game_mode, 3);
         assert_eq!(cfg.view_distance, 2);
     }

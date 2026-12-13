@@ -18,7 +18,7 @@ use rad_core::registry_provider::{
 };
 use rad_core::version_package::LoadedVersionPackage;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::config::LimboConfig;
 use crate::net::{LimboState, handle_connection};
@@ -27,6 +27,24 @@ use crate::net::{LimboState, handle_connection};
 static GLOBAL: MiMalloc = MiMalloc;
 
 struct LimboPackageProvider(Arc<LoadedVersionPackage>);
+
+/// Accepted TCP connections allowed per configured player slot.
+///
+/// Headroom above `max_players` covers status pings and in-flight logins
+/// that have not claimed a player slot yet. The result is floored so small
+/// servers still serve status pings, and capped at the RadProxy global
+/// connection cap (8192) so a huge `max_players` cannot unbound tasks.
+const CONNECTIONS_PER_PLAYER_SLOT: usize = 4;
+const MIN_CONNECTION_LIMIT: usize = 16;
+const MAX_CONNECTION_LIMIT: usize = 8192;
+
+/// Derives the global connection-semaphore size from `max_players`.
+fn connection_limit(max_players: i32) -> usize {
+    usize::try_from(max_players.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(CONNECTIONS_PER_PLAYER_SLOT)
+        .clamp(MIN_CONNECTION_LIMIT, MAX_CONNECTION_LIMIT)
+}
 
 impl RegistryProvider for LimboPackageProvider {
     fn metadata(&self) -> VersionMetadata {
@@ -69,7 +87,7 @@ fn main() {
             rad_core::app::launcher::format_startup_metadata(
                 rad_core::app::launcher::LauncherKind::Limbo,
                 env!("CARGO_PKG_VERSION"),
-                "0.0.0.0:25566",
+                "127.0.0.1:25566",
                 3,
                 "mc=26.3"
             )
@@ -165,6 +183,10 @@ async fn async_main() {
     let forwarding = cfg.forwarding_mode;
     let tcp_fast_open = cfg.tcp_fast_open;
     let metrics_bind_addr = cfg.metrics_bind_addr;
+    // Global connection cap derived from the (startup) `max_players`;
+    // a `reload` does not resize it, matching the fixed-at-startup cap
+    // pattern used by RadProxy.
+    let max_connections = connection_limit(cfg.max_players);
     let state = Arc::new(LimboState::with_registry_provider(cfg, registry_provider));
 
     if let Some(metrics_addr) = metrics_bind_addr {
@@ -189,6 +211,11 @@ async fn async_main() {
     );
     println!("{ready_line}");
 
+    // Bound concurrent connection tasks (incl. half-open logins) like
+    // RadProxy: each spawned task holds one owned permit for its whole
+    // lifetime; when saturated, freshly accepted streams are dropped.
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
+
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     rad_core::console_ui::spawn_command_reader(move |line| cmd_tx.send(line).is_ok());
     let mut auto_restart_poll = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -201,12 +228,24 @@ async fn async_main() {
                     .online_players
                     .load(std::sync::atomic::Ordering::Relaxed);
                 if rad_core::auto_update::should_auto_restart_now(&rad_cfg_path, online_players) {
-                    info!(online_players, "auto-update threshold met; restarting RadLimbo to apply update...");
-                    drop(listener);
-                    if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
-                        error!(error = %e, "failed to apply staged update");
+                    info!(online_players, "auto-update threshold met; verifying staged RadLimbo update before restart...");
+                    // Fail-closed apply-time verification (plan §1.4):
+                    // never apply an unverified staged binary.
+                    match tokio::task::spawn_blocking(auto_update::verify_staged_for_apply).await {
+                        Ok(Ok(())) => {
+                            drop(listener);
+                            if let Err(e) = rad_core::auto_update::apply_staged_binary_and_restart() {
+                                error!(error = %e, "failed to apply staged update");
+                            }
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            error!(error = %e, "staged update verification failed; not applying");
+                        }
+                        Err(e) => {
+                            error!(error = %e, "staged update verification task failed; not applying");
+                        }
                     }
-                    break;
                 }
             }
             Some(line) = cmd_rx.recv() => {
@@ -292,13 +331,24 @@ async fn async_main() {
                                     "{}",
                                     rad_core::app::launcher::format_update_applying("RadLimbo")
                                 );
-                                drop(listener);
-                                if let Err(e) =
-                                    rad_core::auto_update::apply_staged_binary_and_restart()
-                                {
-                                    error!(error = %e, "failed to apply staged update");
+                                // Fail-closed apply-time verification (plan §1.4).
+                                match tokio::task::spawn_blocking(auto_update::verify_staged_for_apply).await {
+                                    Ok(Ok(())) => {
+                                        drop(listener);
+                                        if let Err(e) =
+                                            rad_core::auto_update::apply_staged_binary_and_restart()
+                                        {
+                                            error!(error = %e, "failed to apply staged update");
+                                        }
+                                        break;
+                                    }
+                                    Ok(Err(e)) => {
+                                        error!(error = %e, "staged update verification failed; not applying");
+                                    }
+                                    Err(e) => {
+                                        error!(error = %e, "staged update verification task failed; not applying");
+                                    }
                                 }
-                                break;
                             }
                             Ok(false) => {
                                 info!(
@@ -342,10 +392,18 @@ async fn async_main() {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            handle_connection(stream, peer_addr, st).await;
-                        });
+                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(stream, peer_addr, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                debug!(%peer_addr, "limbo connection cap reached; dropping connection");
+                            }
+                        }
                     }
                     Err(e) => {
                         error!(error = %e, "accept error");
@@ -437,4 +495,19 @@ fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboS
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_limit;
+
+    #[test]
+    fn connection_limit_derives_from_max_players_with_floor_and_cap() {
+        assert_eq!(connection_limit(1), 16);
+        assert_eq!(connection_limit(0), 16);
+        assert_eq!(connection_limit(-5), 16);
+        assert_eq!(connection_limit(100), 400);
+        assert_eq!(connection_limit(1000), 4000);
+        assert_eq!(connection_limit(i32::MAX), 8192);
+    }
 }

@@ -221,7 +221,14 @@ pub(super) async fn verify_forwarding(
 }
 
 fn validate_player_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() || name.encode_utf16().count() > 16 || name.chars().any(char::is_control) {
+    // Same rule as RadProxy's pre-auth validation: 1..=16 ASCII
+    // alphanumerics or '_'. This rejects spaces, '.', '-', '§', and any
+    // non-ASCII/unicode name. (Case is unrestricted: "ALL" is a valid
+    // name as far as character validation is concerned.)
+    if name.is_empty()
+        || name.len() > 16
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return Err("Invalid player name");
     }
     Ok(())
@@ -448,11 +455,39 @@ mod identity_validation_tests {
     use super::*;
 
     #[test]
-    fn rejects_empty_control_and_oversized_player_names() {
-        for name in ["", "User\nAdmin", "User\0Admin", "abcdefghijklmnopq"] {
-            assert!(validate_player_name(name).is_err());
+    fn username_validation_matches_proxy_rule_ascii_alnum_underscore_16() {
+        // Valid: 1..=16 ASCII alphanumerics or '_'. "ALL" is ASCII-valid
+        // (character validation only; it is an allowed name here).
+        for name in ["A", "Steve", "Player_123", "abcdefghijklmnop", "ALL", "_"] {
+            assert!(
+                validate_player_name(name).is_ok(),
+                "expected valid: {name:?}"
+            );
         }
-        assert!(validate_player_name("Player_123").is_ok());
+        // Invalid: empty, oversized, whitespace/control, punctuation,
+        // section sign, and non-ASCII/unicode names.
+        for name in [
+            "",
+            "abcdefghijklmnopq",
+            "has space",
+            " leading",
+            "trailing ",
+            "User\nAdmin",
+            "User\0Admin",
+            "..",
+            "a.b",
+            "a-b",
+            "name!",
+            "\u{00a7}Steve",
+            "\u{00e9}clair",
+            "\u{0418}\u{0433}\u{0440}\u{043e}\u{043a}",
+            "\u{1f600}player",
+        ] {
+            assert!(
+                validate_player_name(name).is_err(),
+                "expected invalid: {name:?}"
+            );
+        }
     }
 
     #[test]

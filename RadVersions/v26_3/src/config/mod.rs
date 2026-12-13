@@ -69,7 +69,7 @@ pub struct ServerConfigFile {
     /// Configuration schema version (currently `1`).
     #[serde(default = "default_config_version")]
     pub config_version: u32,
-    /// Address and port to listen on (e.g., `"0.0.0.0:25565"`).
+    /// Address and port to listen on (e.g., `"127.0.0.1:25565"`).
     pub bind_addr: String,
     /// Optional IP address override (paired with `server_port` in `server.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,7 +340,7 @@ impl Default for ServerConfigFile {
     fn default() -> Self {
         Self {
             config_version: SERVER_CONFIG_VERSION,
-            bind_addr: "0.0.0.0:25565".into(),
+            bind_addr: "127.0.0.1:25565".into(),
             server_ip: None,
             server_port: None,
             tcp_fast_open: false,
@@ -499,6 +499,22 @@ pub struct ServerConfig {
     pub max_world_size: i32,
 }
 
+/// True when `addr` is loopback (incl. IPv4-mapped IPv6 loopback).
+fn is_loopback_bind(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// True when direct logins are unverified (`forwarding_mode = none`) yet
+/// reachable from non-local peers, so any username can be impersonated.
+fn should_warn_direct_login(bind_addr: SocketAddr, mode: ServerForwardingMode) -> bool {
+    mode == ServerForwardingMode::None && !is_loopback_bind(bind_addr)
+}
+
 impl ServerConfig {
     /// Builds validated runtime config from a [`ServerConfigFile`].
     pub fn from_file_struct(file: ServerConfigFile) -> Result<Self, String> {
@@ -535,6 +551,12 @@ impl ServerConfig {
         };
         let port = file.server_port.unwrap_or_else(|| base_addr.port());
         let bind_addr = SocketAddr::new(ip, port);
+        if should_warn_direct_login(bind_addr, file.forwarding_mode) {
+            tracing::warn!(
+                %bind_addr,
+                "forwarding_mode=none on a non-loopback bind: anyone who can reach this port can log in directly with any username (the offline UUID is derived from the name), impersonating any player including admins. Keep RadServer behind RadProxy/a private network or set a forwarding mode; backend ports must never be public."
+            );
+        }
         let level_name = file.level_name.trim().to_owned();
         if level_name.is_empty()
             || level_name == "."
@@ -825,7 +847,7 @@ fn write_server_toml(file: &ServerConfigFile) -> String {
     let base_addr: SocketAddr = file
         .bind_addr
         .parse()
-        .unwrap_or_else(|_| "0.0.0.0:25565".parse().unwrap());
+        .unwrap_or_else(|_| "127.0.0.1:25565".parse().unwrap());
     let server_ip = file
         .server_ip
         .as_deref()
@@ -1385,7 +1407,7 @@ fn migrate_legacy_server_config(file: &mut ServerConfigFile) -> bool {
         && (file.server_ip.is_none() || file.server_ip.as_deref() == Some("127.0.0.1"))
         && (file.server_port.is_none() || file.server_port == Some(25567));
     if is_legacy_pair || is_legacy_bind {
-        file.bind_addr = "0.0.0.0:25565".into();
+        file.bind_addr = "127.0.0.1:25565".into();
         file.server_ip = None;
         file.server_port = None;
         changed = true;
@@ -1556,9 +1578,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_login_warning_only_for_none_on_non_loopback_bind() {
+        assert!(should_warn_direct_login(
+            "0.0.0.0:25565".parse().unwrap(),
+            ServerForwardingMode::None
+        ));
+        assert!(should_warn_direct_login(
+            "192.168.1.10:25565".parse().unwrap(),
+            ServerForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "127.0.0.1:25565".parse().unwrap(),
+            ServerForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "[::1]:25565".parse().unwrap(),
+            ServerForwardingMode::None
+        ));
+        assert!(!should_warn_direct_login(
+            "0.0.0.0:25565".parse().unwrap(),
+            ServerForwardingMode::Modern
+        ));
+    }
+
+    #[test]
     fn default_server_config_validates() {
         let cfg = ServerConfig::from_file_struct(ServerConfigFile::default()).unwrap();
-        assert_eq!(cfg.bind_addr, "0.0.0.0:25565".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "127.0.0.1:25565".parse().unwrap());
         assert_eq!(cfg.forwarding_mode, ServerForwardingMode::None);
         assert_eq!(cfg.tps, 20);
         assert_eq!(cfg.game_mode, 0);
@@ -1719,7 +1765,7 @@ max-world-size=500
     }
 
     #[test]
-    fn migrates_legacy_127_0_0_1_25567_server_toml_to_0_0_0_0_25565() {
+    fn migrates_legacy_127_0_0_1_25567_server_toml_to_loopback_25565() {
         let dir = std::env::temp_dir().join(format!("radserver-cfg-mig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1731,7 +1777,7 @@ max-world-size=500
         .unwrap();
 
         let cfg = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(cfg.bind_addr, "0.0.0.0:25565".parse().unwrap());
+        assert_eq!(cfg.bind_addr, "127.0.0.1:25565".parse().unwrap());
         assert_eq!(cfg.motd, "Custom MOTD");
 
         let rewritten = std::fs::read_to_string(&path).unwrap();
@@ -1775,7 +1821,7 @@ max-world-size=500
 
         let fresh = write_server_toml(&ServerConfigFile::default());
         assert!(fresh.contains("config_version = 3"));
-        assert!(fresh.contains("server_ip = \"0.0.0.0\""));
+        assert!(fresh.contains("server_ip = \"127.0.0.1\""));
         assert!(fresh.contains("server_port = 25565"));
         assert!(fresh.contains("game_mode = \"survival\""));
         assert!(fresh.contains("difficulty = \"normal\""));
@@ -1796,7 +1842,7 @@ max-world-size=500
         .unwrap();
 
         let loaded = ServerConfig::load_or_create(&path).unwrap();
-        assert_eq!(loaded.bind_addr, "0.0.0.0:25565".parse().unwrap());
+        assert_eq!(loaded.bind_addr, "127.0.0.1:25565".parse().unwrap());
         assert_eq!(loaded.game_mode, 2);
         assert_eq!(loaded.motd, "Keep Me");
 

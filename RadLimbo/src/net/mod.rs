@@ -110,6 +110,33 @@ impl Drop for OnlineGuard<'_> {
     }
 }
 
+/// Atomically claims one player slot if `counter` is below `max_players`.
+///
+/// Uses a CAS loop so concurrent logins cannot both claim the last slot.
+/// The returned guard releases the slot (decrements `counter`) on drop,
+/// i.e. when the connection task ends for any reason.
+fn try_claim_player_slot<'a>(
+    counter: &'a AtomicUsize,
+    max_players: usize,
+) -> Option<OnlineGuard<'a>> {
+    let max_players = max_players.max(1);
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= max_players {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(OnlineGuard { counter }),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Handles a single accepted TCP connection to `RadLimbo`.
 pub async fn handle_connection(
     mut stream: TcpStream,
@@ -230,6 +257,30 @@ async fn handle_login_and_play(
             }
         };
 
+    // Claim a player slot before LoginSuccess/Configuration/Play so
+    // concurrent logins cannot race past `max_players` while in flight.
+    // The guard lives in this frame (across `run_play`) and releases the
+    // slot on disconnect or any early return below.
+    let max_players = usize::try_from(cfg.max_players.max(1)).unwrap_or(usize::MAX);
+    let _online_guard = match try_claim_player_slot(&state.online_players, max_players) {
+        Some(guard) => guard,
+        None => {
+            warn!(%peer_addr, player = %username, max_players, "rejected limbo login: server full");
+            let reason = "The server is full!";
+            let json_reason = TextComponent::text(reason)
+                .to_json()
+                .unwrap_or_else(|_| format!(r#"{{"text":"{reason}"}}"#));
+            let _ = send_packet(
+                stream,
+                &LoginDisconnect {
+                    reason_json: json_reason,
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
     if send_packet(
         stream,
         &LoginSuccess {
@@ -273,7 +324,13 @@ async fn verify_forwarding(
     cfg: &LimboConfig,
 ) -> Result<(Uuid, String), &'static str> {
     match cfg.forwarding_mode {
-        LimboForwardingMode::None => Ok((login_start.player_uuid, login_start.username.clone())),
+        // Direct (no-forwarding) mode: never trust the client-supplied
+        // UUID in LoginStart — derive the offline UUID from the username,
+        // exactly like RadServer (`rad_core::crypto::offline_player_uuid`).
+        LimboForwardingMode::None => Ok((
+            rad_core::crypto::offline_player_uuid(&login_start.username),
+            login_start.username.clone(),
+        )),
         LimboForwardingMode::Legacy => parse_legacy_handshake(&hs.server_address, None)
             .map(|uuid| (uuid, login_start.username.clone())),
         LimboForwardingMode::BungeeGuard => {
@@ -484,10 +541,9 @@ async fn run_play(
     state: &LimboState,
 ) {
     let cfg = state.current_config();
-    state.online_players.fetch_add(1, Ordering::Relaxed);
-    let _guard = OnlineGuard {
-        counter: &state.online_players,
-    };
+    // The player slot was already claimed in `handle_login_and_play`
+    // (before LoginSuccess); its guard is held by the caller frame for
+    // the whole of this call and releases the slot on return.
     info!(%peer_addr, %username, "player entered RadLimbo");
 
     let mut batch = BytesMut::with_capacity(1024);
@@ -827,3 +883,66 @@ impl LimboRadonGate {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod slot_and_identity_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn player_slot_claim_rejects_beyond_max_players() {
+        let counter = AtomicUsize::new(0);
+        let first = try_claim_player_slot(&counter, 2).expect("first slot");
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        let second = try_claim_player_slot(&counter, 2).expect("second slot");
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        // Third concurrent login exceeds max_players and is rejected
+        // without mutating the counter.
+        assert!(try_claim_player_slot(&counter, 2).is_none());
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        // Releasing a slot (disconnect) admits a new login again.
+        drop(first);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        let third = try_claim_player_slot(&counter, 2).expect("slot after release");
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        drop(second);
+        drop(third);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn none_forwarding_derives_offline_uuid_from_username_not_packet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (mut server_stream, _peer) = listener.accept().await.unwrap();
+
+        let cfg = LimboConfig::from_file_struct(crate::config::LimboConfigFile {
+            forwarding_mode: LimboForwardingMode::None,
+            ..Default::default()
+        })
+        .unwrap();
+        let bogus_uuid = Uuid::from_u128(0xdead_beef);
+        let hs = Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        };
+        let login_start = LoginStart {
+            username: "Alice".into(),
+            // A custom client can put anything here; it must be ignored.
+            player_uuid: bogus_uuid,
+        };
+        let mut read_buf = BytesMut::new();
+        let (uuid, username) =
+            verify_forwarding(&mut server_stream, &mut read_buf, &hs, &login_start, &cfg)
+                .await
+                .unwrap();
+        assert_eq!(username, "Alice");
+        assert_eq!(uuid, rad_core::crypto::offline_player_uuid("Alice"));
+        assert_ne!(uuid, bogus_uuid);
+    }
+}
