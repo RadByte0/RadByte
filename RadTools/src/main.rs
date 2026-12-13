@@ -1,6 +1,7 @@
 //! Cross-platform developer and release tooling for RadByte.
 mod oracle;
 mod provenance;
+mod radon;
 mod release;
 mod version_package;
 
@@ -13,6 +14,10 @@ fn usage() -> &'static str {
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
+     rad-tools radon keygen <signer-id>\n\
+     rad-tools radon pack <payload> --id <id> --version <v> --kind wasm|native --target-os <os> --target-arch <arch> [--signer-key-id <id> --key-hex|--key-file <key>] [--out <file.radon>]\n\
+     rad-tools radon sign <file.radon> --signer-key-id <id> (--key-hex|--key-file <key>)\n\
+     rad-tools radon verify <file.radon> [--trusted-key <id:hex> ...]\n\
      rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>] [--datapack <jar-or-dir>] [--biome-parameters <report.json>] [--data-driven-features]\n\
      rad-tools convert-reports <reports-directory> <data-output-directory>"
 }
@@ -80,6 +85,13 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             provenance::audit(&root)
         }
+        "radon" if args.len() >= 2 => match args[1].to_str() {
+            Some("keygen") => radon::keygen(&args[2..]),
+            Some("pack") => radon::pack(&args[2..]),
+            Some("sign") => radon::sign(&args[2..]),
+            Some("verify") => radon::verify(&args[2..]),
+            _ => Err(usage().into()),
+        },
         "oracle-worldgen" => oracle::command(&args[1..]),
         "convert-reports" if args.len() == 3 => rad_core::version_package::convert_mojang_reports(
             &PathBuf::from(&args[1]),

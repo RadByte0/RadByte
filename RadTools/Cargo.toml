@@ -6,8 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 rad-core = { path = "../RadCore" }
 rad-version-26-3 = { path = "../RadVersions/v26_3" }
+radon-abi = { path = "../RadON/abi" }
 regex = "1"
 serde_json.workspace = true
 sha2.workspace = true

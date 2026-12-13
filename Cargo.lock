@@ -1783,8 +1783,11 @@ dependencies = [
 name = "rad-tools"
 version = "0.17.0"
 dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
  "rad-core",
  "rad-version-26-3",
+ "radon-abi",
  "regex",
  "serde_json",
  "sha2 0.10.9",
