@@ -1425,10 +1425,15 @@ impl ServerState {
             sim.snapshot_if_dirty(cur_tick).map(|(rev, _)| rev)
         };
         if c_rev.is_some() || f_rev.is_some() || s_rev.is_some() {
+            // Global lock order (matches the tick/play paths, which hold
+            // `world` while taking `world_sim`): world -> containers ->
+            // furnaces -> world_sim. Taking `world` last here (after the
+            // containers/furnaces/world_sim reads) was an AB-BA deadlock
+            // against block edits/sim steps during autosave.
+            let mut world = self.world.write();
             let containers = self.containers.read();
             let furnaces = self.furnaces.read();
             let sim = self.world_sim.read();
-            let mut world = self.world.write();
             if c_rev.is_some() || f_rev.is_some() {
                 sync_block_entities_to_world(&mut world, &containers, &furnaces, &self.registries);
             }

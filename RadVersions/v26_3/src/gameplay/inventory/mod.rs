@@ -1556,8 +1556,36 @@ impl PlayerInventory {
     }
 
     fn insert_into_player_main_or_hotbar(&mut self, item: SimpleSlot) -> bool {
-        insert_into_range(&mut self.slots, HOTBAR_START_SLOT..45, item)
-            || insert_into_range(&mut self.slots, 9..HOTBAR_START_SLOT, item)
+        if item.count <= 0 || item.item_id <= 0 {
+            return false;
+        }
+        // All-or-nothing across hotbar + main (offhand slot 45 and the
+        // armor/craft slots are deliberately excluded): pre-check the
+        // combined capacity before mutating anything, so a failed insert
+        // leaves the inventory unchanged instead of duplicating items
+        // (callers only consume the source stack on `true`).
+        let max_stack = 64;
+        let capacity = range_capacity(&self.slots, &(HOTBAR_START_SLOT..45), item, max_stack)
+            + range_capacity(&self.slots, &(9..HOTBAR_START_SLOT), item, max_stack);
+        if capacity < item.count {
+            return false;
+        }
+        let mut remaining = item;
+        insert_into_range_partial(
+            &mut self.slots,
+            HOTBAR_START_SLOT..45,
+            &mut remaining,
+            max_stack,
+        );
+        if remaining.count > 0 {
+            insert_into_range_partial(
+                &mut self.slots,
+                9..HOTBAR_START_SLOT,
+                &mut remaining,
+                max_stack,
+            );
+        }
+        remaining.count == 0
     }
 
     fn insert_into_player_main_or_hotbar_with_comp(
@@ -1565,19 +1593,50 @@ impl PlayerInventory {
         item: SimpleSlot,
         comp: ItemComponentPatch,
     ) -> bool {
-        insert_into_range_with_comp(
+        if item.count <= 0 || item.item_id <= 0 {
+            return false;
+        }
+        // See insert_into_player_main_or_hotbar: combined hotbar+main
+        // capacity (excluding offhand) is checked before any mutation.
+        let max_stack = max_stack_for_comp(&comp);
+        let capacity = range_with_comp_capacity(
+            &self.slots,
+            &self.slot_components,
+            &(HOTBAR_START_SLOT..45),
+            item,
+            &comp,
+            max_stack,
+        ) + range_with_comp_capacity(
+            &self.slots,
+            &self.slot_components,
+            &(9..HOTBAR_START_SLOT),
+            item,
+            &comp,
+            max_stack,
+        );
+        if capacity < item.count {
+            return false;
+        }
+        let mut remaining = item;
+        insert_into_range_with_comp_partial(
             &mut self.slots,
             &mut self.slot_components,
             HOTBAR_START_SLOT..45,
-            item,
-            comp.clone(),
-        ) || insert_into_range_with_comp(
-            &mut self.slots,
-            &mut self.slot_components,
-            9..HOTBAR_START_SLOT,
-            item,
-            comp,
-        )
+            &mut remaining,
+            &comp,
+            max_stack,
+        );
+        if remaining.count > 0 {
+            insert_into_range_with_comp_partial(
+                &mut self.slots,
+                &mut self.slot_components,
+                9..HOTBAR_START_SLOT,
+                &mut remaining,
+                &comp,
+                max_stack,
+            );
+        }
+        remaining.count == 0
     }
 
     /// Swaps the currently selected hotbar slot with the offhand slot (`45`).
@@ -2134,19 +2193,188 @@ fn apply_pickup_or_place_with_comp(
     }
 }
 
+/// Stack limit used by the `insert_into_*` helpers, mirroring
+/// [`PlayerInventory::insert_item_stack`]: damaged items do not stack.
+fn max_stack_for_comp(comp: &ItemComponentPatch) -> i32 {
+    if comp.damage.is_some() { 1 } else { 64 }
+}
+
+/// Total number of `item` that fits in `range`: headroom in matching
+/// partial stacks plus `max_stack` per empty slot. Computed without
+/// mutating anything, so callers can reject an insert up front instead
+/// of partially filling stacks and then failing (which duplicated
+/// items, since callers only consume the source on success).
+fn range_capacity(
+    slots: &[SimpleSlot],
+    range: &std::ops::Range<usize>,
+    item: SimpleSlot,
+    max_stack: i32,
+) -> i32 {
+    let mut capacity = 0;
+    for idx in range.clone() {
+        if let Some(slot) = slots.get(idx) {
+            if is_empty(*slot) {
+                capacity += max_stack;
+            } else if slot.item_id == item.item_id && slot.count < max_stack {
+                capacity += max_stack - slot.count;
+            }
+        }
+    }
+    capacity
+}
+
+fn range_with_comp_capacity(
+    slots: &[SimpleSlot],
+    slot_comps: &[ItemComponentPatch],
+    range: &std::ops::Range<usize>,
+    item: SimpleSlot,
+    comp: &ItemComponentPatch,
+    max_stack: i32,
+) -> i32 {
+    let mut capacity = 0;
+    for idx in range.clone() {
+        if let Some(slot) = slots.get(idx) {
+            if is_empty(*slot) {
+                capacity += max_stack;
+            } else if slot.item_id == item.item_id
+                && slot_comps.get(idx).is_none_or(|c| c == comp)
+                && slot.count < max_stack
+            {
+                capacity += max_stack - slot.count;
+            }
+        }
+    }
+    capacity
+}
+
+fn slice_with_comp_capacity(
+    slice: &[SimpleSlot],
+    slice_comps: Option<&Vec<ItemComponentPatch>>,
+    item: SimpleSlot,
+    comp: &ItemComponentPatch,
+    max_stack: i32,
+) -> i32 {
+    let mut capacity = 0;
+    for (idx, slot) in slice.iter().enumerate() {
+        if is_empty(*slot) {
+            capacity += max_stack;
+        } else {
+            let same_comp = slice_comps
+                .and_then(|sc| sc.get(idx))
+                .is_none_or(|c| c == comp);
+            if slot.item_id == item.item_id && same_comp && slot.count < max_stack {
+                capacity += max_stack - slot.count;
+            }
+        }
+    }
+    capacity
+}
+
+/// Inserts as much of `item` as fits in `range` (topping up matching
+/// partial stacks first, then filling empty slots up to `max_stack`
+/// each), leaving the uninserted remainder in `item`. Callers that need
+/// all-or-nothing semantics must check [`range_capacity`] first.
+fn insert_into_range_partial(
+    slots: &mut [SimpleSlot],
+    range: std::ops::Range<usize>,
+    item: &mut SimpleSlot,
+    max_stack: i32,
+) {
+    for idx in range.clone() {
+        if item.count <= 0 {
+            return;
+        }
+        if let Some(slot) = slots.get_mut(idx)
+            && !is_empty(*slot)
+            && slot.item_id == item.item_id
+            && slot.count < max_stack
+        {
+            let add = item.count.min(max_stack - slot.count);
+            slot.count += add;
+            item.count -= add;
+        }
+    }
+    for idx in range {
+        if item.count <= 0 {
+            return;
+        }
+        if let Some(slot) = slots.get_mut(idx)
+            && is_empty(*slot)
+        {
+            let add = item.count.min(max_stack);
+            *slot = SimpleSlot {
+                count: add,
+                item_id: item.item_id,
+            };
+            item.count -= add;
+        }
+    }
+}
+
+fn insert_into_range_with_comp_partial(
+    slots: &mut [SimpleSlot],
+    slot_comps: &mut [ItemComponentPatch],
+    range: std::ops::Range<usize>,
+    item: &mut SimpleSlot,
+    comp: &ItemComponentPatch,
+    max_stack: i32,
+) {
+    for idx in range.clone() {
+        if item.count <= 0 {
+            return;
+        }
+        if let Some(slot) = slots.get_mut(idx)
+            && !is_empty(*slot)
+            && slot.item_id == item.item_id
+            && slot_comps.get(idx).is_none_or(|c| c == comp)
+            && slot.count < max_stack
+        {
+            let add = item.count.min(max_stack - slot.count);
+            slot.count += add;
+            item.count -= add;
+        }
+    }
+    for idx in range {
+        if item.count <= 0 {
+            return;
+        }
+        if let Some(slot) = slots.get_mut(idx)
+            && is_empty(*slot)
+        {
+            let add = item.count.min(max_stack);
+            *slot = SimpleSlot {
+                count: add,
+                item_id: item.item_id,
+            };
+            if let Some(c) = slot_comps.get_mut(idx) {
+                *c = comp.clone();
+            }
+            item.count -= add;
+        }
+    }
+}
+
 fn insert_into_slice_with_comp(
     slice: &mut [SimpleSlot],
     mut slice_comps: Option<&mut Vec<ItemComponentPatch>>,
     mut item: SimpleSlot,
     comp: ItemComponentPatch,
 ) -> bool {
+    if item.count <= 0 || item.item_id <= 0 {
+        return false;
+    }
+    let max_stack = max_stack_for_comp(&comp);
+    if slice_with_comp_capacity(slice, slice_comps.as_deref(), item, &comp, max_stack) < item.count
+    {
+        return false;
+    }
     for (idx, slot) in slice.iter_mut().enumerate() {
         let same_comp = slice_comps
             .as_deref()
             .and_then(|sc| sc.get(idx))
             .is_none_or(|c| *c == comp);
-        if !is_empty(*slot) && slot.item_id == item.item_id && same_comp && slot.count < 64 {
-            let add = item.count.min(64 - slot.count);
+        if !is_empty(*slot) && slot.item_id == item.item_id && same_comp && slot.count < max_stack {
+            let add = item.count.min(max_stack - slot.count);
             slot.count += add;
             item.count -= add;
             if item.count == 0 {
@@ -2155,83 +2383,60 @@ fn insert_into_slice_with_comp(
         }
     }
     for (idx, slot) in slice.iter_mut().enumerate() {
+        if item.count == 0 {
+            break;
+        }
         if is_empty(*slot) {
-            *slot = item;
+            let add = item.count.min(max_stack);
+            *slot = SimpleSlot {
+                count: add,
+                item_id: item.item_id,
+            };
             if let Some(sc) = slice_comps.as_deref_mut()
                 && let Some(c) = sc.get_mut(idx)
             {
-                *c = comp;
+                *c = comp.clone();
             }
-            return true;
+            item.count -= add;
         }
     }
-    false
+    item.count == 0
 }
 
 fn insert_into_range_with_comp(
     slots: &mut [SimpleSlot],
     slot_comps: &mut [ItemComponentPatch],
     range: std::ops::Range<usize>,
-    mut item: SimpleSlot,
+    item: SimpleSlot,
     comp: ItemComponentPatch,
 ) -> bool {
-    for idx in range.clone() {
-        if let Some(slot) = slots.get_mut(idx)
-            && !is_empty(*slot)
-            && slot.item_id == item.item_id
-            && slot_comps.get(idx).is_none_or(|c| *c == comp)
-            && slot.count < 64
-        {
-            let add = item.count.min(64 - slot.count);
-            slot.count += add;
-            item.count -= add;
-            if item.count == 0 {
-                return true;
-            }
-        }
+    if item.count <= 0 || item.item_id <= 0 {
+        return false;
     }
-    for idx in range {
-        if let Some(slot) = slots.get_mut(idx)
-            && is_empty(*slot)
-        {
-            *slot = item;
-            if let Some(c) = slot_comps.get_mut(idx) {
-                *c = comp;
-            }
-            return true;
-        }
+    let max_stack = max_stack_for_comp(&comp);
+    if range_with_comp_capacity(slots, slot_comps, &range, item, &comp, max_stack) < item.count {
+        return false;
     }
-    false
+    let mut remaining = item;
+    insert_into_range_with_comp_partial(slots, slot_comps, range, &mut remaining, &comp, max_stack);
+    remaining.count == 0
 }
 
 fn insert_into_range(
     slots: &mut [SimpleSlot],
     range: std::ops::Range<usize>,
-    mut item: SimpleSlot,
+    item: SimpleSlot,
 ) -> bool {
-    for idx in range.clone() {
-        if let Some(slot) = slots.get_mut(idx)
-            && !is_empty(*slot)
-            && slot.item_id == item.item_id
-            && slot.count < 64
-        {
-            let add = item.count.min(64 - slot.count);
-            slot.count += add;
-            item.count -= add;
-            if item.count == 0 {
-                return true;
-            }
-        }
+    if item.count <= 0 || item.item_id <= 0 {
+        return false;
     }
-    for idx in range {
-        if let Some(slot) = slots.get_mut(idx)
-            && is_empty(*slot)
-        {
-            *slot = item;
-            return true;
-        }
+    let max_stack = 64;
+    if range_capacity(slots, &range, item, max_stack) < item.count {
+        return false;
     }
-    false
+    let mut remaining = item;
+    insert_into_range_partial(slots, range, &mut remaining, max_stack);
+    remaining.count == 0
 }
 
 #[cfg(test)]
@@ -2561,5 +2766,149 @@ mod crafting_tests {
             assert_eq!(inv.slots[42].count, 0);
             assert_eq!(inv.slots[43].count, 0);
         }
+    }
+
+    #[test]
+    fn insert_into_full_partial_inventory_fails_without_mutating() {
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        );
+        let item_id = registries.items.oak_planks;
+        let slot = |count: i32| SimpleSlot { count, item_id };
+
+        // Player inventory with only partial stacks (63) in hotbar+main and
+        // no empty slot there (offhand left empty on purpose: it must not
+        // be used). A full-stack insert must fail and change nothing, so
+        // callers that keep the source stack cannot duplicate items.
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        for s in &mut inv.slots {
+            *s = SimpleSlot::default();
+        }
+        for c in &mut inv.slot_components {
+            *c = ItemComponentPatch::default();
+        }
+        for s in &mut inv.slots[9..45] {
+            *s = slot(63);
+        }
+        let before_slots = inv.slots.clone();
+        let before_comps = inv.slot_components.clone();
+        assert!(!inv.insert_into_player_main_or_hotbar(slot(64)));
+        assert_eq!(inv.slots, before_slots);
+        assert_eq!(inv.slot_components, before_comps);
+        assert!(
+            !inv.insert_into_player_main_or_hotbar_with_comp(
+                slot(64),
+                ItemComponentPatch::default()
+            )
+        );
+        assert_eq!(inv.slots, before_slots);
+        assert_eq!(inv.slot_components, before_comps);
+        assert!(is_empty(inv.slots[45]));
+
+        // Success cases still insert the full amount.
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        for s in &mut inv.slots {
+            *s = SimpleSlot::default();
+        }
+        inv.slots[HOTBAR_START_SLOT] = slot(63);
+        assert!(inv.insert_into_player_main_or_hotbar(slot(64)));
+        assert_eq!(inv.slots[HOTBAR_START_SLOT], slot(64));
+        assert_eq!(inv.slots[HOTBAR_START_SLOT + 1], slot(63));
+
+        // Split across hotbar and main when neither alone fits the stack.
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        for s in &mut inv.slots {
+            *s = SimpleSlot::default();
+        }
+        let other = registries.item_by_name("minecraft:stone").unwrap_or(1);
+        for s in &mut inv.slots[9..45] {
+            *s = SimpleSlot {
+                count: 64,
+                item_id: other,
+            };
+        }
+        inv.slots[HOTBAR_START_SLOT] = slot(63);
+        inv.slots[9] = slot(63);
+        assert!(inv.insert_into_player_main_or_hotbar(slot(2)));
+        assert_eq!(inv.slots[HOTBAR_START_SLOT], slot(64));
+        assert_eq!(inv.slots[9], slot(64));
+        assert!(is_empty(inv.slots[45]));
+
+        // Range helpers: insufficient total headroom fails unchanged,
+        // exactly fitting headroom succeeds.
+        let mut slots = vec![slot(63), slot(63), slot(63)];
+        let before = slots.clone();
+        assert!(!insert_into_range(&mut slots, 0..3, slot(4)));
+        assert_eq!(slots, before);
+        assert!(insert_into_range(&mut slots, 0..3, slot(3)));
+        assert_eq!(slots, vec![slot(64), slot(64), slot(64)]);
+
+        let mut slots = vec![slot(63), slot(63)];
+        let mut comps = vec![ItemComponentPatch::default(); 2];
+        let before = slots.clone();
+        assert!(!insert_into_range_with_comp(
+            &mut slots,
+            &mut comps,
+            0..2,
+            slot(3),
+            ItemComponentPatch::default()
+        ));
+        assert_eq!(slots, before);
+        assert!(insert_into_range_with_comp(
+            &mut slots,
+            &mut comps,
+            0..2,
+            slot(2),
+            ItemComponentPatch::default()
+        ));
+        assert_eq!(slots, vec![slot(64), slot(64)]);
+
+        let mut chest = vec![slot(63), slot(63)];
+        let mut chest_comps = vec![ItemComponentPatch::default(); 2];
+        let before = chest.clone();
+        assert!(!insert_into_slice_with_comp(
+            &mut chest,
+            Some(&mut chest_comps),
+            slot(3),
+            ItemComponentPatch::default()
+        ));
+        assert_eq!(chest, before);
+        assert!(insert_into_slice_with_comp(
+            &mut chest,
+            Some(&mut chest_comps),
+            slot(2),
+            ItemComponentPatch::default()
+        ));
+        assert_eq!(chest, vec![slot(64), slot(64)]);
+
+        // Damaged items stack to 1 (mirroring insert_item_stack): one
+        // empty slot fits one damaged item, not two.
+        let damaged = ItemComponentPatch {
+            damage: Some(1),
+            ..ItemComponentPatch::default()
+        };
+        let mut slots = vec![SimpleSlot::default()];
+        let mut comps = vec![ItemComponentPatch::default()];
+        assert!(!insert_into_range_with_comp(
+            &mut slots,
+            &mut comps,
+            0..1,
+            slot(2),
+            damaged.clone()
+        ));
+        assert_eq!(slots, vec![SimpleSlot::default()]);
+        assert!(insert_into_range_with_comp(
+            &mut slots,
+            &mut comps,
+            0..1,
+            slot(1),
+            damaged.clone()
+        ));
+        assert_eq!(slots, vec![slot(1)]);
+        assert_eq!(comps[0], damaged);
     }
 }
