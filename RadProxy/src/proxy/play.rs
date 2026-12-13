@@ -39,7 +39,7 @@ pub(super) async fn proxy_with_server_switch(
     peer_addr: SocketAddr,
     username: &str,
     current_server: Option<&str>,
-    control_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
+    control_rx: &mut PlayerControlReceiver,
     last_pos: &mut PlayerHoldPos,
     player_lang: &mut PlayerLocaleState,
     legacy_protocol: bool,
@@ -161,11 +161,14 @@ pub(super) async fn proxy_with_server_switch(
                         }
                         PlayerControl::SystemChat(text) => {
                             if *client_state == WireState::Play {
-                                if send_system_chat(client, client_compression, text).await.is_err() {
+                                if send_system_chat(client, client_compression, text.to_string())
+                                    .await
+                                    .is_err()
+                                {
                                     return ProxyExit::Closed;
                                 }
                             } else {
-                                *pending_chat = Some(text);
+                                *pending_chat = Some(text.to_string());
                             }
                         }
                         PlayerControl::Kick(reason) => {
@@ -194,10 +197,17 @@ pub(super) async fn proxy_with_server_switch(
                 }
             }
             _ = auto_return_tick.tick(), if cfg.auto_return_from_fallback && return_target.is_some() && *client_state == WireState::Play && !legacy_protocol => {
+                // Plan 8.17: gate auto-return on the shared,
+                // coalesced backend probe instead of opening (and
+                // discarding) a fresh TCP connection per player per
+                // tick — a mass fallback episode used to SYN-flood
+                // the returning backend. The logged-in connect
+                // itself still happens in handle_login's
+                // connect_with_fallback after the switch, short and
+                // now probe-gated. `ProbeOutcome::Unknown` is
+                // fail-closed here (probe_ready == false).
                 if let Some((ret_name, ret_addr)) = return_target
-                    && tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(*ret_addr))
-                        .await
-                        .is_ok_and(|res| res.is_ok())
+                    && state.backend_probes.probe_ready(*ret_addr).await
                 {
                     let _ = send_system_chat(
                         client,
@@ -1510,6 +1520,11 @@ async fn process_backend_buf(
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);
                 }
+                // Plan 10.1: the backend just signalled its restart
+                // on rp:r — this is the production path that drives
+                // the restart MOTD. Cleared again when a held or
+                // joining player successfully (re)connects (login.rs).
+                state.set_backend_restarting(true);
                 let flushed_bytes = if dirty {
                     out.len() as u64
                 } else {
@@ -1871,11 +1886,10 @@ pub(super) async fn dispatch_bungee_request(
         BungeeRequest::Message { player, message } => {
             if player.eq_ignore_ascii_case("ALL") {
                 state.alert_all(&message);
-            } else if let Some(p) =
-                super::lock_recover(&state.active_players, "active_players")
-                    .get(&player.to_ascii_lowercase())
+            } else if let Some(p) = super::lock_recover(&state.active_players, "active_players")
+                .get(&player.to_ascii_lowercase())
             {
-                let _ = p.tx.send(PlayerControl::SystemChat(message));
+                let _ = try_send_control(&p.tx, PlayerControl::SystemChat(Arc::from(message)));
             }
         }
         BungeeRequest::KickPlayer { player, reason } => {

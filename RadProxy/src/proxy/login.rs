@@ -263,10 +263,7 @@ pub(super) async fn handle_login(
     } else {
         None
     };
-    let mut claimed: Option<(
-        mpsc::UnboundedReceiver<PlayerControl>,
-        mpsc::UnboundedSender<PlayerControl>,
-    )> = None;
+    let mut claimed: Option<(PlayerControlReceiver, PlayerControlSender)> = None;
     let mut full_reject = false;
     // Retry budget must exceed the kicked session's disconnect-flush
     // deadline (10 s write timeout) or replacement logins at a full
@@ -280,7 +277,7 @@ pub(super) async fn handle_login(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
         match state.try_register_player(
             identity.username.clone(),
             identity.uuid,
@@ -330,7 +327,10 @@ pub(super) async fn handle_login(
         .any(|a| a.eq_ignore_ascii_case(&identity.username))
         && let Some(notice) = state.available_update_notice()
     {
-        let _ = control_tx.send(PlayerControl::SystemChat(notice));
+        let _ = super::try_send_control(
+            &control_tx,
+            PlayerControl::SystemChat(std::sync::Arc::from(notice.as_str())),
+        );
     }
     if cfg.log_player_connections {
         info!(%peer_addr, username = %identity.username, uuid = %identity.uuid, "player connected");
@@ -383,7 +383,22 @@ pub(super) async fn handle_login(
                 )
                 .await
                 {
-                    JoinHoldResult::Connected(name, addr, stream) => {
+                    JoinHoldResult::Connected(name, addr, stream, queued_controls) => {
+                        // Limbo escalation (plans 10.1/10.2): if the
+                        // hold connected us to a *different* server
+                        // (the limbo), remember the intended backend
+                        // as the auto-return target so play.rs
+                        // returns the player once it recovers.
+                        if cfg.auto_return_from_fallback
+                            && name != current_server
+                            && let Some(prev_name) = current_server.clone()
+                        {
+                            return_target = Some((prev_name, backend_addr));
+                        }
+                        // A backend (intended or limbo) answered:
+                        // the restart MOTD no longer applies (10.1).
+                        state.set_backend_restarting(false);
+                        requeue_hold_controls(&control_tx, queued_controls);
                         current_server = name;
                         backend_addr = addr;
                         preconnected_backend = Some(stream);
@@ -576,10 +591,33 @@ pub(super) async fn handle_login(
                         &state.backend_probes,
                         &state.metrics,
                         &mut control_rx,
+                        &identity.username,
                     )
                     .await
                     {
-                        HoldResult::Reconnected(stream) => {
+                        HoldResult::Reconnected {
+                            name,
+                            addr,
+                            stream,
+                            queued,
+                        } => {
+                            // Limbo escalation (10.1/10.2): the hold
+                            // reconnected to a different server; keep
+                            // the original as the auto-return target.
+                            if cfg.auto_return_from_fallback
+                                && name.is_some()
+                                && name != current_server
+                                && let Some(prev_name) = current_server.clone()
+                            {
+                                return_target = Some((prev_name, backend_addr));
+                            }
+                            if name.is_some() {
+                                current_server = name;
+                            }
+                            backend_addr = addr;
+                            // Backend answered again (10.1 MOTD flag).
+                            state.set_backend_restarting(false);
+                            requeue_hold_controls(&control_tx, queued);
                             preconnected_backend = Some(stream);
                             client_state = WireState::Configuration;
                             pending_chat = Some(rad_core::i18n::translate(
@@ -773,7 +811,16 @@ pub(super) struct PlayerHoldPos {
 }
 
 enum HoldResult {
-    Reconnected(TcpStream),
+    /// Reconnected to a backend (the original, or the limbo server
+    /// when escalated): carries the resolved name/address so the
+    /// caller can update its current-server bookkeeping, plus any
+    /// control messages buffered during the hold (plan 10.2).
+    Reconnected {
+        name: Option<String>,
+        addr: SocketAddr,
+        stream: TcpStream,
+        queued: std::collections::VecDeque<PlayerControl>,
+    },
     Timeout,
     ClientClosed,
 }
@@ -864,6 +911,25 @@ async fn probe_status_ping(addr: SocketAddr) -> bool {
     )
 }
 
+/// Outcome of one coalesced backend probe (plan 10.3).
+///
+/// `Unknown` is reserved for probe-infrastructure failure (the probe
+/// task died / its watch channel closed before delivering a result);
+/// it is deliberately distinct from a completed `NotReady` answer so
+/// callers can choose fail-closed vs fail-open per use:
+/// [`BackendProbes::probe_ready`] treats `Unknown` as not ready,
+/// [`BackendProbes::stopped_accepting`] treats it as "not stopped".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeOutcome {
+    /// Probe completed and reported the backend ready (for
+    /// `stopped_accepting`'s inverted probe: reported stopped).
+    Ready,
+    /// Probe completed and reported the backend not ready.
+    NotReady,
+    /// Probe infrastructure failed before any answer was delivered.
+    Unknown,
+}
+
 impl BackendProbes {
     pub(super) fn mark_restarting(&self, addr: SocketAddr) {
         super::lock_recover(&self.restarting, "restarting backends")
@@ -883,23 +949,34 @@ impl BackendProbes {
 
     /// Coalesced readiness probe for hold loops: concurrent held players
     /// share one in-flight status ping per backend instead of probing
-    /// per player per poll.
-    async fn probe_ready(&self, addr: SocketAddr) -> bool {
-        self.check_with(addr, probe_status_ping(addr)).await
+    /// per player per poll. Fail-closed (plan 10.3): an `Unknown`
+    /// outcome (dead probe task) counts as not ready, so hold loops
+    /// never connect on unverified infrastructure failure.
+    pub(super) async fn probe_ready(&self, addr: SocketAddr) -> bool {
+        matches!(
+            self.check_with(addr, probe_status_ping(addr)).await,
+            ProbeOutcome::Ready
+        )
     }
 
     async fn stopped_accepting(&self, addr: SocketAddr) -> bool {
         if self.is_marked_restarting(addr) {
             return true;
         }
-        self.check_with(addr, async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            !probe_status_ping(addr).await
-        })
-        .await
+        // The inverted probe answers `true` = "stopped accepting".
+        // `Unknown` (plan 10.3) must not claim the backend stopped:
+        // only a completed `Ready` outcome does.
+        matches!(
+            self.check_with(addr, async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                !probe_status_ping(addr).await
+            })
+            .await,
+            ProbeOutcome::Ready
+        )
     }
 
-    async fn check_with<F>(&self, addr: SocketAddr, probe: F) -> bool
+    async fn check_with<F>(&self, addr: SocketAddr, probe: F) -> ProbeOutcome
     where
         F: std::future::Future<Output = bool> + Send + 'static,
     {
@@ -913,19 +990,39 @@ impl BackendProbes {
                 let pending = std::sync::Arc::clone(&self.pending);
                 tokio::spawn(async move {
                     let result = probe.await;
+                    // Send BEFORE removing the pending entry (plan
+                    // 10.3): while the entry is still registered, a
+                    // new caller coalesces onto this receiver and
+                    // observes the just-delivered result instead of
+                    // spawning a duplicate probe in the window
+                    // between removal and delivery. `watch::send` is
+                    // non-blocking and the pending lock is not held
+                    // across it, so the swap cannot deadlock.
+                    let _ = tx.send(Some(result));
                     let mut pending = super::lock_recover(&pending, "backend probes");
                     pending.remove(&addr);
-                    let _ = tx.send(Some(result));
                 });
                 rx
             }
         };
         loop {
             if let Some(result) = *rx.borrow_and_update() {
-                return result;
+                return if result {
+                    ProbeOutcome::Ready
+                } else {
+                    ProbeOutcome::NotReady
+                };
             }
             if rx.changed().await.is_err() {
-                return true;
+                // Sender dropped without delivering: probe task died.
+                // Evict the dead pending entry (best-effort: a racing
+                // caller may already have replaced it, and removing
+                // that newer entry only costs one extra probe) so the
+                // next caller spawns a fresh probe instead of being
+                // stuck on this corpse forever.
+                let mut pending = super::lock_recover(&self.pending, "backend probes");
+                pending.remove(&addr);
+                return ProbeOutcome::Unknown;
             }
         }
     }
@@ -974,8 +1071,87 @@ async fn send_freeze_position(
     Ok(())
 }
 
+/// Minimum spacing between connect attempts in restart-hold after a
+/// failed attempt on a ready transition (plan 8.17): the probe said
+/// ready but the TCP connect still failed (backend accepting status
+/// pings is not quite accepting logins), so retrying on honouring the
+/// backoff instead of hammering every poll.
+const RESTART_CONNECT_BACKOFF: Duration = Duration::from_millis(500);
+/// Minimum spacing between limbo connect attempts during a hold
+/// (plans 10.1/10.2): limbo's own connect timeout already paces this,
+/// but a fast-refused limbo must not be retried on every poll tick.
+const LIMBO_CONNECT_BACKOFF: Duration = Duration::from_secs(2);
+/// Join-hold bound while the client is still in Login state and no
+/// limbo is configured (plan 10.2): the vanilla login timeout is
+/// ~30 s and there is no protocol keepalive in Login state, so the
+/// hold is capped well below it and the player gets a clean
+/// disconnect reason instead of an ungraceful client timeout.
+const JOIN_HOLD_LOGIN_MAX_SECS: u64 = 15;
+/// Worst-case Login-state join-hold when limbo escalation IS
+/// configured (plan 10.2): `limbo_after_secs + 10`, clamped to
+/// `[JOIN_HOLD_LOGIN_MAX_SECS, JOIN_HOLD_LOGIN_LIMBO_MAX_SECS]`, so a
+/// configured escalation always gets its chance while the total
+/// still stays under the vanilla ~30 s login timeout.
+const JOIN_HOLD_LOGIN_LIMBO_MAX_SECS: u64 = 25;
+/// Cap on control messages buffered during a hold (plan 10.2):
+/// non-Kick messages arriving while held are queued FIFO and
+/// re-queued onto the player channel once the hold resolves; beyond
+/// the cap they are counted and dropped (with a warn), never allowed
+/// to grow memory for the hold's duration.
+pub(super) const HOLD_CONTROL_QUEUE_CAPACITY: usize = 16;
+
+/// Queues one non-Kick control message received during a hold onto
+/// `queue`, or counts/drops it when the queue is full (plan 10.2).
+/// Returns `true` when the message arrived during the hold (the hold
+/// loop must then continue, not exit); `Kick` is handled by callers
+/// before this is consulted.
+pub(super) fn queue_hold_control(
+    queue: &mut std::collections::VecDeque<PlayerControl>,
+    dropped: &mut usize,
+    msg: PlayerControl,
+) {
+    if queue.len() >= HOLD_CONTROL_QUEUE_CAPACITY {
+        *dropped += 1;
+        if *dropped == 1 {
+            warn!("hold control queue full; dropping further control messages until hold resolves");
+        }
+    } else {
+        queue.push_back(msg);
+    }
+}
+
+/// Logs any hold-time control drops accumulated in `dropped`.
+fn warn_hold_control_dropped(dropped: usize) {
+    if dropped > 0 {
+        warn!(dropped, "control messages dropped while player was held");
+    }
+}
+
+/// Re-queues messages buffered during a hold onto the player's
+/// bounded control channel so `proxy_with_server_switch` handles
+/// them through its normal path (plan 10.2 plumbing choice: requeue
+/// via the still-live `control_tx` instead of threading a queue
+/// parameter through the play loop; ordering vs messages enqueued
+/// during the gap is not guaranteed, delivery is). Capacity is
+/// bounded-64 and the queue cap is 16, so a full channel here can
+/// only mean heavy concurrent alerting; those drops are warned by
+/// [`super::try_send_control`].
+fn requeue_hold_controls(
+    tx: &PlayerControlSender,
+    queued: std::collections::VecDeque<PlayerControl>,
+) {
+    for msg in queued {
+        let _ = super::try_send_control(tx, msg);
+    }
+}
+
 enum JoinHoldResult {
-    Connected(Option<String>, SocketAddr, TcpStream),
+    Connected(
+        Option<String>,
+        SocketAddr,
+        TcpStream,
+        std::collections::VecDeque<PlayerControl>,
+    ),
     ClientClosed,
     Timeout,
 }
@@ -992,7 +1168,7 @@ async fn hold_joining_player_until_backend_ready(
     cfg: &ProxyConfig,
     probes: &BackendProbes,
     metrics: &crate::metrics::ProxyMetrics,
-    control_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
+    control_rx: &mut PlayerControlReceiver,
 ) -> JoinHoldResult {
     let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
@@ -1006,7 +1182,25 @@ async fn hold_joining_player_until_backend_ready(
         .max(50)
         .min(cfg.seamless_restart_poll_ms.max(50));
     let now = tokio::time::Instant::now();
-    let deadline = now + Duration::from_secs(hold_timeout_secs);
+    let hold_started = now;
+    let mut deadline = now + Duration::from_secs(hold_timeout_secs);
+    // Plan 10.2: in Login state there is no protocol keepalive the
+    // vanilla client honours (keepalives exist from Configuration
+    // onward, handled by the keepalive tick below), and the client
+    // login timeout (~30 s) would kill the hold ungracefully. Bound
+    // the Login-state hold: 15 s plain, or just past the limbo
+    // escalation point (clamped <= 25 s) when limbo is configured so
+    // escalation gets its chance before the bound.
+    if client_state == WireState::Login {
+        let bound_secs = if cfg.limbo_server.is_empty() {
+            JOIN_HOLD_LOGIN_MAX_SECS
+        } else {
+            cfg.limbo_after_secs
+                .saturating_add(10)
+                .clamp(JOIN_HOLD_LOGIN_MAX_SECS, JOIN_HOLD_LOGIN_LIMBO_MAX_SECS)
+        };
+        deadline = deadline.min(now + Duration::from_secs(bound_secs));
+    }
     let initial_cooldown = if poll_ms >= 200 {
         Duration::from_millis(500)
     } else {
@@ -1019,44 +1213,89 @@ async fn hold_joining_player_until_backend_ready(
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(5));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ka_id = 1i64;
+    // Plan 10.2: control messages arriving during the hold are
+    // buffered (bounded) and handed back with the Connected result;
+    // the caller re-queues them for the play loop. Kick stays fatal.
+    let mut queued_controls = std::collections::VecDeque::new();
+    let mut dropped_controls = 0usize;
+    let mut next_limbo_attempt = now;
 
     loop {
         if tokio::time::Instant::now() >= deadline {
+            warn_hold_control_dropped(dropped_controls);
             return JoinHoldResult::Timeout;
         }
         tokio::select! {
             ctrl = control_rx.recv() => {
-                if matches!(ctrl, Some(PlayerControl::Kick(_))) {
-                    return JoinHoldResult::ClientClosed;
+                match ctrl {
+                    Some(PlayerControl::Kick(_)) => {
+                        warn_hold_control_dropped(dropped_controls);
+                        return JoinHoldResult::ClientClosed;
+                    }
+                    Some(msg) => queue_hold_control(&mut queued_controls, &mut dropped_controls, msg),
+                    None => {}
                 }
             }
             _ = poll_tick.tick() => {
                 if tokio::time::Instant::now() < cooldown_until {
                     continue;
                 }
-                let ready = if poll_ms >= 200 {
-                    if probes.probe_ready(backend_addr).await {
-                        consecutive_ready = consecutive_ready.saturating_add(1);
-                        consecutive_ready >= 2
-                    } else {
-                        consecutive_ready = 0;
-                        false
-                    }
+                // Plan 8.17: ALWAYS gate connects on a completed
+                // probe — the former `poll_interval_ms < 200 =>
+                // ready` shortcut connected blind every poll. Anti-
+                // flap hysteresis is kept at slow polls (>= 200 ms
+                // requires two consecutive ready probes); the poll
+                // interval itself paces retries after a failed
+                // connect.
+                let ready = if probes.probe_ready(backend_addr).await {
+                    consecutive_ready = consecutive_ready.saturating_add(1);
+                    consecutive_ready >= if poll_ms >= 200 { 2 } else { 1 }
                 } else {
-                    true
+                    consecutive_ready = 0;
+                    false
                 };
-                if !ready {
+                if ready {
+                    if let Some((name, addr, stream)) = connect_with_fallback(
+                        username,
+                        current_server,
+                        backend_addr,
+                        cfg,
+                    )
+                    .await
+                    {
+                        warn_hold_control_dropped(dropped_controls);
+                        return JoinHoldResult::Connected(name, addr, stream, queued_controls);
+                    }
+                    consecutive_ready = 0;
                     continue;
                 }
-                if let Some((name, addr, stream)) = connect_with_fallback(
-                    username,
-                    current_server,
-                    backend_addr,
-                    cfg,
-                )
-                .await
+                // Plan 10.2(b)+10.1: escalate to the limbo backend
+                // once the hold has waited long enough. Feasible
+                // from here because the Connected return feeds the
+                // caller's normal initial-login negotiation against
+                // whatever backend it names — no in-Play switch
+                // machinery is needed in Login/Configuration state.
+                // The caller records the original backend as the
+                // auto-return target.
+                let elapsed = tokio::time::Instant::now() - hold_started;
+                if let Some(limbo_name) = super::should_escalate_to_limbo(elapsed, cfg)
+                    && tokio::time::Instant::now() >= next_limbo_attempt
+                    && let Some(&limbo_addr) = cfg.servers.get(limbo_name)
+                    && can_access_server(username, limbo_name, cfg)
                 {
-                    return JoinHoldResult::Connected(name, addr, stream);
+                    next_limbo_attempt = tokio::time::Instant::now() + LIMBO_CONNECT_BACKOFF;
+                    info!(%limbo_name, elapsed_secs = elapsed.as_secs(), "join-hold escalating player to limbo server");
+                    if let Some((name, addr, stream)) = connect_with_fallback(
+                        username,
+                        Some(limbo_name),
+                        limbo_addr,
+                        cfg,
+                    )
+                    .await
+                    {
+                        warn_hold_control_dropped(dropped_controls);
+                        return JoinHoldResult::Connected(name, addr, stream, queued_controls);
+                    }
                 }
             }
             _ = keepalive_tick.tick() => {
@@ -1090,6 +1329,23 @@ async fn hold_joining_player_until_backend_ready(
     }
 }
 
+async fn remove_hold_bossbar(
+    client: &mut EncryptedStream,
+    client_compression: Option<CompressionConfig>,
+    bossbar_id: uuid::Uuid,
+) {
+    let mut out = BytesMut::new();
+    let _ = encode_packet_with_compression(
+        &rad_core::packet::play::BossBar {
+            uuid: bossbar_id,
+            action: rad_core::packet::play::BossBarAction::Remove,
+        },
+        &mut out,
+        client_compression.map(|c| c.threshold),
+    );
+    let _ = super::write_all_deadline(client, &out).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hold_player_during_restart(
     client: &mut EncryptedStream,
@@ -1100,7 +1356,8 @@ async fn hold_player_during_restart(
     cfg: &ProxyConfig,
     probes: &BackendProbes,
     metrics: &crate::metrics::ProxyMetrics,
-    control_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
+    control_rx: &mut PlayerControlReceiver,
+    username: &str,
 ) -> HoldResult {
     let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
@@ -1158,52 +1415,95 @@ async fn hold_player_during_restart(
         Duration::from_millis(cfg.seamless_restart_poll_ms * 2)
     };
     let cooldown_until = now + initial_cooldown;
-    let mut consecutive_ready: u8 = 0;
+    let hold_started = now;
+    // Plan 8.17: connect only on a probe *transition* to ready
+    // (`prev_ready` flip), plus a bounded retry after
+    // RESTART_CONNECT_BACKOFF when that connect fails while the
+    // backend still probes ready.
+    let mut prev_ready = false;
+    let mut retry_ready = false;
+    let mut connect_backoff_until = now;
     let mut poll_tick = tokio::time::interval(Duration::from_millis(cfg.seamless_restart_poll_ms));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ka_id = 1i64;
+    // Plan 10.2: buffer non-Kick control messages during the hold;
+    // the caller re-queues them for the play loop on reconnect.
+    let mut queued_controls = std::collections::VecDeque::new();
+    let mut dropped_controls = 0usize;
+    let mut next_limbo_attempt = now;
 
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             if cfg.seamless_restart_bossbar {
-                let mut out = BytesMut::new();
-                let _ = encode_packet_with_compression(
-                    &rad_core::packet::play::BossBar {
-                        uuid: bossbar_id,
-                        action: rad_core::packet::play::BossBarAction::Remove,
-                    },
-                    &mut out,
-                    client_compression.map(|c| c.threshold),
-                );
-                let _ = super::write_all_deadline(client, &out).await;
+                remove_hold_bossbar(client, client_compression, bossbar_id).await;
             }
+            warn_hold_control_dropped(dropped_controls);
             return HoldResult::Timeout;
         }
         tokio::select! {
             ctrl = control_rx.recv() => {
-                if matches!(ctrl, Some(PlayerControl::Kick(_))) {
-                    return HoldResult::ClientClosed;
+                match ctrl {
+                    Some(PlayerControl::Kick(_)) => {
+                        warn_hold_control_dropped(dropped_controls);
+                        return HoldResult::ClientClosed;
+                    }
+                    Some(msg) => queue_hold_control(&mut queued_controls, &mut dropped_controls, msg),
+                    None => {}
                 }
             }
             _ = poll_tick.tick() => {
                 if tokio::time::Instant::now() < cooldown_until {
                     continue;
                 }
-                let ready = if cfg.seamless_restart_poll_ms >= 200 {
-                    if probes.probe_ready(backend_addr).await {
-                        consecutive_ready = consecutive_ready.saturating_add(1);
-                        consecutive_ready >= 2
-                    } else {
-                        consecutive_ready = 0;
-                        false
+                // Plan 8.17: probe on every poll (the former
+                // `poll < 200ms => ready` shortcut connected
+                // blind). Connect attempts happen on the
+                // transition into ready, or on the post-failure
+                // backoff retry while still ready.
+                let ready_now = probes.probe_ready(backend_addr).await;
+                let transition = ready_now && !prev_ready;
+                prev_ready = ready_now;
+                if !ready_now {
+                    retry_ready = false;
+                    // Plan 10.2(b)+10.1: escalate to limbo once the
+                    // hold is long. Connect FIRST (a failed limbo
+                    // connect leaves the Play session untouched),
+                    // then run the normal switch handshake.
+                    let elapsed = tokio::time::Instant::now() - hold_started;
+                    if let Some(limbo_name) = super::should_escalate_to_limbo(elapsed, cfg)
+                        && tokio::time::Instant::now() >= next_limbo_attempt
+                        && let Some(&limbo_addr) = cfg.servers.get(limbo_name)
+                        && can_access_server(username, limbo_name, cfg)
+                    {
+                        next_limbo_attempt = tokio::time::Instant::now() + LIMBO_CONNECT_BACKOFF;
+                        info!(%limbo_name, elapsed_secs = elapsed.as_secs(), "restart-hold escalating player to limbo server");
+                        if let Ok(Ok(stream)) = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            TcpStream::connect(limbo_addr),
+                        ).await {
+                            if cfg.seamless_restart_bossbar {
+                                remove_hold_bossbar(client, client_compression, bossbar_id).await;
+                            }
+                            if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
+                                warn_hold_control_dropped(dropped_controls);
+                                return HoldResult::Reconnected {
+                                    name: Some(limbo_name.to_owned()),
+                                    addr: limbo_addr,
+                                    stream,
+                                    queued: queued_controls,
+                                };
+                            }
+                            return HoldResult::ClientClosed;
+                        }
                     }
-                } else {
-                    true
-                };
-                if !ready {
+                    continue;
+                }
+                let due_retry = retry_ready
+                    && tokio::time::Instant::now() >= connect_backoff_until;
+                if !transition && !due_retry {
                     continue;
                 }
                 if let Ok(Ok(probe)) = tokio::time::timeout(
@@ -1211,22 +1511,23 @@ async fn hold_player_during_restart(
                     TcpStream::connect(backend_addr),
                 ).await {
                     if cfg.seamless_restart_bossbar {
-                        let mut out = BytesMut::new();
-                        let _ = encode_packet_with_compression(
-                            &rad_core::packet::play::BossBar {
-                                uuid: bossbar_id,
-                                action: rad_core::packet::play::BossBarAction::Remove,
-                            },
-                            &mut out,
-                            client_compression.map(|c| c.threshold),
-                        );
-                        let _ = super::write_all_deadline(client, &out).await;
+                        remove_hold_bossbar(client, client_compression, bossbar_id).await;
                     }
                     if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
-                        return HoldResult::Reconnected(probe);
+                        warn_hold_control_dropped(dropped_controls);
+                        return HoldResult::Reconnected {
+                            name: None,
+                            addr: backend_addr,
+                            stream: probe,
+                            queued: queued_controls,
+                        };
                     }
                     return HoldResult::ClientClosed;
                 }
+                // Probe said ready but the connect failed: schedule
+                // one backoff-paced retry (still gated on ready).
+                retry_ready = true;
+                connect_backoff_until = tokio::time::Instant::now() + RESTART_CONNECT_BACKOFF;
             }
             _ = keepalive_tick.tick() => {
                 ka_id = ka_id.wrapping_add(1);
@@ -1377,7 +1678,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 max_uncompressed_size: cfg.max_packet_size,
             });
         let uuid = Uuid::from_bytes(sess.uuid);
-        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (control_tx, mut control_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
         state.register_player(
             sess.username.clone(),
             uuid,
@@ -1549,15 +1850,33 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                 &state.backend_probes,
                                 &state.metrics,
                                 &mut control_rx,
+                                &sess.username,
                             )
                             .await
                             {
-                                HoldResult::Reconnected(mut new_stream) => {
+                                HoldResult::Reconnected {
+                                    name: reconnected_name,
+                                    addr: reconnected_addr,
+                                    stream: mut new_stream,
+                                    queued,
+                                } => {
                                     let _ = new_stream.set_nodelay(true);
+                                    // Limbo escalation (10.1/10.2) in
+                                    // the resumed-session path: track
+                                    // the new server + auto-return.
+                                    if reconnected_name.is_some() {
+                                        if let Some(prev_name) = current_server.clone() {
+                                            return_target = Some((prev_name, b_addr));
+                                        }
+                                        current_server = reconnected_name;
+                                        backend_addr = Some(reconnected_addr);
+                                    }
+                                    state.set_backend_restarting(false);
+                                    requeue_hold_controls(&control_tx, queued);
                                     let hs = Handshake {
                                         protocol_version: VarInt(sess.protocol_version),
-                                        server_address: b_addr.ip().to_string(),
-                                        server_port: b_addr.port(),
+                                        server_address: reconnected_addr.ip().to_string(),
+                                        server_port: reconnected_addr.port(),
                                         next_state: ConnectionState::Login,
                                     };
                                     let ls = LoginStart {
@@ -2400,9 +2719,42 @@ mod disconnect_component_tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         release.notify_one();
         while let Some(result) = tasks.join_next().await {
-            assert!(result.unwrap());
+            assert_eq!(result.unwrap(), ProbeOutcome::Ready);
         }
-        assert!(!probes.check_with(addr, async { false }).await);
+        assert_eq!(
+            probes.check_with(addr, async { false }).await,
+            ProbeOutcome::NotReady
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_probe_task_is_unknown_and_probe_ready_fails_closed() {
+        // Plan 10.3: a pending entry whose sender died without
+        // delivering (probe task panicked/aborted) must surface as
+        // Unknown, probe_ready must fail closed, and
+        // stopped_accepting must not claim the backend stopped.
+        let probes = BackendProbes::default();
+        let addr: SocketAddr = "127.0.0.1:12346".parse().unwrap();
+        // Seed a dead pending entry (sender dropped, nothing ever
+        // sent). check_with evicts it on Unknown (self-heal), so
+        // re-seed before each assertion.
+        let seed_dead = |probes: &BackendProbes| {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            super::super::lock_recover(&probes.pending, "backend probes").insert(addr, rx);
+            drop(tx);
+        };
+        seed_dead(&probes);
+        assert_eq!(
+            probes.check_with(addr, async { true }).await,
+            ProbeOutcome::Unknown
+        );
+        seed_dead(&probes);
+        assert!(!probes.probe_ready(addr).await, "Unknown must fail closed");
+        seed_dead(&probes);
+        assert!(
+            !probes.stopped_accepting(addr).await,
+            "Unknown must not claim stopped"
+        );
     }
 
     #[tokio::test]

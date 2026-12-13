@@ -294,6 +294,12 @@ pub struct ProxyConfigFile {
     /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9100"`).
     #[serde(default)]
     pub metrics_bind_addr: Option<String>,
+    /// Optional bearer token required as `Authorization: Bearer <token>`
+    /// on the `/metrics` endpoint (plan 2.11-metrics-proxy). When unset,
+    /// `/metrics` is unauthenticated (only safe on loopback). Never
+    /// auto-generated: the operator sets it explicitly.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
     /// Log player join/leave events.
     #[serde(default = "default_true")]
     pub log_player_connections: bool,
@@ -541,6 +547,7 @@ impl Default for ProxyConfigFile {
             admins: Vec::new(),
             restricted_servers: HashMap::new(),
             metrics_bind_addr: None,
+            metrics_token: None,
             log_player_connections: true,
             log_command_executions: true,
             radons_dir: "radons".into(),
@@ -674,6 +681,9 @@ pub struct ProxyConfig {
     pub restricted_servers: HashMap<String, HashSet<String>>,
     /// Optional HTTP `/metrics` listen address.
     pub metrics_bind_addr: Option<SocketAddr>,
+    /// Optional bearer token required on `/metrics`
+    /// (`Authorization: Bearer <token>`); `None` = unauthenticated.
+    pub metrics_token: Option<String>,
     /// Log player join/leave events.
     pub log_player_connections: bool,
     /// Log proxy command executions.
@@ -909,6 +919,12 @@ impl ProxyConfig {
             ),
             _ => None,
         };
+        let metrics_token = raw
+            .metrics_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
 
         let favicon = load_favicon(&raw.favicon_path);
         let motds = raw
@@ -956,11 +972,48 @@ impl ProxyConfig {
         }
         if let Some(metrics_addr) = &metrics_bind_addr
             && !metrics_addr.ip().is_loopback()
+            && metrics_token.is_none()
         {
             warn!(
                 addr = %metrics_addr,
-                "metrics endpoint binds a non-loopback address without authentication"
+                "metrics endpoint binds a non-loopback address without authentication (set metrics_token for Bearer auth)"
             );
+        }
+        // Plan 10.1: several legacy keys are still parsed (for
+        // config compatibility) but nothing in this build reads
+        // them. Warn-on-load when they are set away from their
+        // defaults instead of silently ignoring the operator's
+        // intent. Presence detection is necessarily
+        // default-based: `notify_*` default to `true`, so only an
+        // explicit `false` (a deviation) is detectable post-parse.
+        {
+            let mut unused: Vec<&str> = Vec::new();
+            if !raw.discord_webhook_url.trim().is_empty() {
+                unused.push("discord_webhook_url (Discord notifications are not implemented)");
+            }
+            if !raw.notify_backend_down {
+                unused.push("notify_backend_down=false (no-op without Discord notifications)");
+            }
+            if !raw.notify_updates {
+                unused.push("notify_updates=false (no-op without Discord notifications)");
+            }
+            if !raw.notify_rate_limit {
+                unused.push("notify_rate_limit=false (no-op without Discord notifications)");
+            }
+            if raw.ping != PingConfig::default() {
+                unused.push("[ping] section (status responses are built from the top-level motd/max_players/ping_passthrough settings)");
+            }
+            if raw.hold.keepalive_interval_seconds
+                != HoldConfig::default().keepalive_interval_seconds
+            {
+                unused.push("hold.keepalive_interval_seconds (hold keepalive cadence is fixed)");
+            }
+            if !unused.is_empty() {
+                warn!(
+                    keys = ?unused,
+                    "config keys below are parsed but not used by this build and will be ignored"
+                );
+            }
         }
         if matches!(
             raw.forwarding_mode,
@@ -1055,6 +1108,7 @@ impl ProxyConfig {
                 .collect(),
             restricted_servers,
             metrics_bind_addr,
+            metrics_token,
             log_player_connections: raw.log_player_connections,
             log_command_executions: raw.log_command_executions,
             radons_dir: raw.radons_dir,
@@ -1411,6 +1465,13 @@ log_command_executions = {log_command_executions}
     } else {
         out.push_str(
             "# metrics_bind_addr = \"127.0.0.1:9100\"  # Optional Prometheus /metrics endpoint\n",
+        );
+    }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics_token = {token:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_token = \"...\"  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
         );
     }
     out.push_str(&format!(
@@ -1884,6 +1945,11 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
     } else {
         out.push_str("# metrics-bind-addr=127.0.0.1:9100\n");
     }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics-token={token}\n"));
+    } else {
+        out.push_str("# metrics-token=...  # Optional Bearer token required on /metrics\n");
+    }
     out.push_str(&format!(
         "log-player-connections={}\n",
         file.log_player_connections
@@ -2149,6 +2215,13 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
             "admins" => cfg.admins = parse_csv_list(val),
             "metrics-bind-addr" => {
                 cfg.metrics_bind_addr = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_owned())
+                };
+            }
+            "metrics-token" => {
+                cfg.metrics_token = if val.is_empty() {
                     None
                 } else {
                     Some(val.to_owned())

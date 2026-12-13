@@ -85,6 +85,7 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         admins: std::collections::HashSet::new(),
         restricted_servers: HashMap::new(),
         metrics_bind_addr: None,
+        metrics_token: None,
         log_player_connections: true,
         log_command_executions: true,
         radons_dir: "radons".into(),
@@ -1967,14 +1968,40 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
         // Simulate restart delay before binding the same backend_addr again.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let restarted = TcpListener::bind(backend_addr).await.unwrap();
-        let (mut srv2, _) = restarted.accept().await.unwrap();
         let mut s2_buf = BytesMut::new();
-        let _hs2: Handshake = read_next_frame(&mut srv2, &mut s2_buf, 65536)
-            .await
-            .unwrap()
-            .unwrap()
-            .decode_as()
-            .unwrap();
+        // Plan 8.17: the hold loops now gate on BackendProbes status
+        // pings, so the first connections after rebind are Status
+        // probes, not the player's Login. Answer them (and keep
+        // accepting) until the real login Handshake arrives.
+        let mut srv2 = loop {
+            let (mut conn, _) = restarted.accept().await.unwrap();
+            let hs: Handshake = read_next_frame(&mut conn, &mut s2_buf, 65536)
+                .await
+                .unwrap()
+                .unwrap()
+                .decode_as()
+                .unwrap();
+            if hs.next_state == ConnectionState::Status {
+                let _sr: StatusRequest = read_next_frame(&mut conn, &mut s2_buf, 65536)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decode_as()
+                    .unwrap();
+                out.clear();
+                encode_packet(
+                    &StatusResponse {
+                        json: r#"{"version":{"name":"26.3","protocol":777},"players":{"max":100,"online":0},"description":{"text":"ok"}}"#.to_owned(),
+                    },
+                    &mut out,
+                )
+                .unwrap();
+                conn.write_all(&out).await.unwrap();
+                continue;
+            }
+            break conn;
+        };
+        let _hs2_consumed_by_probe_loop = ();
         let ls2: LoginStart = read_next_frame(&mut srv2, &mut s2_buf, 65536)
             .await
             .unwrap()
@@ -2395,8 +2422,8 @@ fn transfer_or_kick_all_routes_by_protocol_version() {
     cfg.transfer_port = Some(25565);
 
     let state = ProxyState::new(cfg, RadonManager::new(), None);
-    let (tx_modern, mut rx_modern) = mpsc::unbounded_channel();
-    let (tx_legacy, mut rx_legacy) = mpsc::unbounded_channel();
+    let (tx_modern, mut rx_modern) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
+    let (tx_legacy, mut rx_legacy) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
 
     state.register_player(
         "ModernPlayer".into(),
@@ -3025,8 +3052,8 @@ fn set_available_update_notifies_admins_once_per_tag() {
     cfg.admins.insert("adminuser".into());
     let state = ProxyState::new(cfg, RadonManager::new(), None);
 
-    let (admin_tx, mut admin_rx) = mpsc::unbounded_channel();
-    let (user_tx, mut user_rx) = mpsc::unbounded_channel();
+    let (admin_tx, mut admin_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
+    let (user_tx, mut user_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
     state.register_player(
         "AdminUser".into(),
         Uuid::from_u128(1),
@@ -3138,6 +3165,60 @@ fn limbo_escalation_triggers_after_configured_delay() {
 }
 
 #[test]
+fn hold_control_queue_is_bounded_and_counts_drops() {
+    // Plan 10.2: non-Kick control messages during a hold queue FIFO
+    // up to the cap; beyond it they are counted drops, not growth.
+    let mut queue = std::collections::VecDeque::new();
+    let mut dropped = 0usize;
+    for i in 0..(super::HOLD_CONTROL_QUEUE_CAPACITY + 3) {
+        super::queue_hold_control(
+            &mut queue,
+            &mut dropped,
+            PlayerControl::SystemChat(std::sync::Arc::from(format!("m{i}").as_str())),
+        );
+    }
+    assert_eq!(queue.len(), super::HOLD_CONTROL_QUEUE_CAPACITY);
+    assert_eq!(dropped, 3);
+    // FIFO order preserved for the retained prefix.
+    assert!(matches!(
+        queue.front(),
+        Some(PlayerControl::SystemChat(msg)) if msg.as_ref() == "m0"
+    ));
+}
+
+#[test]
+fn bounded_control_channel_drops_with_false_when_full() {
+    // Plan 7.5-proxy channel-level policy: try_send_control queues
+    // up to capacity, then reports failure (callers log/count) —
+    // including for Kick, which must never be *silently* lost.
+    let (tx, mut rx) = mpsc::channel(2);
+    assert!(try_send_control(&tx, PlayerControl::Kick("one".into())));
+    assert!(try_send_control(&tx, PlayerControl::Kick("two".into())));
+    assert!(!try_send_control(&tx, PlayerControl::Kick("three".into())));
+    assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "one"));
+    assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "two"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn server_player_counts_reflects_increments_without_clone() {
+    // Plan 9.3-micro: counts are built by iterating the guard.
+    let state = ProxyState::new(
+        test_config(None, ForwardingMode::None),
+        RadonManager::new(),
+        None,
+    );
+    state.increment_server_player("lobby");
+    state.increment_server_player("lobby");
+    state.increment_server_player("survival");
+    let counts = state.server_player_counts();
+    assert_eq!(counts.get("lobby"), Some(&2));
+    assert_eq!(counts.get("survival"), Some(&1));
+    state.decrement_server_player("lobby");
+    assert_eq!(state.server_player_counts().get("lobby"), Some(&1));
+}
+
+#[test]
 fn resource_pack_cache_deduplicates_matching_uuid_and_hash() {
     let cache = super::ResourcePackCache::default();
     let id = Uuid::from_u128(42);
@@ -3165,7 +3246,7 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
     cfg.backend_privileged_actions = true;
     let state = ProxyState::new(cfg, RadonManager::new(), None);
 
-    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+    let (alice_tx, mut alice_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
     state.register_player(
         "Alice".into(),
         offline_player_uuid("Alice"),
@@ -3245,7 +3326,7 @@ async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
         .insert("lobby".into(), "127.0.0.1:25566".parse().unwrap());
     let state = ProxyState::new(cfg, RadonManager::new(), None);
 
-    let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+    let (alice_tx, mut alice_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
     state.register_player(
         "Alice".into(),
         offline_player_uuid("Alice"),
@@ -3256,7 +3337,7 @@ async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
         peer,
         alice_tx,
     );
-    let (bob_tx, mut bob_rx) = mpsc::unbounded_channel();
+    let (bob_tx, mut bob_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
     state.register_player(
         "Bob".into(),
         offline_player_uuid("Bob"),
@@ -3313,7 +3394,7 @@ async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
     );
     assert!(matches!(
         alice_rx.try_recv().expect("own-player message must be delivered"),
-        PlayerControl::SystemChat(ref msg) if msg == "hello own"
+        PlayerControl::SystemChat(ref msg) if &**msg == "hello own"
     ));
 
     // PlayerList ALL, ServerIp and UuidOther for another player: blocked,

@@ -100,6 +100,10 @@ pub(crate) fn lock_recover<'a, T>(mutex: &'a Mutex<T>, ctx: &str) -> std::sync::
 struct CachedStatus {
     online_count: i32,
     epoch: u64,
+    /// Backend-restarting flag the frame was built under: a cached
+    /// normal-MOTD frame must not be served once the backend is
+    /// marked restarting (and vice versa) (plan 10.1).
+    restarting: bool,
     encoded_frame: Bytes,
 }
 
@@ -218,6 +222,40 @@ impl PassthroughCache {
     }
 }
 
+/// Bounded capacity of each player's control channel (plan 7.5-proxy):
+/// a session that stops consuming control messages (e.g. parked in a
+/// hold loop or a deadlocked write) can queue at most this many
+/// pending messages before [`try_send_control`] starts dropping (and
+/// logging) further ones, instead of growing memory without bound.
+pub(super) const PLAYER_CONTROL_CHANNEL_CAPACITY: usize = 64;
+
+/// Sender half of a player's bounded control channel.
+pub(super) type PlayerControlSender = mpsc::Sender<PlayerControl>;
+/// Receiver half of a player's bounded control channel.
+pub(super) type PlayerControlReceiver = mpsc::Receiver<PlayerControl>;
+
+/// Non-blocking send on a player's control channel (plan 7.5-proxy).
+///
+/// All send sites are synchronous (`alert_all`, `kick_player`, reload
+/// enforcement, ...), so the async `send().await` is not an option
+/// there; `try_send` is the only sync primitive. Policy per message
+/// kind: a full channel drops the message and warns (never silently) —
+/// for `Kick` that warning is the record that the kick did not land;
+/// session teardown paths (duplicate-login claim retry, reload
+/// re-enforcement, socket close) still bound the session. A closed
+/// channel means the session task is already gone, so that drop is
+/// expected noise and stays quiet. Returns `true` iff queued.
+pub(super) fn try_send_control(tx: &PlayerControlSender, msg: PlayerControl) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            warn!(kind = ?std::mem::discriminant(&msg), "player control channel full; dropping control message");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 /// Control message sent to an active player session (`/send`, `/alert`, `/kick`, shutdown).
 #[derive(Debug, Clone)]
 pub enum PlayerControl {
@@ -228,8 +266,10 @@ pub enum PlayerControl {
         /// Target server address.
         addr: SocketAddr,
     },
-    /// Deliver a system chat message to the player.
-    SystemChat(String),
+    /// Deliver a system chat message to the player. `Arc<str>` so a
+    /// broadcast (`alert_all`) shares one allocation across recipients
+    /// instead of cloning the string per player (plan 7.5-proxy).
+    SystemChat(Arc<str>),
     /// Disconnect the player with a reason.
     Kick(String),
     /// Transfer the player to `host:port` using Minecraft's native `Transfer` packet.
@@ -268,7 +308,7 @@ struct ActivePlayer {
     handshake_host: String,
     handshake_port: u16,
     peer_addr: SocketAddr,
-    tx: mpsc::UnboundedSender<PlayerControl>,
+    tx: PlayerControlSender,
 }
 
 /// Shared proxy state across all active client tasks.
@@ -439,7 +479,17 @@ impl ProxyState {
     }
 
     fn server_player_counts(&self) -> HashMap<String, usize> {
-        lock_recover(&self.server_players, "server_players").clone()
+        // Build the snapshot by iterating the guard (plan 9.3-micro):
+        // the previous `.clone()` copied the whole map first and the
+        // caller then read from the copy; iterating directly avoids
+        // that intermediate whole-map clone. The lock is held only for
+        // this iteration either way.
+        let guard = lock_recover(&self.server_players, "server_players");
+        let mut counts = HashMap::with_capacity(guard.len());
+        for (name, count) in guard.iter() {
+            counts.insert(name.clone(), *count);
+        }
+        counts
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -452,7 +502,7 @@ impl ProxyState {
         handshake_host: String,
         handshake_port: u16,
         peer_addr: SocketAddr,
-        tx: mpsc::UnboundedSender<PlayerControl>,
+        tx: PlayerControlSender,
     ) {
         let mut guard = lock_recover(&self.active_players, "active_players");
         guard.insert(
@@ -485,7 +535,7 @@ impl ProxyState {
         handshake_host: String,
         handshake_port: u16,
         peer_addr: SocketAddr,
-        tx: mpsc::UnboundedSender<PlayerControl>,
+        tx: PlayerControlSender,
         max_players: Option<i32>,
     ) -> RegisterClaim {
         let mut guard = lock_recover(&self.active_players, "active_players");
@@ -516,7 +566,7 @@ impl ProxyState {
         RegisterClaim::Ok
     }
 
-    fn unregister_player(&self, username: &str, tx: &mpsc::UnboundedSender<PlayerControl>) {
+    fn unregister_player(&self, username: &str, tx: &PlayerControlSender) {
         let mut guard = lock_recover(&self.active_players, "active_players");
         let key = username.to_ascii_lowercase();
         if let Some(existing) = guard.get(&key)
@@ -604,15 +654,19 @@ impl ProxyState {
             .map(|p| (p.username.clone(), p.server.clone()))
     }
 
-    /// Sends a single player to `server_name` (`addr`). Returns `true` if the player is online.
+    /// Sends a single player to `server_name` (`addr`). Returns `true`
+    /// iff the switch was queued (a full channel drops it with a warn
+    /// via [`try_send_control`]; the player then stays put).
     pub fn send_player(&self, username: &str, server_name: &str, addr: SocketAddr) -> bool {
         let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
-            let _ = player.tx.send(PlayerControl::Switch {
-                name: server_name.to_owned(),
-                addr,
-            });
-            return true;
+            return try_send_control(
+                &player.tx,
+                PlayerControl::Switch {
+                    name: server_name.to_owned(),
+                    addr,
+                },
+            );
         }
         false
     }
@@ -620,19 +674,19 @@ impl ProxyState {
     /// Sends all online players to `server_name` (`addr`). Returns the number of players signalled.
     pub fn send_all(&self, server_name: &str, addr: SocketAddr) -> usize {
         // Collect senders under the lock, send after dropping it.
-        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+        let txs: Vec<PlayerControlSender> = {
             let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
         let mut count = 0;
         for tx in txs {
-            if tx
-                .send(PlayerControl::Switch {
+            if try_send_control(
+                &tx,
+                PlayerControl::Switch {
                     name: server_name.to_owned(),
                     addr,
-                })
-                .is_ok()
-            {
+                },
+            ) {
                 count += 1;
             }
         }
@@ -641,28 +695,31 @@ impl ProxyState {
 
     /// Broadcasts a system chat alert to all online players. Returns the number of recipients.
     pub fn alert_all(&self, message: &str) -> usize {
-        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+        let txs: Vec<PlayerControlSender> = {
             let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
+        // One shared allocation for every recipient (plan 7.5-proxy).
+        let shared: Arc<str> = Arc::from(message);
         let mut count = 0;
         for tx in txs {
-            if tx
-                .send(PlayerControl::SystemChat(message.to_owned()))
-                .is_ok()
-            {
+            if try_send_control(&tx, PlayerControl::SystemChat(Arc::clone(&shared))) {
                 count += 1;
             }
         }
         count
     }
 
-    /// Kicks a specific online player with `reason`. Returns `true` if found.
+    /// Kicks a specific online player with `reason`. Returns `true` iff
+    /// the kick was queued. A full channel drops the kick with a warn
+    /// ([`try_send_control`]) and reports `false` rather than claiming
+    /// a kick that never landed; callers that must enforce removal
+    /// (duplicate-login claim, reload bans) re-issue/re-check on their
+    /// own retry paths.
     pub fn kick_player(&self, username: &str, reason: &str) -> bool {
         let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
-            let _ = player.tx.send(PlayerControl::Kick(reason.to_owned()));
-            return true;
+            return try_send_control(&player.tx, PlayerControl::Kick(reason.to_owned()));
         }
         false
     }
@@ -697,19 +754,19 @@ impl ProxyState {
 
     /// Kicks all online players (e.g. during graceful proxy shutdown).
     pub fn kick_all(&self, reason: &str) {
-        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+        let txs: Vec<PlayerControlSender> = {
             let guard = lock_recover(&self.active_players, "active_players");
             guard.values().map(|p| p.tx.clone()).collect()
         };
         for tx in txs {
-            let _ = tx.send(PlayerControl::Kick(reason.to_owned()));
+            let _ = try_send_control(&tx, PlayerControl::Kick(reason.to_owned()));
         }
     }
 
     /// Transfers `1.20.5+` players back to the proxy host/port on restart, or kicks legacy clients.
     pub fn transfer_or_kick_all(&self, kick_reason: &str) -> (usize, usize) {
         let cfg = self.current_config();
-        let targets: Vec<(mpsc::UnboundedSender<PlayerControl>, i32, String, u16)> = {
+        let targets: Vec<(PlayerControlSender, i32, String, u16)> = {
             let guard = lock_recover(&self.active_players, "active_players");
             guard
                 .values()
@@ -729,10 +786,10 @@ impl ProxyState {
             let host = cfg.transfer_host.clone().unwrap_or(handshake_host);
             let port = cfg.transfer_port.unwrap_or(handshake_port);
             if cfg.transfer_on_restart && protocol_version >= 766 && !host.is_empty() && port > 0 {
-                let _ = tx.send(PlayerControl::Transfer { host, port });
-                transferred += 1;
-            } else {
-                let _ = tx.send(PlayerControl::Kick(kick_reason.to_owned()));
+                if try_send_control(&tx, PlayerControl::Transfer { host, port }) {
+                    transferred += 1;
+                }
+            } else if try_send_control(&tx, PlayerControl::Kick(kick_reason.to_owned())) {
                 kicked += 1;
             }
         }
@@ -873,7 +930,7 @@ impl ProxyState {
         }
         // `admins` and the map keys are both lowercased: O(1) lookup,
         // and sends happen after the registry lock is dropped.
-        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+        let txs: Vec<PlayerControlSender> = {
             let guard = lock_recover(&self.active_players, "active_players");
             guard
                 .iter()
@@ -881,8 +938,9 @@ impl ProxyState {
                 .map(|(_, p)| p.tx.clone())
                 .collect()
         };
+        let shared: Arc<str> = Arc::from(message);
         for tx in txs {
-            let _ = tx.send(PlayerControl::SystemChat(message.to_owned()));
+            let _ = try_send_control(&tx, PlayerControl::SystemChat(Arc::clone(&shared)));
         }
     }
 
@@ -894,18 +952,20 @@ impl ProxyState {
     fn forward_to_player(&self, username: &str, channel: &str, data: &[u8]) -> bool {
         let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
-            let _ = player.tx.send(PlayerControl::ForwardPluginMessage {
-                channel: channel.to_owned(),
-                data: std::sync::Arc::from(data),
-            });
-            return true;
+            return try_send_control(
+                &player.tx,
+                PlayerControl::ForwardPluginMessage {
+                    channel: channel.to_owned(),
+                    data: std::sync::Arc::from(data),
+                },
+            );
         }
         false
     }
 
     fn forward_to_server(&self, server: &str, channel: &str, data: &[u8]) -> usize {
         let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(data);
-        let txs: Vec<mpsc::UnboundedSender<PlayerControl>> = {
+        let txs: Vec<PlayerControlSender> = {
             let guard = lock_recover(&self.active_players, "active_players");
             let all = server.eq_ignore_ascii_case("ALL") || server.eq_ignore_ascii_case("ONLINE");
             let mut sent_servers = std::collections::HashSet::new();
@@ -922,13 +982,13 @@ impl ProxyState {
         };
         let mut count = 0usize;
         for tx in txs {
-            if tx
-                .send(PlayerControl::ForwardPluginMessage {
+            if try_send_control(
+                &tx,
+                PlayerControl::ForwardPluginMessage {
                     channel: channel.to_owned(),
                     data: std::sync::Arc::clone(&shared),
-                })
-                .is_ok()
-            {
+                },
+            ) {
                 count += 1;
             }
         }
@@ -1004,7 +1064,7 @@ impl ProxyState {
         // Immediately enforce newly added bans / whitelist / maintenance.
         // Sets are stored lowercased and map keys are lowercased: O(1)
         // lookups, and kicks are sent after the registry lock is dropped.
-        let kicks: Vec<(mpsc::UnboundedSender<PlayerControl>, String)> = {
+        let kicks: Vec<(PlayerControlSender, String)> = {
             let guard = lock_recover(&self.active_players, "active_players");
             let mut kicks = Vec::new();
             for (lower_name, player) in guard.iter() {
@@ -1033,7 +1093,7 @@ impl ProxyState {
             kicks
         };
         for (tx, reason) in kicks {
-            let _ = tx.send(PlayerControl::Kick(reason));
+            let _ = try_send_control(&tx, PlayerControl::Kick(reason));
         }
         info!(
             radons = count,
@@ -1044,7 +1104,10 @@ impl ProxyState {
     }
 
     /// Marks whether the default backend is currently in a restart/hold cycle.
-    #[allow(dead_code)]
+    /// Set when a backend signals restart via the `rp:r` plugin channel
+    /// (play.rs) and cleared when a held/joining player successfully
+    /// (re)connects (login.rs); drives the restart MOTD in
+    /// [`Self::pick_motd`] (plan 10.1).
     pub fn set_backend_restarting(&self, restarting: bool) {
         self.backend_restarting.store(restarting, Ordering::Relaxed);
     }
@@ -1073,6 +1136,7 @@ impl ProxyState {
     async fn status_frame(&self, cfg: &ProxyConfig, client_protocol: i32) -> Option<Bytes> {
         let current_online = self.online_players.load(Ordering::Relaxed);
         let epoch = self.config_epoch.load(Ordering::Relaxed);
+        let restarting = self.is_backend_restarting();
 
         if cfg.ping_passthrough == PingPassthroughMode::None
             && cfg.motds.is_empty()
@@ -1082,6 +1146,7 @@ impl ProxyState {
             if let Some(cached) = guard.get(&client_protocol)
                 && cached.online_count == current_online
                 && cached.epoch == epoch
+                && cached.restarting == restarting
             {
                 return Some(cached.encoded_frame.clone());
             }
@@ -1155,6 +1220,7 @@ impl ProxyState {
                     Arc::new(CachedStatus {
                         online_count: current_online,
                         epoch,
+                        restarting,
                         encoded_frame: frozen.clone(),
                     }),
                 );
@@ -1693,8 +1759,10 @@ async fn read_next_frame_with_compression<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Returns `Some(limbo_server)` when a held player has waited at least `limbo_after_secs`.
-#[allow(dead_code)]
+/// Returns `Some(limbo_server)` when a held player has waited at least
+/// `limbo_after_secs`. Used by the join-hold and restart-hold loops in
+/// login.rs to escalate a long-held player to the configured limbo
+/// backend instead of holding until the client times out (plan 10.2).
 pub(crate) fn should_escalate_to_limbo(elapsed: Duration, cfg: &ProxyConfig) -> Option<&str> {
     if !cfg.limbo_server.is_empty() && elapsed >= Duration::from_secs(cfg.limbo_after_secs) {
         Some(cfg.limbo_server.as_str())
