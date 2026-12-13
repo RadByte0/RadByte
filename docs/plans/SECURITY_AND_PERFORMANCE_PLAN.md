@@ -31,10 +31,22 @@
   (datapack + profile_cache; читання в `v26_3/net/mod.rs` — ще попереду).
   Верифікація хвилі: `rad-proxy` 80 passed, `rad-limbo` 15 passed,
   `rad-core` (+doctests) ok, `rad-server` 10 passed, `rad-version-26-3 --lib` 416 passed.
-  Залишки хвилі 1 (перенесені у відповідні фази): setup_ui headless-дефолти
-  `RadCore/src/app/setup_ui.rs` ще пишуть `server-ip=0.0.0.0`; треканий зайвий
-  `RadVersions/v26_3/server.toml`; коментар про sidecar у `RadProxy/src/main.rs`
-  (verify_pre_staged) застарів; SetBlock loaded-chunk перевірка — на боці `net/mod.rs`.
+  Залишки хвилі 1 (перенесені у відповідні фази): SetBlock loaded-chunk
+  перевірка — на боці `net/mod.rs`. Перевірено й **не** чіпано: `setup_ui.rs`
+  пише дефолт саме RadProxy (публічний слухач — коректно), треканий
+  `RadVersions/v26_3/server.toml` — свідомий конфіг релізної історії.
+- **2026-12-13 — Хвиля 2 виконана:** пункти 0.1, 0.2, 0.3, 0.5 (бенчі + baseline),
+  2.5, 2.6, 2.7, 2.8, 2.9, 2.11 (Query; metrics-token — попереду), 2.13, 7.8,
+  3.1 (interim: per-radon opt-in), 3.7, 3.9, 3.10, 4.6 (permissions/SHA/Dependabot;
+  bench.yml SHA — за бенч-агентом), 4.7 (`parking_lot 0.12`, workspace-deps;
+  `deny.toml` створено, але неверифікований — потрібен перший `cargo deny check`),
+  6.5, 6.6 (включно з `play/containers.rs` при інтеграції), 6.7 (summon-кап).
+  Верифікація хвилі: `rad-version-26-3 --lib` 427 passed, `rad-proxy` 93,
+  `rad-limbo` 16, `rad-core` 111, `rad-server`/`rad-api`/`radon-abi` ok,
+  clippy `--workspace --all-targets` чистий.
+  Залишки хвилі 2: metrics без auth у Limbo/Server (лише попередження — фаза 2.11
+  частково); `RadCore/src/logic_reload.rs` виклики без catch_unwind на боці хоста
+  (3.7 покриває експорти модуля); allowlist радонів (4.4 remainder); підпис релізів (4.1).
 
 **Легенда зусиль:** S — години, M — дні, L — тижні/багато зміни.
 **Верифікація скорочено:** `cargo test -p <crate>`, `cargo clippy --workspace --all-targets`,
