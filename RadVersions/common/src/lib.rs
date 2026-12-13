@@ -410,12 +410,47 @@ fn normalize_for_comparison(path: &Path) -> Result<PathBuf, WorldProfileError> {
 }
 
 fn ensure_no_symlinks_in_existing_prefix(path: &Path) -> Result<(), WorldProfileError> {
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        cur.push(comp);
-        if matches!(comp, Component::Normal(_))
-            && let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
+    // OS-level links inside the existing prefix are legitimate (macOS
+    // /var and /tmp are symlinks); the prefix is resolved canonically
+    // by `normalize_for_comparison`, so copies land at the real
+    // location regardless. What must still be rejected: the deepest
+    // *existing* component itself being a symlink (the target is a
+    // link, not a directory), and any pre-created symlink in the
+    // not-yet-existing suffix (classic symlink-redirect attack).
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(WorldProfileError::Io)?
+            .join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    if fs::symlink_metadata(existing)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(WorldProfileError::UnsafeBackupPath(format!(
+            "path component '{}' is a symlink",
+            existing.display()
+        )));
+    }
+    let mut cur = fs::canonicalize(existing)?;
+    for part in suffix.iter().rev() {
+        cur.push(part);
+        if fs::symlink_metadata(&cur)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
         {
             return Err(WorldProfileError::UnsafeBackupPath(format!(
                 "path component '{}' is a symlink",
@@ -622,6 +657,49 @@ mod tests {
         for d in [empty, legacy, unmarked, corrupt, prof_dir] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_allows_os_symlinked_prefix_but_rejects_symlinked_destination() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_dir("bk_symlink");
+        let real = base.join("real");
+        let nested = real.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+
+        let src = base.join("src_world");
+        fs::create_dir_all(&src).unwrap();
+        WorldMechanicsProfile::from_descriptor(&MC_26_3)
+            .write_atomic(&src)
+            .unwrap();
+
+        // A symlinked *prefix* is legitimate (macOS /var, /tmp): the copy
+        // resolves to the real location. Deepest existing component here is
+        // `link/nested`, itself not a symlink.
+        let dst = link.join("nested").join("backup");
+        let out = backup_world_dir(&src, &dst).unwrap();
+        assert!(out.join(WORLD_PROFILE_FILE).exists());
+        assert!(real.join("nested").join("backup").is_dir());
+
+        // A destination that IS a symlink (dangling or not) stays rejected.
+        let dangling = base.join("dangling_link");
+        symlink(real.join("nowhere"), &dangling).unwrap();
+        assert!(matches!(
+            backup_world_dir(&src, &dangling),
+            Err(WorldProfileError::UnsafeBackupPath(_))
+        ));
+        let existing_link = base.join("existing_link");
+        symlink(&real, &existing_link).unwrap();
+        assert!(matches!(
+            backup_world_dir(&src, &existing_link),
+            Err(WorldProfileError::UnsafeBackupPath(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
