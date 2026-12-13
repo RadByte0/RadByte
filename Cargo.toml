@@ -45,7 +45,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["serde", "v3"] }
-wasmi = "0.40"
+wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime"] }
 parking_lot = "0.12"
 rustc-hash = "2"
 libc = "0.2"

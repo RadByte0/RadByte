@@ -1,7 +1,7 @@
 //! Unified **Radon** extension system for `RadProxy`.
 //!
 //! Radons live in the shared `radons/` directory and can be:
-//! - Compiled WebAssembly modules (`*.wasm`) executed in a fuel-metered `wasmi` sandbox,
+//! - Compiled WebAssembly modules (`*.wasm`) executed in a fuel-metered `wasmtime` sandbox,
 //!   with host functions in the `"radbyte"` namespace for reading strings and setting
 //!   custom disconnect reasons.
 //! - Declarative `*.toml` manifests (e.g. hostname-based backend routing).
@@ -11,7 +11,6 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use radon_abi::v1::API_VERSION;
 
@@ -75,15 +74,13 @@ use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::LoginStart;
 use rad_core::prelude::*;
 use rad_core::wasm_host::{
-    WasmLimits, read_guest_str, wall_clock_deadline_exceeded, write_guest_str,
+    WasmLimits, WasmResourceLimiter, prepare_hook_store, read_guest_str, write_guest_str,
 };
 use tracing::{info, warn};
-use wasmi::{Caller, Engine, Linker, Module, Store, StoreLimits};
+use wasmtime::{Caller, Engine, Linker, Module, Store};
 
 /// Shared sandbox limits live in `rad_core::wasm_host` (single source of
-/// truth for fuel/memory/wall-clock shared with the server host); these
-/// aliases keep the historical local names used by the tests below.
-const WASM_HOOK_FUEL: u64 = WasmLimits::DEFAULT_FUEL_PER_HOOK;
+/// truth for fuel/memory/wall-clock shared with the server host).
 /// Maximum `.wasm` file size accepted by the loader (`32 MiB`). Checked via
 /// file metadata before the file is read into memory.
 const WASM_MAX_FILE_BYTES: u64 = rad_core::wasm_host::MAX_WASM_FILE_BYTES;
@@ -134,10 +131,10 @@ struct WasmHostState {
     username: String,
     config: String,
     deny_reason: Option<String>,
-    limits: StoreLimits,
-    /// Cooperative wall-clock deadline for this hook (see
-    /// `rad_core::wasm_host` module docs: wasmi 0.40 has no epoch API).
-    deadline: Instant,
+    /// Wasmtime resource limiter for this hook's store (see
+    /// `rad_core::wasm_host`); the wall-clock budget is enforced with an
+    /// epoch deadline on the store, not a field here.
+    resource_limiter: WasmResourceLimiter,
 }
 
 /// Sandboxed WebAssembly radon loaded from `radons/*.wasm`.
@@ -182,7 +179,9 @@ impl WasmRadon {
         config: String,
     ) -> Result<Self> {
         let limits = WasmLimits::proxy();
-        let engine = Engine::new(&limits.engine_config());
+        let engine = limits
+            .engine()
+            .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
         let linker = Self::build_linker(&engine);
@@ -199,15 +198,15 @@ impl WasmRadon {
     }
 
     fn build_linker(engine: &Engine) -> Linker<WasmHostState> {
+        // No per-host wall-clock checks: the store's epoch deadline (set in
+        // `call_hook` via `prepare_hook_store`) traps guest code directly,
+        // superseding the former cooperative `Instant` checks here.
         let mut linker = Linker::<WasmHostState>::new(engine);
 
         let _ = linker.func_wrap(
             "radbyte",
             "rad_get_host",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().host.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
@@ -216,9 +215,6 @@ impl WasmRadon {
             "radbyte",
             "rad_get_username",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().username.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
@@ -227,9 +223,6 @@ impl WasmRadon {
             "radbyte",
             "rad_get_ip",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().ip.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
@@ -238,9 +231,6 @@ impl WasmRadon {
             "radbyte",
             "rad_get_config",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().config.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
@@ -249,9 +239,6 @@ impl WasmRadon {
             "radbyte",
             "rad_set_deny_reason",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return;
-                }
                 if let Some(reason) = read_guest_str(&mut caller, ptr, len) {
                     caller.data_mut().deny_reason = Some(reason);
                 }
@@ -275,28 +262,27 @@ impl WasmRadon {
         // Fresh store + instance per hook on purpose (no pooling): the
         // compiled Module, Engine and Linker are cached on `self` (the
         // expensive steps), but guest globals/memory must start pristine
-        // for every hook and `_start` must run per invocation. See
+        // for every hook and the guest start section must run per invocation. See
         // `rad_core::wasm_host` module docs for the pooling rationale.
         let mut store = Store::new(&self.engine, host_state);
-        store.limiter(|state| &mut state.limits);
-        if store.set_fuel(WASM_HOOK_FUEL).is_err() {
+        store.limiter(|state| &mut state.resource_limiter);
+        if prepare_hook_store(&mut store, &WasmLimits::proxy()).is_err() {
             return (None, None, true);
         }
-        let Ok(pre) = self.linker.instantiate(&mut store, &self.module) else {
-            return (None, None, true);
-        };
-        let Ok(instance) = pre.start(&mut store) else {
+        // Wasmtime instantiation runs the guest `start` section itself
+        // (the equivalent of wasmi's former `InstancePre::start`).
+        let Ok(instance) = self.linker.instantiate(&mut store, &self.module) else {
             return (None, None, true);
         };
 
-        let present = instance.get_func(&store, fn_name).is_some();
+        let present = instance.get_func(&mut store, fn_name).is_some();
         let code = match args.len() {
             1 => instance
-                .get_typed_func::<i32, i32>(&store, fn_name)
+                .get_typed_func::<i32, i32>(&mut store, fn_name)
                 .ok()
                 .and_then(|f| f.call(&mut store, args[0]).ok()),
             3 => instance
-                .get_typed_func::<(i32, i32, i32), i32>(&store, fn_name)
+                .get_typed_func::<(i32, i32, i32), i32>(&mut store, fn_name)
                 .ok()
                 .and_then(|f| f.call(&mut store, (args[0], args[1], args[2])).ok()),
             _ => None,
@@ -335,8 +321,7 @@ impl ProxyRadon for WasmRadon {
             username: String::new(),
             config: self.config.clone(),
             deny_reason: None,
-            limits: WasmLimits::proxy().store_limits(),
-            deadline: WasmLimits::proxy().deadline(),
+            resource_limiter: WasmLimits::proxy().resource_limiter(),
         };
         let (code, reason, errored) = self.call_hook(
             state,
@@ -383,8 +368,7 @@ impl ProxyRadon for WasmRadon {
             username: login.username.clone(),
             config: self.config.clone(),
             deny_reason: None,
-            limits: WasmLimits::proxy().store_limits(),
-            deadline: WasmLimits::proxy().deadline(),
+            resource_limiter: WasmLimits::proxy().resource_limiter(),
         };
         let (code, reason, errored) =
             self.call_hook(state, "radon_on_login", &[ctx.online_players]);
@@ -786,7 +770,7 @@ mod tests {
             next_state: ConnectionState::Login,
         };
 
-        // StoreLimits rejects instantiation cleanly -> falls back to Continue
+        // The resource limiter rejects instantiation cleanly -> falls back to Continue
         assert!(matches!(
             manager.dispatch_handshake(ctx, &hs),
             RadonAction::Continue

@@ -1,4 +1,4 @@
-//! Shared `wasmi` host scaffolding for WASM radons (proxy + server).
+//! Shared `wasmtime` host scaffolding for WASM radons (proxy + server).
 //!
 //! This module is the single source of truth for the sandbox limits and the
 //! guest-memory helpers that both hosts (`RadProxy`, `RadVersions/v26_3`)
@@ -7,38 +7,67 @@
 //! (proxy: host/username/ip/config/deny; server: username/config/chat/
 //! broadcast/teleport/set_block).
 //!
-//! ## Wall-clock deadlines (plan item 3.2)
-//! `wasmi` 0.40 (the vendored version in `~/.cargo/registry/src/.../wasmi-0.40.0`)
-//! has **no epoch-interruption API**: there is no `Config::epoch_interruption`,
-//! no `Store::set_epoch_deadline`, and no engine epoch counter anywhere in the
-//! vendored `wasmi`/`wasmi_core` sources (verified by grep; the only
-//! interruption mechanism is fuel via `Config::consume_fuel` /
-//! `Store::set_fuel`). Epoch interruption exists in Wasmtime, not wasmi.
-//! Therefore the wall-clock budget is enforced *cooperatively*: every host
-//! function checks [`wall_clock_deadline_exceeded`] against a per-invocation
-//! deadline taken from [`WasmLimits::deadline`] and drops/returns early once
-//! it passes, while fuel remains the hard bound for guests that never call
-//! host functions. Deadline values: proxy `100ms`, server tick hooks `50ms`.
-//! Server *action* host functions (`RadVersions/v26_3` radon) go one step
-//! further: on deadline expiry they return `Err(wasmi::Error)` from the host
-//! closure, trapping the guest immediately so the existing fail-closed hook
-//! handling applies; read-only getters keep the cheap `-1` drop.
+//! ## Execution limits: fuel + epoch deadlines
+//! Guests run under wasmtime 50 (`cranelift` + `runtime` features only; there
+//! is no separate `fuel` crate feature in wasmtime 50 — fuel is core once
+//! [`wasmtime::Config::consume_fuel`] is enabled):
+//!
+//! - **Fuel** (deterministic hard bound): [`prepare_hook_store`] pours
+//!   `WasmLimits::fuel_per_hook` into every per-hook store before
+//!   instantiation, exactly as the old wasmi hosts called `Store::set_fuel`.
+//! - **Epoch deadline** (wall-clock bound): the engine is built with
+//!   `epoch_interruption(true)`, a process-wide ticker thread (started once
+//!   via [`std::sync::OnceLock`]) increments the epoch of every registered
+//!   engine every [`EPOCH_TICK`] (`10ms`), and each hook store gets
+//!   `set_epoch_deadline(epoch_ticks_for(wall_clock))` before instantiation.
+//!   Wasmtime 50's `Store::set_epoch_deadline` takes *ticks beyond the
+//!   current epoch* (the raw `current_epoch` accessor is `pub(crate)`), so
+//!   the relative form is the public API equivalent of
+//!   `current_epoch + ticks_for(wall_clock_ms)`. Proxy hooks get a `100ms`
+//!   budget (10 ticks), server tick hooks `50ms` (5 ticks).
+//!
+//! The previous *cooperative* wall-clock checks (host functions comparing
+//! `Instant` deadlines and dropping/`-1`-returning/trapping) are **removed**
+//! from both hosts: epoch interruption now stops guest code itself —
+//! including the `start` section during instantiation and tight loops that
+//! never call host functions — which the cooperative checks never covered.
+//! Host functions here are non-blocking Rust calls, so nothing can hide
+//! inside them beyond host-side string copies. An expired deadline traps
+//! the guest (`wasm trap: interrupt` in wasmtime 50), which flows through
+//! the same fail-open/fail-closed hook handling as fuel exhaustion and
+//! guest traps. [`wall_clock_deadline_exceeded`] and
+//! [`WasmLimits::deadline`] are retained as public helpers for compatibility
+//! but are no longer load-bearing in either host.
+//!
+//! ## Memory limits
+//! [`WasmResourceLimiter`] implements wasmtime's `ResourceLimiter` trait
+//! (wasmtime 50 still ships a `StoreLimits` convenience type, but the hosts
+//! use this shared struct so the caps live in one place): initial memory
+//! and `memory.grow` are capped so a guest's linear memory never exceeds
+//! `WasmLimits::max_memory_bytes` (`16 MiB`), tracking the *total* across
+//! growth operations (with multi-memory disabled at engine level there is a
+//! single guest memory per instance anyway); tables are capped at
+//! `10_000` elements; instance/table/memory counts at `4`/`4`/`2`. A module
+//! declaring an over-cap initial memory fails instantiation, as before.
 //!
 //! ## Instance pooling decision (plan item 8.18)
 //! Stores/instances are deliberately **not** pooled. Both hosts cache the
-//! compiled [`wasmi::Module`], the [`wasmi::Engine`], and the
-//! [`wasmi::Linker`] once at load (the expensive compile/link steps), and
+//! compiled `wasmtime::Module`, the `wasmtime::Engine`, and the
+//! `wasmtime::Linker` once at load (the expensive compile/link steps), and
 //! create a fresh `Store` + `Instance` per hook call. Pooling a store across
 //! calls would leak guest globals/memory between hooks — the current
-//! fresh-store semantics give every hook a pristine guest, and `start`
-//! (guest `_start`) runs per hook as guests expect. `Store::new` is cheap
-//! relative to instantiation; the linker/module caching above is the
-//! accepted reuse win. `TypedFunc` values cannot be cached across calls
-//! because they borrow the per-call `Store`.
+//! fresh-store semantics give every hook a pristine guest, and the guest
+//! `start` section runs per hook as guests expect (wasmtime's
+//! `Linker::instantiate` executes the start section like wasmi's former
+//! `InstancePre::start`). `Store::new` is cheap relative to instantiation;
+//! the linker/module caching above is the accepted reuse win. `TypedFunc`
+//! values cannot be cached across calls because they borrow the per-call
+//! `Store`.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use wasmi::{Caller, Config, Extern, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, EngineWeak, Extern, ResourceLimiter, Store};
 
 /// Maximum `.wasm` file size accepted by the loaders (`32 MiB`).
 pub const MAX_WASM_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -51,17 +80,28 @@ pub const PROXY_HOOK_WALL_CLOCK: Duration = Duration::from_millis(100);
 /// Wall-clock budget for a single server hook invocation (tick hooks share
 /// the 20 TPS tick, hence the tighter budget).
 pub const SERVER_HOOK_WALL_CLOCK: Duration = Duration::from_millis(50);
+/// Period of the global epoch ticker thread.
+pub const EPOCH_TICK: Duration = Duration::from_millis(10);
+/// Maximum table elements a single guest instance may allocate.
+pub const MAX_TABLE_ELEMENTS: usize = 10_000;
+/// Maximum guest instances per store (historical wasmi `StoreLimits` value).
+pub const MAX_INSTANCES: usize = 4;
+/// Maximum guest tables per store (historical wasmi `StoreLimits` value).
+pub const MAX_TABLES: usize = 4;
+/// Maximum guest linear memories per store (historical value; multi-memory
+/// modules are rejected at compile time by [`WasmLimits::engine_config`]).
+pub const MAX_MEMORIES: usize = 2;
 
 /// Sandbox limits for WASM radon guests: fuel per hook, memory cap, and the
-/// cooperative wall-clock deadline.
+/// wall-clock (epoch deadline) budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WasmLimits {
     /// Maximum fuel units a single hook invocation may consume.
     pub fuel_per_hook: u64,
     /// Maximum linear memory a single guest instance may allocate.
     pub max_memory_bytes: usize,
-    /// Wall-clock budget for a single hook invocation (cooperative; see the
-    /// module docs for why this is not a hard interrupt in `wasmi` 0.40).
+    /// Wall-clock budget for a single hook invocation, enforced as an epoch
+    /// deadline (see the module docs); `0` means "already expired".
     pub wall_clock: Duration,
 }
 
@@ -101,61 +141,205 @@ impl WasmLimits {
         )
     }
 
-    /// [`StoreLimits`] for a guest store (memory/tables/instances caps shared
-    /// by both hosts).
+    /// Resource limiter for a guest store (memory/tables/instances caps
+    /// shared by both hosts; replaces the former wasmi `StoreLimits`).
     #[must_use]
-    pub fn store_limits(&self) -> StoreLimits {
-        StoreLimitsBuilder::new()
-            .memory_size(self.max_memory_bytes)
-            .table_elements(10_000)
-            .instances(4)
-            .memories(2)
-            .tables(4)
-            .build()
+    pub fn resource_limiter(&self) -> WasmResourceLimiter {
+        WasmResourceLimiter {
+            max_memory_bytes: self.max_memory_bytes,
+            max_table_elements: MAX_TABLE_ELEMENTS,
+            max_instances: MAX_INSTANCES,
+            max_tables: MAX_TABLES,
+            max_memories: MAX_MEMORIES,
+            total_memory_bytes: 0,
+        }
     }
 
-    /// Engine [`Config`] with fuel consumption enabled and extra Wasm
-    /// proposals disabled (plan item 3.4).
+    /// Engine [`Config`] with fuel consumption and epoch interruption
+    /// enabled and extra Wasm proposals disabled (plan item 3.4).
     ///
-    /// Vendored wasmi 0.40 (`engine/config.rs`) exposes toggles only for
-    /// mutable-global, sign-extension, saturating-float-to-int, multi-value,
-    /// multi-memory, bulk-memory, reference-types, tail-call and
-    /// extended-const (plus floats/fuel). There are **no** toggles for
-    /// memory64, threads or SIMD/relaxed-SIMD in 0.40 (no such features
-    /// exist in `wasmi_core` 0.40), so modules using those proposals already
-    /// fail validation/translation — nothing to switch off there.
-    /// `wasm_multi_memory`, `wasm_tail_call` and `wasm_extended_const` are
-    /// disabled: plain wasm32 radon guests need none of them. The features
-    /// modern rustc emits by default for `wasm32-unknown-unknown` (bulk
-    /// memory, reference types, sign-extension, saturating float-to-int,
-    /// multi-value, mutable globals) are explicitly kept enabled —
-    /// disabling them would reject ordinary compiled guests.
+    /// Disabled: multi-memory, memory64, tail-call and extended-const —
+    /// plain wasm32 radon guests need none of them. The features modern
+    /// rustc emits by default for `wasm32-unknown-unknown` (bulk memory,
+    /// reference types, sign-extension, saturating float-to-int,
+    /// multi-value, mutable globals) are kept at wasmtime's defaults —
+    /// disabling them would reject ordinary compiled guests. The threads
+    /// proposal needs no toggle here: the `threads` wasmtime crate feature
+    /// is not enabled, so `Config::wasm_threads` does not exist and shared
+    /// memories/atomics are unavailable.
     #[must_use]
     pub fn engine_config(&self) -> Config {
         let mut cfg = Config::default();
         cfg.consume_fuel(true);
+        cfg.epoch_interruption(true);
         cfg.wasm_multi_memory(false);
+        cfg.wasm_memory64(false);
         cfg.wasm_tail_call(false);
         cfg.wasm_extended_const(false);
-        cfg.wasm_mutable_global(true);
         cfg.wasm_multi_value(true);
         cfg.wasm_bulk_memory(true);
-        cfg.wasm_reference_types(true);
-        cfg.wasm_sign_extension(true);
-        cfg.wasm_saturating_float_to_int(true);
         cfg
     }
 
-    /// Wall-clock deadline for a hook starting now.
+    /// Builds an [`Engine`] from [`Self::engine_config`] and registers it
+    /// with the global epoch ticker (call once per engine; this is the
+    /// constructor both hosts use).
+    ///
+    /// # Errors
+    /// Returns the wasmtime error if the config combination is invalid.
+    pub fn engine(&self) -> Result<Engine, wasmtime::Error> {
+        let engine = Engine::new(&self.engine_config())?;
+        register_epoch_engine(&engine);
+        Ok(engine)
+    }
+
+    /// Wall-clock deadline for a hook starting now. Retained for
+    /// compatibility; hosts enforce the budget via epoch deadlines
+    /// ([`prepare_hook_store`]), not this `Instant`.
     #[must_use]
     pub fn deadline(&self) -> Instant {
         Instant::now() + self.wall_clock
     }
 }
 
-/// Whether a cooperative wall-clock deadline has passed. Host functions
-/// check this at entry; see the module docs for the `wasmi` 0.40 epoch
-/// limitation that makes the deadline cooperative rather than preemptive.
+/// Wasmtime [`ResourceLimiter`] enforcing [`WasmLimits`] caps for one guest
+/// store. Held inside each host's per-invocation state and handed to
+/// `Store::limiter` by the hosts.
+#[derive(Clone, Debug)]
+pub struct WasmResourceLimiter {
+    max_memory_bytes: usize,
+    max_table_elements: usize,
+    max_instances: usize,
+    max_tables: usize,
+    max_memories: usize,
+    /// Total linear-memory bytes currently accounted for (initial memory
+    /// plus successful growths). With multi-memory disabled there is a
+    /// single accounted memory; growth failures leave the counter
+    /// conservative (never under-counts afterwards).
+    total_memory_bytes: usize,
+}
+
+impl ResourceLimiter for WasmResourceLimiter {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmtime::Error> {
+        if maximum.is_some_and(|max| desired > max) {
+            return Ok(false);
+        }
+        // Total after this growth: swap this memory's `current` contribution
+        // for `desired` (covers initial allocation, where current == 0).
+        let new_total = self
+            .total_memory_bytes
+            .saturating_sub(current)
+            .saturating_add(desired);
+        if desired > self.max_memory_bytes || new_total > self.max_memory_bytes {
+            return Ok(false);
+        }
+        self.total_memory_bytes = new_total;
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, wasmtime::Error> {
+        Ok(desired <= self.max_table_elements && maximum.is_none_or(|max| desired <= max))
+    }
+
+    fn instances(&self) -> usize {
+        self.max_instances
+    }
+
+    fn tables(&self) -> usize {
+        self.max_tables
+    }
+
+    fn memories(&self) -> usize {
+        self.max_memories
+    }
+}
+
+/// Weak handles to every engine registered with the epoch ticker.
+static EPOCH_ENGINES: OnceLock<Mutex<Vec<EngineWeak>>> = OnceLock::new();
+/// Guards one-time spawn of the ticker thread.
+static EPOCH_TICKER_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Registers `engine` with the global epoch ticker, starting the ticker
+/// thread on first use. Call **once per engine** (duplicates would advance
+/// that engine's epoch multiple times per tick); [`WasmLimits::engine`]
+/// does this for you. Dead engines are pruned on each tick via
+/// [`EngineWeak`] upgrade failure.
+pub fn register_epoch_engine(engine: &Engine) {
+    EPOCH_TICKER_STARTED.get_or_init(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(EPOCH_TICK);
+                tick_registered_engines();
+            }
+        });
+    });
+    epoch_engines_lock().push(engine.weak());
+}
+
+fn epoch_engines_lock() -> std::sync::MutexGuard<'static, Vec<EngineWeak>> {
+    EPOCH_ENGINES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn tick_registered_engines() {
+    let mut engines = epoch_engines_lock();
+    engines.retain(|weak| match weak.upgrade() {
+        Some(engine) => {
+            engine.increment_epoch();
+            true
+        }
+        None => false,
+    });
+}
+
+/// Converts a wall-clock budget into epoch ticks beyond the current epoch
+/// (ceil-divided by [`EPOCH_TICK`], minimum 1 for a non-zero budget, 0 for
+/// an already-expired budget).
+#[must_use]
+pub fn epoch_ticks_for(wall_clock: Duration) -> u64 {
+    if wall_clock.is_zero() {
+        return 0;
+    }
+    let tick_ns = EPOCH_TICK.as_nanos();
+    let ticks = wall_clock.as_nanos().div_ceil(tick_ns);
+    u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+}
+
+/// Arms a freshly created hook store: pours the fuel budget and sets the
+/// epoch deadline (trapping on expiry) from `limits`. Call before
+/// instantiation so the guest `start` section is bounded too.
+///
+/// # Errors
+/// Returns the wasmtime error if fuel consumption is not enabled on the
+/// store's engine.
+pub fn prepare_hook_store<T>(
+    store: &mut Store<T>,
+    limits: &WasmLimits,
+) -> Result<(), wasmtime::Error>
+where
+    T: 'static,
+{
+    store.set_fuel(limits.fuel_per_hook)?;
+    store.epoch_deadline_trap();
+    store.set_epoch_deadline(epoch_ticks_for(limits.wall_clock));
+    Ok(())
+}
+
+/// Whether a cooperative wall-clock deadline has passed. Retained for
+/// compatibility with the former wasmi-era hosts; enforcement now happens
+/// via epoch deadlines (see the module docs).
 #[must_use]
 pub fn wall_clock_deadline_exceeded(deadline: Instant) -> bool {
     Instant::now() >= deadline
@@ -265,7 +449,7 @@ pub fn write_guest_str<T>(caller: &mut Caller<'_, T>, ptr: i32, max_len: i32, s:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmi::{Linker, Module, Store};
+    use wasmtime::{Linker, Module, Store};
 
     #[test]
     fn shared_limits_match_historical_constants() {
@@ -313,7 +497,7 @@ mod tests {
 
     #[test]
     fn engine_config_rejects_multi_memory_and_memory64_modules() {
-        let engine = wasmi::Engine::new(&WasmLimits::server().engine_config());
+        let engine = WasmLimits::server().engine().unwrap();
         // Two memories (multi-memory proposal, disabled in engine_config).
         let mut multi = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
         multi.extend_from_slice(&[5, 5, 2, 0, 1, 0, 1]);
@@ -321,13 +505,12 @@ mod tests {
             Module::new(&engine, &multi).is_err(),
             "multi-memory module must be rejected"
         );
-        // Memory64 (limits flag 0x04): no wasmi 0.40 toggle exists, so the
-        // proposal must already fail validation/translation.
+        // Memory64 (limits flag 0x04, disabled in engine_config).
         let mut mem64 = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
         mem64.extend_from_slice(&[5, 3, 1, 4, 1]);
         assert!(
             Module::new(&engine, &mem64).is_err(),
-            "memory64 module must be rejected by wasmi 0.40"
+            "memory64 module must be rejected"
         );
         // A plain single-memory MVP module still compiles (rustc defaults
         // such as bulk memory / reference types stay enabled).
@@ -347,6 +530,54 @@ mod tests {
         assert!(!wall_clock_deadline_exceeded(
             WasmLimits::proxy().deadline()
         ));
+    }
+
+    #[test]
+    fn epoch_ticks_conversion() {
+        assert_eq!(epoch_ticks_for(Duration::ZERO), 0);
+        assert_eq!(epoch_ticks_for(Duration::from_millis(1)), 1);
+        assert_eq!(epoch_ticks_for(Duration::from_millis(10)), 1);
+        assert_eq!(epoch_ticks_for(Duration::from_millis(11)), 2);
+        assert_eq!(epoch_ticks_for(PROXY_HOOK_WALL_CLOCK), 10);
+        assert_eq!(epoch_ticks_for(SERVER_HOOK_WALL_CLOCK), 5);
+    }
+
+    #[test]
+    fn resource_limiter_enforces_memory_and_table_caps() {
+        let mut limiter = WasmLimits::proxy().resource_limiter();
+        let page = 64 * 1024;
+        // Initial allocation within the cap.
+        assert!(limiter.memory_growing(0, page, None).unwrap());
+        // Growth up to exactly 16 MiB allowed, beyond rejected.
+        assert!(
+            limiter
+                .memory_growing(page, 16 * 1024 * 1024, None)
+                .unwrap()
+        );
+        assert!(
+            !limiter
+                .memory_growing(16 * 1024 * 1024, 16 * 1024 * 1024 + page, None)
+                .unwrap()
+        );
+        // A fresh over-cap initial allocation is rejected (instantiation
+        // of a 300-page module fails through this path).
+        let mut fresh = WasmLimits::proxy().resource_limiter();
+        assert!(!fresh.memory_growing(0, 300 * page, None).unwrap());
+        // Table cap.
+        assert!(
+            limiter
+                .table_growing(MAX_TABLE_ELEMENTS - 1, MAX_TABLE_ELEMENTS, None)
+                .unwrap()
+        );
+        assert!(
+            !limiter
+                .table_growing(MAX_TABLE_ELEMENTS, MAX_TABLE_ELEMENTS + 1, None)
+                .unwrap()
+        );
+        // Count caps match the historical values.
+        assert_eq!(limiter.instances(), 4);
+        assert_eq!(limiter.tables(), 4);
+        assert_eq!(limiter.memories(), 2);
     }
 
     /// Module importing `radbyte.write_echo(i32, i32) -> i32` and
@@ -398,14 +629,14 @@ mod tests {
     #[test]
     fn guest_memory_read_write_helpers_round_trip() {
         let limits = WasmLimits::proxy();
-        let engine = wasmi::Engine::new(&limits.engine_config());
-        let module = Module::new(&engine, &echo_test_wasm()).unwrap();
-        let mut linker = Linker::<()>::new(&engine);
+        let engine = limits.engine().unwrap();
+        let module = Module::new(&engine, echo_test_wasm()).unwrap();
+        let mut linker = Linker::<WasmResourceLimiter>::new(&engine);
         linker
             .func_wrap(
                 "radbyte",
                 "write_echo",
-                |mut caller: Caller<'_, ()>, ptr: i32, max_len: i32| -> i32 {
+                |mut caller: Caller<'_, WasmResourceLimiter>, ptr: i32, max_len: i32| -> i32 {
                     write_guest_str(&mut caller, ptr, max_len, "radbyte")
                 },
             )
@@ -414,7 +645,7 @@ mod tests {
             .func_wrap(
                 "radbyte",
                 "read_echo",
-                |mut caller: Caller<'_, ()>, ptr: i32, len: i32| -> i32 {
+                |mut caller: Caller<'_, WasmResourceLimiter>, ptr: i32, len: i32| -> i32 {
                     match read_guest_str(&mut caller, ptr, len).as_deref() {
                         Some("hi") => 2,
                         _ => -1,
@@ -423,16 +654,109 @@ mod tests {
             )
             .unwrap();
 
-        let mut store = Store::new(&engine, ());
-        store.set_fuel(limits.fuel_per_hook).unwrap();
-        let pre = linker.instantiate(&mut store, &module).unwrap();
-        let instance = pre.start(&mut store).unwrap();
-        let run = instance.get_typed_func::<i32, i32>(&store, "run").unwrap();
+        // The limiter itself is the store data here (`Store::limiter`
+        // closure returns it), mirroring how the hosts store it in their
+        // per-hook state structs.
+        let mut store = Store::new(&engine, limits.resource_limiter());
+        store.limiter(|state| state);
+        prepare_hook_store(&mut store, &limits).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance
+            .get_typed_func::<i32, i32>(&mut store, "run")
+            .unwrap();
         assert_eq!(run.call(&mut store, 0).unwrap(), 7 + 2);
 
-        let mem = instance.get_memory(&store, "memory").unwrap();
+        let mem = instance.get_memory(&mut store, "memory").unwrap();
         let mut buf = [0u8; 7];
         mem.read(&store, 32, &mut buf).unwrap();
         assert_eq!(&buf, b"radbyte");
+    }
+
+    /// Module importing `radbyte.tick() -> ()` and exporting
+    /// `run() -> ()` whose body loops forever calling the host `tick`
+    /// (a host call is an opaque side-effect Cranelift cannot optimise
+    /// away, unlike an empty/invariant loop; fuel consumption per
+    /// iteration is negligible against the huge test budget, so only
+    /// the epoch deadline can stop it).
+    fn infinite_loop_wasm() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut push_sec = |id: u8, body: &[u8]| {
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        };
+        push_sec(1, &[1, 0x60, 0, 0]); // type 0: () -> ()
+        let mut imp = vec![1, 7];
+        imp.extend_from_slice(b"radbyte");
+        imp.push(4);
+        imp.extend_from_slice(b"tick");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_sec(2, &imp);
+        push_sec(3, &[1, 0]); // func 1 -> type 0
+        let mut exp = vec![1, 3];
+        exp.extend_from_slice(b"run");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        push_sec(7, &exp);
+        // body: locals=0; loop (void): call 0 (tick); br 0 (back to the
+        // loop header — falling through a `loop` end would exit it); end; end
+        push_sec(
+            10,
+            &[1, 9, 0, 0x03, 0x40, 0x10, 0x00, 0x0C, 0x00, 0x0B, 0x0B],
+        );
+        out
+    }
+
+    #[test]
+    fn epoch_deadline_traps_infinite_loop_with_huge_fuel() {
+        // Fuel is effectively unbounded, so the epoch deadline is the only
+        // mechanism that can stop this guest: the global ticker thread
+        // must advance this engine's epoch past the 50ms deadline.
+        let limits = WasmLimits::new(
+            u64::MAX / 2,
+            WasmLimits::DEFAULT_MAX_MEMORY_BYTES,
+            Duration::from_millis(50),
+        );
+        let engine = limits.engine().unwrap();
+        let module = Module::new(&engine, infinite_loop_wasm()).unwrap();
+        static TICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut linker = Linker::<WasmResourceLimiter>::new(&engine);
+        linker
+            .func_wrap(
+                "radbyte",
+                "tick",
+                |_caller: Caller<'_, WasmResourceLimiter>| {
+                    TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+        let mut store = Store::new(&engine, limits.resource_limiter());
+        store.limiter(|state| state);
+        prepare_hook_store(&mut store, &limits).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance
+            .get_typed_func::<(), ()>(&mut store, "run")
+            .unwrap();
+
+        let started = Instant::now();
+        let result = run.call(&mut store, ());
+        let elapsed = started.elapsed();
+
+        assert!(
+            result.is_err(),
+            "epoch deadline must trap the infinite loop, got {result:?} after {} ticks in {elapsed:?}",
+            TICKS.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "loop must be trapped promptly by the epoch deadline, took {elapsed:?}"
+        );
+        // `Display` only shows the wasm backtrace; the trap reason is in
+        // the anyhow cause chain (wasmtime 50 surfaces an expired epoch
+        // deadline as "wasm trap: interrupt").
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(
+            err.contains("interrupt"),
+            "trap should be the epoch-deadline interrupt, got: {err}"
+        );
     }
 }

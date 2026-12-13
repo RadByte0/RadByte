@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use radon_abi::wasm::{ACTION_ALLOW, ACTION_CANCEL};
 
@@ -157,17 +156,15 @@ pub trait ServerRadon: Send + Sync {
     fn on_server_tick(&self, _tick: u64, _actions: &mut Vec<ServerCommandAction>) {}
 }
 use rad_core::wasm_host::{
-    WasmLimits, read_guest_str, wall_clock_deadline_exceeded, write_guest_str,
+    WasmLimits, WasmResourceLimiter, prepare_hook_store, read_guest_str, write_guest_str,
 };
 use tracing::{info, warn};
-use wasmi::{Caller, Engine, Error as WasmiError, Linker, Module, Store, StoreLimits};
+use wasmtime::{Caller, Engine, Linker, Module, Store};
 
 use crate::registries::Version26_3Registries;
 
 /// Shared sandbox limits live in `rad_core::wasm_host` (single source of
-/// truth shared with the proxy host); these aliases keep the historical
-/// local names used by the tests below.
-const WASM_HOOK_FUEL: u64 = WasmLimits::DEFAULT_FUEL_PER_HOOK;
+/// truth shared with the proxy host).
 /// Maximum `.wasm` file size accepted by the loader (`32 MiB`). Checked via
 /// file metadata before the file is read into memory.
 const WASM_MAX_FILE_BYTES: u64 = rad_core::wasm_host::MAX_WASM_FILE_BYTES;
@@ -331,10 +328,10 @@ struct WasmServerState {
     /// `net/mod.rs` as the unconditional registry backstop).
     registries: Option<Arc<Version26_3Registries>>,
     capabilities: CapabilitySet,
-    /// Cooperative wall-clock deadline for this hook (see
-    /// `rad_core::wasm_host` module docs: wasmi 0.40 has no epoch API).
-    deadline: Instant,
-    limits: StoreLimits,
+    /// Wasmtime resource limiter for this hook's store (see
+    /// `rad_core::wasm_host`); the wall-clock budget is enforced with an
+    /// epoch deadline on the store, not a field here.
+    resource_limiter: WasmResourceLimiter,
 }
 
 impl WasmServerState {
@@ -404,7 +401,7 @@ impl WasmServerState {
     }
 }
 
-/// Sandboxed WebAssembly radon for `RadServer` (`wasmi`, fuel-metered).
+/// Sandboxed WebAssembly radon for `RadServer` (`wasmtime`, fuel-metered).
 ///
 /// ## Host Functions (`"radbyte"` namespace)
 /// - `rad_get_username(ptr: i32, max_len: i32) -> i32`
@@ -417,9 +414,10 @@ impl WasmServerState {
 /// Action host functions are gated by the per-radon `capabilities` list in
 /// its radonfig (`["chat", "broadcast", "teleport", "world_write"]`); a
 /// radon declaring no `capabilities` key keeps legacy full access. See
-/// `CapabilitySet`. Read-only getters are not gated. Action host
-/// functions trap the guest (`Err` return) once the wall-clock deadline
-/// expires; getters merely return `-1`. `rad_set_block` drops invalid
+/// `CapabilitySet`. Read-only getters are not gated. The wall-clock budget
+/// is enforced by the store's epoch deadline (see `rad_core::wasm_host`),
+/// which traps guest code directly — host functions no longer check
+/// deadlines cooperatively. `rad_set_block` drops invalid
 /// state IDs instead of coercing them to air (see
 /// [`WasmServerRadon::with_registries`]).
 ///
@@ -468,7 +466,7 @@ impl WasmServerRadon {
         config: String,
     ) -> Result<Self, String> {
         let name = name.into();
-        let engine = Engine::new(&WasmLimits::server().engine_config());
+        let engine = WasmLimits::server().engine().map_err(|e| e.to_string())?;
         let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
         let linker = Self::build_linker(&engine);
         let fail_closed_hooks = radon_fail_closed(&config);
@@ -511,9 +509,6 @@ impl WasmServerRadon {
             "radbyte",
             "rad_get_username",
             |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().username.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
@@ -523,34 +518,23 @@ impl WasmServerRadon {
             "radbyte",
             "rad_get_config",
             |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return -1;
-                }
                 let s = caller.data().config.clone();
                 write_guest_str(&mut caller, ptr, max_len, &s)
             },
         );
 
-        // Action host functions return `Result<_, WasmiError>`: on
-        // wall-clock deadline expiry they trap the guest immediately
-        // (wasmi 0.40 `Caller::set_fuel` exists, but an `Err` return stops
-        // execution now instead of at the next fuel check, and flows
-        // through the existing fail-closed hook handling: queued actions
-        // are dropped and opted-in radons cancel cancellable hooks).
-        // Capability/coordinate/state drops stay silent `Ok(())` drops.
-        // Read-only getters above keep the cheaper `-1` drop.
+        // Action host functions: no cooperative deadline checks — the
+        // store's epoch deadline traps guest code before it can keep
+        // calling host functions past the wall-clock budget, and the trap
+        // flows through the existing fail-closed handling (queued actions
+        // dropped, opted-in radons cancel cancellable hooks).
+        // Capability/coordinate/state drops stay silent drops, as before.
         let _ = linker.func_wrap(
             "radbyte",
             "rad_send_chat",
-            |mut caller: Caller<'_, WasmServerState>,
-             ptr: i32,
-             len: i32|
-             -> Result<(), WasmiError> {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return Err(WasmiError::new("wall-clock deadline exceeded"));
-                }
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
                 if !caller.data_mut().permits(RadonCapability::Chat) {
-                    return Ok(());
+                    return;
                 }
                 if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
                     let eid = caller.data().entity_id;
@@ -561,49 +545,34 @@ impl WasmServerRadon {
                             message: msg,
                         });
                 }
-                Ok(())
             },
         );
 
         let _ = linker.func_wrap(
             "radbyte",
             "rad_broadcast_chat",
-            |mut caller: Caller<'_, WasmServerState>,
-             ptr: i32,
-             len: i32|
-             -> Result<(), WasmiError> {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return Err(WasmiError::new("wall-clock deadline exceeded"));
-                }
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
                 if !caller.data_mut().permits(RadonCapability::Broadcast) {
-                    return Ok(());
+                    return;
                 }
                 if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
                     caller
                         .data_mut()
                         .push_action(ServerCommandAction::BroadcastChat(msg));
                 }
-                Ok(())
             },
         );
 
         let _ = linker.func_wrap(
             "radbyte",
             "rad_teleport_player",
-            |mut caller: Caller<'_, WasmServerState>,
-             x: f64,
-             y: f64,
-             z: f64|
-             -> Result<(), WasmiError> {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return Err(WasmiError::new("wall-clock deadline exceeded"));
-                }
+            |mut caller: Caller<'_, WasmServerState>, x: f64, y: f64, z: f64| {
                 if !caller.data_mut().permits(RadonCapability::Teleport) {
-                    return Ok(());
+                    return;
                 }
                 if !is_valid_teleport_coords(x, y, z) {
                     caller.data_mut().warn_invalid_coords_once();
-                    return Ok(());
+                    return;
                 }
                 let eid = caller.data().entity_id;
                 caller
@@ -614,28 +583,19 @@ impl WasmServerRadon {
                         y,
                         z,
                     });
-                Ok(())
             },
         );
 
         let _ = linker.func_wrap(
             "radbyte",
             "rad_set_block",
-            |mut caller: Caller<'_, WasmServerState>,
-             x: i32,
-             y: i32,
-             z: i32,
-             state_id: i32|
-             -> Result<(), WasmiError> {
-                if wall_clock_deadline_exceeded(caller.data().deadline) {
-                    return Err(WasmiError::new("wall-clock deadline exceeded"));
-                }
+            |mut caller: Caller<'_, WasmServerState>, x: i32, y: i32, z: i32, state_id: i32| {
                 if !caller.data_mut().permits(RadonCapability::WorldWrite) {
-                    return Ok(());
+                    return;
                 }
                 if !is_valid_block_coords(x, y, z) {
                     caller.data_mut().warn_invalid_coords_once();
-                    return Ok(());
+                    return;
                 }
                 // Never silently coerce to air (the old `unwrap_or(0)`):
                 // out-of-`u16`-range states are dropped, and when
@@ -650,7 +610,7 @@ impl WasmServerRadon {
                 });
                 let Some(state) = valid_state else {
                     caller.data_mut().warn_invalid_state_once(state_id);
-                    return Ok(());
+                    return;
                 };
                 caller
                     .data_mut()
@@ -660,7 +620,6 @@ impl WasmServerRadon {
                         z,
                         state_id: state,
                     });
-                Ok(())
             },
         );
 
@@ -694,7 +653,8 @@ impl WasmServerRadon {
         &self,
         entity_id: i32,
         username: String,
-    ) -> Result<(Store<WasmServerState>, wasmi::Instance), String> {
+    ) -> Result<(Store<WasmServerState>, wasmtime::Instance), String> {
+        let limits = WasmLimits::server();
         let mut store = Store::new(
             &self.engine,
             WasmServerState {
@@ -710,22 +670,22 @@ impl WasmServerRadon {
                 state_warned: false,
                 registries: self.registries.clone(),
                 capabilities: self.capabilities,
-                deadline: WasmLimits::server().deadline(),
-                limits: WasmLimits::server().store_limits(),
+                resource_limiter: limits.resource_limiter(),
             },
         );
-        store.limiter(|state| &mut state.limits);
-        store.set_fuel(WASM_HOOK_FUEL).map_err(|e| e.to_string())?;
+        store.limiter(|state| &mut state.resource_limiter);
+        prepare_hook_store(&mut store, &limits).map_err(|e| e.to_string())?;
 
         // Fresh store + instance per hook on purpose (no pooling): the
         // compiled Module, Engine and Linker are cached on `self`, but
-        // guest globals/memory must start pristine every hook and
-        // `_start` must run per invocation. See `rad_core::wasm_host`.
-        let pre = self
+        // guest globals/memory must start pristine every hook and the
+        // guest start section must run per invocation (wasmtime's
+        // `instantiate` runs it, like wasmi's former `InstancePre::start`).
+        // See `rad_core::wasm_host`.
+        let instance = self
             .linker
             .instantiate(&mut store, &self.module)
             .map_err(|e| e.to_string())?;
-        let instance = pre.start(&mut store).map_err(|e| e.to_string())?;
         Ok((store, instance))
     }
 }
@@ -750,7 +710,7 @@ impl ServerRadon for WasmServerRadon {
             self.warn_hook_error("radon_on_player_join");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_join") {
+        if let Some(func) = instance.get_func(&mut store, "radon_on_player_join") {
             match func.typed::<i32, ()>(&store) {
                 Ok(typed) => match typed.call(&mut store, player.entity_id) {
                     Ok(()) => actions.extend(store.into_data().actions),
@@ -768,7 +728,7 @@ impl ServerRadon for WasmServerRadon {
             self.warn_hook_error("radon_on_player_quit");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_player_quit") {
+        if let Some(func) = instance.get_func(&mut store, "radon_on_player_quit") {
             match func.typed::<i32, ()>(&store) {
                 Ok(typed) => match typed.call(&mut store, player.entity_id) {
                     Ok(()) => actions.extend(store.into_data().actions),
@@ -790,7 +750,7 @@ impl ServerRadon for WasmServerRadon {
         else {
             return self.hook_error_result("radon_on_player_chat");
         };
-        let Some(func) = instance.get_func(&store, "radon_on_player_chat") else {
+        let Some(func) = instance.get_func(&mut store, "radon_on_player_chat") else {
             return ServerEventResult::Allow;
         };
         let Ok(typed) = func.typed::<i32, i32>(&store) else {
@@ -823,7 +783,7 @@ impl ServerRadon for WasmServerRadon {
         else {
             return self.hook_error_result("radon_on_block_break");
         };
-        let Some(func) = instance.get_func(&store, "radon_on_block_break") else {
+        let Some(func) = instance.get_func(&mut store, "radon_on_block_break") else {
             return ServerEventResult::Allow;
         };
         let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store) else {
@@ -856,7 +816,7 @@ impl ServerRadon for WasmServerRadon {
         else {
             return self.hook_error_result("radon_on_block_place");
         };
-        let Some(func) = instance.get_func(&store, "radon_on_block_place") else {
+        let Some(func) = instance.get_func(&mut store, "radon_on_block_place") else {
             return ServerEventResult::Allow;
         };
         let Ok(typed) = func.typed::<(i32, i32, i32, i32), i32>(&store) else {
@@ -886,7 +846,7 @@ impl ServerRadon for WasmServerRadon {
         else {
             return self.hook_error_result("radon_on_player_damage");
         };
-        let Some(func) = instance.get_func(&store, "radon_on_player_damage") else {
+        let Some(func) = instance.get_func(&mut store, "radon_on_player_damage") else {
             return ServerEventResult::Allow;
         };
         let Ok(typed) = func.typed::<(i32, f32), i32>(&store) else {
@@ -910,7 +870,7 @@ impl ServerRadon for WasmServerRadon {
             self.warn_hook_error("radon_on_server_tick");
             return;
         };
-        if let Some(func) = instance.get_func(&store, "radon_on_server_tick") {
+        if let Some(func) = instance.get_func(&mut store, "radon_on_server_tick") {
             match func.typed::<i64, ()>(&store) {
                 Ok(typed) => match typed.call(&mut store, tick as i64) {
                     Ok(()) => actions.extend(store.into_data().actions),
@@ -1339,8 +1299,7 @@ mod tests {
             state_warned: false,
             registries: None,
             capabilities: CapabilitySet::parse(""),
-            deadline: WasmLimits::server().deadline(),
-            limits: WasmLimits::server().store_limits(),
+            resource_limiter: WasmLimits::server().resource_limiter(),
         }
     }
 
@@ -1771,12 +1730,15 @@ mod tests {
     }
 
     #[test]
-    fn wall_clock_deadline_traps_action_host_func() {
+    fn epoch_deadline_traps_action_host_func() {
         // Fail-closed mapping of a trapped call -> Cancel (and fail-open ->
         // Allow) is covered by
         // `wasm_server_radon_fail_closed_cancels_on_trap_only_when_opted_in`;
-        // here we assert the deadline specifically traps the guest instead
+        // here we assert an expired epoch deadline traps the guest instead
         // of silently dropping the action and letting it run to fuel end.
+        // (Wasmtime-era adaptation of the wave-6 cooperative-deadline test:
+        // expiry is now expressed by setting the store's epoch deadline to
+        // 0 ticks beyond the current epoch, instead of a past `Instant`.)
         let radon = WasmServerRadon::from_bytes_with_config(
             "deadline-trap",
             &set_block_forwarding_wasm(),
@@ -1787,7 +1749,7 @@ mod tests {
         // Control: fresh deadline queues the action and returns 0.
         let (mut store, instance) = radon.build_store_and_instance(7, "Steve".into()).unwrap();
         let func = instance
-            .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "radon_on_block_break")
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "radon_on_block_break")
             .unwrap();
         assert_eq!(func.call(&mut store, (1, 64, 2, 5)).unwrap(), 0);
         assert_eq!(
@@ -1800,16 +1762,16 @@ mod tests {
             }]
         );
 
-        // Expired deadline: the host func returns Err, the typed call
-        // traps, and no action is queued.
+        // Expired epoch deadline: the typed call traps (epoch check fires
+        // in guest code before/at the host call), and no action is queued.
         let (mut store, instance) = radon.build_store_and_instance(7, "Steve".into()).unwrap();
-        store.data_mut().deadline = Instant::now() - std::time::Duration::from_secs(1);
+        store.set_epoch_deadline(0);
         let func = instance
-            .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "radon_on_block_break")
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "radon_on_block_break")
             .unwrap();
         assert!(
             func.call(&mut store, (1, 64, 2, 5)).is_err(),
-            "expired deadline must trap via the host Err return"
+            "expired epoch deadline must trap the guest call"
         );
         assert!(store.data().actions.is_empty());
     }
@@ -1829,7 +1791,7 @@ mod tests {
             .with_registries(regs);
         let (mut store, instance) = radon.build_store_and_instance(7, "Steve".into()).unwrap();
         let func = instance
-            .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "radon_on_block_break")
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "radon_on_block_break")
             .unwrap();
 
         // Registry-unknown, negative and >u16 states: dropped (guest keeps
