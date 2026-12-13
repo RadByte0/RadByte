@@ -27,6 +27,7 @@ fn test_server_state() -> ServerState {
         brand: "RadServer".into(),
         lobby_server: None,
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+        compression_threshold: -1,
         max_global_outbound_bytes: 256 * 1024 * 1024,
         max_concurrent_logins: 64,
         login_timeout_secs: 10,
@@ -279,7 +280,7 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
                 chest_sync_tx: None,
                 pending_keep_alive: None,
                 chunk_batch_state: Default::default(),
-                last_activity: Instant::now(),
+                last_activity: AtomicU64::new(epoch_secs_now()),
                 tx: tx.clone(),
             },
         );
@@ -418,7 +419,7 @@ async fn dimension_requires_level_two_and_summon_cap_covers_bosses_and_vehicles(
                 chest_sync_tx: None,
                 pending_keep_alive: None,
                 chunk_batch_state: Default::default(),
-                last_activity: Instant::now(),
+                last_activity: AtomicU64::new(epoch_secs_now()),
                 tx: tx.clone(),
             },
         );

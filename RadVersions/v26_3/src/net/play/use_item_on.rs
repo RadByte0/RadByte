@@ -60,7 +60,7 @@ pub(super) async fn handle_use_item_on(
         )
         && place_pos.x.abs() <= cfg.max_world_size
         && place_pos.z.abs() <= cfg.max_world_size;
-    let held = inventory.lock().unwrap().held_item();
+    let held = lock_or_recover(inventory).held_item();
     let player_box = Aabb::from_player(cur_x, cur_y, cur_z);
 
     let clicked_state = {
@@ -118,7 +118,7 @@ pub(super) async fn handle_use_item_on(
         *open_furnace_pos = None;
         let loaded_recipes = state.recipes.read().clone();
         {
-            inventory.lock().unwrap().custom_recipes = loaded_recipes;
+            lock_or_recover(inventory).custom_recipes = loaded_recipes;
         }
         if let Some(p) = state.players.write().get_mut(&entity_id) {
             p.open_chest = None;
@@ -422,7 +422,7 @@ pub(super) async fn handle_use_item_on(
             &mut batch,
         );
         let _ = encode_packet(
-            &inventory.lock().unwrap().to_furnace_container_set_content(
+            &lock_or_recover(inventory).to_furnace_container_set_content(
                 crate::gameplay::inventory::FURNACE_WINDOW_ID,
                 rad_core::packet::play::SimpleSlot {
                     count: fsnap.input_count,
@@ -517,7 +517,7 @@ pub(super) async fn handle_use_item_on(
                 let _ = tx.try_send(open_bytes);
             }
             if let Ok(content_bytes) = {
-                let inv_guard = inventory.lock().unwrap();
+                let inv_guard = lock_or_recover(inventory);
                 encode_to_bytes(&inv_guard.to_chest_container_set_content_stacks(1, &slots, &comps))
             } {
                 let _ = tx.try_send(content_bytes);
@@ -561,7 +561,7 @@ pub(super) async fn handle_use_item_on(
                 }
             }
             if !updates.is_empty() {
-                if mode != 1 && inventory.lock().unwrap().consume_held_item() {
+                if mode != 1 && lock_or_recover(inventory).consume_held_item() {
                     sync_player_inventory(state, entity_id, inventory, tx).await;
                 }
                 for (bx, by, bz, st) in updates {
@@ -600,7 +600,7 @@ pub(super) async fn handle_use_item_on(
             next_state,
         );
         if set_ok {
-            if mode != 1 && inventory.lock().unwrap().consume_held_item() {
+            if mode != 1 && lock_or_recover(inventory).consume_held_item() {
                 sync_player_inventory(state, entity_id, inventory, tx).await;
             }
             state
@@ -670,7 +670,7 @@ pub(super) async fn handle_use_item_on(
             }
         };
         if !updates.is_empty() {
-            if is_fire_charge && mode != 1 && inventory.lock().unwrap().consume_held_item() {
+            if is_fire_charge && mode != 1 && lock_or_recover(inventory).consume_held_item() {
                 sync_player_inventory(state, entity_id, inventory, tx).await;
             }
             for (bx, by, bz, st) in updates.drain(..) {
@@ -1016,7 +1016,7 @@ pub(super) async fn handle_use_item_on(
                             place_pos.z,
                         );
                     }
-                    if mode == 0 && inventory.lock().unwrap().consume_held_item() {
+                    if mode == 0 && lock_or_recover(inventory).consume_held_item() {
                         sync_player_inventory(state, entity_id, inventory, tx).await;
                     }
                     state

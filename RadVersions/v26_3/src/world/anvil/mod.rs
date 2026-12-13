@@ -8,10 +8,11 @@ pub use region::{
 use region::{get_nibble, set_nibble, vanilla_block_entry_to_state_with};
 
 use std::fs::{File, OpenOptions};
+use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -266,6 +267,218 @@ pub struct ChunkColumn {
     pub dirty: bool,
     /// Monotonic mutation revision for race-free async saves.
     pub revision: u64,
+}
+
+/// Maximum number of framed chunk packets retained by a [`ChunkPacketCache`].
+pub const CHUNK_PACKET_CACHE_CAPACITY: usize = 512;
+/// Maximum total framed bytes retained by a [`ChunkPacketCache`].
+pub const CHUNK_PACKET_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Key for a framed `LevelChunkWithLight` packet held by [`ChunkPacketCache`].
+///
+/// Built by [`ChunkColumn::packet_cache_key`] from every input the packet
+/// encoder reads (see that method for the soundness argument): chunk
+/// coordinates, the section window, an identity for the `LightTables`
+/// allocation, a fingerprint of the centre column's packet-relevant state,
+/// and one fingerprint per orthogonal neighbour capturing exactly the
+/// neighbour input the encoder consumes (its preserved light borders).
+#[derive(Debug, Clone, PartialEq, Eq, std::hash::Hash)]
+pub struct ChunkPacketCacheKey {
+    tables_id: usize,
+    chunk_x: i32,
+    chunk_z: i32,
+    sec_start: u16,
+    sec_end: u16,
+    center_fingerprint: u64,
+    neighbor_fingerprints: [u64; 4],
+}
+
+fn vanilla_light_fingerprint(light: &VanillaChunkLight) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_usize(light.sky_sections.len());
+    for section in &light.sky_sections {
+        hasher.write(section);
+    }
+    hasher.write_usize(light.block_sections.len());
+    for section in &light.block_sections {
+        hasher.write(section);
+    }
+    hasher.finish()
+}
+
+/// Fingerprint of the one neighbour input the encoder reads: the border
+/// plane of its preserved light facing this chunk (`plane`: 0 west
+/// `x = 15`, 1 east `x = 0`, 2 north `z = 15`, 3 south `z = 0`). Border
+/// seeding runs only when the neighbour carries exactly 26 light
+/// sections, so other lengths fingerprint as presence-only.
+fn neighbor_light_fingerprint(neighbor: Option<&ChunkColumn>, plane: usize) -> u64 {
+    fn hash_border_plane(hasher: &mut rustc_hash::FxHasher, sections: &[[u8; 2048]], plane: usize) {
+        for section in sections {
+            // Pack the 256 border nibbles of this section into 128 bytes.
+            let mut packed = [0u8; 128];
+            for ly in 0..16usize {
+                for t in 0..16usize {
+                    let (x, z) = match plane {
+                        0 => (15, t),
+                        1 => (0, t),
+                        2 => (t, 15),
+                        _ => (t, 0),
+                    };
+                    let idx = ly * 16 + t;
+                    packed[idx / 2] |= get_nibble(section, x, ly, z) << ((idx % 2) * 4);
+                }
+            }
+            hasher.write(&packed);
+        }
+    }
+
+    let mut hasher = rustc_hash::FxHasher::default();
+    match neighbor {
+        None => hasher.write_u8(0),
+        Some(column) => {
+            hasher.write_u8(1);
+            match &column.vanilla_light {
+                None => hasher.write_u8(0),
+                Some(light) => {
+                    hasher.write_u8(1);
+                    hasher.write_usize(light.sky_sections.len());
+                    if light.sky_sections.len() == OVERWORLD_SECTIONS + 2 {
+                        hash_border_plane(&mut hasher, &light.sky_sections, plane);
+                    }
+                    hasher.write_usize(light.block_sections.len());
+                    if light.block_sections.len() == OVERWORLD_SECTIONS + 2 {
+                        hash_border_plane(&mut hasher, &light.block_sections, plane);
+                    }
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
+struct ChunkPacketCacheInner {
+    entries: rustc_hash::FxHashMap<ChunkPacketCacheKey, Bytes>,
+    total_bytes: usize,
+}
+
+impl ChunkPacketCacheInner {
+    fn evict_half(&mut self) {
+        let drop_count = (self.entries.len() / 2).max(1);
+        let keys: Vec<ChunkPacketCacheKey> =
+            self.entries.keys().take(drop_count).cloned().collect();
+        for key in keys {
+            if let Some(packet) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(packet.len());
+            }
+        }
+    }
+}
+
+/// Bounded cache of framed chunk packets, shared across players.
+///
+/// Chunk lighting (plus section encoding and the heightmap scan) used to be
+/// recomputed on every packet encode for every player. Entries map a
+/// [`ChunkPacketCacheKey`] to the exact framed bytes of the
+/// `LevelChunkWithLight` packet, so a hit replays byte-identical output
+/// without touching the encoder. The cache is bounded to
+/// [`CHUNK_PACKET_CACHE_CAPACITY`] entries and
+/// [`CHUNK_PACKET_CACHE_MAX_BYTES`] total bytes; when either bound is
+/// exceeded half the entries (arbitrary hash order) are evicted.
+///
+/// Soundness contract for callers: the key must be built from the exact
+/// columns being encoded via [`ChunkColumn::packet_cache_key`] together
+/// with a `tables_id` that identifies the live `LightTables` allocation
+/// (e.g. `Arc::as_ptr`) for as long as entries made with it are used, and
+/// the whole cache must be cleared when columns are replaced wholesale
+/// (checkpoint restore, generator change) rather than mutated through the
+/// revision-bumping setters.
+pub struct ChunkPacketCache {
+    inner: std::sync::RwLock<ChunkPacketCacheInner>,
+}
+
+impl Default for ChunkPacketCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkPacketCache {
+    /// Creates an empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::RwLock::new(ChunkPacketCacheInner {
+                entries: rustc_hash::FxHashMap::default(),
+                total_bytes: 0,
+            }),
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::RwLockWriteGuard<'_, ChunkPacketCacheInner> {
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the cached framed packet for `key`, if present.
+    #[must_use]
+    pub fn get(&self, key: &ChunkPacketCacheKey) -> Option<Bytes> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(key).cloned()
+    }
+
+    /// Stores `packet` under `key`, evicting half the entries afterwards
+    /// if the entry or byte bound is exceeded. Packets larger than the
+    /// byte bound are not stored.
+    pub fn insert(&self, key: ChunkPacketCacheKey, packet: Bytes) {
+        let packet_len = packet.len();
+        if packet_len > CHUNK_PACKET_CACHE_MAX_BYTES {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        match inner.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let old = entry.insert(packet);
+                inner.total_bytes = inner.total_bytes - old.len() + packet_len;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(packet);
+                inner.total_bytes += packet_len;
+            }
+        }
+        while (inner.entries.len() > CHUNK_PACKET_CACHE_CAPACITY
+            || inner.total_bytes > CHUNK_PACKET_CACHE_MAX_BYTES)
+            && !inner.entries.is_empty()
+        {
+            inner.evict_half();
+        }
+    }
+
+    /// Drops every cached packet.
+    pub fn clear(&self) {
+        let mut inner = self.lock_inner();
+        inner.entries.clear();
+        inner.total_bytes = 0;
+    }
+
+    /// Number of packets currently cached.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// Whether no packets are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl ChunkColumn {
@@ -551,6 +764,84 @@ impl ChunkColumn {
         let end = ((min_y + height - MIN_WORLD_Y) / 16)
             .clamp(start as i32, OVERWORLD_SECTIONS as i32) as usize;
         start..end
+    }
+
+    /// Builds the [`ChunkPacketCacheKey`] for this column's framed packet.
+    ///
+    /// `tables_id` must identify the `LightTables` allocation passed to the
+    /// encoder (callers with an `Arc<LightTables>` pass `Arc::as_ptr` cast
+    /// to `usize`) and stay valid while entries keyed by it are used.
+    /// `neighbors` is `[west, east, north, south]`, matching
+    /// [`Self::to_packet_with_tables_and_neighbors_dim`], and
+    /// `section_range` is clamped exactly as the encoder clamps it, so
+    /// dimension windows (e.g. Nether/End `4..20`) get distinct keys from
+    /// the full range. The windowed path computes lighting over the full
+    /// container and slices it, so the key needs no dimension-specific
+    /// terms beyond the clamped range: identical columns, neighbours,
+    /// window, and tables always produce identical framed bytes.
+    ///
+    /// Soundness of the fingerprints (audited mutation paths):
+    ///
+    /// - Centre blocks/biomes: every post-generation mutation goes through
+    ///   [`Self::set_block`] or `set_biome_column`/`set_biome_cell`, which
+    ///   bump `revision` (the biome setters only when a value actually
+    ///   changes), so `revision` identifies centre content. The bulk
+    ///   generation writer `set_block_generated` does not bump, but it is
+    ///   only called on freshly built columns before their first encode.
+    ///   Wholesale column replacement that bypasses revisions (checkpoint
+    ///   restore, generator swap) must clear the cache instead.
+    /// - `dirty` and vanilla-light presence are folded in separately
+    ///   because saving clears `dirty` without bumping `revision`; with
+    ///   preserved light present that toggle alone switches the encoder
+    ///   between the vanilla fast path and full recomputation.
+    /// - Preserved light itself is fingerprinted by content hash only
+    ///   when the encoder's fast path can take it (full range and not
+    ///   dirty): centre fast-path output derives from it directly, and
+    ///   in every other mode the centre light is never read.
+    /// - Neighbours: the encoder reads only each neighbour's preserved
+    ///   light border plane facing this chunk (sky seeding and
+    ///   block-light seeding), never its blocks, biomes, or revision, so
+    ///   the fingerprint is exactly that input (presence plus a hash of
+    ///   the facing border plane).
+    #[must_use]
+    pub fn packet_cache_key(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        tables_id: usize,
+        neighbors: [Option<&Self>; 4],
+        section_range: &std::ops::Range<usize>,
+    ) -> ChunkPacketCacheKey {
+        let sec_start = section_range.start.min(OVERWORLD_SECTIONS);
+        let sec_end = section_range.end.clamp(sec_start, OVERWORLD_SECTIONS);
+        let full_range = sec_start == 0 && sec_end == OVERWORLD_SECTIONS;
+        let mut hasher = rustc_hash::FxHasher::default();
+        hasher.write_u64(self.revision);
+        hasher.write_u8(u8::from(self.dirty));
+        hasher.write_usize(self.sections.len());
+        hasher.write_usize(self.biomes.len());
+        match &self.vanilla_light {
+            None => hasher.write_u8(0),
+            Some(light) => {
+                hasher.write_u8(1);
+                // Only the fast path reads centre light, and it requires
+                // the full range on a clean column.
+                if full_range && !self.dirty {
+                    hasher.write_u64(vanilla_light_fingerprint(light));
+                }
+            }
+        }
+        ChunkPacketCacheKey {
+            tables_id,
+            chunk_x,
+            chunk_z,
+            sec_start: u16::try_from(sec_start).unwrap_or(u16::MAX),
+            sec_end: u16::try_from(sec_end).unwrap_or(u16::MAX),
+            center_fingerprint: hasher.finish(),
+            neighbor_fingerprints: std::array::from_fn(|plane| {
+                neighbor_light_fingerprint(neighbors[plane], plane)
+            }),
+        }
     }
 
     /// Serializes this chunk column restricted to `section_range` container
@@ -1759,5 +2050,270 @@ mod biome_tests {
                 (1u32 << count) - 1
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod packet_cache_tests {
+    use super::*;
+
+    const TABLES_ID: usize = 0xCA11;
+
+    fn tables() -> LightTables {
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        LightTables::from_provider(&provider)
+    }
+
+    fn direct_framed(
+        column: &ChunkColumn,
+        cx: i32,
+        cz: i32,
+        tables: &LightTables,
+        neighbors: [Option<&ChunkColumn>; 4],
+        range: std::ops::Range<usize>,
+    ) -> Bytes {
+        let pkt = column.to_packet_with_tables_and_neighbors_dim(cx, cz, tables, neighbors, range);
+        let mut out = BytesMut::new();
+        rad_core::codec::encode_packet(&pkt, &mut out).expect("packet encodes");
+        out.freeze()
+    }
+
+    /// Mirrors the streamer encode path: cache lookup first, full encode
+    /// plus insert on a miss. Returns the framed bytes and whether the
+    /// entry was already cached.
+    fn cached_framed(
+        cache: &ChunkPacketCache,
+        column: &ChunkColumn,
+        cx: i32,
+        cz: i32,
+        tables: &LightTables,
+        neighbors: [Option<&ChunkColumn>; 4],
+        range: std::ops::Range<usize>,
+    ) -> (Bytes, bool) {
+        let key = column.packet_cache_key(cx, cz, TABLES_ID, neighbors, &range);
+        if let Some(hit) = cache.get(&key) {
+            return (hit, true);
+        }
+        let bytes = direct_framed(column, cx, cz, tables, neighbors, range);
+        cache.insert(key, bytes.clone());
+        (bytes, false)
+    }
+
+    fn vanilla_light_with_sky_border() -> VanillaChunkLight {
+        let mut sky = vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2];
+        // West border (x = 15) fully lit in container section 19
+        // (internal light section 20), every local y and z.
+        for ly in 0..16usize {
+            for z in 0..16usize {
+                set_nibble(&mut sky[20], 15, ly, z, 15);
+            }
+        }
+        VanillaChunkLight {
+            sky_sections: sky,
+            block_sections: vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2],
+        }
+    }
+
+    #[test]
+    fn cache_hit_is_byte_identical_to_direct_encode() {
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        let mut column = ChunkColumn::flat();
+        assert!(column.set_block(8, 64, 8, 1));
+        assert!(column.set_block(0, 100, 0, 1));
+        column.set_biome_column(3, 4, 7);
+        let range = 0..OVERWORLD_SECTIONS;
+
+        let (first, hit) = cached_framed(&cache, &column, 2, -3, &tables, [None; 4], range.clone());
+        assert!(!hit);
+        let (second, hit) =
+            cached_framed(&cache, &column, 2, -3, &tables, [None; 4], range.clone());
+        assert!(hit, "second encode of the same column must reuse the cache");
+        assert_eq!(first, second);
+        assert_eq!(
+            second,
+            direct_framed(&column, 2, -3, &tables, [None; 4], range),
+            "cached bytes must be identical to a fresh uncached encode"
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn block_mutation_bumps_revision_and_misses_cache() {
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        let mut column = ChunkColumn::flat();
+        let range = 0..OVERWORLD_SECTIONS;
+
+        let (before, _) = cached_framed(&cache, &column, 0, 0, &tables, [None; 4], range.clone());
+        assert!(column.set_block(5, 64, 5, 1), "set_block bumps revision");
+        let (after, hit) = cached_framed(&cache, &column, 0, 0, &tables, [None; 4], range.clone());
+        assert!(!hit, "revision bump must miss the stale entry");
+        assert_ne!(before, after);
+        assert_eq!(
+            after,
+            direct_framed(&column, 0, 0, &tables, [None; 4], range),
+            "post-mutation cached bytes must equal a fresh encode"
+        );
+    }
+
+    #[test]
+    fn dirty_toggle_with_vanilla_light_misses_cache() {
+        // Saving clears `dirty` without bumping `revision`; with preserved
+        // light present that alone switches the encoder between the
+        // vanilla fast path and recomputation, so the key must change.
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        let mut column = ChunkColumn::flat();
+        let mut sky = vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2];
+        sky[OVERWORLD_SECTIONS + 1].fill(0xFF);
+        column.vanilla_light = Some(Box::new(VanillaChunkLight {
+            sky_sections: sky,
+            block_sections: vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2],
+        }));
+        let range = 0..OVERWORLD_SECTIONS;
+
+        let (clean, _) = cached_framed(&cache, &column, 0, 0, &tables, [None; 4], range.clone());
+        column.dirty = true;
+        let (dirty, hit) = cached_framed(&cache, &column, 0, 0, &tables, [None; 4], range.clone());
+        assert!(!hit, "dirty toggle must not hit the clean fast-path entry");
+        assert_ne!(clean, dirty);
+        assert_eq!(
+            dirty,
+            direct_framed(&column, 0, 0, &tables, [None; 4], range),
+            "dirty encode must match a fresh recomputed encode"
+        );
+    }
+
+    #[test]
+    fn neighbor_vanilla_light_change_misses_and_matches_direct() {
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        // Air column with a solid canopy in container section 20: the
+        // pocket in section 19 is dark from the vertical pass, so only
+        // border seeding from the west neighbour can light it.
+        let column = ChunkColumn::from_sections(
+            (0..OVERWORLD_SECTIONS)
+                .map(|idx| ChunkSection::Uniform(if idx == 20 { 1 } else { 0 }))
+                .collect(),
+        );
+        let mut west = ChunkColumn::flat();
+        let range = 0..OVERWORLD_SECTIONS;
+
+        let (without, _) = cached_framed(
+            &cache,
+            &column,
+            0,
+            0,
+            &tables,
+            [Some(&west), None, None, None],
+            range.clone(),
+        );
+        west.vanilla_light = Some(Box::new(vanilla_light_with_sky_border()));
+        let (with, hit) = cached_framed(
+            &cache,
+            &column,
+            0,
+            0,
+            &tables,
+            [Some(&west), None, None, None],
+            range.clone(),
+        );
+        assert!(!hit, "neighbour light change must miss the stale entry");
+        assert_ne!(
+            without, with,
+            "border seeding from the neighbour light must change the packet"
+        );
+        assert_eq!(
+            with,
+            direct_framed(
+                &column,
+                0,
+                0,
+                &tables,
+                [Some(&west), None, None, None],
+                range
+            ),
+            "cached bytes after neighbour change must equal a fresh encode"
+        );
+    }
+
+    #[test]
+    fn dimension_window_cached_separately_and_identically() {
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        let mut column = ChunkColumn::from_sections(
+            (0..OVERWORLD_SECTIONS)
+                .map(|idx| ChunkSection::Uniform(if idx == 3 { 1 } else { 0 }))
+                .collect(),
+        );
+        assert!(column.set_block(0, 255, 0, 1));
+        assert!(column.set_block(1, 10, 1, 1));
+
+        let window = ChunkColumn::section_range_for(0, 256);
+        assert_eq!(window, 4..20);
+        let (first, hit) = cached_framed(&cache, &column, 1, 1, &tables, [None; 4], window.clone());
+        assert!(!hit);
+        let (second, hit) =
+            cached_framed(&cache, &column, 1, 1, &tables, [None; 4], window.clone());
+        assert!(hit);
+        assert_eq!(first, second);
+        assert_eq!(
+            second,
+            direct_framed(&column, 1, 1, &tables, [None; 4], window),
+            "windowed cached bytes must equal a fresh windowed encode"
+        );
+
+        let full_range = 0..OVERWORLD_SECTIONS;
+        let (full, hit) = cached_framed(
+            &cache,
+            &column,
+            1,
+            1,
+            &tables,
+            [None; 4],
+            full_range.clone(),
+        );
+        assert!(!hit, "full-range key must not collide with the window key");
+        assert_ne!(first, full);
+        assert_eq!(
+            full,
+            direct_framed(&column, 1, 1, &tables, [None; 4], full_range)
+        );
+    }
+
+    #[test]
+    fn cache_evicts_half_past_entry_bound() {
+        let cache = ChunkPacketCache::new();
+        let column = ChunkColumn::flat();
+        for cx in 0..(CHUNK_PACKET_CACHE_CAPACITY as i32 + 16) {
+            let key =
+                column.packet_cache_key(cx, 0, TABLES_ID, [None; 4], &(0..OVERWORLD_SECTIONS));
+            cache.insert(key, Bytes::from_static(b"x"));
+        }
+        assert!(
+            cache.len() <= CHUNK_PACKET_CACHE_CAPACITY,
+            "cache must stay within its entry bound, got {}",
+            cache.len()
+        );
+        assert!(cache.len() < CHUNK_PACKET_CACHE_CAPACITY + 16);
+    }
+
+    #[test]
+    fn cache_evicts_past_byte_bound() {
+        let cache = ChunkPacketCache::new();
+        let column = ChunkColumn::flat();
+        let chunk = Bytes::from(vec![7u8; 100_000]);
+        let inserts = CHUNK_PACKET_CACHE_MAX_BYTES / 100_000 + 8;
+        for cx in 0..inserts as i32 {
+            let key =
+                column.packet_cache_key(cx, 0, TABLES_ID, [None; 4], &(0..OVERWORLD_SECTIONS));
+            cache.insert(key, chunk.clone());
+        }
+        assert!(
+            cache.len() < inserts,
+            "byte bound must evict entries, kept {} of {inserts}",
+            cache.len()
+        );
     }
 }

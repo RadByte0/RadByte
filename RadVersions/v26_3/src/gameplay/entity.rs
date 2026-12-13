@@ -1141,6 +1141,35 @@ impl EntityManager {
         self.session_chunks.iter().copied().collect()
     }
 
+    /// Chunks that currently hold at least one live mob or dropped item.
+    #[must_use]
+    pub fn live_entity_chunks(&self) -> FxHashSet<(DimensionId, i32, i32)> {
+        let mut live: FxHashSet<(DimensionId, i32, i32)> = self
+            .chunk_buckets
+            .iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(chunk, _)| *chunk)
+            .collect();
+        live.extend(self.dropped_items.values().map(|item| item.chunk_coords()));
+        // Mobs always sit in a bucket, but keep the set honest if a mob
+        // record ever outlives its bucket entry.
+        live.extend(self.mobs.values().map(MobEntity::chunk_coords));
+        live
+    }
+
+    /// Drops `session_chunks` entries for chunks that are neither loaded
+    /// in the world cache (`loaded`) nor holding live entities (plan 7.1).
+    ///
+    /// Tradeoff: stale on-disk entity records of removed entities in an
+    /// evicted, now-empty chunk are no longer cleared by the next save;
+    /// they are left untouched until the chunk is loaded again (at which
+    /// point inserts re-add it to `session_chunks`).
+    pub fn prune_session_chunks(&mut self, loaded: &FxHashSet<(DimensionId, i32, i32)>) {
+        let live = self.live_entity_chunks();
+        self.session_chunks
+            .retain(|chunk| loaded.contains(chunk) || live.contains(chunk));
+    }
+
     /// Returns all active mobs in `dimension`.
     pub fn mobs_in_dimension(&self, dimension: DimensionId) -> impl Iterator<Item = &MobEntity> {
         self.mobs.values().filter(move |m| m.dimension == dimension)

@@ -1,6 +1,6 @@
 //! Persistent cache for profiles that have already passed an authenticated login.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,14 @@ const CACHE_SCHEMA: u32 = 1;
 /// is orders of magnitude smaller; anything larger is treated like a
 /// missing/malformed cache (empty) instead of being read unbounded.
 const MAX_PROFILE_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of profiles retained in memory (plan 7.2).
+///
+/// Accesses happen per login, so maintaining a plain access-order deque
+/// (front = least recently used) is cheap; eviction runs on insert and
+/// the persisted snapshot naturally reflects the trimmed set on the next
+/// whole-snapshot write.
+const MAX_CACHED_PROFILES: usize = 4096;
 
 /// Suffix source for temporary files; keeps concurrent writers in one process apart.
 static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
@@ -45,6 +53,10 @@ struct CacheFile {
 #[derive(Default)]
 struct CacheState {
     profiles: HashMap<Uuid, CachedProfile>,
+    /// Access order, front = least recently used (plan 7.2). Kept in sync
+    /// by [`CacheState::record_access`]; entries evicted from `profiles`
+    /// are dropped from the front by [`CacheState::evict_overflow`].
+    access_order: VecDeque<Uuid>,
     /// Bumped for every in-memory update that still has to reach disk.
     generation: u64,
     /// Highest generation whose disk write has been attempted (successfully or not).
@@ -58,6 +70,35 @@ struct CacheState {
 }
 
 impl CacheState {
+    /// Marks `uuid` as most recently used (plan 7.2).
+    fn record_access(&mut self, uuid: Uuid) {
+        if let Some(pos) = self.access_order.iter().position(|u| *u == uuid) {
+            self.access_order.remove(pos);
+        }
+        self.access_order.push_back(uuid);
+    }
+
+    /// Evicts least-recently-used profiles until the cache fits the cap.
+    fn evict_overflow(&mut self) {
+        while self.profiles.len() > MAX_CACHED_PROFILES {
+            // Pop from the front; skip stale ids already gone from the map
+            // (tests may insert into `profiles` directly, bypassing
+            // `record_access`, so fall back to any key to guarantee progress).
+            let victim = self
+                .access_order
+                .pop_front()
+                .filter(|uuid| self.profiles.contains_key(uuid))
+                .or_else(|| self.access_order.pop_front())
+                .or_else(|| self.profiles.keys().next().copied());
+            match victim {
+                Some(uuid) => {
+                    self.profiles.remove(&uuid);
+                }
+                None => break,
+            }
+        }
+    }
+
     /// Returns the pending snapshot when the in-memory state is newer than the last write.
     fn next_snapshot(&mut self) -> Option<(u64, Vec<CachedProfile>)> {
         if self.attempted_generation == self.generation {
@@ -100,19 +141,21 @@ impl ProfileCache {
             .and_then(|_| std::fs::read(&path).ok())
             .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
             .filter(|cache| cache.schema == CACHE_SCHEMA)
-            .map(|cache| {
-                cache
-                    .profiles
-                    .into_iter()
-                    .map(|profile| (profile.uuid, profile))
-                    .collect()
-            })
+            .map(|cache| cache.profiles)
             .unwrap_or_default();
+        let access_order: VecDeque<Uuid> = profiles.iter().map(|profile| profile.uuid).collect();
+        let profiles: HashMap<Uuid, CachedProfile> =
+            profiles.into_iter().map(|p| (p.uuid, p)).collect();
         let shared = Arc::new(Shared {
             path,
-            state: Mutex::new(CacheState {
-                profiles,
-                ..CacheState::default()
+            state: Mutex::new({
+                let mut state = CacheState {
+                    profiles,
+                    access_order,
+                    ..CacheState::default()
+                };
+                state.evict_overflow();
+                state
             }),
             wake: Condvar::new(),
         });
@@ -150,6 +193,8 @@ impl ProfileCache {
                     cached_at: unix_timestamp(),
                 },
             );
+            state.record_access(uuid);
+            state.evict_overflow();
             state.generation += 1;
             if self.writer.is_some() {
                 self.shared.wake.notify_one();
@@ -170,6 +215,13 @@ impl ProfileCache {
             return (properties, result);
         }
 
+        let hit = state
+            .profiles
+            .get(&uuid)
+            .is_some_and(|profile| profile.username.eq_ignore_ascii_case(username));
+        if hit {
+            state.record_access(uuid);
+        }
         let recovered = state
             .profiles
             .get(&uuid)
@@ -577,5 +629,50 @@ mod tests {
         );
         drop(reloaded);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lru_cap_evicts_least_recently_used_profile() {
+        let mut state = CacheState::default();
+        for id in 1..=(MAX_CACHED_PROFILES as u128 + 1) {
+            let uuid = Uuid::from_u128(id);
+            state.profiles.insert(
+                uuid,
+                CachedProfile {
+                    uuid,
+                    username: format!("Player{id}"),
+                    properties: vec![signed_texture(&format!("value{id}"))],
+                    cached_at: 0,
+                },
+            );
+            state.record_access(uuid);
+            state.evict_overflow();
+        }
+        assert_eq!(state.profiles.len(), MAX_CACHED_PROFILES);
+        // Oldest insert evicted; newest retained.
+        assert!(!state.profiles.contains_key(&Uuid::from_u128(1)));
+        assert!(
+            state
+                .profiles
+                .contains_key(&Uuid::from_u128(MAX_CACHED_PROFILES as u128 + 1))
+        );
+        // A read touch protects the next-oldest from the following eviction.
+        let protected = Uuid::from_u128(2);
+        state.record_access(protected);
+        let extra = Uuid::from_u128(99_999);
+        state.profiles.insert(
+            extra,
+            CachedProfile {
+                uuid: extra,
+                username: "Extra".into(),
+                properties: vec![signed_texture("extra")],
+                cached_at: 0,
+            },
+        );
+        state.record_access(extra);
+        state.evict_overflow();
+        assert_eq!(state.profiles.len(), MAX_CACHED_PROFILES);
+        assert!(state.profiles.contains_key(&protected));
+        assert!(!state.profiles.contains_key(&Uuid::from_u128(3)));
     }
 }

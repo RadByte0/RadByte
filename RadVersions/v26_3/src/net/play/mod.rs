@@ -216,6 +216,12 @@ pub(super) async fn run_play(
 
     let mut writer_cancel = cancel_rx.clone();
     let writer_tx = tx.clone();
+    // Queued bytes are uncompressed frames (plan 8.9); this session's
+    // writer is the single place that knows compression is active for
+    // the connection (its `SetCompression` was sent during login), so it
+    // reframes each queued batch with the server-wide threshold before
+    // writing. Shared broadcast bytes are therefore reframed per writer.
+    let writer_threshold = cfg.compression_config().map(|c| c.threshold);
     let writer_task = tokio::spawn(async move {
         loop {
             let maybe_bytes = tokio::select! {
@@ -226,7 +232,16 @@ pub(super) async fn run_play(
             let Some(bytes) = maybe_bytes else {
                 break;
             };
-            match tokio::time::timeout(Duration::from_secs(10), writer.write_all(&bytes)).await {
+            let Some(wire_bytes) = reframe_bytes_with_compression(&bytes, writer_threshold) else {
+                warn!(
+                    queued_len = bytes.len(),
+                    "outbound queue held non-frame bytes; disconnecting session"
+                );
+                writer_tx.disconnect();
+                break;
+            };
+            match tokio::time::timeout(Duration::from_secs(10), writer.write_all(&wire_bytes)).await
+            {
                 Ok(Ok(())) => {}
                 _ => {
                     writer_tx.disconnect();
@@ -426,7 +441,7 @@ pub(super) async fn run_play(
         &mut init_batch,
     );
     {
-        let inv_guard = inventory.lock().unwrap();
+        let inv_guard = lock_or_recover(&inventory);
         let _ = encode_packet(
             &inv_guard.to_container_set_content_stacks(),
             &mut init_batch,
@@ -534,7 +549,7 @@ pub(super) async fn run_play(
 
     // 2. Register player & sync tab-list / existing players before join hook
     let (inv_snapshot, selected_hotbar) = {
-        let inv_guard = inventory.lock().unwrap();
+        let inv_guard = lock_or_recover(&inventory);
         let snap = inv_guard
             .slots
             .iter()
@@ -574,7 +589,7 @@ pub(super) async fn run_play(
         pending_teleport_id: Some(1),
         pending_keep_alive: None,
         pending_chunks: std::collections::VecDeque::new(),
-        last_activity: Instant::now(),
+        last_activity: AtomicU64::new(epoch_secs_now()),
         tx: tx.clone(),
         chunk_batch_state: ChunkBatchState::default(),
     };
@@ -837,7 +852,12 @@ pub(super) async fn run_play(
             }
             res = tokio::time::timeout(
                 Duration::from_secs(cfg.play_read_timeout_secs),
-                read_raw_frame(&mut reader, &mut read_buf, cfg.max_packet_size),
+                read_raw_frame_with_compression(
+                    &mut reader,
+                    &mut read_buf,
+                    cfg.max_packet_size,
+                    cfg.compression_config(),
+                ),
             ) => match res {
                 Ok(Some(f)) => Some(f),
                 Ok(None) => {
@@ -872,7 +892,7 @@ pub(super) async fn run_play(
                         if let Some((cslots, ccomps)) = containers
                             .get_chest_and_components_mut_in(sync_pos.0, sync_pos.1, sync_pos.2, sync_pos.3)
                             && let Ok(bytes) = {
-                                let inv_guard = inventory.lock().unwrap();
+                                let inv_guard = lock_or_recover(&inventory);
                                 encode_to_bytes(
                                     &inv_guard.to_chest_container_set_content_stacks(1, cslots, ccomps),
                                 )
@@ -885,12 +905,14 @@ pub(super) async fn run_play(
                 }
                 let frame = frame_opt?;
 
+        // Plan 8.4: refresh activity under a read lock only — the stamp
+        // itself is atomic, so no `players` write lock is needed here.
         if frame.id != KeepAliveServerbound::ID
             && frame.id != ConfirmTeleportation::ID
             && frame.id != MovePlayerStatusOnly::ID
-            && let Some(p) = state.players.write().get_mut(&entity_id)
+            && let Some(p) = state.players.read().get(&entity_id)
         {
-            p.last_activity = Instant::now();
+            p.touch_activity();
         }
         if frame.id == KeepAliveServerbound::ID {
             if let Ok(ka) = frame.decode_as::<KeepAliveServerbound>() {
@@ -1086,9 +1108,9 @@ pub(super) async fn run_play(
                 let slot_idx = if interact.hand.0 == 1 {
                     45usize
                 } else {
-                    36usize + usize::from(inventory.lock().unwrap().selected_hotbar)
+                    36usize + usize::from(lock_or_recover(&inventory).selected_hotbar)
                 };
-                let held_id = inventory.lock().unwrap().slots[slot_idx].item_id;
+                let held_id = lock_or_recover(&inventory).slots[slot_idx].item_id;
                 if held_id > 0
                     && !actor_inactive(actor_dead, game_mode)
                     && let Some(item_name) = state.registries.item_name_by_id(held_id)
@@ -1134,7 +1156,7 @@ pub(super) async fn run_play(
                     };
                     if fed && game_mode != 1 {
                         let (state_id, updated_slot) = {
-                            let mut inv = inventory.lock().unwrap();
+                            let mut inv = lock_or_recover(&inventory);
                             inv.slots[slot_idx].count -= 1;
                             if inv.slots[slot_idx].count <= 0 {
                                 inv.slots[slot_idx] = rad_core::packet::play::SimpleSlot::default();
@@ -1177,7 +1199,7 @@ pub(super) async fn run_play(
                         p.dimension
                     });
                 let attack_dmg = crate::gameplay::inventory::tool_attack_damage_with(
-                    inventory.lock().unwrap().held_item().item_id,
+                    lock_or_recover(&inventory).held_item().item_id,
                     &state.registries.items,
                 );
                 // Plan 6.2: mode reach (eye -> mob AABB) + not-behind look
@@ -1232,7 +1254,7 @@ pub(super) async fn run_play(
                         .map_or(0, |p| p.game_mode);
                     if attacker_gm != 1
                         && let Some((sid, sidx, uslot)) =
-                            inventory.lock().unwrap().damage_held_tool(1)
+                            lock_or_recover(&inventory).damage_held_tool(1)
                         && let Ok(bytes) =
                             encode_to_bytes(&rad_core::packet::play::ContainerSetSlot {
                                 window_id: VarInt(0),
@@ -1447,7 +1469,7 @@ pub(super) async fn run_play(
         } else if frame.id == SetCarriedItem::ID {
             if let Ok(carried) = frame.decode_as::<SetCarriedItem>() {
                 let selected = {
-                    let mut inv_guard = inventory.lock().unwrap();
+                    let mut inv_guard = lock_or_recover(&inventory);
                     inv_guard.set_selected_hotbar(carried.slot);
                     inv_guard.selected_hotbar
                 };
@@ -1509,7 +1531,7 @@ pub(super) async fn run_play(
                     .get(&entity_id)
                     .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
                 if action.status.0 == 6 && !actor_now_inactive {
-                    inventory.lock().unwrap().swap_offhand();
+                    lock_or_recover(&inventory).swap_offhand();
                     sync_player_inventory(&state, entity_id, &inventory, &tx).await;
                 } else if (action.status.0 == 3 || action.status.0 == 4) && !actor_now_inactive {
                     let full_stack = action.status.0 == 3;
@@ -1548,7 +1570,7 @@ pub(super) async fn run_play(
                         .await
                         .is_some()
                         {
-                            inventory.lock().unwrap().drop_selected_hotbar(full_stack);
+                            lock_or_recover(&inventory).drop_selected_hotbar(full_stack);
                         } else {
                             tracing::warn!(
                                 player = %username,
@@ -1617,7 +1639,7 @@ pub(super) async fn run_play(
                                         |block| mining::survival_unbreakable(&block.name),
                                     ));
                         let held_item = {
-                            let inv = inventory.lock().unwrap();
+                            let inv = lock_or_recover(&inventory);
                             let index = crate::gameplay::inventory::HOTBAR_START_SLOT
                                 + usize::from(inv.selected_hotbar.min(8));
                             inv.slots
@@ -1754,7 +1776,7 @@ pub(super) async fn run_play(
                                             .map_or(0, |p| p.game_mode);
                                         if miner_gm != 1
                                             && let Some((sid, sidx, uslot)) =
-                                                inventory.lock().unwrap().damage_held_tool(1)
+                                                lock_or_recover(&inventory).damage_held_tool(1)
                                             && let Ok(bytes) = encode_to_bytes(
                                                 &rad_core::packet::play::ContainerSetSlot {
                                                     window_id: VarInt(0),
@@ -2150,7 +2172,7 @@ pub(super) async fn run_play(
             }
         } else if frame.id == UseItem::ID {
             if let Ok(use_item) = frame.decode_as::<UseItem>() {
-                let held = inventory.lock().unwrap().held_item();
+                let held = lock_or_recover(&inventory).held_item();
                 if let Some((add_food, add_sat)) = crate::gameplay::inventory::food_nutrition_with(
                     held.item_id,
                     &state.registries.items,
@@ -2169,7 +2191,7 @@ pub(super) async fn run_play(
                         }
                     };
                     if let Some((hp, food, saturation)) = updated_health {
-                        if inventory.lock().unwrap().consume_held_item() {
+                        if lock_or_recover(&inventory).consume_held_item() {
                             sync_player_inventory(&state, entity_id, &inventory, &tx).await;
                         }
                         if let Ok(bytes) = encode_to_bytes(&SetHealth {
@@ -2213,7 +2235,7 @@ pub(super) async fn run_play(
                             }
                         } else if pmode == 1 {
                             true
-                        } else if inventory.lock().unwrap().consume_held_item() {
+                        } else if lock_or_recover(&inventory).consume_held_item() {
                             sync_player_inventory(&state, entity_id, &inventory, &tx).await;
                             true
                         } else {

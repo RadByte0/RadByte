@@ -162,6 +162,7 @@ spawn_y = 64.0
 spawn_z = 0.5
 brand = "RadServer"
 max_packet_size = 2097152
+compression_threshold = -1
 admins = ["WireAlice"]
 max_mobs = 64
 autosave_interval_secs = 1

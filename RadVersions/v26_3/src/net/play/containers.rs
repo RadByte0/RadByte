@@ -78,7 +78,7 @@ pub(super) async fn handle_container_click(
                     f.output_slot(),
                 ];
                 let furnace_result = {
-                    let mut inv_guard = inventory.lock().unwrap();
+                    let mut inv_guard = lock_or_recover(inventory);
                     let res = inv_guard.apply_furnace_click(
                         click.state_id.0,
                         click.slot,
@@ -149,7 +149,7 @@ pub(super) async fn handle_container_click(
                 c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
                     .map(|(s, comp)| (s, Some(comp)))
             });
-            inventory.lock().unwrap().apply_container_click_with_drop(
+            lock_or_recover(inventory).apply_container_click_with_drop(
                 effective_window,
                 click.state_id.0,
                 effective_slot,
@@ -165,7 +165,7 @@ pub(super) async fn handle_container_click(
                 }
                 if is_craft3x3
                     && let Ok(bytes) = {
-                        let inv_guard = inventory.lock().unwrap();
+                        let inv_guard = lock_or_recover(inventory);
                         encode_to_bytes(
                             &inv_guard.to_crafting_container_set_content(click.window_id.0),
                         )
@@ -178,7 +178,7 @@ pub(super) async fn handle_container_click(
                         c.get_chest_and_components_mut_in(pos.0, pos.1, pos.2, pos.3)
                 {
                     if let Ok(bytes) = {
-                        let inv_guard = inventory.lock().unwrap();
+                        let inv_guard = lock_or_recover(inventory);
                         encode_to_bytes(&inv_guard.to_chest_container_set_content_stacks(
                             click.window_id.0,
                             chest_slots,
@@ -205,7 +205,7 @@ pub(super) async fn handle_container_click(
             Err(()) => {
                 if is_craft3x3
                     && let Ok(bytes) = {
-                        let inv_guard = inventory.lock().unwrap();
+                        let inv_guard = lock_or_recover(inventory);
                         encode_to_bytes(
                             &inv_guard.to_crafting_container_set_content(click.window_id.0),
                         )
@@ -244,7 +244,7 @@ pub(super) async fn handle_container_click(
         .await
         .is_none()
         {
-            inventory.lock().unwrap().insert_item_stack(&mut drop_stack);
+            lock_or_recover(inventory).insert_item_stack(&mut drop_stack);
         }
     }
     sync_player_inventory(state, entity_id, inventory, tx).await;
@@ -261,7 +261,7 @@ pub(super) async fn handle_container_close(
 ) {
     if close.window_id.0 > 0 {
         if close.window_id.0 == crate::gameplay::inventory::CRAFTING_WINDOW_ID {
-            inventory.lock().unwrap().close_craft3x3();
+            lock_or_recover(inventory).close_craft3x3();
             sync_player_inventory(state, entity_id, inventory, tx).await;
         }
         *open_chest_pos = None;

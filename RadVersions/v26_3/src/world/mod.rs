@@ -394,6 +394,12 @@ pub struct WorldState {
     /// workers share one instance instead of rebuilding noise/density state
     /// per chunk. Guarded by a short-lived mutex; never held during generation.
     generator_cache: Mutex<GeneratorCache>,
+    /// Framed chunk packets shared across players (plan 8.10), handed to
+    /// streamers via [`Self::packet_cache_arc`]. Interior-locked so packet
+    /// encoding never holds the world lock; cleared wholesale when columns
+    /// are replaced without revision bumps (checkpoint restore, generator
+    /// or datapack change).
+    packet_cache: Arc<anvil::ChunkPacketCache>,
 }
 
 impl WorldState {
@@ -494,6 +500,10 @@ impl WorldState {
         if !bytes.is_empty() {
             return Err(invalid());
         }
+        // Restored columns bypass revision-bumping setters (revisions and
+        // dirty flags come from the checkpoint, light is dropped), so no
+        // pre-restore packet key can be trusted to describe them (plan 8.10).
+        self.packet_cache.clear();
         self.chunks = chunks;
         self.access_index = access_order
             .iter()
@@ -530,6 +540,7 @@ impl WorldState {
             generator: worldgen::WorldGenerator::Flat,
             datapack_path: default_datapack_path(),
             generator_cache: Mutex::new(GeneratorCache::default()),
+            packet_cache: Arc::new(anvil::ChunkPacketCache::new()),
         }
     }
 
@@ -552,6 +563,9 @@ impl WorldState {
             Ok(cache) => cache.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
         }
+        // Regenerated columns can share revision 0 across generators, so
+        // packet keys are only valid within one generator (plan 8.10).
+        self.packet_cache.clear();
         self
     }
 
@@ -572,6 +586,7 @@ impl WorldState {
             Ok(cache) => cache.clear(),
             Err(poisoned) => poisoned.into_inner().clear(),
         }
+        self.packet_cache.clear();
         self
     }
 
@@ -637,6 +652,14 @@ impl WorldState {
     #[must_use]
     pub fn light_tables_arc(&self) -> Arc<anvil::LightTables> {
         Arc::clone(&self.light_tables)
+    }
+
+    /// Shared framed-chunk-packet cache (plan 8.10), so streamers for
+    /// different players reuse one lighting computation per chunk version
+    /// without holding the world lock during encode.
+    #[must_use]
+    pub fn packet_cache_arc(&self) -> Arc<anvil::ChunkPacketCache> {
+        Arc::clone(&self.packet_cache)
     }
 
     /// Configures the maximum in-memory chunk cache capacity (clamped to >= 1).
@@ -1053,12 +1076,14 @@ impl WorldState {
             if protected {
                 self.protected_chunks.insert(key);
             }
-            self.record_access(key);
             if let Some(existing) = self.chunks.get(&key) {
                 // Never overwrite an already-cached column with freshly
                 // generated content; return the actual in-world column.
+                // Already-cached columns keep their load-time access stamp
+                // (plan 8.3): recency is updated only on insert.
                 results.push((cx, cz, existing.clone()));
             } else {
+                self.record_access(key);
                 self.chunks.insert(key, col.clone());
                 results.push((cx, cz, col));
             }
@@ -1130,8 +1155,13 @@ impl WorldState {
         cx: i32,
         cz: i32,
     ) -> &mut ChunkColumn {
-        self.record_access((dim, cx, cz));
-
+        // Plan 8.3: the LRU access stamp is recorded only when a NEW chunk
+        // is inserted, so eviction recency reflects load time. Repeated
+        // reads of an already-cached chunk (the overwhelmingly common
+        // case via `get_block_in`/`cached_block_in`) skip the
+        // `access_order`/`access_index` updates entirely. Tradeoff: a hot
+        // chunk that stays loaded a long time can become the eviction
+        // victim ahead of a colder but newer chunk.
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
             let handles = self.prepare_generation(dim);
@@ -1139,6 +1169,7 @@ impl WorldState {
             if protected {
                 self.protected_chunks.insert((dim, cx, cz));
             }
+            self.record_access((dim, cx, cz));
             self.chunks.insert((dim, cx, cz), col);
         }
         self.chunks
@@ -1223,6 +1254,25 @@ impl WorldState {
             self.forget_access(&coord);
             self.chunks.remove(&coord);
         }
+        // Plan 7.3: every remaining candidate failed its flush in this
+        // round (e.g. disk full), so the cache stays over its limit with
+        // the chunks kept cached rather than discarded. Log once per
+        // eviction round instead of looping forever on the same victims.
+        if self.chunks.len() >= self.max_cached_chunks {
+            warn!(
+                cached = self.chunks.len(),
+                limit = self.max_cached_chunks,
+                failed_flushes = failed.len(),
+                "chunk cache exceeds limit due to failed flushes; keeping chunks cached"
+            );
+        }
+    }
+
+    /// Snapshot of the coordinates currently held in the chunk cache
+    /// (plan 7.1 insert-only-set pruning).
+    #[must_use]
+    pub(crate) fn loaded_chunk_coords(&self) -> FxHashSet<ChunkCoord> {
+        self.chunks.keys().copied().collect()
     }
 }
 
@@ -1665,6 +1715,44 @@ mod tests {
         assert!(world.cached_chunk_count() <= 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn access_order_unchanged_on_repeated_reads_of_loaded_chunk() {
+        // Plan 8.3: recency is stamped only on chunk insert, so repeated
+        // reads of an already-loaded chunk must not advance the access
+        // counter or touch either LRU structure.
+        let regs = test_registries();
+        let mut world = WorldState::new_with_registries(None, regs);
+        let _ = world.get_block(1, 64, 1); // loads chunk (0, 0)
+        let order_after_load: Vec<_> = world
+            .access_order
+            .iter()
+            .map(|(c, a)| (*c, *a))
+            .collect::<Vec<_>>();
+        let index_after_load: Vec<_> = world
+            .access_index
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect::<Vec<_>>();
+        let counter_after_load = world.access_counter;
+        for _ in 0..8 {
+            let _ = world.get_block(2, 64, 2);
+            let _ = world.cached_block_in(worldgen::DimensionId::Overworld, 3, 64, 3);
+        }
+        let order_after_reads: Vec<_> = world
+            .access_order
+            .iter()
+            .map(|(c, a)| (*c, *a))
+            .collect::<Vec<_>>();
+        let index_after_reads: Vec<_> = world
+            .access_index
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect::<Vec<_>>();
+        assert_eq!(order_after_load, order_after_reads);
+        assert_eq!(index_after_load, index_after_reads);
+        assert_eq!(counter_after_load, world.access_counter);
     }
 
     #[test]

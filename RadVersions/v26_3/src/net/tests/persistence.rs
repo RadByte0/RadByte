@@ -38,7 +38,7 @@ async fn player_inventory_and_hotbar_persist_atomically_across_save_all() {
             game_mode: 0,
             dimension: crate::world::worldgen::DimensionId::Overworld,
             pending_keep_alive: None,
-            last_activity: Instant::now(),
+            last_activity: AtomicU64::new(epoch_secs_now()),
             // Slot 36 is the first hotbar slot in the persisted (vanilla
             // `Slot 0`) layout; internal slot 0 has no vanilla mapping.
             inventory: {

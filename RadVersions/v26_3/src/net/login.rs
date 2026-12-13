@@ -144,7 +144,28 @@ pub(super) async fn handle_login_and_play(
         }
     }
 
-    if send_packet(
+    // Compression negotiation (plan 8.9): `SetCompression` is sent
+    // uncompressed immediately before `LoginSuccess`; every packet after
+    // it on this connection (either direction) uses compressed framing
+    // with the server-wide threshold. Fronting proxies read the
+    // backend's `SetCompression` dynamically and transcode each leg with
+    // its own threshold, so this is the correct/backend-authoritative
+    // packet for direct and proxied hops alike.
+    let compression = cfg.compression_config();
+    if compression.is_some()
+        && send_packet(
+            &mut stream,
+            &SetCompression {
+                threshold: VarInt(cfg.compression_threshold),
+            },
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if send_packet_with_compression(
         &mut stream,
         &LoginSuccess {
             uuid: player_uuid,
@@ -152,6 +173,7 @@ pub(super) async fn handle_login_and_play(
             properties: properties.clone(),
             session_id: state.server_session_id,
         },
+        compression,
     )
     .await
     .is_err()
@@ -167,6 +189,7 @@ pub(super) async fn handle_login_and_play(
         &mut read_buf,
         cfg,
         state.registries.provider().as_ref(),
+        compression,
     )
     .await
     else {
@@ -346,7 +369,9 @@ pub(super) async fn run_configuration(
     read_buf: &mut BytesMut,
     cfg: &ServerConfig,
     provider: &dyn rad_core::registry_provider::RegistryProvider,
+    compression: Option<CompressionConfig>,
 ) -> Option<Option<i32>> {
+    let threshold = compression.map(|c| c.threshold);
     let mut client_view_distance: Option<i32> = None;
     let mut batch = BytesMut::with_capacity(1024);
 
@@ -354,19 +379,20 @@ pub(super) async fn run_configuration(
     if write_string(&mut brand_payload, &cfg.brand, 32_767).is_err() {
         return None;
     }
-    if encode_packet(
+    if encode_packet_with_compression(
         &ConfigClientboundPluginMessage {
             channel: "minecraft:brand".into(),
             data: brand_payload.to_vec(),
         },
         &mut batch,
+        threshold,
     )
     .is_err()
     {
         return None;
     }
 
-    if encode_packet(
+    if encode_packet_with_compression(
         &ClientboundKnownPacks {
             packs: vec![KnownPack {
                 namespace: "minecraft".into(),
@@ -375,6 +401,7 @@ pub(super) async fn run_configuration(
             }],
         },
         &mut batch,
+        threshold,
     )
     .is_err()
     {
@@ -395,7 +422,7 @@ pub(super) async fn run_configuration(
         }
         let frame = match timeout(
             remaining,
-            read_raw_frame(stream, read_buf, cfg.max_packet_size),
+            read_raw_frame_with_compression(stream, read_buf, cfg.max_packet_size, compression),
         )
         .await
         {
@@ -425,7 +452,7 @@ pub(super) async fn run_configuration(
         RegistryData::vanilla_26_3_with_biomes(biome_names.as_deref(), true)
     };
     for reg in &registries {
-        if encode_packet(reg, &mut batch).is_err() {
+        if encode_packet_with_compression(reg, &mut batch, threshold).is_err() {
             return None;
         }
     }
@@ -448,11 +475,11 @@ pub(super) async fn run_configuration(
                 return None;
             }
         };
-    if encode_packet(&tags_pkt, &mut batch).is_err() {
+    if encode_packet_with_compression(&tags_pkt, &mut batch, threshold).is_err() {
         return None;
     }
 
-    if encode_packet(&FinishConfiguration, &mut batch).is_err() {
+    if encode_packet_with_compression(&FinishConfiguration, &mut batch, threshold).is_err() {
         return None;
     }
 
@@ -467,7 +494,7 @@ pub(super) async fn run_configuration(
         }
         let frame = match timeout(
             remaining,
-            read_raw_frame(stream, read_buf, cfg.max_packet_size),
+            read_raw_frame_with_compression(stream, read_buf, cfg.max_packet_size, compression),
         )
         .await
         {

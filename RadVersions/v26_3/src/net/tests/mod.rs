@@ -33,6 +33,10 @@ fn test_server_config(mode: ServerForwardingMode) -> ServerConfig {
         brand: "RadServer".into(),
         lobby_server: Some("limbo".into()),
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+        // Internal protocol-logic tests use hand-rolled raw clients that
+        // do not implement compressed framing; the compressed login/play
+        // path is covered by the RadCore-client unit tests instead.
+        compression_threshold: -1,
         max_global_outbound_bytes: 256 * 1024 * 1024,
         max_concurrent_logins: 64,
         login_timeout_secs: 10,

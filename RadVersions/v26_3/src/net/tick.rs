@@ -264,6 +264,22 @@ pub(crate) fn spawn_tick_loop_with_hook(
         let mut ka_seq: i64 = 1;
         let mut blobs = FxHashMap::default();
         let mut blobs_total_bytes = 0usize;
+        // Reusable scratch buffers (plan 8.8): cleared/refilled each tick
+        // instead of allocating fresh collections per tick.
+        let mut sim_coords_scratch: Vec<(crate::world::worldgen::DimensionId, f64, f64)> =
+            Vec::new();
+        let mut pending_ids_scratch: Vec<i32> = Vec::new();
+        let mut previous_y_scratch: FxHashMap<i32, f64> = FxHashMap::default();
+        let mut player_targets_scratch: Vec<MobPlayerTarget> = Vec::new();
+        let mut portal_snapshot_scratch: Vec<(
+            i32,
+            crate::world::worldgen::DimensionId,
+            f64,
+            f64,
+            f64,
+            u8,
+            bool,
+        )> = Vec::new();
 
         loop {
             tokio::select! {
@@ -357,15 +373,17 @@ pub(crate) fn spawn_tick_loop_with_hook(
             // (in production the streamer owns chunk delivery, so this
             // legacy path usually has none and must not stall joins).
             {
-                let pending_ids: Vec<i32> = {
+                pending_ids_scratch.clear();
+                {
                     let players = state.players.read();
-                    players
-                        .values()
-                        .filter(|p| !p.pending_chunks.is_empty())
-                        .map(|p| p.entity_id)
-                        .collect()
-                };
-                for eid in pending_ids {
+                    pending_ids_scratch.extend(
+                        players
+                            .values()
+                            .filter(|p| !p.pending_chunks.is_empty())
+                            .map(|p| p.entity_id),
+                    );
+                }
+                for eid in pending_ids_scratch.drain(..) {
                     let mut players = state.players.write();
                     let Some(player) = players.get_mut(&eid) else {
                         continue;
@@ -488,20 +506,26 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 }
             }
 
-            let sim_area = state.simulation_area().await;
-            step_world_tick_in_area(&state, &sim_area).await;
+            let sim_area = state
+                .simulation_area_with_scratch(&mut sim_coords_scratch)
+                .await;
+            step_world_tick_in_area_with_scratch(&state, &sim_area, &mut player_targets_scratch)
+                .await;
             if !sim_area.is_empty() {
-                step_player_portals(&state).await;
+                step_player_portals_with_scratch(&state, &mut portal_snapshot_scratch).await;
             }
             let (sim_updates, fb_spawns, fb_moves, fb_removed, support_drops) = {
                 let mut world = state.world.write();
                 let mut sim = state.world_sim.write();
                 let mut updates = sim.step_in_area(&mut world, tick_num, &sim_area);
-                let previous_y: FxHashMap<_, _> = sim
-                    .falling_blocks
-                    .iter()
-                    .map(|fb| (fb.entity_id, fb.y))
-                    .collect();
+                // Only materialize previous positions when falling blocks
+                // actually exist this tick (plan 8.8).
+                previous_y_scratch.clear();
+                if !sim.falling_blocks.is_empty() {
+                    previous_y_scratch
+                        .extend(sim.falling_blocks.iter().map(|fb| (fb.entity_id, fb.y)));
+                }
+                let previous_y = &previous_y_scratch;
                 let (fb_updates, fb_removed) = sim.tick_falling_blocks(&mut world, tick_num);
                 updates.extend(fb_updates);
                 let fb_spawns: Vec<_> = sim
@@ -745,9 +769,25 @@ pub async fn step_player_survival_tick(state: &ServerState, tick_num: u64) {
 impl ServerState {
     /// Builds the current active [`crate::world::sim::SimulationArea`] from all connected players' positions and dimensions.
     pub async fn simulation_area(&self) -> crate::world::sim::SimulationArea {
-        let players = self.players.read();
-        let coords: Vec<_> = players.values().map(|p| (p.dimension, p.x, p.z)).collect();
-        crate::world::sim::SimulationArea::new(self.config.simulation_distance, coords)
+        let mut coords = Vec::new();
+        self.simulation_area_with_scratch(&mut coords).await
+    }
+
+    /// [`Self::simulation_area`] reusing a caller-owned coordinate buffer
+    /// (plan 8.8): `coords` is cleared and refilled on every call.
+    pub(crate) async fn simulation_area_with_scratch(
+        &self,
+        coords: &mut Vec<(crate::world::worldgen::DimensionId, f64, f64)>,
+    ) -> crate::world::sim::SimulationArea {
+        coords.clear();
+        {
+            let players = self.players.read();
+            coords.extend(players.values().map(|p| (p.dimension, p.x, p.z)));
+        }
+        crate::world::sim::SimulationArea::new(
+            self.config.simulation_distance,
+            coords.iter().copied(),
+        )
     }
 }
 
@@ -763,36 +803,46 @@ pub async fn step_world_tick_in_area(
     state: &ServerState,
     sim_area: &crate::world::sim::SimulationArea,
 ) {
-    let player_targets: Vec<MobPlayerTarget> = {
+    let mut scratch = Vec::new();
+    step_world_tick_in_area_with_scratch(state, sim_area, &mut scratch).await;
+}
+
+/// [`step_world_tick_in_area`] reusing a caller-owned player-target buffer
+/// (plan 8.8): the buffer is cleared and refilled on every call.
+pub(crate) async fn step_world_tick_in_area_with_scratch(
+    state: &ServerState,
+    sim_area: &crate::world::sim::SimulationArea,
+    player_targets_scratch: &mut Vec<MobPlayerTarget>,
+) {
+    player_targets_scratch.clear();
+    {
         let players = state.players.read();
         let inventories = state.live_inventories.read();
-        players
-            .values()
-            .map(|p| {
-                let held_item_is_breeding_food = inventories
-                    .get(&p.entity_id)
-                    .and_then(|inv| inv.lock().ok())
-                    .and_then(|inv| {
-                        inv.slots
-                            .get(36 + usize::from(inv.selected_hotbar))
-                            .map(|slot| slot.item_id)
-                    })
-                    .and_then(|item_id| state.registries.item_name_by_id(item_id))
-                    .is_some_and(crate::gameplay::entity::is_breeding_food);
-                MobPlayerTarget {
-                    entity_id: p.entity_id,
-                    dimension: p.dimension,
-                    x: p.x,
-                    y: p.y,
-                    z: p.z,
-                    can_be_targeted: !p.dead && (p.game_mode == 0 || p.game_mode == 2),
-                    yaw: p.yaw,
-                    pitch: p.pitch,
-                    held_item_is_breeding_food,
-                }
-            })
-            .collect()
-    };
+        player_targets_scratch.extend(players.values().map(|p| {
+            let held_item_is_breeding_food = inventories
+                .get(&p.entity_id)
+                .and_then(|inv| inv.lock().ok())
+                .and_then(|inv| {
+                    inv.slots
+                        .get(36 + usize::from(inv.selected_hotbar))
+                        .map(|slot| slot.item_id)
+                })
+                .and_then(|item_id| state.registries.item_name_by_id(item_id))
+                .is_some_and(crate::gameplay::entity::is_breeding_food);
+            MobPlayerTarget {
+                entity_id: p.entity_id,
+                dimension: p.dimension,
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                can_be_targeted: !p.dead && (p.game_mode == 0 || p.game_mode == 2),
+                yaw: p.yaw,
+                pitch: p.pitch,
+                held_item_is_breeding_food,
+            }
+        }));
+    }
+    let player_targets = player_targets_scratch;
 
     let day_time = state.level_meta.read().day_time;
     let mob_griefing = state.game_rules.read().mob_griefing;
@@ -802,7 +852,7 @@ pub async fn step_world_tick_in_area(
         let mut entities = state.entities.write();
         let evs = entities.tick_in_area_with_context(
             &mut world,
-            &player_targets,
+            player_targets,
             sim_area,
             day_time,
             mob_griefing,
@@ -1565,7 +1615,26 @@ pub(super) async fn apply_player_damage(
 }
 
 /// Checks if any active player is standing in a Nether or End portal and transitions dimensions.
+#[allow(dead_code)]
 pub async fn step_player_portals(state: &ServerState) {
+    let mut scratch = Vec::new();
+    step_player_portals_with_scratch(state, &mut scratch).await;
+}
+
+/// [`step_player_portals`] reusing a caller-owned snapshot buffer
+/// (plan 8.8): the buffer is cleared and refilled on every call.
+pub(crate) async fn step_player_portals_with_scratch(
+    state: &ServerState,
+    snapshot_scratch: &mut Vec<(
+        i32,
+        crate::world::worldgen::DimensionId,
+        f64,
+        f64,
+        f64,
+        u8,
+        bool,
+    )>,
+) {
     use crate::registries::state_in_entry;
     use crate::world::worldgen::DimensionId;
 
@@ -1575,13 +1644,16 @@ pub async fn step_player_portals(state: &ServerState) {
         return;
     }
 
-    let snapshot: Vec<(i32, DimensionId, f64, f64, f64, u8, bool)> = {
+    snapshot_scratch.clear();
+    {
         let players = state.players.read();
-        players
-            .iter()
-            .map(|(&eid, p)| (eid, p.dimension, p.x, p.y, p.z, p.game_mode, p.dead))
-            .collect()
-    };
+        snapshot_scratch.extend(
+            players
+                .iter()
+                .map(|(&eid, p)| (eid, p.dimension, p.x, p.y, p.z, p.game_mode, p.dead)),
+        );
+    }
+    let snapshot = &*snapshot_scratch;
 
     type PortalTransition = (
         i32,
@@ -1598,7 +1670,7 @@ pub async fn step_player_portals(state: &ServerState) {
         // Prune disconnected players.
         pstate.retain(|eid, _| snapshot.iter().any(|(id, ..)| id == eid));
 
-        for (eid, dim, x, y, z, mode, dead) in snapshot {
+        for (eid, dim, x, y, z, mode, dead) in snapshot_scratch.drain(..) {
             let entry = pstate.entry(eid).or_insert((0, 0));
             if entry.1 > 0 {
                 entry.1 -= 1;

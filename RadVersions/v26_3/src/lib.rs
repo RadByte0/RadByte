@@ -234,7 +234,23 @@ pub fn run_server_with_tick_hook(
             info!(cache_chunks, "sized chunk cache from view distance");
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let tick_handle = net::tick::spawn_tick_loop_with_hook(Arc::clone(&state), shutdown_rx, hook);
+        // Plan 5.5 supervisor (visibility only, no restart): await the
+        // inner tick task's JoinHandle in a supervisor task so a tick-loop
+        // panic is logged loudly instead of vanishing into a dropped
+        // handle at shutdown.
+        let inner_tick_handle =
+            net::tick::spawn_tick_loop_with_hook(Arc::clone(&state), shutdown_rx, hook);
+        let tick_handle = tokio::spawn(async move {
+            match inner_tick_handle.await {
+                Ok(()) => {}
+                Err(err) if err.is_panic() => {
+                    error!(error = %err, "FATAL: server tick loop panicked; world simulation has stopped");
+                }
+                Err(err) => {
+                    error!(error = %err, "server tick loop terminated abnormally");
+                }
+            }
+        });
         if let Some(metrics_addr) = metrics_bind_addr {
             spawn_server_metrics_server(metrics_addr, Arc::clone(&state));
         }

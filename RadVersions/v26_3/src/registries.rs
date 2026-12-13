@@ -244,10 +244,12 @@ pub struct Version26_3Registries {
     pub menus: MenuIds,
     /// Memoized provider lookups: sim helpers resolve block entries per
     /// neighbour per tick, and the provider path allocates Strings and
-    /// clones entries on every call. Read-first double-checked locking
-    /// keeps hits allocation-free apart from the returned entry clone.
-    by_state_cache: Arc<std::sync::RwLock<FxHashMap<u16, Option<BlockRegistryEntry>>>>,
-    by_name_cache: Arc<std::sync::RwLock<FxHashMap<String, Option<BlockRegistryEntry>>>>,
+    /// clones entries on every call. Entries are cached as
+    /// `Arc<BlockRegistryEntry>` (plan 8.7) so the `*_ref` hit path costs
+    /// one refcount bump instead of a `String` + struct clone; the legacy
+    /// owned-returning API derives its clone from the same cache.
+    by_state_cache: Arc<std::sync::RwLock<FxHashMap<u16, Option<Arc<BlockRegistryEntry>>>>>,
+    by_name_cache: Arc<std::sync::RwLock<FxHashMap<String, Option<Arc<BlockRegistryEntry>>>>>,
 }
 
 impl std::fmt::Debug for Version26_3Registries {
@@ -445,32 +447,55 @@ impl Version26_3Registries {
                 .is_some_and(|e| state_in_entry(e, state))
     }
 
-    /// Looks up a block entry by resource name (memoized).
-    pub fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
+    /// Looks up a block entry by resource name (memoized, shared).
+    ///
+    /// Cache hits clone only the `Arc` (refcount bump), never the entry's
+    /// `String` (plan 8.7).
+    pub fn block_by_name_ref(&self, name: &str) -> Option<Arc<BlockRegistryEntry>> {
         if let Ok(cache) = self.by_name_cache.read()
             && let Some(entry) = cache.get(name)
         {
             return entry.clone();
         }
-        let entry = self.provider.block_by_name(name);
+        let entry = self.provider.block_by_name(name).map(Arc::new);
         if let Ok(mut cache) = self.by_name_cache.write() {
             cache.insert(name.to_owned(), entry.clone());
         }
         entry
     }
 
-    /// Looks up a block entry by global block state ID (memoized).
-    pub fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+    /// Looks up a block entry by resource name (memoized).
+    ///
+    /// Kept for callers outside this module that consume an owned entry;
+    /// new callers should prefer [`Self::block_by_name_ref`].
+    pub fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
+        self.block_by_name_ref(name).map(|entry| (*entry).clone())
+    }
+
+    /// Looks up a block entry by global block state ID (memoized, shared).
+    ///
+    /// Cache hits clone only the `Arc` (refcount bump), never the entry's
+    /// `String` (plan 8.7).
+    pub fn block_by_state_ref(&self, state: u16) -> Option<Arc<BlockRegistryEntry>> {
         if let Ok(cache) = self.by_state_cache.read()
             && let Some(entry) = cache.get(&state)
         {
             return entry.clone();
         }
-        let entry = self.provider.block_by_state(state);
+        let entry = self.provider.block_by_state(state).map(Arc::new);
         if let Ok(mut cache) = self.by_state_cache.write() {
             cache.insert(state, entry.clone());
         }
         entry
+    }
+
+    /// Looks up a block entry by global block state ID (memoized).
+    ///
+    /// Kept for callers outside this module that consume an owned entry
+    /// (simulation, common shapes, …); new callers should prefer
+    /// [`Self::block_by_state_ref`].
+    pub fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+        self.block_by_state_ref(state).map(|entry| (*entry).clone())
     }
 
     /// Returns the property table of a block, when the version package provides it.

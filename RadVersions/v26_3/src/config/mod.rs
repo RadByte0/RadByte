@@ -117,6 +117,12 @@ pub struct ServerConfigFile {
     /// Maximum allowed uncompressed packet size in bytes
     /// (`4096..=8388608`; values above the 8 MiB hard ceiling are rejected).
     pub max_packet_size: usize,
+    /// Packet compression threshold in bytes (vanilla
+    /// `network-compression-threshold`; `-1` disables compression,
+    /// `>= 0` sends `SetCompression` during login and compresses
+    /// packets whose uncompressed size reaches the threshold, default `256`).
+    #[serde(default = "default_compression_threshold")]
+    pub compression_threshold: i32,
     /// Process-global queued outbound byte budget across all players
     /// (`1048576..=17179869184`, and at least `max_packet_size`).
     #[serde(default = "default_max_global_outbound_bytes")]
@@ -236,6 +242,10 @@ fn default_spawn_protection() -> i32 {
 
 fn default_max_world_size() -> i32 {
     29_999_984
+}
+
+fn default_compression_threshold() -> i32 {
+    256
 }
 
 fn default_max_global_outbound_bytes() -> usize {
@@ -359,6 +369,7 @@ impl Default for ServerConfigFile {
             brand: "RadServer".into(),
             lobby_server: Some("limbo".into()),
             max_packet_size: 2 * 1024 * 1024,
+            compression_threshold: default_compression_threshold(),
             max_global_outbound_bytes: default_max_global_outbound_bytes(),
             max_concurrent_logins: default_max_concurrent_logins(),
             login_timeout_secs: 10,
@@ -445,6 +456,9 @@ pub struct ServerConfig {
     pub lobby_server: Option<String>,
     /// Maximum uncompressed packet size (`4096..=8388608`).
     pub max_packet_size: usize,
+    /// Packet compression threshold (`-1` disables; `>= 0` is server-wide
+    /// for every login leg — see `ServerConfig::compression_config`).
+    pub compression_threshold: i32,
     /// Process-global queued outbound byte budget across all players.
     pub max_global_outbound_bytes: usize,
     /// Maximum concurrent connections/logins (slot held for the whole task).
@@ -516,6 +530,17 @@ fn should_warn_direct_login(bind_addr: SocketAddr, mode: ServerForwardingMode) -
 }
 
 impl ServerConfig {
+    /// Compression state for every login leg of this server, or `None`
+    /// when `compression_threshold < 0` (disabled). The threshold is a
+    /// single server-wide value (never negotiated per session), which is
+    /// what makes shared broadcast bytes reframed by each connection's
+    /// writer task valid for every recipient (plan 8.9).
+    #[must_use]
+    pub fn compression_config(&self) -> Option<rad_core::codec::CompressionConfig> {
+        (self.compression_threshold >= 0)
+            .then(|| rad_core::codec::CompressionConfig::new(self.compression_threshold as usize))
+    }
+
     /// Builds validated runtime config from a [`ServerConfigFile`].
     pub fn from_file_struct(file: ServerConfigFile) -> Result<Self, String> {
         if matches!(
@@ -610,6 +635,12 @@ impl ServerConfig {
                 file.max_packet_size, HARD_MAX_PACKET_SIZE_BYTES
             ));
         }
+        if file.compression_threshold < -1 {
+            return Err(format!(
+                "invalid compression_threshold {}: expected -1 (disabled) or >= 0",
+                file.compression_threshold
+            ));
+        }
         let max_packet_size = file.max_packet_size.max(MIN_PACKET_SIZE_BYTES);
         if !matches!(
             file.max_global_outbound_bytes,
@@ -684,6 +715,7 @@ impl ServerConfig {
             brand: file.brand,
             lobby_server: file.lobby_server,
             max_packet_size,
+            compression_threshold: file.compression_threshold,
             max_global_outbound_bytes: file.max_global_outbound_bytes,
             max_concurrent_logins: file.max_concurrent_logins,
             login_timeout_secs: file.login_timeout_secs,
@@ -883,6 +915,8 @@ server_ip = {server_ip:?}
 server_port = {server_port}
 # Enable TCP Fast Open on Linux listeners.
 tcp_fast_open = {tcp_fast_open}
+# Packet compression threshold in bytes (-1 = disabled, 256 = vanilla default).
+compression_threshold = {compression_threshold}
 
 [status]
 # Message of the Day shown in the Minecraft server list.
@@ -967,6 +1001,7 @@ play_read_timeout_secs = {play_timeout}
         server_ip = server_ip,
         server_port = server_port,
         tcp_fast_open = file.tcp_fast_open,
+        compression_threshold = file.compression_threshold,
         forwarding = forwarding,
         forwarding_secret = file.forwarding_secret,
         motd = file.motd,
@@ -1123,6 +1158,7 @@ fn is_extra_property(key: &str) -> bool {
             | "welcome_message"
             | "lobby_server"
             | "max_packet_size"
+            | "compression_threshold"
             | "max_global_outbound_bytes"
             | "max_concurrent_logins"
             | "tcp_fast_open"
@@ -1153,6 +1189,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                 "Network limits and timeouts",
                 &[
                     "max_packet_size",
+                    "compression_threshold",
                     "max_global_outbound_bytes",
                     "max_concurrent_logins",
                     "tcp_fast_open",

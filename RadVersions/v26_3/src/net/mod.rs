@@ -49,7 +49,10 @@ use serde::{Deserialize, Serialize};
 use bytes::{BufMut, Bytes, BytesMut};
 use rad_api::v1::{ServerCommandAction, ServerEventResult, ServerPlayerContext};
 use rad_core::MINECRAFT_VERSION;
-use rad_core::codec::{DEFAULT_MAX_PACKET_SIZE, decode_frame, encode_packet};
+use rad_core::codec::{
+    CompressionConfig, DEFAULT_MAX_PACKET_SIZE, decode_frame_with_compression,
+    encode_frame_with_compression, encode_packet, encode_packet_with_compression,
+};
 use rad_core::forwarding::{VELOCITY_FORWARDING_CHANNEL, decode_velocity_forwarding};
 use rad_core::nbt::NbtTag;
 use rad_core::packet::Packet;
@@ -60,7 +63,7 @@ use rad_core::packet::configuration::{
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::{
     GameProfileProperty, LoginDisconnect, LoginPluginRequest, LoginPluginResponse, LoginStart,
-    LoginSuccess,
+    LoginSuccess, SetCompression,
 };
 use rad_core::packet::play::{
     AcknowledgeBlockChange, Attack, BlockUpdate, ChatCommand, ClientCommand, CommandNode,
@@ -77,7 +80,7 @@ use rad_core::packet::play::{
 use rad_core::packet::status::{PingRequest, PongResponse, StatusRequest, StatusResponse};
 use rad_core::state::ConnectionState;
 use rad_core::text::TextComponent;
-use rad_core::types::{BlockPos, LpVec3, VarInt, write_string};
+use rad_core::types::{BlockPos, Decode, LpVec3, VarInt, write_string};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use serde_json::json;
@@ -138,6 +141,33 @@ use uuid::Uuid;
 
 use parking_lot::RwLock;
 
+/// Current wall-clock time in whole seconds since the Unix epoch.
+///
+/// Used for [`PlayerSession::last_activity`] (plan 8.4): storing an
+/// `AtomicU64` epoch-seconds stamp lets the play loop refresh activity
+/// with a relaxed atomic store instead of taking the `players` write
+/// lock on every packet. One-second resolution is ample for the
+/// minute-scale idle timeouts that consume it.
+pub(crate) fn epoch_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Locks `mutex`, recovering the inner value if a previous holder panicked
+/// while holding it (plan 5.5) instead of propagating the poison as a
+/// panic on every subsequent lock. The recovery is logged loudly because
+/// the guarded value may be mid-update.
+pub(crate) fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("mutex poisoned by a panicked holder; recovering guarded value");
+            poisoned.into_inner()
+        }
+    }
+}
+
 use crate::config::{ServerConfig, ServerForwardingMode};
 use crate::gameplay::entity::{EntityManager, MobKind, MobTickEvent};
 use crate::gameplay::inventory::PlayerInventory;
@@ -147,7 +177,6 @@ use crate::world::physics::{Aabb, MoveValidation};
 use crate::world::{WorldState, chunks_in_radius};
 
 /// Connected player session tracked by [`ServerState`].
-#[derive(Clone)]
 pub struct PlayerSession {
     /// Server-assigned entity ID.
     pub entity_id: i32,
@@ -198,14 +227,53 @@ pub struct PlayerSession {
     pub pending_teleport_id: Option<i32>,
     /// Last keep-alive ID awaiting acknowledgement and when it was sent.
     pub pending_keep_alive: Option<(i64, Instant)>,
-    /// Timestamp of the last non-keep-alive player activity (for `player-idle-timeout`).
-    pub last_activity: Instant,
+    /// Epoch seconds of the last non-keep-alive player activity (for
+    /// `player-idle-timeout`, plan 8.4). Atomic so activity refreshes do
+    /// not need the `players` write lock.
+    pub last_activity: AtomicU64,
     /// Byte-budgeted outbound queue + unified session cancellation handle.
     pub tx: OutboundSender,
     /// ChunkBatch per-player flow-control state.
     pub chunk_batch_state: ChunkBatchState,
     /// Pending chunks to be streamed to the client.
     pub pending_chunks: std::collections::VecDeque<(i32, i32)>,
+}
+
+// Manual `Clone`: `AtomicU64` is not `Clone`, so the derived impl no
+// longer applies after plan 8.4. The clone snapshots the activity stamp.
+impl Clone for PlayerSession {
+    fn clone(&self) -> Self {
+        Self {
+            entity_id: self.entity_id,
+            uuid: self.uuid,
+            username: self.username.clone(),
+            properties: self.properties.clone(),
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            hp: self.hp,
+            food: self.food,
+            saturation: self.saturation,
+            xp: self.xp,
+            on_ground: self.on_ground,
+            fall_start_y: self.fall_start_y,
+            dead: self.dead,
+            game_mode: self.game_mode,
+            dimension: self.dimension,
+            inventory: self.inventory.clone(),
+            selected_hotbar: self.selected_hotbar,
+            open_chest: self.open_chest,
+            chest_sync_tx: self.chest_sync_tx.clone(),
+            pending_teleport_id: self.pending_teleport_id,
+            pending_keep_alive: self.pending_keep_alive,
+            last_activity: AtomicU64::new(self.last_activity.load(Ordering::Relaxed)),
+            tx: self.tx.clone(),
+            chunk_batch_state: self.chunk_batch_state,
+            pending_chunks: self.pending_chunks.clone(),
+        }
+    }
 }
 
 /// Per-player ChunkBatch sliding-window flow-control state.
@@ -263,6 +331,18 @@ pub struct DllPlayerState {
 }
 
 impl PlayerSession {
+    /// Refreshes the last-activity stamp (plan 8.4).
+    pub(crate) fn touch_activity(&self) {
+        self.last_activity
+            .store(epoch_secs_now(), Ordering::Relaxed);
+    }
+
+    /// Whole seconds between the last activity stamp and `now_epoch`
+    /// (both epoch seconds; saturates at 0 on clock skew).
+    pub(crate) fn idle_secs(&self, now_epoch: u64) -> u64 {
+        now_epoch.saturating_sub(self.last_activity.load(Ordering::Relaxed))
+    }
+
     /// Saves the session metadata and its current inventory snapshot.
     pub fn save_checkpoint(&self) -> std::io::Result<Vec<u8>> {
         let snapshot = DllPlayerState {
@@ -1500,6 +1580,22 @@ impl ServerState {
             }
         }
 
+        // Plan 7.1: prune the insert-only chunk sets at the save boundary
+        // (autosave/manual saves both funnel through here). Entries for
+        // chunks no longer in the world cache and holding no live entities
+        // are dropped so the sets stay bounded by the working set.
+        {
+            let loaded = self.world.read().loaded_chunk_coords();
+            let live = {
+                let mut entities = self.entities.write();
+                entities.prune_session_chunks(&loaded);
+                entities.live_entity_chunks()
+            };
+            self.loaded_extra_chunks
+                .write()
+                .retain(|chunk| loaded.contains(chunk) || live.contains(chunk));
+        }
+
         let (item_snap, mob_snap, loaded_chunk_snap) = {
             let entities = self.entities.read();
             let items: Vec<_> = entities.all_dropped_items().cloned().collect();
@@ -1844,7 +1940,7 @@ pub(super) async fn step_keep_alive(state: &ServerState, ka_seq: i64, timeout: D
         .iter()
         .filter(|(_, p)| {
             p.tx.is_cancelled()
-                && now.duration_since(p.last_activity) > timeout + Duration::from_secs(120)
+                && p.idle_secs(epoch_secs_now()) > (timeout + Duration::from_secs(120)).as_secs()
         })
         .map(|(&eid, p)| (eid, p.uuid))
         .collect();
@@ -1864,11 +1960,11 @@ pub(super) async fn step_keep_alive(state: &ServerState, ka_seq: i64, timeout: D
 
 /// Disconnects players whose `last_activity` exceeds `timeout`.
 pub(super) async fn step_idle_timeouts(state: &ServerState, timeout: Duration) {
-    let now = Instant::now();
+    let now_epoch = epoch_secs_now();
     let players = state.players.read();
     let timed_out: Vec<i32> = players
         .iter()
-        .filter(|(_, p)| now.duration_since(p.last_activity) >= timeout)
+        .filter(|(_, p)| p.idle_secs(now_epoch) >= timeout.as_secs())
         .map(|(&eid, _)| eid)
         .collect();
     if timed_out.is_empty() {
@@ -1924,15 +2020,68 @@ pub(super) fn write_bungee_utf(buf: &mut BytesMut, s: &str) {
     buf.put_slice(&bytes[..usize::from(len)]);
 }
 
+/// Encodes one packet as an *uncompressed* framed `Bytes` for the
+/// per-connection outbound queue.
+///
+/// Queue invariant (plan 8.9): every queued `Bytes` — single packets from
+/// here, multi-packet batches built with `encode_packet`, and DLL
+/// `emit_packet` payloads — is a concatenation of uncompressed frames.
+/// Compression is applied per connection by the play writer task
+/// ([`reframe_bytes_with_compression`]) using the server-wide threshold,
+/// so one shared broadcast `Bytes` stays valid for every recipient.
 pub(super) fn encode_to_bytes<P: Packet>(pkt: &P) -> rad_core::error::Result<Bytes> {
     let mut out = BytesMut::new();
     encode_packet(pkt, &mut out)?;
     Ok(out.freeze())
 }
 
+/// Reframes a queued concatenation of uncompressed frames (see
+/// [`encode_to_bytes`]) for the wire under `threshold`, compressing each
+/// packet whose uncompressed size reaches it. `None` (compression
+/// disabled) returns the input unchanged. Returns `None` when the input
+/// is not a well-formed sequence of frames — an internal producer bug,
+/// since every producer emits `encode_packet` frames; the writer task
+/// disconnects the session rather than sending corrupt bytes.
+pub(super) fn reframe_bytes_with_compression(
+    bytes: &Bytes,
+    threshold: Option<usize>,
+) -> Option<Bytes> {
+    let Some(threshold) = threshold else {
+        return Some(bytes.clone());
+    };
+    if bytes.is_empty() {
+        return Some(bytes.clone());
+    }
+    let mut out = BytesMut::with_capacity(bytes.len());
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        let mut peek = rest;
+        let frame_len = VarInt::decode(&mut peek).ok()?.0;
+        if frame_len <= 0 || frame_len as usize > peek.len() {
+            return None;
+        }
+        let body = &peek[..frame_len as usize];
+        let mut id_slice = body;
+        let id = VarInt::decode(&mut id_slice).ok()?;
+        encode_frame_with_compression(id.0, id_slice, &mut out, Some(threshold)).ok()?;
+        rest = &peek[frame_len as usize..];
+    }
+    Some(out.freeze())
+}
+
 pub(super) async fn send_packet<P: Packet>(stream: &mut TcpStream, pkt: &P) -> std::io::Result<()> {
+    send_packet_with_compression(stream, pkt, None).await
+}
+
+/// Sends one packet with compressed framing when `compression` is active
+/// (after `SetCompression` has been sent on this connection).
+pub(super) async fn send_packet_with_compression<P: Packet>(
+    stream: &mut TcpStream,
+    pkt: &P,
+    compression: Option<CompressionConfig>,
+) -> std::io::Result<()> {
     let mut out = BytesMut::new();
-    encode_packet(pkt, &mut out)
+    encode_packet_with_compression(pkt, &mut out, compression.map(|c| c.threshold))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     stream.write_all(&out).await
 }
@@ -1942,9 +2091,21 @@ pub(super) async fn read_raw_frame<R: AsyncReadExt + Unpin>(
     buf: &mut BytesMut,
     max_packet: usize,
 ) -> Option<rad_core::codec::RawPacket> {
+    read_raw_frame_with_compression(stream, buf, max_packet, None).await
+}
+
+/// Reads one frame, decompressing when `compression` is active (after
+/// `SetCompression` has been sent on this connection, the peer compresses
+/// its packets with the same server-wide threshold).
+pub(super) async fn read_raw_frame_with_compression<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+    buf: &mut BytesMut,
+    max_packet: usize,
+    compression: Option<CompressionConfig>,
+) -> Option<rad_core::codec::RawPacket> {
     let max_buf = max_packet.saturating_add(5);
     loop {
-        match decode_frame(buf, max_packet) {
+        match decode_frame_with_compression(buf, max_packet, compression) {
             Ok(Some(frame)) => return Some(frame),
             Ok(None) => {}
             Err(_) => return None,
@@ -2558,5 +2719,142 @@ mod playerdata_nbt_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod compression_tests {
+    use super::*;
+    use rad_core::codec::CompressionConfig;
+    use rad_core::packet::status::StatusResponse;
+
+    /// A queued batch is a concatenation of uncompressed frames; the
+    /// writer reframe must reproduce the same packets under compressed
+    /// framing (small packet below threshold via Data Length == 0,
+    /// large packet actually zlib-compressed), and decoding with the
+    /// matching `CompressionConfig` must recover them exactly.
+    #[test]
+    fn writer_reframe_roundtrips_below_and_above_threshold() {
+        let threshold = 64usize;
+        let comp = CompressionConfig::new(threshold);
+        let small = StatusResponse {
+            json: "tiny".into(),
+        };
+        let big = StatusResponse {
+            json: "A".repeat(4096),
+        };
+        let mut queued = BytesMut::new();
+        encode_packet(&small, &mut queued).unwrap();
+        encode_packet(&big, &mut queued).unwrap();
+        let queued = queued.freeze();
+        let uncompressed_len = queued.len();
+
+        let wire = reframe_bytes_with_compression(&queued, Some(threshold)).expect("reframe");
+        assert!(
+            wire.len() < uncompressed_len,
+            "compressed wire {} must be smaller than uncompressed {}",
+            wire.len(),
+            uncompressed_len
+        );
+
+        let mut buf = BytesMut::from(wire);
+        let raw_small = decode_frame_with_compression(&mut buf, 1 << 20, Some(comp))
+            .unwrap()
+            .expect("small frame");
+        assert_eq!(raw_small.decode_as::<StatusResponse>().unwrap(), small);
+        let raw_big = decode_frame_with_compression(&mut buf, 1 << 20, Some(comp))
+            .unwrap()
+            .expect("big frame");
+        assert_eq!(raw_big.decode_as::<StatusResponse>().unwrap(), big);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn writer_reframe_disabled_is_identity_and_malformed_is_none() {
+        let mut queued = BytesMut::new();
+        encode_packet(&StatusResponse { json: "x".into() }, &mut queued).unwrap();
+        let queued = queued.freeze();
+        assert_eq!(
+            reframe_bytes_with_compression(&queued, None).unwrap(),
+            queued
+        );
+        // Empty batches (e.g. the empty post-init batch) stay empty.
+        assert_eq!(
+            reframe_bytes_with_compression(&Bytes::new(), Some(256)).unwrap(),
+            Bytes::new()
+        );
+        // Non-frame bytes must be rejected, never passed through.
+        assert!(
+            reframe_bytes_with_compression(&Bytes::from_static(&[0xFF, 0xFF]), Some(256)).is_none()
+        );
+        assert!(
+            reframe_bytes_with_compression(&Bytes::from_static(&[0x05, 0x01]), Some(256)).is_none()
+        );
+    }
+
+    /// Seeded chunk column wire sizes (plan 8.9 bench evidence): the
+    /// compressed reframing of a real `LevelChunkWithLight` packet must
+    /// be materially smaller than the uncompressed queued bytes.
+    #[test]
+    fn seeded_chunk_packet_compresses_below_uncompressed_size() {
+        use crate::world::anvil::LightTables;
+        use crate::world::vanilla::{VanillaBlockPalette, VanillaOverworldGenerator};
+
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        let tables = LightTables::from_provider(&provider);
+        let seeded = VanillaOverworldGenerator::new(42).generate_chunk(
+            0,
+            0,
+            &VanillaBlockPalette::default(),
+        );
+        let pkt = seeded.to_packet_with_tables_and_neighbors_dim(
+            0,
+            0,
+            &tables,
+            [None; 4],
+            0..crate::world::OVERWORLD_SECTIONS,
+        );
+        let mut plain = BytesMut::new();
+        encode_packet(&pkt, &mut plain).unwrap();
+        let plain = plain.freeze();
+        let wire = reframe_bytes_with_compression(&plain, Some(256)).expect("reframe");
+        eprintln!(
+            "seeded chunk packet: uncompressed={} compressed={}",
+            plain.len(),
+            wire.len()
+        );
+        assert!(
+            wire.len() < plain.len() / 2,
+            "compressed {} must be < half of uncompressed {}",
+            wire.len(),
+            plain.len()
+        );
+
+        // Roundtrip through the compressed decoder (what clients/proxies read).
+        let mut buf = BytesMut::from(wire);
+        let raw =
+            decode_frame_with_compression(&mut buf, 1 << 20, Some(CompressionConfig::new(256)))
+                .unwrap()
+                .expect("frame");
+        assert_eq!(raw.id, rad_core::packet::play::LevelChunkWithLight::ID);
+    }
+
+    /// `encode_to_bytes` output (the broadcast path) reframed twice with
+    /// the same server-wide threshold yields identical wire bytes, which
+    /// is what makes one shared broadcast valid for every recipient.
+    #[test]
+    fn writer_reframe_is_deterministic_for_shared_broadcasts() {
+        let bytes =
+            encode_to_bytes(&rad_core::packet::play::SetTime::overworld(100, 200, 1.0)).unwrap();
+        let a = reframe_bytes_with_compression(&bytes, Some(256)).unwrap();
+        let b = reframe_bytes_with_compression(&bytes, Some(256)).unwrap();
+        assert_eq!(a, b);
+
+        let comp = CompressionConfig::new(256);
+        let mut buf: BytesMut = a.into();
+        let raw = decode_frame_with_compression(&mut buf, 1 << 20, Some(comp))
+            .unwrap()
+            .expect("frame");
+        assert_eq!(raw.id, rad_core::packet::play::SetTime::ID);
     }
 }

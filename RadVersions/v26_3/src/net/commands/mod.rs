@@ -1441,7 +1441,7 @@ async fn handle_server_command_inner(
             return;
         };
         let (given, pkt) = {
-            let mut inv = inv_lock.lock().unwrap();
+            let mut inv = lock_or_recover(inv_lock);
             let given = give_item_to_inventory(&mut inv, item_id, count);
             let pkt = if given > 0 {
                 encode_to_bytes(&inv.to_container_set_content_stacks()).ok()
@@ -2149,7 +2149,7 @@ async fn handle_server_command_inner(
                     if tx.is_some_and(|s| p.tx.same_channel(s))
                         && let Some(inv_lock) = inventory
                     {
-                        let mut inv = inv_lock.lock().unwrap();
+                        let mut inv = lock_or_recover(inv_lock);
                         for slot in &mut inv.slots {
                             *slot = SimpleSlot::default();
                         }

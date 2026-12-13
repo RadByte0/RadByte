@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
 
-use crate::world::anvil::{ChunkColumn, LightTables};
+use crate::world::anvil::{ChunkColumn, ChunkPacketCache, LightTables};
 
 pub(super) async fn sync_player_inventory(
     state: &ServerState,
@@ -89,7 +89,9 @@ pub(super) async fn handle_player_move(
         |p| (p.game_mode, p.dimension),
     );
 
-    let on_ground = {
+    // Plan 8.4: validation, the on-ground probe, and the fall-negating
+    // check all run under this single `world.write()` acquisition.
+    let (on_ground, resets_fall) = {
         let mut world = state.world.write();
         if new_pos.is_some() {
             let max_world = f64::from(state.config.max_world_size);
@@ -134,44 +136,44 @@ pub(super) async fn handle_player_move(
                 return;
             }
         }
-        crate::world::physics::is_player_on_ground_in_with(
+        let on_ground = crate::world::physics::is_player_on_ground_in_with(
             &mut world,
             cur_dim,
             nx,
             ny,
             nz,
             state.registries.provider().as_ref(),
-        )
-    };
-    let resets_fall = player_mode == 1 || player_mode == 3 || {
-        let mut world = state.world.write();
-        let bx = nx.floor() as i32;
-        let by = ny.floor() as i32;
-        let bz = nz.floor() as i32;
-        let feet = world.get_block_in(cur_dim, bx, by, bz);
-        let below = world.get_block_in(cur_dim, bx, by - 1, bz);
-        let is_fall_negating = |st: u16| -> bool {
-            state.registries.is_fluid_state(st)
-                || state.registries.block_by_state(st).is_some_and(|b| {
-                    matches!(
-                        b.name.as_str(),
-                        "minecraft:ladder"
-                            | "minecraft:vine"
-                            | "minecraft:weeping_vines"
-                            | "minecraft:weeping_vines_plant"
-                            | "minecraft:twisting_vines"
-                            | "minecraft:twisting_vines_plant"
-                            | "minecraft:scaffolding"
-                            | "minecraft:cobweb"
-                            | "minecraft:powder_snow"
-                            | "minecraft:sweet_berry_bush"
-                            | "minecraft:slime_block"
-                            | "minecraft:honey_block"
-                            | "minecraft:water"
-                    )
-                })
+        );
+        let resets_fall = player_mode == 1 || player_mode == 3 || {
+            let bx = nx.floor() as i32;
+            let by = ny.floor() as i32;
+            let bz = nz.floor() as i32;
+            let feet = world.get_block_in(cur_dim, bx, by, bz);
+            let below = world.get_block_in(cur_dim, bx, by - 1, bz);
+            let is_fall_negating = |st: u16| -> bool {
+                state.registries.is_fluid_state(st)
+                    || state.registries.block_by_state(st).is_some_and(|b| {
+                        matches!(
+                            b.name.as_str(),
+                            "minecraft:ladder"
+                                | "minecraft:vine"
+                                | "minecraft:weeping_vines"
+                                | "minecraft:weeping_vines_plant"
+                                | "minecraft:twisting_vines"
+                                | "minecraft:twisting_vines_plant"
+                                | "minecraft:scaffolding"
+                                | "minecraft:cobweb"
+                                | "minecraft:powder_snow"
+                                | "minecraft:sweet_berry_bush"
+                                | "minecraft:slime_block"
+                                | "minecraft:honey_block"
+                                | "minecraft:water"
+                        )
+                    })
+            };
+            is_fall_negating(feet) || is_fall_negating(below)
         };
-        is_fall_negating(feet) || is_fall_negating(below)
+        (on_ground, resets_fall)
     };
 
     let dx_raw = ((nx * 4096.0) - (*cur_x * 4096.0)).round() as i64;
@@ -357,6 +359,10 @@ pub(super) struct ChunkStream {
     dim: crate::world::worldgen::DimensionId,
     generation: crate::world::GenerationHandles,
     light_tables: std::sync::Arc<LightTables>,
+    /// World-shared framed-packet cache (plan 8.10): repeated encodes of
+    /// the same chunk version by any player replay cached bytes instead
+    /// of recomputing lighting.
+    packet_cache: std::sync::Arc<ChunkPacketCache>,
     order: Vec<(i32, i32)>,
     planned: FxHashSet<(i32, i32)>,
     columns: FxHashMap<(i32, i32), ChunkColumn>,
@@ -381,11 +387,13 @@ impl ChunkStream {
         let world = state.world.read();
         let generation = world.prepare_generation(dim);
         let light_tables = world.light_tables_arc();
+        let packet_cache = world.packet_cache_arc();
         drop(world);
         Self {
             dim,
             generation,
             light_tables,
+            packet_cache,
             order: order.to_vec(),
             planned: order.iter().copied().collect(),
             columns: FxHashMap::default(),
@@ -459,6 +467,26 @@ impl ChunkStream {
             };
             let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
             let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| self.columns.get(&n));
+            let section_range = ChunkColumn::section_range_for(self.dim.min_y(), self.dim.height());
+            // Reuse the world-shared framed packet when this exact column
+            // version (revision, dirty/vanilla-light state, neighbour
+            // light borders, dimension window, light tables) was already
+            // encoded for another player or an earlier sync (plan 8.10).
+            // The key is derived from this stream's own column clones, so
+            // snapshot semantics are unchanged.
+            let cache_key = col.packet_cache_key(
+                cx,
+                cz,
+                std::sync::Arc::as_ptr(&self.light_tables) as usize,
+                neighbor_cols,
+                &section_range,
+            );
+            if let Some(cached) = self.packet_cache.get(&cache_key) {
+                packets.extend_from_slice(&cached);
+                self.sent.insert((cx, cz));
+                encoded.push((cx, cz));
+                continue;
+            }
             // Light tables are captured at stream creation: encoding no
             // longer holds the world read lock for the whole lighting
             // computation.
@@ -467,9 +495,16 @@ impl ChunkStream {
                 cz,
                 &self.light_tables,
                 neighbor_cols,
-                ChunkColumn::section_range_for(self.dim.min_y(), self.dim.height()),
+                section_range,
             );
-            if encode_packet(&pkt, packets).is_ok() {
+            // Encode to a scratch buffer first so a failed encode leaves
+            // `packets` untouched (and uncached), matching the retry
+            // semantics below.
+            let mut framed = BytesMut::with_capacity(4096);
+            if encode_packet(&pkt, &mut framed).is_ok() {
+                let framed = framed.freeze();
+                self.packet_cache.insert(cache_key, framed.clone());
+                packets.extend_from_slice(&framed);
                 self.sent.insert((cx, cz));
                 encoded.push((cx, cz));
             } else {
@@ -1410,5 +1445,137 @@ mod streamer_tests {
         shared.request(request(1, 1));
         shared.close();
         assert!(shared.is_closed());
+    }
+
+    fn packet_cache_test_state() -> ServerState {
+        use crate::config::{ServerConfig, ServerForwardingMode};
+        use crate::registries::{Version26_3Registries, synthetic_26_3_test_provider};
+        use rad_core::version_package::LoadedVersionPackage;
+        use std::sync::Arc;
+
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            allow_direct_lan: true,
+            forwarding_mode: ServerForwardingMode::None,
+            forwarding_secret: b"server-test-secret".to_vec(),
+            motd: "RadServer Test".into(),
+            favicon: None,
+            max_players: 50,
+            view_distance: 2,
+            simulation_distance: 2,
+            tps: 20,
+            game_mode: 2,
+            spawn_x: 0.5,
+            spawn_y: 64.0,
+            spawn_z: 0.5,
+            brand: "RadServer".into(),
+            lobby_server: None,
+            max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+            compression_threshold: -1,
+            max_global_outbound_bytes: 256 * 1024 * 1024,
+            max_concurrent_logins: 64,
+            login_timeout_secs: 10,
+            forwarding_timeout_secs: 5,
+            configuration_timeout_secs: 10,
+            play_read_timeout_secs: 35,
+            admins: std::collections::HashSet::new(),
+            max_mobs: 256,
+            autosave_interval_secs: 300,
+            world_type: "flat".into(),
+            world_seed: 0,
+            level_name: "world".into(),
+            difficulty: 1,
+            pvp: true,
+            force_gamemode: false,
+            white_list: None,
+            enforce_whitelist: false,
+            metrics_bind_addr: None,
+            op_permission_level: 4,
+            spawn_protection: 0,
+            enable_status: true,
+            hide_online_players: false,
+            hardcore: false,
+            player_idle_timeout: 0,
+            max_world_size: 29_999_984,
+            tcp_fast_open: false,
+        };
+        let pkg = Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[
+            ("minecraft:air", 0),
+            ("minecraft:stone", 1),
+            ("minecraft:diamond", 2),
+            ("minecraft:diamond_sword", 3),
+        ]));
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
+                .expect("synthetic 26.3 registries"),
+        );
+        ServerState::new_with_world_dir_and_registries(cfg, None, pkg, registries)
+    }
+
+    fn flat_stream(state: &ServerState) -> ChunkStream {
+        let coords: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|cz| (-1..=1).map(move |cx| (cx, cz)))
+            .collect();
+        let mut stream = ChunkStream::new(
+            state,
+            crate::world::worldgen::DimensionId::Overworld,
+            &coords,
+        );
+        for &(cx, cz) in &coords {
+            stream.columns.insert((cx, cz), ChunkColumn::flat());
+        }
+        stream
+    }
+
+    #[test]
+    fn streamer_reuses_shared_packet_cache_across_streams() {
+        let state = packet_cache_test_state();
+
+        let mut first = flat_stream(&state);
+        let mut out_first = BytesMut::new();
+        let encoded = first.encode_ready_limited(&state, &mut out_first, usize::MAX);
+        assert_eq!(encoded.len(), 9, "the whole 3x3 is neighbour-ready");
+        assert!(!out_first.is_empty());
+        assert_eq!(
+            first.packet_cache.len(),
+            9,
+            "first encode populates one entry per chunk"
+        );
+
+        // A fresh stream (another player, or a later sync for the same
+        // player) re-encodes the same column versions from the shared
+        // world cache: byte-identical output, no new entries.
+        let mut second = flat_stream(&state);
+        let mut out_second = BytesMut::new();
+        let encoded = second.encode_ready_limited(&state, &mut out_second, usize::MAX);
+        assert_eq!(encoded.len(), 9);
+        let first_bytes = out_first.clone().freeze();
+        assert_eq!(
+            first_bytes,
+            out_second.freeze(),
+            "cache-hit bytes must be identical across streams"
+        );
+        assert_eq!(second.packet_cache.len(), 9, "all hits, no new entries");
+
+        // Mutating the centre clone (revision bump via set_block) misses.
+        let mut third = flat_stream(&state);
+        third
+            .columns
+            .get_mut(&(0, 0))
+            .expect("centre column")
+            .set_block(3, 64, 3, 1);
+        let mut out_third = BytesMut::new();
+        let encoded = third.encode_ready_limited(&state, &mut out_third, usize::MAX);
+        assert_eq!(encoded.len(), 9);
+        assert_ne!(
+            out_third.freeze(),
+            first_bytes,
+            "mutated chunk must not replay the stale packet"
+        );
+        assert_eq!(
+            third.packet_cache.len(),
+            10,
+            "only the mutated centre chunk adds an entry"
+        );
     }
 }
