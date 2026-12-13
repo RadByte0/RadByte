@@ -22,6 +22,7 @@ fn test_limbo_config(mode: LimboForwardingMode) -> LimboConfig {
         keep_alive_interval: Duration::from_secs(30),
         max_packet_size: DEFAULT_MAX_PACKET_SIZE,
         metrics_bind_addr: None,
+        metrics_token: None,
         title: String::new(),
         subtitle: String::new(),
         actionbar: String::new(),

@@ -53,6 +53,21 @@ pub struct LimboState {
     pub status_pings: AtomicU64,
     /// Optional registry/tag provider for Configuration state.
     pub registry_provider: Option<Arc<dyn RegistryProvider>>,
+    /// Single-entry cache of the encoded Status response JSON (plan
+    /// 10.7), keyed by every dynamic field in the response.
+    status_cache: std::sync::Mutex<Option<(StatusCacheKey, Arc<str>)>>,
+}
+
+/// Cache key for the encoded Status JSON: every dynamic field that
+/// appears in the response (online count, max players, MOTD, favicon).
+/// Version name/protocol are compile-time constants, so they are
+/// excluded; a config reload changes MOTD/max/favicon and so misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusCacheKey {
+    online: usize,
+    max_players: i32,
+    motd: String,
+    favicon: Option<String>,
 }
 
 impl LimboState {
@@ -83,7 +98,48 @@ impl LimboState {
             total_connections: AtomicU64::new(0),
             status_pings: AtomicU64::new(0),
             registry_provider,
+            status_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Returns the cached encoded Status JSON for `(cfg, online)`,
+    /// rebuilding the `serde_json` value only on a key mismatch
+    /// (online-count change or config reload).
+    pub fn cached_status_json(&self, cfg: &LimboConfig, online: usize) -> Arc<str> {
+        {
+            let cache = self
+                .status_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((key, json)) = cache.as_ref()
+                && key.online == online
+                && key.max_players == cfg.max_players
+                && key.motd == cfg.motd
+                && key.favicon == cfg.favicon
+            {
+                return Arc::clone(json);
+            }
+        }
+        let mut payload_obj = json!({
+            "version": { "name": MINECRAFT_VERSION, "protocol": PROTOCOL_VERSION },
+            "players": { "max": cfg.max_players, "online": online },
+            "description": { "text": cfg.motd },
+        });
+        if let Some(ref fav) = cfg.favicon {
+            payload_obj["favicon"] = json!(fav);
+        }
+        let json: Arc<str> = Arc::from(payload_obj.to_string().as_str());
+        let key = StatusCacheKey {
+            online,
+            max_players: cfg.max_players,
+            motd: cfg.motd.clone(),
+            favicon: cfg.favicon.clone(),
+        };
+        *self
+            .status_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, Arc::clone(&json)));
+        json
     }
 
     /// Returns a lock-free guard to the active [`LimboConfig`].
@@ -187,19 +243,16 @@ async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &
 
     state.status_pings.fetch_add(1, Ordering::Relaxed);
     let online = state.online_players.load(Ordering::Relaxed);
-    let mut payload_obj = json!({
-        "version": { "name": MINECRAFT_VERSION, "protocol": PROTOCOL_VERSION },
-        "players": { "max": cfg.max_players, "online": online },
-        "description": { "text": cfg.motd },
-    });
-    if let Some(ref fav) = cfg.favicon {
-        payload_obj["favicon"] = json!(fav);
-    }
-    let payload = payload_obj.to_string();
+    let payload = state.cached_status_json(&cfg, online);
 
-    if send_packet(stream, &StatusResponse { json: payload })
-        .await
-        .is_err()
+    if send_packet(
+        stream,
+        &StatusResponse {
+            json: payload.to_string(),
+        },
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -914,6 +967,35 @@ mod slot_and_identity_tests {
         assert!(!ct_eq(b"test-key", b"test-ke"));
         assert!(!ct_eq(b"test-ke", b"test-key"));
         assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn status_json_cache_hits_same_key_and_recomputes_on_change() {
+        let cfg = LimboConfig::from_file_struct(crate::config::LimboConfigFile::default()).unwrap();
+        let state = LimboState::new(cfg.clone());
+        let first = state.cached_status_json(&cfg, 3);
+        let second = state.cached_status_json(&cfg, 3);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "same key must reuse the cached Arc"
+        );
+        assert!(first.contains("\"online\":3"), "{first}");
+
+        let third = state.cached_status_json(&cfg, 4);
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "changed online count must recompute"
+        );
+        assert!(third.contains("\"online\":4"), "{third}");
+
+        let mut reloaded = cfg.clone();
+        reloaded.motd = "Other MOTD".into();
+        let fourth = state.cached_status_json(&reloaded, 4);
+        assert!(
+            !Arc::ptr_eq(&third, &fourth),
+            "changed MOTD (config reload) must recompute"
+        );
+        assert!(fourth.contains("Other MOTD"), "{fourth}");
     }
 
     #[test]

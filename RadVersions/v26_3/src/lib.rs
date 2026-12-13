@@ -430,7 +430,7 @@ fn bind_server_listener(
 
 fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<ServerState>) {
     use std::sync::atomic::Ordering;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     tokio::spawn(async move {
         let listener = match TcpListener::bind(bind_addr).await {
@@ -447,20 +447,47 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
             };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
-                        .await
-                else {
-                    return;
+                let path = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_metrics_request_path(&mut stream),
+                )
+                .await
+                {
+                    Ok(Ok(path)) => path,
+                    _ => return,
                 };
-                let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, content_type, body) = match path {
+                // The header block is always consumed (bounded, 5s):
+                // replying with unread request bytes queued would close
+                // the socket with a RST that can discard the response.
+                // When `metrics_token` is configured, /metrics requires
+                // `Authorization: Bearer <token>` (constant-time compared;
+                // read per request so config reloads rotate it); /health
+                // stays unauthenticated (liveness only, no data).
+                let presented = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_metrics_authorization_token(&mut stream),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                if path == "/metrics"
+                    && let Some(expected) = state.config.metrics_token.clone()
+                    && !metrics_authorized(presented.as_deref(), &expected)
+                {
+                    let body = "unauthorized\n";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream.write_all(resp.as_bytes()),
+                    )
+                    .await;
+                    return;
+                }
+                let (status, content_type, body) = match path.as_str() {
                     "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
                     "/metrics" => {
                         let online = state.players.read().len();
@@ -497,10 +524,191 @@ fn spawn_server_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<Serve
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.write_all(resp.as_bytes()),
+                )
+                .await;
             });
         }
     });
+}
+
+/// Constant-time slice equality for secrets (mirrors RadProxy's
+/// `proxy::auth::constant_time_eq`; RadCore exposes no shared helper):
+/// folds length difference and every byte without early exit.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Extracts the bearer token from one `Authorization:` header line.
+/// Header name and scheme are ASCII case-insensitive.
+fn bearer_token_from_header(line: &str) -> Option<&str> {
+    let (name, value) = line.split_once(':')?;
+    if !name.trim().eq_ignore_ascii_case("authorization") {
+        return None;
+    }
+    let value = value.trim();
+    let sep = value.find([' ', '\t'])?;
+    let (scheme, token) = value.split_at(sep);
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Constant-time bearer check for the `/metrics` endpoint.
+fn metrics_authorized(presented: Option<&str>, expected: &str) -> bool {
+    presented.is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
+
+/// Reads header lines (after the already-consumed request line) until
+/// the empty line, returning the first `Authorization: Bearer` token
+/// if present. Bounded: 32 lines / 512 bytes per line; EOF or a
+/// malformed line returns whatever was found so far (`None` →
+/// unauthorized when a token is configured). The whole header block
+/// is always drained, even after the token line: replying with unread
+/// bytes queued would close the socket with a RST. Reading is
+/// byte-at-a-time so nothing past the header block is over-read.
+async fn read_metrics_authorization_token(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut found: Option<String> = None;
+    for _ in 0..32 {
+        let mut line = Vec::new();
+        loop {
+            match stream.read_u8().await {
+                Ok(byte) => line.push(byte),
+                Err(_) => return Ok(found),
+            }
+            if line.len() > 512 {
+                return Ok(found);
+            }
+            if line.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&line[..line.len().saturating_sub(2)]) else {
+            return Ok(found);
+        };
+        if text.is_empty() {
+            return Ok(found);
+        }
+        if found.is_none()
+            && let Some(token) = bearer_token_from_header(text)
+        {
+            found = Some(token.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// Reads and validates the HTTP request line byte-at-a-time (so a
+/// following header block is never over-read), returning the path.
+async fn read_metrics_request_path(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut line = Vec::new();
+    loop {
+        let byte = stream.read_u8().await?;
+        line.push(byte);
+        if line.len() > 512 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request line too long",
+            ));
+        }
+        if line.ends_with(b"\r\n") {
+            let request = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP request line")
+            })?;
+            let mut fields = request.split(' ');
+            let method = fields.next();
+            let path = fields.next().unwrap_or("");
+            let version = fields.next();
+            if method != Some("GET")
+                || !path.starts_with('/')
+                || !matches!(version, Some("HTTP/1.0" | "HTTP/1.1"))
+                || fields.next().is_some()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported HTTP request line",
+                ));
+            }
+            return Ok(path.to_owned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod metrics_token_tests {
+    use super::{bearer_token_from_header, constant_time_eq, metrics_authorized};
+
+    #[test]
+    fn bearer_token_parsing_is_ascii_case_insensitive() {
+        assert_eq!(
+            bearer_token_from_header("Authorization: Bearer s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("AUTHORIZATION: BEARER s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("aUtHoRiZaTiOn:  bEaReR   s3cret "),
+            Some("s3cret")
+        );
+        assert_eq!(bearer_token_from_header("Authorization: Basic abc"), None);
+        assert_eq!(bearer_token_from_header("X-Other: Bearer s3cret"), None);
+        assert_eq!(bearer_token_from_header("Authorization: Bearer "), None);
+        assert_eq!(bearer_token_from_header("Authorization: Bearer"), None);
+        assert_eq!(bearer_token_from_header("no-colon-here"), None);
+    }
+
+    #[test]
+    fn metrics_authorized_accepts_only_exact_token() {
+        assert!(metrics_authorized(Some("s3cret"), "s3cret"));
+        assert!(!metrics_authorized(Some("s3creu"), "s3cret"));
+        assert!(!metrics_authorized(Some("s3cret-longer"), "s3cret"));
+        assert!(!metrics_authorized(Some(""), "s3cret"));
+        assert!(!metrics_authorized(None, "s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(!constant_time_eq(b"x", b""));
+    }
+
+    #[tokio::test]
+    async fn reads_authorization_token_from_header_block() {
+        use super::read_metrics_authorization_token;
+
+        let mut input: &[u8] = b"Host: x\r\nAuthorization: Bearer tok123\r\n\r\n";
+        assert_eq!(
+            read_metrics_authorization_token(&mut input)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tok123")
+        );
+        let mut no_auth: &[u8] = b"Host: x\r\n\r\n";
+        assert_eq!(
+            read_metrics_authorization_token(&mut no_auth)
+                .await
+                .unwrap(),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -687,6 +895,82 @@ mod abi_tests {
 
         let not_found = get("/nope").await;
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn metrics_http_server_requires_bearer_token_when_configured() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("rad_metrics_token_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::ServerConfig::from_file_struct(crate::config::ServerConfigFile {
+            metrics_token: Some("s3cret-token".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let provider = Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let registries = Arc::new(
+            crate::registries::Version26_3Registries::from_provider(provider.clone(), true)
+                .unwrap(),
+        );
+        let pkg = Arc::new(
+            rad_core::version_package::LoadedVersionPackage::minimal_synthetic_for_tests(&[]),
+        );
+        let state = Arc::new(crate::net::ServerState::new_with_world_dir_and_registries(
+            cfg,
+            Some(dir.clone()),
+            pkg,
+            registries,
+        ));
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        super::spawn_server_metrics_server(addr, Arc::clone(&state));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let get = |path: &str, authorization: Option<&str>| {
+            let path = path.to_owned();
+            let authorization = authorization.map(str::to_owned);
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+                if let Some(auth) = authorization {
+                    req.push_str(&format!("{auth}\r\n"));
+                }
+                req.push_str("\r\n");
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8(resp).unwrap()
+            }
+        };
+
+        // /health stays open without credentials.
+        let health = get("/health", None).await;
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+
+        // /metrics without/with a wrong token is rejected with a
+        // Bearer challenge; the exact token (any header/scheme case) wins.
+        let unauthenticated = get("/metrics", None).await;
+        assert!(
+            unauthenticated.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{unauthenticated}"
+        );
+        assert!(unauthenticated.contains("WWW-Authenticate: Bearer"));
+
+        let wrong = get("/metrics", Some("Authorization: Bearer wrong")).await;
+        assert!(wrong.starts_with("HTTP/1.1 401 Unauthorized"), "{wrong}");
+
+        let authorized = get("/metrics", Some("AUTHORIZATION: BEARER s3cret-token")).await;
+        assert!(authorized.starts_with("HTTP/1.1 200 OK"), "{authorized}");
+        assert!(authorized.contains("radserver_tps_target 20"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

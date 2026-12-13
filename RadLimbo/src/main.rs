@@ -38,6 +38,10 @@ const CONNECTIONS_PER_PLAYER_SLOT: usize = 4;
 const MIN_CONNECTION_LIMIT: usize = 16;
 const MAX_CONNECTION_LIMIT: usize = 8192;
 
+/// Concurrent RadLimbo `/metrics` HTTP connections admitted at once;
+/// excess accepted streams are dropped immediately (plan B10).
+const METRICS_MAX_CONNECTIONS: usize = 16;
+
 /// Derives the global connection-semaphore size from `max_players`.
 fn connection_limit(max_players: i32) -> usize {
     usize::try_from(max_players.max(1))
@@ -440,7 +444,7 @@ fn bind_limbo_listener(
 
 fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboState>) {
     use std::sync::atomic::Ordering;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     tokio::spawn(async move {
         let listener = match TcpListener::bind(bind_addr).await {
@@ -451,26 +455,60 @@ fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboS
             }
         };
         info!(%bind_addr, "RadLimbo Prometheus /metrics endpoint listening");
+        // Bound concurrent metrics connections (plan B10): excess
+        // accepted streams are dropped instead of spawning tasks.
+        let connections = Arc::new(tokio::sync::Semaphore::new(METRICS_MAX_CONNECTIONS));
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 continue;
             };
+            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                continue;
+            };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let Ok(Ok(n)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
-                        .await
-                else {
-                    return;
+                let _permit = permit;
+                let path = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_metrics_request_path(&mut stream),
+                )
+                .await
+                {
+                    Ok(Ok(path)) => path,
+                    _ => return,
                 };
-                let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, content_type, body) = match path {
+                // The header block is always consumed (bounded, 5s):
+                // replying with unread request bytes queued would close
+                // the socket with a RST that can discard the response.
+                // When `metrics_token` is configured, /metrics requires
+                // `Authorization: Bearer <token>` (constant-time compared;
+                // read from the live config per request so reloads rotate
+                // it); /health stays unauthenticated (liveness only).
+                let presented = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    read_metrics_authorization_token(&mut stream),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                if path == "/metrics"
+                    && let Some(expected) = state.current_config().metrics_token.clone()
+                    && !metrics_authorized(presented.as_deref(), &expected)
+                {
+                    let body = "unauthorized\n";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream.write_all(resp.as_bytes()),
+                    )
+                    .await;
+                    return;
+                }
+                let (status, content_type, body) = match path.as_str() {
                     "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
                     "/metrics" => {
                         let online = state.online_players.load(Ordering::Relaxed);
@@ -491,15 +529,140 @@ fn spawn_limbo_metrics_server(bind_addr: std::net::SocketAddr, state: Arc<LimboS
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.write_all(resp.as_bytes()),
+                )
+                .await;
             });
         }
     });
 }
 
+/// Constant-time slice equality for secrets (mirrors RadProxy's
+/// `proxy::auth::constant_time_eq`): folds length difference and every
+/// byte without early exit.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Extracts the bearer token from one `Authorization:` header line.
+/// Header name and scheme are ASCII case-insensitive.
+fn bearer_token_from_header(line: &str) -> Option<&str> {
+    let (name, value) = line.split_once(':')?;
+    if !name.trim().eq_ignore_ascii_case("authorization") {
+        return None;
+    }
+    let value = value.trim();
+    let sep = value.find([' ', '\t'])?;
+    let (scheme, token) = value.split_at(sep);
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Constant-time bearer check for the `/metrics` endpoint.
+fn metrics_authorized(presented: Option<&str>, expected: &str) -> bool {
+    presented.is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
+
+/// Reads header lines (after the already-consumed request line) until
+/// the empty line, returning the first `Authorization: Bearer` token
+/// if present. Bounded: 32 lines / 512 bytes per line; EOF or a
+/// malformed line returns whatever was found so far (`None` →
+/// unauthorized when a token is configured). The whole header block
+/// is always drained, even after the token line: replying with unread
+/// bytes queued would close the socket with a RST. Reading is
+/// byte-at-a-time so nothing past the header block is over-read.
+async fn read_metrics_authorization_token(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut found: Option<String> = None;
+    for _ in 0..32 {
+        let mut line = Vec::new();
+        loop {
+            match stream.read_u8().await {
+                Ok(byte) => line.push(byte),
+                Err(_) => return Ok(found),
+            }
+            if line.len() > 512 {
+                return Ok(found);
+            }
+            if line.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&line[..line.len().saturating_sub(2)]) else {
+            return Ok(found);
+        };
+        if text.is_empty() {
+            return Ok(found);
+        }
+        if found.is_none()
+            && let Some(token) = bearer_token_from_header(text)
+        {
+            found = Some(token.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// Reads and validates the HTTP request line byte-at-a-time (so a
+/// following header block is never over-read), returning the path.
+async fn read_metrics_request_path(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut line = Vec::new();
+    loop {
+        let byte = stream.read_u8().await?;
+        line.push(byte);
+        if line.len() > 512 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP request line too long",
+            ));
+        }
+        if line.ends_with(b"\r\n") {
+            let request = std::str::from_utf8(&line[..line.len() - 2]).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP request line")
+            })?;
+            let mut fields = request.split(' ');
+            let method = fields.next();
+            let path = fields.next().unwrap_or("");
+            let version = fields.next();
+            if method != Some("GET")
+                || !path.starts_with('/')
+                || !matches!(version, Some("HTTP/1.0" | "HTTP/1.1"))
+                || fields.next().is_some()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported HTTP request line",
+                ));
+            }
+            return Ok(path.to_owned());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::connection_limit;
+    use super::{
+        bearer_token_from_header, connection_limit, constant_time_eq, metrics_authorized,
+        read_metrics_authorization_token,
+    };
 
     #[test]
     fn connection_limit_derives_from_max_players_with_floor_and_cap() {
@@ -509,5 +672,53 @@ mod tests {
         assert_eq!(connection_limit(100), 400);
         assert_eq!(connection_limit(1000), 4000);
         assert_eq!(connection_limit(i32::MAX), 8192);
+    }
+
+    #[test]
+    fn metrics_bearer_token_parsing_and_constant_time_authorization() {
+        assert_eq!(
+            bearer_token_from_header("Authorization: Bearer s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("AUTHORIZATION: BEARER s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("aUtHoRiZaTiOn:  bEaReR   s3cret "),
+            Some("s3cret")
+        );
+        assert_eq!(bearer_token_from_header("Authorization: Basic abc"), None);
+        assert_eq!(bearer_token_from_header("X-Other: Bearer s3cret"), None);
+        assert_eq!(bearer_token_from_header("Authorization: Bearer "), None);
+        assert_eq!(bearer_token_from_header("Authorization: Bearer"), None);
+
+        assert!(metrics_authorized(Some("s3cret"), "s3cret"));
+        assert!(!metrics_authorized(Some("s3creu"), "s3cret"));
+        assert!(!metrics_authorized(Some("s3cret-longer"), "s3cret"));
+        assert!(!metrics_authorized(Some(""), "s3cret"));
+        assert!(!metrics_authorized(None, "s3cret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(!constant_time_eq(b"x", b""));
+    }
+
+    #[tokio::test]
+    async fn reads_metrics_authorization_token_from_header_block() {
+        let mut input: &[u8] = b"Host: x\r\nAuthorization: Bearer tok123\r\n\r\n";
+        assert_eq!(
+            read_metrics_authorization_token(&mut input)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tok123")
+        );
+        let mut no_auth: &[u8] = b"Host: x\r\n\r\n";
+        assert_eq!(
+            read_metrics_authorization_token(&mut no_auth)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

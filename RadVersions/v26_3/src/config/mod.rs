@@ -181,6 +181,12 @@ pub struct ServerConfigFile {
     /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9102"`).
     #[serde(default)]
     pub metrics_bind_addr: Option<String>,
+    /// Optional bearer token required as `Authorization: Bearer <token>`
+    /// on the `/metrics` endpoint. When unset, `/metrics` is
+    /// unauthenticated (only safe on loopback). Never auto-generated:
+    /// the operator sets it explicitly.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
     /// Default operator permission level (`1..=4`, vanilla `op-permission-level`, default `4`).
     #[serde(default = "default_op_permission_level")]
     pub op_permission_level: u8,
@@ -389,6 +395,7 @@ impl Default for ServerConfigFile {
             white_list: Some(false),
             enforce_whitelist: false,
             metrics_bind_addr: None,
+            metrics_token: None,
             op_permission_level: default_op_permission_level(),
             spawn_protection: default_spawn_protection(),
             enable_status: true,
@@ -497,6 +504,8 @@ pub struct ServerConfig {
     pub enforce_whitelist: bool,
     /// Optional HTTP bind address for Prometheus `/metrics`.
     pub metrics_bind_addr: Option<SocketAddr>,
+    /// Optional bearer token required on `/metrics` (`Authorization: Bearer <token>`).
+    pub metrics_token: Option<String>,
     /// Default operator permission level (`1..=4`).
     pub op_permission_level: u8,
     /// Spawn protection radius in blocks (`0` disables).
@@ -696,6 +705,21 @@ impl ServerConfig {
             ),
             None => None,
         };
+        let metrics_token = file
+            .metrics_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        if let Some(metrics_addr) = metrics_bind_addr
+            && metrics_token.is_none()
+            && !is_loopback_bind(metrics_addr)
+        {
+            tracing::warn!(
+                addr = %metrics_addr,
+                "metrics endpoint binds a non-loopback address without authentication (set metrics_token for Bearer auth)"
+            );
+        }
         let difficulty = if file.hardcore { 3 } else { file.difficulty };
         Ok(Self {
             bind_addr,
@@ -739,6 +763,7 @@ impl ServerConfig {
             white_list: file.white_list,
             enforce_whitelist: file.enforce_whitelist,
             metrics_bind_addr,
+            metrics_token,
             op_permission_level: file.op_permission_level,
             spawn_protection: file.spawn_protection,
             enable_status: file.enable_status,
@@ -1043,6 +1068,13 @@ play_read_timeout_secs = {play_timeout}
     } else {
         out.push_str("\n[metrics]\n# metrics_bind_addr = \"127.0.0.1:9102\"\n");
     }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics_token = {token:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_token = \"...\"  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
+        );
+    }
     if !file.admins.is_empty() || file.white_list.is_some() {
         out.push_str("\n[security]\n");
         if !file.admins.is_empty() {
@@ -1163,6 +1195,7 @@ fn is_extra_property(key: &str) -> bool {
             | "max_concurrent_logins"
             | "tcp_fast_open"
             | "metrics_bind_addr"
+            | "metrics_token"
             | "login_timeout_secs"
             | "forwarding_timeout_secs"
             | "allow_direct_lan"
@@ -1194,6 +1227,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                     "max_concurrent_logins",
                     "tcp_fast_open",
                     "metrics_bind_addr",
+                    "metrics_token",
                     "login_timeout_secs",
                     "forwarding_timeout_secs",
                     "configuration_timeout_secs",
@@ -2057,5 +2091,48 @@ max-world-size=500
         let parsed = parse_server_toml(&toml_text).unwrap();
         assert_eq!(parsed.max_global_outbound_bytes, 64 * 1024 * 1024);
         assert_eq!(parsed.max_concurrent_logins, 7);
+    }
+
+    #[test]
+    fn metrics_token_roundtrips_toml_and_properties_and_empty_means_none() {
+        // Properties: generic writer/reader (extra file grouping),
+        // emitted as `metrics-token=...` only when set.
+        let file = ServerConfigFile {
+            metrics_token: Some("s3cret".into()),
+            ..Default::default()
+        };
+        let extra = write_extra_properties(&file).unwrap();
+        assert!(extra.contains("metrics-token=s3cret"), "{extra}");
+        let decoded = read_properties(&extra).unwrap();
+        assert_eq!(decoded.metrics_token.as_deref(), Some("s3cret"));
+        let cfg = ServerConfig::from_file_struct(decoded).unwrap();
+        assert_eq!(cfg.metrics_token.as_deref(), Some("s3cret"));
+
+        // TOML: emitted under [metrics] when set, commented hint when not.
+        let toml_text = write_server_toml(&file);
+        assert!(
+            toml_text.contains("metrics_token = \"s3cret\""),
+            "{toml_text}"
+        );
+        assert_eq!(
+            parse_server_toml(&toml_text)
+                .unwrap()
+                .metrics_token
+                .as_deref(),
+            Some("s3cret")
+        );
+        let default_toml = write_server_toml(&ServerConfigFile::default());
+        assert!(default_toml.contains("# metrics_token = \"...\""));
+        assert_eq!(
+            parse_server_toml(&default_toml).unwrap().metrics_token,
+            None
+        );
+
+        // An empty configured token normalizes to None (unauthenticated).
+        let empty = read_properties("metrics-token=\n").unwrap();
+        assert_eq!(
+            ServerConfig::from_file_struct(empty).unwrap().metrics_token,
+            None
+        );
     }
 }

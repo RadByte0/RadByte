@@ -74,6 +74,12 @@ pub struct LimboConfigFile {
     /// Optional HTTP bind address for Prometheus `/metrics` (e.g., `"127.0.0.1:9101"`).
     #[serde(default)]
     pub metrics_bind_addr: Option<String>,
+    /// Optional bearer token required as `Authorization: Bearer <token>`
+    /// on the `/metrics` endpoint. When unset, `/metrics` is
+    /// unauthenticated (only safe on loopback). Never auto-generated:
+    /// the operator sets it explicitly.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
     /// Optional title shown to waiting players.
     #[serde(default)]
     pub title: String,
@@ -146,6 +152,7 @@ impl Default for LimboConfigFile {
             keep_alive_interval_secs: 15,
             max_packet_size: 2 * 1024 * 1024,
             metrics_bind_addr: None,
+            metrics_token: None,
             title: String::new(),
             subtitle: String::new(),
             actionbar: String::new(),
@@ -212,6 +219,8 @@ pub struct LimboConfig {
     pub max_packet_size: usize,
     /// Optional HTTP bind address for Prometheus `/metrics`.
     pub metrics_bind_addr: Option<SocketAddr>,
+    /// Optional bearer token required on `/metrics` (`Authorization: Bearer <token>`).
+    pub metrics_token: Option<String>,
     /// Optional title shown to waiting players.
     #[allow(dead_code)]
     pub title: String,
@@ -295,6 +304,21 @@ impl LimboConfig {
             ),
             None => None,
         };
+        let metrics_token = file
+            .metrics_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        if let Some(metrics_addr) = metrics_bind_addr
+            && metrics_token.is_none()
+            && !is_loopback_bind(metrics_addr)
+        {
+            tracing::warn!(
+                addr = %metrics_addr,
+                "metrics endpoint binds a non-loopback address without authentication (set metrics_token for Bearer auth)"
+            );
+        }
         Ok(Self {
             bind_addr,
             tcp_fast_open: file.tcp_fast_open,
@@ -313,6 +337,7 @@ impl LimboConfig {
             keep_alive_interval: Duration::from_secs(file.keep_alive_interval_secs.max(1)),
             max_packet_size: file.max_packet_size.max(4096),
             metrics_bind_addr,
+            metrics_token,
             title: file.title.clone(),
             subtitle: file.subtitle.clone(),
             actionbar: file.actionbar.clone(),
@@ -507,6 +532,13 @@ max_packet_size = {max_packet_size}
     } else {
         out.push_str("# metrics_bind_addr = \"127.0.0.1:9101\"\n");
     }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics_token = {token:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_token = \"...\"  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
+        );
+    }
     out
 }
 
@@ -554,6 +586,18 @@ fn write_limbo_properties(file: &LimboConfigFile) -> Result<String, String> {
         file.keep_alive_interval_secs
     ));
     out.push_str(&format!("max-packet-size={}\n", file.max_packet_size));
+    if let Some(ref metrics) = file.metrics_bind_addr {
+        out.push_str(&format!("metrics-bind-addr={metrics}\n"));
+    } else {
+        out.push_str("# metrics-bind-addr=127.0.0.1:9101\n");
+    }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics-token={token}\n"));
+    } else {
+        out.push_str(
+            "# metrics-token=...  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
+        );
+    }
     Ok(out)
 }
 
@@ -657,6 +701,20 @@ fn read_limbo_properties(raw: &str) -> Result<LimboConfigFile, String> {
                     .parse()
                     .map_err(|_| format!("line {}: invalid max-packet-size", idx + 1))?;
             }
+            "metrics-bind-addr" => {
+                cfg.metrics_bind_addr = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_owned())
+                };
+            }
+            "metrics-token" => {
+                cfg.metrics_token = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_owned())
+                };
+            }
             k if k.starts_with("auto-update") || k.starts_with("auto_update") => {}
             other => {
                 return Err(format!("line {}: unknown property '{other}'", idx + 1));
@@ -741,5 +799,48 @@ mod tests {
         assert_eq!(cfg.bind_addr, "127.0.0.1:25566".parse().unwrap());
         assert_eq!(cfg.game_mode, 3);
         assert_eq!(cfg.view_distance, 2);
+    }
+
+    #[test]
+    fn metrics_token_roundtrips_toml_and_properties_and_empty_means_none() {
+        let file = LimboConfigFile {
+            metrics_bind_addr: Some("127.0.0.1:9101".into()),
+            metrics_token: Some("s3cret".into()),
+            ..Default::default()
+        };
+
+        let toml_text = write_limbo_toml(&file);
+        assert!(
+            toml_text.contains("metrics_token = \"s3cret\""),
+            "{toml_text}"
+        );
+        assert_eq!(
+            parse_limbo_toml(&toml_text)
+                .unwrap()
+                .metrics_token
+                .as_deref(),
+            Some("s3cret")
+        );
+        assert!(
+            write_limbo_toml(&LimboConfigFile::default()).contains("# metrics_token = \"...\"")
+        );
+
+        let props = write_limbo_properties(&file).unwrap();
+        assert!(props.contains("metrics-token=s3cret"), "{props}");
+        assert!(
+            props.contains("metrics-bind-addr=127.0.0.1:9101"),
+            "{props}"
+        );
+        let parsed = read_limbo_properties(&props).unwrap();
+        assert_eq!(parsed.metrics_token.as_deref(), Some("s3cret"));
+        assert_eq!(parsed.metrics_bind_addr.as_deref(), Some("127.0.0.1:9101"));
+        let cfg = LimboConfig::from_file_struct(parsed).unwrap();
+        assert_eq!(cfg.metrics_token.as_deref(), Some("s3cret"));
+
+        let empty = read_limbo_properties("metrics-token=\n").unwrap();
+        assert_eq!(
+            LimboConfig::from_file_struct(empty).unwrap().metrics_token,
+            None
+        );
     }
 }
