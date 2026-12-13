@@ -262,6 +262,13 @@ pub enum DensityFunction {
     },
     /// Vanilla `distance_to_point` (euclidean metric only).
     DistanceToPoint { point: [f64; 3] },
+    /// Shared reference to a memoized named density function (plan 5.1).
+    ///
+    /// The resolver stores each named function once behind an `Arc` and
+    /// every reference to it becomes this node, so diamond-shaped named
+    /// references share one subtree instead of clone-expanding it.
+    /// Cloning this variant only bumps the `Arc` refcount.
+    Shared(Arc<DensityFunction>),
     /// Vanilla `end_outer_islands`: a hardcoded Java island sampler with no
     /// datapack parameters. Stubbed to a very negative constant so the
     /// enclosing `max` picks the main-island disc; outer islands are absent
@@ -458,6 +465,7 @@ impl DensityFunction {
                 (dx * dx + dy * dy + dz * dz).sqrt()
             }
             Self::EndOuterIslands => -1000.0,
+            Self::Shared(inner) => inner.compute(x, y, z),
         }
     }
 }
