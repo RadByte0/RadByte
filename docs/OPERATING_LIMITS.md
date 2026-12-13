@@ -1,6 +1,6 @@
 # RadByte Operating Limits, Security & Unresolved Issues
 
-> Updated for the wave-6 hardening pass (post-`0.16.18`). Numbers below are
+> Updated for the wave-6 hardening pass (`v0.17.0`). Numbers below are
 > the enforced defaults in code; where a value is configurable the config key
 > is named. See `docs/plans/SECURITY_AND_PERFORMANCE_PLAN.md` for the audit
 > trail and remaining follow-ups.
