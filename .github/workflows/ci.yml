@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -56,6 +60,9 @@ jobs:
           - os: windows-latest
             rust_targets: 'x86_64-pc-windows-msvc,wasm32-unknown-unknown'
             rust_toolchain: '1.100'
+          - os: macos-latest
+            rust_targets: 'wasm32-unknown-unknown'
+            rust_toolchain: '1.100'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -75,6 +82,25 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Smoke-test dlopen of v26_3 cdylib
+        shell: bash
+        run: |
+          cargo build -p rad-version-26-3 --lib --locked
+          case "${{ runner.os }}" in
+            Linux)   cdylib="$PWD/target/debug/librad_version_26_3.so" ;;
+            Windows) cdylib="$PWD/target/debug/rad_version_26_3.dll" ;;
+            macOS)   cdylib="$PWD/target/debug/librad_version_26_3.dylib" ;;
+            *) echo "Unsupported runner OS: ${{ runner.os }}" >&2; exit 1 ;;
+          esac
+          RADBYTE_CDYLIB_PATH="$cdylib" cargo test -p rad-server --test dlopen_smoke --locked -- --nocapture
+      - name: Check WASM guest targets
+        run: cargo check -p radon-abi -p radon --target wasm32-unknown-unknown --locked
+      - name: Check & test RadON/compat-horizon
+        run: |
+          cargo test --manifest-path RadON/compat-horizon/Cargo.toml --locked
+          cargo check --manifest-path RadON/compat-horizon/Cargo.toml --target wasm32-unknown-unknown --locked
+      - name: Compile benchmarks
+        run: cargo bench --workspace --no-run --locked
       - name: Build docs
         run: cargo doc --workspace --no-deps --locked
 
