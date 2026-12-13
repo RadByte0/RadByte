@@ -67,6 +67,7 @@ fn radon_package_encode_decode_materialize_and_hooks_work() {
 
     let payload = b"\0asm\x01\0\0\0".to_vec();
     let pkg = RadonPackage {
+        format_version: radon::abi::package::RADON_PACKAGE_FORMAT_VERSION_V1,
         abi_version: RADON_ABI_VERSION,
         target_nodes: targets::SERVER,
         capabilities: targets::SERVER,
@@ -76,6 +77,9 @@ fn radon_package_encode_decode_materialize_and_hooks_work() {
         target_os: std::env::consts::OS.to_owned(),
         target_arch: std::env::consts::ARCH.to_owned(),
         payload: payload.clone(),
+        content_sha256: None,
+        signature: None,
+        signer_key_id: None,
     };
 
     let radon_path = dir.join("custom-worldgen.radon");
@@ -116,6 +120,7 @@ fn radon_package_incompatible_target_or_os_is_skipped_cleanly() {
     use radon::abi::package::{PayloadKind, RadonPackage};
 
     let pkg = RadonPackage {
+        format_version: radon::abi::package::RADON_PACKAGE_FORMAT_VERSION_V1,
         abi_version: RADON_ABI_VERSION,
         target_nodes: targets::PROXY,
         capabilities: targets::PROXY,
@@ -125,6 +130,9 @@ fn radon_package_incompatible_target_or_os_is_skipped_cleanly() {
         target_os: "wrong-os".to_owned(),
         target_arch: std::env::consts::ARCH.to_owned(),
         payload: vec![1, 2, 3, 4],
+        content_sha256: None,
+        signature: None,
+        signer_key_id: None,
     };
 
     let decoded = RadonPackage::decode(&pkg.encode()).unwrap();

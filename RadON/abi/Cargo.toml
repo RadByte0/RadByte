@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-dependency #[repr(C)] ABI contract for RadON plugins."
+description = "#[repr(C)] ABI contract for RadON plugins, plus the .radon package format (SHA-256 content digests; Ed25519 sign/verify stays in hosts/tools)."
 
 [dependencies]
+sha2.workspace = true
