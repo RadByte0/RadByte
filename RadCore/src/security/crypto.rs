@@ -480,8 +480,10 @@ mod tests {
     fn aes_cfb8_encrypt_matches_reference_on_all_paths() {
         use cfb8::Encryptor;
         use cfb8::cipher::BlockEncryptMut;
-        use cfb8::cipher::IvState;
         use cfb8::cipher::KeyIvInit;
+        // Only the x86_64 AES-NI branch below reads the reference IV state.
+        #[cfg(target_arch = "x86_64")]
+        use cfb8::cipher::IvState;
 
         let secret = [0x5A_u8; 16];
         for len in [0_usize, 1, 15, 16, 17, 1024, 65536] {
