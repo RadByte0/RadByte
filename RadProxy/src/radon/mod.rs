@@ -13,70 +13,37 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rad_api::v1::API_VERSION;
 pub use rad_api::v1::{ProxyRadon, RadonAction, RadonContext};
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::LoginStart;
 use rad_core::prelude::*;
-use tracing::{info, warn};
-use wasmi::{
-    Caller, Config as WasmiConfig, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+use rad_core::wasm_host::{
+    WasmLimits, read_guest_str, wall_clock_deadline_exceeded, write_guest_str,
 };
+use tracing::{info, warn};
+use wasmi::{Caller, Engine, Linker, Module, Store, StoreLimits};
 
-/// Maximum fuel units a single `.wasm` radon hook invocation may consume.
-const WASM_HOOK_FUEL: u64 = 100_000;
-/// Maximum linear memory a single `.wasm` radon instance may allocate (`16 MiB`).
-const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum `.wasm` file size accepted by the loader (`32 MiB`, matching the
-/// update-download caps elsewhere in the repo). Checked via file metadata
-/// before the file is read into memory.
-const WASM_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
-
-fn default_wasm_limits() -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(WASM_MAX_MEMORY_BYTES)
-        .table_elements(10_000)
-        .instances(4)
-        .memories(2)
-        .tables(4)
-        .build()
-}
-
-/// Environment variable that enables fail-closed hook errors globally
-/// (`RADBYTE_RADON_FAIL_CLOSED=1` or `=true`), for operators who cannot
-/// edit individual radonfigs.
-const FAIL_CLOSED_ENV_VAR: &str = "RADBYTE_RADON_FAIL_CLOSED";
+/// Shared sandbox limits live in `rad_core::wasm_host` (single source of
+/// truth for fuel/memory/wall-clock shared with the server host); these
+/// aliases keep the historical local names used by the tests below.
+const WASM_HOOK_FUEL: u64 = WasmLimits::DEFAULT_FUEL_PER_HOOK;
+/// Maximum `.wasm` file size accepted by the loader (`32 MiB`). Checked via
+/// file metadata before the file is read into memory.
+const WASM_MAX_FILE_BYTES: u64 = rad_core::wasm_host::MAX_WASM_FILE_BYTES;
 
 /// Whether a `radonfigs/<name>.toml` string opts this radon into
-/// fail-closed hooks via a top-level `fail_closed_hooks = true` line
-/// (`fail_closed = true` is accepted as an alias). The config string is
-/// otherwise opaque to the host (it is forwarded to the guest via
-/// `rad_get_config`), so this is a deliberately small line scan instead
-/// of a schema change to the shared manifest type.
+/// fail-closed hooks (shared line scan in `rad_core::wasm_host`).
 fn config_requests_fail_closed(config: &str) -> bool {
-    config.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once('=') else {
-            return false;
-        };
-        let value = value.trim().trim_matches('"');
-        matches!(key.trim(), "fail_closed_hooks" | "fail_closed")
-            && (value.eq_ignore_ascii_case("true") || value == "1")
-    })
-}
-
-fn env_requests_fail_closed() -> bool {
-    matches!(
-        std::env::var(FAIL_CLOSED_ENV_VAR).as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
-    )
+    rad_core::wasm_host::config_requests_fail_closed(config)
 }
 
 /// Fail-closed is opt-in per radon (its radonfig key) or globally (the
 /// env var); the default remains fail-open for backwards compatibility.
 fn radon_fail_closed(config: &str) -> bool {
-    config_requests_fail_closed(config) || env_requests_fail_closed()
+    config_requests_fail_closed(config) || rad_core::wasm_host::env_requests_fail_closed()
 }
 
 /// Built-in declarative host-routing radon loaded from `radons/*.toml` manifests.
@@ -114,6 +81,9 @@ struct WasmHostState {
     config: String,
     deny_reason: Option<String>,
     limits: StoreLimits,
+    /// Cooperative wall-clock deadline for this hook (see
+    /// `rad_core::wasm_host` module docs: wasmi 0.40 has no epoch API).
+    deadline: Instant,
 }
 
 /// Sandboxed WebAssembly radon loaded from `radons/*.wasm`.
@@ -157,9 +127,8 @@ impl WasmRadon {
         wasm_bytes: &[u8],
         config: String,
     ) -> Result<Self> {
-        let mut cfg = WasmiConfig::default();
-        cfg.consume_fuel(true);
-        let engine = Engine::new(&cfg);
+        let limits = WasmLimits::proxy();
+        let engine = Engine::new(&limits.engine_config());
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
         let linker = Self::build_linker(&engine);
@@ -182,39 +151,54 @@ impl WasmRadon {
             "radbyte",
             "rad_get_host",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
                 let s = caller.data().host.clone();
-                write_str_to_wasm(&mut caller, ptr, max_len, &s)
+                write_guest_str(&mut caller, ptr, max_len, &s)
             },
         );
         let _ = linker.func_wrap(
             "radbyte",
             "rad_get_username",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
                 let s = caller.data().username.clone();
-                write_str_to_wasm(&mut caller, ptr, max_len, &s)
+                write_guest_str(&mut caller, ptr, max_len, &s)
             },
         );
         let _ = linker.func_wrap(
             "radbyte",
             "rad_get_ip",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
                 let s = caller.data().ip.clone();
-                write_str_to_wasm(&mut caller, ptr, max_len, &s)
+                write_guest_str(&mut caller, ptr, max_len, &s)
             },
         );
         let _ = linker.func_wrap(
             "radbyte",
             "rad_get_config",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
                 let s = caller.data().config.clone();
-                write_str_to_wasm(&mut caller, ptr, max_len, &s)
+                write_guest_str(&mut caller, ptr, max_len, &s)
             },
         );
         let _ = linker.func_wrap(
             "radbyte",
             "rad_set_deny_reason",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| {
-                if let Some(reason) = read_str_from_wasm(&mut caller, ptr, len) {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return;
+                }
+                if let Some(reason) = read_guest_str(&mut caller, ptr, len) {
                     caller.data_mut().deny_reason = Some(reason);
                 }
             },
@@ -234,6 +218,11 @@ impl WasmRadon {
         fn_name: &str,
         args: &[i32],
     ) -> (Option<i32>, Option<String>, bool) {
+        // Fresh store + instance per hook on purpose (no pooling): the
+        // compiled Module, Engine and Linker are cached on `self` (the
+        // expensive steps), but guest globals/memory must start pristine
+        // for every hook and `_start` must run per invocation. See
+        // `rad_core::wasm_host` module docs for the pooling rationale.
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.limits);
         if store.set_fuel(WASM_HOOK_FUEL).is_err() {
@@ -264,29 +253,6 @@ impl WasmRadon {
     }
 }
 
-fn write_str_to_wasm(
-    caller: &mut Caller<'_, WasmHostState>,
-    ptr: i32,
-    max_len: i32,
-    s: &str,
-) -> i32 {
-    let Ok(offset) = usize::try_from(ptr) else {
-        return -1;
-    };
-    let Ok(cap) = usize::try_from(max_len) else {
-        return -1;
-    };
-    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
-        return -1;
-    };
-    let bytes = s.as_bytes();
-    let write_len = bytes.len().min(cap);
-    if mem.write(caller, offset, &bytes[..write_len]).is_err() {
-        return -1;
-    }
-    i32::try_from(write_len).unwrap_or(0)
-}
-
 /// Reads a `.wasm` radon file, rejecting files over [`WASM_MAX_FILE_BYTES`]
 /// based on metadata before any bytes are loaded into memory.
 fn read_wasm_file_capped(path: &Path) -> Result<Vec<u8>> {
@@ -297,19 +263,6 @@ fn read_wasm_file_capped(path: &Path) -> Result<Vec<u8>> {
         )));
     }
     Ok(fs::read(path)?)
-}
-
-fn read_str_from_wasm(
-    caller: &mut Caller<'_, WasmHostState>,
-    ptr: i32,
-    len: i32,
-) -> Option<String> {
-    let offset = usize::try_from(ptr).ok()?;
-    let byte_len = usize::try_from(len).ok()?.min(4096);
-    let mem = caller.get_export("memory").and_then(|e| e.into_memory())?;
-    let mut buf = vec![0u8; byte_len];
-    mem.read(caller, offset, &mut buf).ok()?;
-    String::from_utf8(buf).ok()
 }
 
 impl ProxyRadon for WasmRadon {
@@ -328,7 +281,8 @@ impl ProxyRadon for WasmRadon {
             username: String::new(),
             config: self.config.clone(),
             deny_reason: None,
-            limits: default_wasm_limits(),
+            limits: WasmLimits::proxy().store_limits(),
+            deadline: WasmLimits::proxy().deadline(),
         };
         let (code, reason, errored) = self.call_hook(
             state,
@@ -375,7 +329,8 @@ impl ProxyRadon for WasmRadon {
             username: login.username.clone(),
             config: self.config.clone(),
             deny_reason: None,
-            limits: default_wasm_limits(),
+            limits: WasmLimits::proxy().store_limits(),
+            deadline: WasmLimits::proxy().deadline(),
         };
         let (code, reason, errored) =
             self.call_hook(state, "radon_on_login", &[ctx.online_players]);

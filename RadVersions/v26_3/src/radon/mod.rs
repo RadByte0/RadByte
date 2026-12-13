@@ -3,22 +3,23 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rad_api::v1::wasm::{ACTION_ALLOW, ACTION_CANCEL};
 use rad_api::v1::{ServerCommandAction, ServerEventResult, ServerPlayerContext, ServerRadon};
-use tracing::{info, warn};
-use wasmi::{
-    Caller, Config as WasmiConfig, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+use rad_core::wasm_host::{
+    WasmLimits, read_guest_str, wall_clock_deadline_exceeded, write_guest_str,
 };
+use tracing::{info, warn};
+use wasmi::{Caller, Engine, Linker, Module, Store, StoreLimits};
 
-/// Maximum fuel units a single `.wasm` hook invocation may consume.
-const WASM_HOOK_FUEL: u64 = 100_000;
-/// Maximum linear memory a single `.wasm` server radon instance may allocate (`16 MiB`).
-const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum `.wasm` file size accepted by the loader (`32 MiB`, matching the
-/// update-download caps elsewhere in the repo). Checked via file metadata
-/// before the file is read into memory.
-const WASM_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Shared sandbox limits live in `rad_core::wasm_host` (single source of
+/// truth shared with the proxy host); these aliases keep the historical
+/// local names used by the tests below.
+const WASM_HOOK_FUEL: u64 = WasmLimits::DEFAULT_FUEL_PER_HOOK;
+/// Maximum `.wasm` file size accepted by the loader (`32 MiB`). Checked via
+/// file metadata before the file is read into memory.
+const WASM_MAX_FILE_BYTES: u64 = rad_core::wasm_host::MAX_WASM_FILE_BYTES;
 /// Maximum host actions a single `.wasm` hook invocation may queue.
 /// Further actions are silently dropped (no trap), matching fuel-exhaustion
 /// semantics so a misbehaving guest cannot grow host memory unboundedly.
@@ -54,48 +55,92 @@ fn is_valid_block_coords(x: i32, y: i32, z: i32) -> bool {
         && i64::from(y) < MAX_WORLD_Y_EXCLUSIVE as i64
 }
 
-/// Environment variable that enables fail-closed hook errors globally
-/// (`RADBYTE_RADON_FAIL_CLOSED=1` or `=true`).
-const FAIL_CLOSED_ENV_VAR: &str = "RADBYTE_RADON_FAIL_CLOSED";
-
 /// Whether a `radonfigs/<name>.toml` string opts this radon into
-/// fail-closed hooks via a top-level `fail_closed_hooks = true` line
-/// (`fail_closed = true` is accepted as an alias). The config string is
-/// otherwise opaque to the host (forwarded to the guest via
-/// `rad_get_config`), so this is a deliberately small line scan.
+/// fail-closed hooks (shared line scan in `rad_core::wasm_host`).
 fn config_requests_fail_closed(config: &str) -> bool {
-    config.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once('=') else {
-            return false;
-        };
-        let value = value.trim().trim_matches('"');
-        matches!(key.trim(), "fail_closed_hooks" | "fail_closed")
-            && (value.eq_ignore_ascii_case("true") || value == "1")
-    })
-}
-
-fn env_requests_fail_closed() -> bool {
-    matches!(
-        std::env::var(FAIL_CLOSED_ENV_VAR).as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
-    )
+    rad_core::wasm_host::config_requests_fail_closed(config)
 }
 
 /// Fail-closed is opt-in per radon (its radonfig key) or globally (the
 /// env var); the default remains fail-open for backwards compatibility.
 fn radon_fail_closed(config: &str) -> bool {
-    config_requests_fail_closed(config) || env_requests_fail_closed()
+    config_requests_fail_closed(config) || rad_core::wasm_host::env_requests_fail_closed()
 }
 
-fn default_wasm_limits() -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(WASM_MAX_MEMORY_BYTES)
-        .table_elements(10_000)
-        .instances(4)
-        .memories(2)
-        .tables(4)
-        .build()
+/// A guest action capability, gated per-radon by the `capabilities` key in
+/// its radonfig (plan item 3.3; parsed from the TOML string like
+/// `fail_closed_hooks`, so no ABI/manifest schema change is needed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RadonCapability {
+    /// `rad_send_chat`.
+    Chat,
+    /// `rad_broadcast_chat` (also granted by `chat` when declared).
+    Broadcast,
+    /// `rad_teleport_player`.
+    Teleport,
+    /// `rad_set_block`.
+    WorldWrite,
+}
+
+/// Per-radon capability set parsed from
+/// `capabilities = ["chat", "teleport", "world_write", ...]` in the
+/// radonfig string. Unknown names are ignored (forward compatibility).
+///
+/// Migration default: when a radon declares **no** `capabilities` key at
+/// all, legacy full access is assumed (with a one-time load warning) so
+/// existing radons keep working; when the key is present (even empty,
+/// `capabilities = []`), only the listed capabilities are granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapabilitySet {
+    declared: bool,
+    chat: bool,
+    broadcast: bool,
+    teleport: bool,
+    world_write: bool,
+}
+
+impl CapabilitySet {
+    fn parse(config: &str) -> Self {
+        let Some(raw) = rad_core::wasm_host::config_line_value(config, "capabilities") else {
+            return Self {
+                declared: false,
+                chat: true,
+                broadcast: true,
+                teleport: true,
+                world_write: true,
+            };
+        };
+        let mut set = Self {
+            declared: true,
+            chat: false,
+            broadcast: false,
+            teleport: false,
+            world_write: false,
+        };
+        let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        for token in inner.split(',') {
+            match token.trim().trim_matches('"') {
+                "chat" => set.chat = true,
+                "broadcast" => set.broadcast = true,
+                "teleport" => set.teleport = true,
+                "world_write" | "set_block" => set.world_write = true,
+                _ => {}
+            }
+        }
+        set
+    }
+
+    fn allows(&self, capability: RadonCapability) -> bool {
+        if !self.declared {
+            return true;
+        }
+        match capability {
+            RadonCapability::Chat => self.chat,
+            RadonCapability::Broadcast => self.broadcast || self.chat,
+            RadonCapability::Teleport => self.teleport,
+            RadonCapability::WorldWrite => self.world_write,
+        }
+    }
 }
 
 /// Per-invocation host state exposed to a `.wasm` server radon.
@@ -111,6 +156,11 @@ struct WasmServerState {
     broadcast_count: usize,
     budget_warned: bool,
     coords_warned: bool,
+    capability_warned: bool,
+    capabilities: CapabilitySet,
+    /// Cooperative wall-clock deadline for this hook (see
+    /// `rad_core::wasm_host` module docs: wasmi 0.40 has no epoch API).
+    deadline: Instant,
     limits: StoreLimits,
 }
 
@@ -140,6 +190,23 @@ impl WasmServerState {
         true
     }
 
+    /// Whether the guest may perform `capability` under its declared
+    /// capability set; logs a drop at most once per hook invocation.
+    fn permits(&mut self, capability: RadonCapability) -> bool {
+        if self.capabilities.allows(capability) {
+            return true;
+        }
+        if !self.capability_warned {
+            warn!(
+                radon = %self.name,
+                capability = ?capability,
+                "wasm radon attempted an action outside its declared capabilities; dropping action"
+            );
+            self.capability_warned = true;
+        }
+        false
+    }
+
     /// Logs a rejected-coordinate drop at most once per hook invocation.
     fn warn_invalid_coords_once(&mut self) {
         if !self.coords_warned {
@@ -162,6 +229,11 @@ impl WasmServerState {
 /// - `rad_teleport_player(x: f64, y: f64, z: f64)`
 /// - `rad_set_block(x: i32, y: i32, z: i32, state_id: i32)`
 ///
+/// Action host functions are gated by the per-radon `capabilities` list in
+/// its radonfig (`["chat", "broadcast", "teleport", "world_write"]`); a
+/// radon declaring no `capabilities` key keeps legacy full access. See
+/// [`CapabilitySet`]. Read-only getters are not gated.
+///
 /// ## Exported WASM Hooks (all optional)
 /// - `radon_on_player_join(entity_id: i32)`
 /// - `radon_on_player_quit(entity_id: i32)`
@@ -179,8 +251,15 @@ pub struct WasmServerRadon {
     /// always dropped. A hook the guest does not export is not an error
     /// and still allows. See [`radon_fail_closed`].
     fail_closed_hooks: bool,
+    /// Capabilities declared in the radonfig (`capabilities = [...]`);
+    /// undeclared radons keep legacy full access. See [`CapabilitySet`].
+    capabilities: CapabilitySet,
     engine: Engine,
     module: Module,
+    /// Host-function linker built once at load (plan item 8.18);
+    /// `instantiate` takes `&self`, so per-hook rebuilds (6 func_wrap
+    /// registrations) were pure waste. Mirrors the proxy host.
+    linker: Linker<WasmServerState>,
 }
 
 impl WasmServerRadon {
@@ -196,18 +275,146 @@ impl WasmServerRadon {
         wasm_bytes: &[u8],
         config: String,
     ) -> Result<Self, String> {
-        let mut cfg = WasmiConfig::default();
-        cfg.consume_fuel(true);
-        let engine = Engine::new(&cfg);
+        let name = name.into();
+        let engine = Engine::new(&WasmLimits::server().engine_config());
         let module = Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
+        let linker = Self::build_linker(&engine);
         let fail_closed_hooks = radon_fail_closed(&config);
+        let capabilities = CapabilitySet::parse(&config);
+        if !capabilities.declared {
+            warn!(
+                radon = %name,
+                "radon declares no capabilities in its radonfig; assuming legacy full access â€” \
+                 declare `capabilities = [...]` to restrict guest actions"
+            );
+        }
         Ok(Self {
-            name: name.into(),
+            name,
             config,
             fail_closed_hooks,
+            capabilities,
             engine,
             module,
+            linker,
         })
+    }
+
+    fn build_linker(engine: &Engine) -> Linker<WasmServerState> {
+        let mut linker = Linker::<WasmServerState>::new(engine);
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_get_username",
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
+                let s = caller.data().username.clone();
+                write_guest_str(&mut caller, ptr, max_len, &s)
+            },
+        );
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_get_config",
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
+                if wall_clock_deadline_exceeded(caller.data().deadline) {
+                    return -1;
+                }
+                let s = caller.data().config.clone();
+                write_guest_str(&mut caller, ptr, max_len, &s)
+            },
+        );
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_send_chat",
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
+                if wall_clock_deadline_exceeded(caller.data().deadline)
+                    || !caller.data_mut().permits(RadonCapability::Chat)
+                {
+                    return;
+                }
+                if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
+                    let eid = caller.data().entity_id;
+                    caller
+                        .data_mut()
+                        .push_action(ServerCommandAction::SendMessage {
+                            entity_id: eid,
+                            message: msg,
+                        });
+                }
+            },
+        );
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_broadcast_chat",
+            |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
+                if wall_clock_deadline_exceeded(caller.data().deadline)
+                    || !caller.data_mut().permits(RadonCapability::Broadcast)
+                {
+                    return;
+                }
+                if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
+                    caller
+                        .data_mut()
+                        .push_action(ServerCommandAction::BroadcastChat(msg));
+                }
+            },
+        );
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_teleport_player",
+            |mut caller: Caller<'_, WasmServerState>, x: f64, y: f64, z: f64| {
+                if wall_clock_deadline_exceeded(caller.data().deadline)
+                    || !caller.data_mut().permits(RadonCapability::Teleport)
+                {
+                    return;
+                }
+                if !is_valid_teleport_coords(x, y, z) {
+                    caller.data_mut().warn_invalid_coords_once();
+                    return;
+                }
+                let eid = caller.data().entity_id;
+                caller
+                    .data_mut()
+                    .push_action(ServerCommandAction::TeleportPlayer {
+                        entity_id: eid,
+                        x,
+                        y,
+                        z,
+                    });
+            },
+        );
+
+        let _ = linker.func_wrap(
+            "radbyte",
+            "rad_set_block",
+            |mut caller: Caller<'_, WasmServerState>, x: i32, y: i32, z: i32, state_id: i32| {
+                if wall_clock_deadline_exceeded(caller.data().deadline)
+                    || !caller.data_mut().permits(RadonCapability::WorldWrite)
+                {
+                    return;
+                }
+                if !is_valid_block_coords(x, y, z) {
+                    caller.data_mut().warn_invalid_coords_once();
+                    return;
+                }
+                let state = u16::try_from(state_id).unwrap_or(0);
+                caller
+                    .data_mut()
+                    .push_action(ServerCommandAction::SetBlock {
+                        x,
+                        y,
+                        z,
+                        state_id: state,
+                    });
+            },
+        );
+
+        linker
     }
 
     /// Logs a hook failure at warn level when fail-closed is enabled
@@ -249,113 +456,21 @@ impl WasmServerRadon {
                 broadcast_count: 0,
                 budget_warned: false,
                 coords_warned: false,
-                limits: default_wasm_limits(),
+                capability_warned: false,
+                capabilities: self.capabilities,
+                deadline: WasmLimits::server().deadline(),
+                limits: WasmLimits::server().store_limits(),
             },
         );
         store.limiter(|state| &mut state.limits);
         store.set_fuel(WASM_HOOK_FUEL).map_err(|e| e.to_string())?;
 
-        let mut linker = <Linker<WasmServerState>>::new(&self.engine);
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_get_username",
-                |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
-                    let s = caller.data().username.clone();
-                    write_guest_str(&mut caller, ptr, max_len, &s)
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_get_config",
-                |mut caller: Caller<'_, WasmServerState>, ptr: i32, max_len: i32| -> i32 {
-                    let s = caller.data().config.clone();
-                    write_guest_str(&mut caller, ptr, max_len, &s)
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_send_chat",
-                |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
-                    if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
-                        let eid = caller.data().entity_id;
-                        caller
-                            .data_mut()
-                            .push_action(ServerCommandAction::SendMessage {
-                                entity_id: eid,
-                                message: msg,
-                            });
-                    }
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_broadcast_chat",
-                |mut caller: Caller<'_, WasmServerState>, ptr: i32, len: i32| {
-                    if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
-                        caller
-                            .data_mut()
-                            .push_action(ServerCommandAction::BroadcastChat(msg));
-                    }
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_teleport_player",
-                |mut caller: Caller<'_, WasmServerState>, x: f64, y: f64, z: f64| {
-                    if !is_valid_teleport_coords(x, y, z) {
-                        caller.data_mut().warn_invalid_coords_once();
-                        return;
-                    }
-                    let eid = caller.data().entity_id;
-                    caller
-                        .data_mut()
-                        .push_action(ServerCommandAction::TeleportPlayer {
-                            entity_id: eid,
-                            x,
-                            y,
-                            z,
-                        });
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        linker
-            .func_wrap(
-                "radbyte",
-                "rad_set_block",
-                |mut caller: Caller<'_, WasmServerState>, x: i32, y: i32, z: i32, state_id: i32| {
-                    if !is_valid_block_coords(x, y, z) {
-                        caller.data_mut().warn_invalid_coords_once();
-                        return;
-                    }
-                    let state = u16::try_from(state_id).unwrap_or(0);
-                    caller
-                        .data_mut()
-                        .push_action(ServerCommandAction::SetBlock {
-                            x,
-                            y,
-                            z,
-                            state_id: state,
-                        });
-                },
-            )
-            .map_err(|e| e.to_string())?;
-
-        let pre = linker
+        // Fresh store + instance per hook on purpose (no pooling): the
+        // compiled Module, Engine and Linker are cached on `self`, but
+        // guest globals/memory must start pristine every hook and
+        // `_start` must run per invocation. See `rad_core::wasm_host`.
+        let pre = self
+            .linker
             .instantiate(&mut store, &self.module)
             .map_err(|e| e.to_string())?;
         let instance = pre.start(&mut store).map_err(|e| e.to_string())?;
@@ -735,38 +850,6 @@ fn read_wasm_file_capped(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| e.to_string())
 }
 
-fn write_guest_str(
-    caller: &mut Caller<'_, WasmServerState>,
-    ptr: i32,
-    max_len: i32,
-    s: &str,
-) -> i32 {
-    if ptr < 0 || max_len <= 0 {
-        return 0;
-    }
-    let Some(wasmi::Extern::Memory(mem)) = caller.get_export("memory") else {
-        return 0;
-    };
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(max_len as usize);
-    if mem.write(&mut *caller, ptr as usize, &bytes[..n]).is_err() {
-        return 0;
-    }
-    n as i32
-}
-
-fn read_guest_str(caller: &mut Caller<'_, WasmServerState>, ptr: i32, len: i32) -> Option<String> {
-    if ptr < 0 || !(0..=4096).contains(&len) {
-        return None;
-    }
-    let wasmi::Extern::Memory(mem) = caller.get_export("memory")? else {
-        return None;
-    };
-    let mut buf = vec![0u8; len as usize];
-    mem.read(&*caller, ptr as usize, &mut buf).ok()?;
-    String::from_utf8(buf).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,7 +1083,10 @@ mod tests {
             broadcast_count: 0,
             budget_warned: false,
             coords_warned: false,
-            limits: default_wasm_limits(),
+            capability_warned: false,
+            capabilities: CapabilitySet::parse(""),
+            deadline: WasmLimits::server().deadline(),
+            limits: WasmLimits::server().store_limits(),
         }
     }
 
@@ -1143,6 +1229,158 @@ mod tests {
         let (res_allowed, actions_allowed) = mgr.dispatch_block_break(&ctx, 5, 64, 0, 1);
         assert_eq!(res_allowed, ServerEventResult::Allow);
         assert!(actions_allowed.is_empty());
+    }
+
+    #[test]
+    fn capability_set_parsing() {
+        // No `capabilities` key: legacy full access (migration default).
+        let legacy = CapabilitySet::parse("protect_x0 = true");
+        assert!(!legacy.declared);
+        assert!(legacy.allows(RadonCapability::Chat));
+        assert!(legacy.allows(RadonCapability::Broadcast));
+        assert!(legacy.allows(RadonCapability::Teleport));
+        assert!(legacy.allows(RadonCapability::WorldWrite));
+
+        // Declared key enforces strictly; `chat` also grants broadcast.
+        let chat = CapabilitySet::parse("capabilities = [\"chat\"]");
+        assert!(chat.declared);
+        assert!(chat.allows(RadonCapability::Chat));
+        assert!(chat.allows(RadonCapability::Broadcast));
+        assert!(!chat.allows(RadonCapability::Teleport));
+        assert!(!chat.allows(RadonCapability::WorldWrite));
+
+        let broadcast = CapabilitySet::parse("capabilities=[\"broadcast\"]");
+        assert!(broadcast.allows(RadonCapability::Broadcast));
+        assert!(!broadcast.allows(RadonCapability::Chat));
+
+        // Empty declaration grants nothing; unknown names are ignored.
+        let empty = CapabilitySet::parse("capabilities = []");
+        assert!(empty.declared);
+        assert!(!empty.allows(RadonCapability::Chat));
+        let mixed = CapabilitySet::parse("capabilities = [\"fly\", \"teleport\"] # note");
+        assert!(mixed.allows(RadonCapability::Teleport));
+        assert!(!mixed.allows(RadonCapability::WorldWrite));
+    }
+
+    /// Module importing `rad_send_chat`, `rad_teleport_player` and
+    /// `rad_set_block`; `radon_on_player_join` calls all three
+    /// (`send_chat("hi")`, teleport to (0, 64, 0), set block (1, 64, 2) = 5).
+    fn capability_actions_wasm() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut push_sec = |id: u8, body: &[u8]| {
+            out.push(id);
+            out.push(body.len() as u8);
+            out.extend_from_slice(body);
+        };
+        // Types: 0: (f64,f64,f64)->(), 1: (i32,i32,i32,i32)->(), 2: (i32)->(), 3: (i32,i32)->()
+        push_sec(
+            1,
+            &[
+                4, 0x60, 3, 0x7C, 0x7C, 0x7C, 0x00, 0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 0x00, 0x60, 1,
+                0x7F, 0x00, 0x60, 2, 0x7F, 0x7F, 0x00,
+            ],
+        );
+        let mut imp = vec![3, 7];
+        imp.extend_from_slice(b"radbyte");
+        imp.push(19);
+        imp.extend_from_slice(b"rad_teleport_player");
+        imp.extend_from_slice(&[0x00, 0x00, 7]);
+        imp.extend_from_slice(b"radbyte");
+        imp.push(13);
+        imp.extend_from_slice(b"rad_set_block");
+        imp.extend_from_slice(&[0x00, 0x01, 7]);
+        imp.extend_from_slice(b"radbyte");
+        imp.push(13);
+        imp.extend_from_slice(b"rad_send_chat");
+        imp.extend_from_slice(&[0x00, 0x03]);
+        push_sec(2, &imp);
+        push_sec(3, &[1, 2]);
+        push_sec(5, &[1, 0, 1]);
+        let mut exp = vec![2, 6];
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00, 20]);
+        exp.extend_from_slice(b"radon_on_player_join");
+        exp.extend_from_slice(&[0x00, 0x03]);
+        push_sec(7, &exp);
+        let mut body = vec![0x00]; // locals
+        body.extend_from_slice(&[0x41, 0x00, 0x41, 0x02, 0x10, 0x02]); // rad_send_chat(0, 2)
+        for v in [0.0_f64, 64.0, 0.0] {
+            body.push(0x44); // f64.const
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        body.extend_from_slice(&[0x10, 0x00]); // rad_teleport_player(...)
+        body.extend_from_slice(&[0x41, 1, 0x41, 63, 0x41, 2, 0x41, 5, 0x10, 0x01]); // rad_set_block(...)
+        body.push(0x0B);
+        let mut code = vec![1, body.len() as u8];
+        code.extend_from_slice(&body);
+        push_sec(10, &code);
+        push_sec(11, &[1, 0, 0x41, 0x00, 0x0B, 2, b'h', b'i']);
+        out
+    }
+
+    #[test]
+    fn capabilities_gate_guest_actions() {
+        let ctx = ServerPlayerContext {
+            entity_id: 7,
+            username: "Steve".into(),
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            hp: 20.0,
+        };
+        let send = ServerCommandAction::SendMessage {
+            entity_id: 7,
+            message: "hi".into(),
+        };
+        let teleport = ServerCommandAction::TeleportPlayer {
+            entity_id: 7,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+        };
+        let set_block = ServerCommandAction::SetBlock {
+            x: 1,
+            y: 63,
+            z: 2,
+            state_id: 5,
+        };
+        let dispatch = |config: Option<&str>| {
+            let radon = match config {
+                Some(cfg) => WasmServerRadon::from_bytes_with_config(
+                    "caps",
+                    &capability_actions_wasm(),
+                    cfg.into(),
+                )
+                .unwrap(),
+                None => WasmServerRadon::from_bytes("caps", &capability_actions_wasm()).unwrap(),
+            };
+            let mut mgr = ServerRadonManager::new();
+            mgr.register(Arc::new(radon));
+            mgr.dispatch_join(&ctx)
+        };
+
+        // No capabilities declared: legacy full access.
+        assert_eq!(
+            dispatch(None),
+            vec![send.clone(), teleport.clone(), set_block.clone()]
+        );
+        // Strict enforcement once the key is present.
+        assert_eq!(dispatch(Some("capabilities = [\"chat\"]")), vec![send]);
+        assert_eq!(
+            dispatch(Some("capabilities = [\"teleport\"]")),
+            vec![teleport]
+        );
+        assert_eq!(
+            dispatch(Some("capabilities = [\"chat\", \"world_write\"]")),
+            vec![
+                ServerCommandAction::SendMessage {
+                    entity_id: 7,
+                    message: "hi".into()
+                },
+                set_block
+            ]
+        );
+        assert!(dispatch(Some("capabilities = []")).is_empty());
     }
 
     /// Module exporting only `radon_on_block_break(i32, i32, i32, i32) -> i32`

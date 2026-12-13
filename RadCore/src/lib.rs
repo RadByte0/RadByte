@@ -55,6 +55,7 @@ pub mod protocol;
 pub mod registry_provider;
 pub mod security;
 pub mod version_package;
+pub mod wasm_host;
 
 pub use app::{
     api_runtime, auto_update, cli, console_ui, error, hot_upgrade, i18n, radon, radon_abi,
