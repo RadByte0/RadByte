@@ -1660,6 +1660,17 @@ pub fn manifest_required(tag: &str) -> bool {
     }
 }
 
+/// Returns the release checksum manifest filename expected for `tag`:
+/// `v0.17.1` shipped `SHA256SUMS`, while `>= v0.17.2` (and unparsable
+/// tags, fail-closed) use `SHA256S`.
+#[must_use]
+pub fn manifest_filename_for_tag(tag: &str) -> &'static str {
+    match parse_semver(tag) {
+        Some((0, 17, 1)) => "SHA256SUMS",
+        _ => "SHA256S",
+    }
+}
+
 fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -1879,16 +1890,17 @@ fn fetch_sha256sums_text(
     read_sha256sums_text_capped(resp)
 }
 
-/// Fetches `https://github.com/{repo}/releases/download/{tag}/SHA256SUMS`
-/// (capped at [`MAX_SHA256SUMS_BYTES`]); a missing manifest (404),
-/// oversize body, or non-200 status is an `Err`.
+/// Fetches the release checksum manifest (`SHA256S` for `>= 0.17.2`,
+/// `SHA256SUMS` for `0.17.1`, capped at [`MAX_SHA256SUMS_BYTES`]); a
+/// missing manifest (404), oversize body, or non-200 status is an `Err`.
 #[cfg(feature = "updater")]
 pub fn fetch_release_sha256sums(
     dl_client: &reqwest::blocking::Client,
     repo: &str,
     tag: &str,
 ) -> Result<String, String> {
-    let url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
+    let manifest = manifest_filename_for_tag(tag);
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{manifest}");
     fetch_sha256sums_text(dl_client, &url)
 }
 
@@ -1968,8 +1980,8 @@ fn verify_staged_binary_sha256sums_url(
     Ok(())
 }
 
-/// Verifies a staged file against the `SHA256SUMS` manifest of a
-/// RadByte release (`https://github.com/{repo}/releases/download/{tag}/SHA256SUMS`).
+/// Verifies a staged file against the checksum manifest of a RadByte
+/// release (`SHA256S` for `>= 0.17.2`, `SHA256SUMS` for `0.17.1`).
 /// The manifest is fetched once per URL per process (see the cache
 /// note on `SHA256SUMS_CACHE`). Fail-closed: missing/unparsable
 /// manifest, missing asset entry, or mismatch discards the staged
@@ -1982,7 +1994,8 @@ pub fn verify_staged_binary_sha256sums(
     asset_name: &str,
     staged_path: &Path,
 ) -> Result<(), String> {
-    let manifest_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
+    let manifest = manifest_filename_for_tag(tag);
+    let manifest_url = format!("https://github.com/{repo}/releases/download/{tag}/{manifest}");
     verify_staged_binary_sha256sums_url(dl_client, &manifest_url, asset_name, staged_path)
 }
 
@@ -2846,6 +2859,10 @@ mod tests {
         // Unparsable tags are treated as new releases (manifest required).
         assert!(manifest_required("nightly-2026-12-13"));
         assert!(manifest_required(""));
+        assert_eq!(manifest_filename_for_tag("v0.17.1"), "SHA256SUMS");
+        assert_eq!(manifest_filename_for_tag("v0.17.2"), "SHA256S");
+        assert_eq!(manifest_filename_for_tag("v0.18.0"), "SHA256S");
+        assert_eq!(manifest_filename_for_tag("nightly-2026-12-13"), "SHA256S");
     }
 
     #[cfg(feature = "updater")]

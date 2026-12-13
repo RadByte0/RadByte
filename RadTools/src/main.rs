@@ -66,7 +66,7 @@ fn run() -> Result<(), String> {
             let out = args
                 .get(2)
                 .map(PathBuf::from)
-                .unwrap_or_else(|| assets.join("SHA256SUMS"));
+                .unwrap_or_else(|| assets.join("SHA256S"));
             release::write_sha256sums(&assets, &out)
         }
         "release-notes" if (3..=5).contains(&args.len()) => {

@@ -82,6 +82,8 @@ fn excluded_from_manifest(name: &str) -> bool {
             | "THIRD_PARTY_NOTICES.md"
             | "SHA256SUMS"
             | "SHA256SUMS.sig"
+            | "SHA256S"
+            | "SHA256S.sig"
     ) || name.ends_with(".sha256")
 }
 
@@ -355,6 +357,8 @@ mod tests {
             "THIRD_PARTY_NOTICES.md",
             "SHA256SUMS",
             "SHA256SUMS.sig",
+            "SHA256S",
+            "SHA256S.sig",
             "rad-old.sha256",
         ] {
             std::fs::write(assets.join(name), b"excluded").unwrap();
@@ -371,7 +375,14 @@ mod tests {
             );
         }
         assert!(manifest.ends_with('\n'));
-        for excluded in ["LICENSE", "NOTICE", "THIRD_PARTY", "SHA256SUMS", ".sha256"] {
+        for excluded in [
+            "LICENSE",
+            "NOTICE",
+            "THIRD_PARTY",
+            "SHA256SUMS",
+            "SHA256S",
+            ".sha256",
+        ] {
             assert!(
                 !manifest.contains(excluded),
                 "leaked {excluded}: {manifest:?}"

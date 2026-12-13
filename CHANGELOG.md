@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Release checksum manifest renamed from `SHA256SUMS` / `SHA256SUMS.sig` to `SHA256S` / `SHA256S.sig` for upcoming releases (`>= 0.17.2`; `0.17.1` remains on `SHA256SUMS`). Release `build` job timeout bumped from 30 to 60 minutes.
+
 ### Fixed
 
 ## [0.17.1] — 2026-12-13

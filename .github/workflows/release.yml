@@ -101,7 +101,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write # conditional gh release upload steps (tag builds only)
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -173,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Legal notices are uploaded once by create-release; sidecars are
-          # replaced by the single SHA256SUMS produced by the checksums job.
+          # replaced by the single SHA256S produced by the checksums job.
           rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md release-assets/*.sha256
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
       - name: Upload assets to GitHub Release (Windows)
@@ -279,18 +279,18 @@ jobs:
           jq -r '"Published Modrinth version " + .id' "$resp"
 
   checksums:
-    name: Build SHA256SUMS release manifest
+    name: Build SHA256S release manifest
     needs: [build, build-radbridge]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write # gh release upload of SHA256SUMS / SHA256SUMS.sig
+      contents: write # gh release upload of SHA256S / SHA256S.sig
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Download release assets and build SHA256SUMS
+      - name: Download release assets and build SHA256S
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -300,19 +300,19 @@ jobs:
             cd release-assets
             export LC_ALL=C # bytewise glob order matches the Rust generator's sort
             # Defense in depth: never republish legacy sidecars or a stale manifest.
-            rm -f -- *.sha256 SHA256SUMS SHA256SUMS.sig
-            : > SHA256SUMS
+            rm -f -- *.sha256 SHA256SUMS SHA256SUMS.sig SHA256S SHA256S.sig
+            : > SHA256S
             for f in *; do
               [ -f "$f" ] || continue
               case "$f" in
-                LICENSE-MIT|LICENSE-APACHE|NOTICE|THIRD_PARTY_NOTICES.md|SHA256SUMS|SHA256SUMS.sig|*.sha256) continue ;;
+                LICENSE-MIT|LICENSE-APACHE|NOTICE|THIRD_PARTY_NOTICES.md|SHA256S|SHA256S.sig|SHA256SUMS|SHA256SUMS.sig|*.sha256) continue ;;
               esac
-              sha256sum -- "$f" >> SHA256SUMS
+              sha256sum -- "$f" >> SHA256S
             done
           )
-          test -s release-assets/SHA256SUMS || { echo "::error::No release assets to hash"; exit 1; }
-          cat release-assets/SHA256SUMS
-          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256SUMS --clobber
+          test -s release-assets/SHA256S || { echo "::error::No release assets to hash"; exit 1; }
+          cat release-assets/SHA256S
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256S --clobber
       - name: Detect optional release signing key
         # GitHub Actions forbids the `secrets` context in `if:` expressions,
         # so expose presence through a step output instead.
@@ -324,9 +324,9 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No release signing key configured; skipping SHA256SUMS.sig (optional)"
+            echo "::notice::No release signing key configured; skipping SHA256S.sig (optional)"
           fi
-      - name: Sign SHA256SUMS with Ed25519 (optional)
+      - name: Sign SHA256S with Ed25519 (optional)
         if: steps.signing.outputs.present == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -340,8 +340,8 @@ jobs:
           chmod 600 "$key"
           # -rawin: Ed25519 signs the file bytes directly; 64-byte signature.
           openssl pkeyutl -sign -inkey "$key" -rawin \
-            -in release-assets/SHA256SUMS -out release-assets/SHA256SUMS.sig
-          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256SUMS.sig --clobber
+            -in release-assets/SHA256S -out release-assets/SHA256S.sig
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256S.sig --clobber
 
   publish-release:
     name: Publish GitHub Release
