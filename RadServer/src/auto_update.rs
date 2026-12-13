@@ -375,6 +375,12 @@ pub fn atomic_rename_aside_replace(current: &Path, staged_tmp: &Path) -> std::io
     Ok(())
 }
 
+/// Pure anti-downgrade gate for manual staging: only a strictly newer
+/// latest tag proceeds (delegates to RadCore's `should_update_to_tag`).
+fn should_stage_manual_update(current_tag: &str, latest_tag: &str) -> bool {
+    should_update_to_tag(current_tag, latest_tag)
+}
+
 /// Download both the `rad-server` binary and the version library for a manual update during `rs update`.
 /// Returns `Ok(true)` if both files were downloaded successfully and staged, ready for restart.
 /// Returns `Ok(false)` if no update was available or if waiting for assets to be published.
@@ -409,6 +415,21 @@ pub fn stage_version_library_update(
     let latest_tag = fetch_latest_release_tag(&client, repo)
         .map_err(|e| format!("failed to fetch latest release tag: {e}"))?;
 
+    // §4.3 anti-downgrade gate: stage only when the latest tag is
+    // strictly newer than the installed version library's recorded
+    // release tag (a missing marker counts as unknown and may update
+    // to a parsable latest, mirroring the startup path).
+    let ver_dir = versions_dir.join(&version_manifest.manifest().game_version);
+    let current_ver_tag = std::fs::read_to_string(ver_dir.join(".release_tag")).unwrap_or_default();
+    if !should_stage_manual_update(current_ver_tag.trim(), latest_tag.trim()) {
+        tracing::info!(
+            current = %current_ver_tag.trim(),
+            tag = %latest_tag,
+            "manual update is not newer than the installed version library; skipping staging"
+        );
+        return Ok(false);
+    }
+
     tracing::info!(tag = %latest_tag, "downloading update binaries with backoff polling");
 
     // Download rad-server binary with backoff polling
@@ -416,7 +437,6 @@ pub fn stage_version_library_update(
     download_binary_with_backoff(&dl_client, &latest_tag, &exe_asset, 64 * 1024 * 1024)?;
 
     // Download version library with backoff polling
-    let ver_dir = versions_dir.join(&version_manifest.manifest().game_version);
     let ver_asset = format!(
         "rad-version-{}-{target}.{lib_ext}",
         version_manifest.manifest().game_version
@@ -425,6 +445,19 @@ pub fn stage_version_library_update(
     let lib_meta = version_manifest.manifest().library.as_ref();
 
     if let Some(lib) = lib_meta {
+        // The local manifest pin describes the *old* installed file,
+        // so it can never verify the *new* download (that would pin
+        // the update to the previous version). It is used only as a
+        // warning signal here: the downloaded file is verified
+        // against the NEW release's `.sha256` sidecar inside
+        // `download_library_with_backoff`. (Local-file verification
+        // elsewhere still uses the pin, unchanged.)
+        if lib.sha256.is_empty() {
+            tracing::warn!(
+                asset = %ver_asset,
+                "no pinned SHA256 in local manifest; relying on mandatory sidecar verification for downloaded library"
+            );
+        }
         // Download, verify, and stage the library
         // Use Content-Length validation instead of comparing against old file size
         download_library_with_backoff(
@@ -432,7 +465,6 @@ pub fn stage_version_library_update(
             &latest_tag,
             &ver_asset,
             &ver_lib_path,
-            Some(lib.sha256.as_str()),
             64 * 1024 * 1024,
         )?;
     }
@@ -487,12 +519,14 @@ fn download_binary_with_backoff(
 
 /// Downloads and verifies a version library with backoff retrying.
 /// Uses HTTP Content-Length header validation instead of comparing against old file size.
+/// The downloaded file is verified against the NEW release's
+/// `.sha256` sidecar — never against the old local manifest pin,
+/// which describes the previously installed file.
 fn download_library_with_backoff(
     client: &reqwest::blocking::Client,
     tag: &str,
     asset: &str,
     final_path: &Path,
-    expected_sha256: Option<&str>,
     max_bytes: usize,
 ) -> Result<(), String> {
     let url = format!(
@@ -527,7 +561,7 @@ fn download_library_with_backoff(
                 tmp_os.push(".tmp");
                 let tmp_path = std::path::PathBuf::from(tmp_os);
 
-                if let Ok((size, sha)) = download_stream_to_file(resp, &tmp_path, max_bytes, false)
+                if let Ok((size, _sha)) = download_stream_to_file(resp, &tmp_path, max_bytes, false)
                 {
                     // Validate downloaded size against HTTP Content-Length
                     if size != expected_size {
@@ -549,40 +583,10 @@ fn download_library_with_backoff(
                         continue;
                     }
 
-                    // A missing/empty pin in the local manifest is possible for
-                    // operator-supplied local packages. That alone no longer
-                    // trusts the download: this is a downloaded update, so the
-                    // sidecar check below is mandatory either way.
-                    if expected_sha256.is_none_or(str::is_empty) {
-                        tracing::warn!(
-                            asset = %asset,
-                            "no pinned SHA256 in local manifest; relying on mandatory sidecar verification for downloaded library"
-                        );
-                    }
-                    // Validate SHA256 if a pin is provided
-                    if let Some(expected_sha) = expected_sha256
-                        && !expected_sha.is_empty()
-                        && sha != expected_sha
-                    {
-                        tracing::warn!(
-                            asset = %asset,
-                            expected_sha = %expected_sha,
-                            got_sha = %sha,
-                            "version library SHA256 mismatch, retrying"
-                        );
-                        let _ = std::fs::remove_file(&tmp_path);
-                        attempts += 1;
-                        if attempts > 30 {
-                            return Err(format!(
-                                "timed out waiting for {} after {} attempts",
-                                asset, attempts
-                            ));
-                        }
-                        std::thread::sleep(poll_backoff_duration(attempts.saturating_sub(1)));
-                        continue;
-                    }
-
                     // Mandatory sidecar verification of the staged download
+                    // against the NEW release sidecar (see fn docs): the
+                    // old local-manifest pin is intentionally not compared
+                    // here, as it describes the previously installed file.
                     // (§1.3/§1.4): missing/unparsable sidecar or a mismatch
                     // discards the staged file (inside the verifier) and is
                     // retried like the other validation failures above.
@@ -604,33 +608,26 @@ fn download_library_with_backoff(
                         continue;
                     }
 
-                    // Verify platform-specific magic header
-                    {
-                        use std::io::Read;
-                        if let Ok(file) = std::fs::File::open(&tmp_path) {
-                            let mut reader = std::io::BufReader::new(file);
-                            let mut magic = [0u8; 4];
-                            if reader.read_exact(&mut magic).is_ok()
-                                && !rad_core::auto_update::validate_magic_header(&magic)
-                            {
-                                tracing::warn!(
-                                    asset = %asset,
-                                    "downloaded file has invalid magic header for this platform, retrying"
-                                );
-                                let _ = std::fs::remove_file(&tmp_path);
-                                attempts += 1;
-                                if attempts > 30 {
-                                    return Err(format!(
-                                        "timed out waiting for {} after {} attempts",
-                                        asset, attempts
-                                    ));
-                                }
-                                std::thread::sleep(poll_backoff_duration(
-                                    attempts.saturating_sub(1),
-                                ));
-                                continue;
-                            }
+                    // Verify magic header from only the first 4 bytes.
+                    // `<4`-byte (or unreadable/invalid) files are a clean
+                    // retryable failure — previously a failed `read_exact`
+                    // silently fell through and installed the short file.
+                    if let Err(e) = rad_core::auto_update::validate_file_magic_header(&tmp_path) {
+                        tracing::warn!(
+                            error = %e,
+                            asset = %asset,
+                            "downloaded file has invalid magic header for this platform, retrying"
+                        );
+                        let _ = std::fs::remove_file(&tmp_path);
+                        attempts += 1;
+                        if attempts > 30 {
+                            return Err(format!(
+                                "timed out waiting for {} after {} attempts",
+                                asset, attempts
+                            ));
                         }
+                        std::thread::sleep(poll_backoff_duration(attempts.saturating_sub(1)));
+                        continue;
                     }
 
                     // Atomically move to final location
@@ -676,6 +673,17 @@ mod tests {
         assert!(!should_update_to_tag("v0.7.20", "v0.7.20"));
         assert!(should_update_to_tag("", "v0.7.20")); // no marker yet
         assert!(!should_update_to_tag("", "nightly")); // unparsable latest
+    }
+
+    #[test]
+    fn manual_stage_gate_rejects_downgrade_and_equal() {
+        // Gate used by `stage_version_library_update` itself.
+        assert!(should_stage_manual_update("v0.7.18", "v0.7.20"));
+        assert!(!should_stage_manual_update("v0.7.20", "v0.7.18")); // downgrade
+        assert!(!should_stage_manual_update("v0.7.20", "v0.7.20")); // equal
+        assert!(!should_stage_manual_update("v0.7.20", "nightly")); // unparsable
+        assert!(should_stage_manual_update("", "v0.7.20")); // no marker yet
+        assert!(!should_stage_manual_update("", "nightly"));
     }
 
     #[test]

@@ -4,9 +4,18 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 /// Validate downloaded binary/library magic header for the current platform.
+///
+/// WebAssembly (`\0asm`) is accepted on every platform: Radon `.wasm`
+/// payloads are staged through the same `stream_reader_to_file` helper
+/// as native binaries, and accepting the Wasm magic here is harmless
+/// for native staging because checksum verification always follows.
 pub fn validate_magic_header(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
+    }
+    // WebAssembly: "\0asm" (accepted on all platforms, see above).
+    if &bytes[0..4] == b"\0asm" {
+        return true;
     }
     // Windows PE: "MZ"
     if cfg!(windows) && bytes[0] == b'M' && bytes[1] == b'Z' {
@@ -39,6 +48,24 @@ pub fn validate_magic_header(bytes: &[u8]) -> bool {
                 )
             }
         }
+}
+
+/// Validates only the first 4 bytes of the file at `path` against
+/// [`validate_magic_header`], without reading the whole staged file
+/// into RAM. Files shorter than 4 bytes are a clean `Err` (never a
+/// panic), as are unreadable files and invalid magic.
+pub fn validate_file_magic_header(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("open staged update for magic check: {e}"))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(|e| {
+        format!("staged update too small or unreadable for magic check (<4 bytes): {e}")
+    })?;
+    if !validate_magic_header(&magic) {
+        return Err("staged update binary has invalid magic header for this platform".to_owned());
+    }
+    Ok(())
 }
 
 /// Returns `true` if `raw` is a console update command (`"update"` or `"<launcher_prefix> update"`).
@@ -92,6 +119,14 @@ pub fn should_update_to_tag(current_tag: &str, latest_tag: &str) -> bool {
         return true;
     }
     is_newer_version(latest_tag, current_tag)
+}
+
+/// Returns `true` when a recorded staged-update tag is strictly newer
+/// than `current_version` (anti-downgrade gate for applying a
+/// pre-staged binary; equal or older tags, and unparsable tags, refuse).
+#[must_use]
+pub fn staged_tag_is_newer(staged_tag: &str, current_version: &str) -> bool {
+    is_newer_version(staged_tag, current_version)
 }
 
 /// Returns `true` when `id` is safe to use as a file-name stem
@@ -819,10 +854,12 @@ pub fn stream_reader_to_file<R: std::io::Read>(
         return Err(format!("Failed to finalize staged update: {e}"));
     }
 
-    // Validate platform-specific magic header after write
-    if !validate_magic_header(&std::fs::read(dest).map_err(|e| e.to_string())?) {
+    // Validate magic header after write, reading only the first 4
+    // bytes (never the whole staged file); `<4`-byte payloads are a
+    // clean error here.
+    if let Err(e) = validate_file_magic_header(dest) {
         let _ = std::fs::remove_file(dest);
-        return Err("staged update binary has invalid magic header for this platform".into());
+        return Err(e);
     }
 
     let sha256 = hasher
@@ -974,6 +1011,15 @@ pub fn verify_pre_staged_update(
     let Some(tag) = staged_binary_update_tag() else {
         return Err("staged update has no recorded tag; refusing unverified apply".into());
     };
+    // Anti-downgrade gate: this function has no current-version
+    // parameter, so compare against RadCore's own version (the whole
+    // workspace is version-lockstep). Equal/older staged tags refuse.
+    if !staged_tag_is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+        return Err(format!(
+            "staged update tag {tag} is not newer than current version {}; refusing to apply",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
     let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let asset = format!("{asset_prefix}-{target}{exe_ext}");
@@ -1541,6 +1587,31 @@ pub fn run_manual_launcher_update(
     }
 }
 
+/// Maximum accepted `<asset>.sha256` sidecar size in bytes
+/// (`"<64hex>  <name>\n"` needs well under this).
+#[cfg(feature = "updater")]
+const MAX_SIDECAR_BYTES: u64 = 4096;
+
+/// Reads a sha256 sidecar body with a hard size cap, so a hostile or
+/// compromised endpoint cannot OOM the updater with a huge response.
+/// Reads at most `MAX_SIDECAR_BYTES + 1` bytes; more than the cap is
+/// an `Err`.
+#[cfg(feature = "updater")]
+fn read_sidecar_text_capped<R: std::io::Read>(reader: R) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader
+        .take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading sha256 sidecar: {e}"))?;
+    if buf.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(format!(
+            "sha256 sidecar exceeds {MAX_SIDECAR_BYTES} byte cap; refusing oversized sidecar"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Verifies a freshly staged update binary against its `<asset>.sha256`
 /// sidecar. Fail-closed (§1.4, interim until Ed25519 signing in §4.1):
 /// a missing, unparsable, or unreachable sidecar is a hard failure,
@@ -1556,13 +1627,22 @@ pub fn verify_staged_binary_checksum(
     use std::io::Read;
 
     let sidecar_url = format!("{asset_url}.sha256");
-    let sidecar_text = match dl_client
+    // Capped read (never unbounded `.text()`): a hostile/compromised
+    // endpoint returning gigabytes must not OOM the updater.
+    let sidecar_resp = dl_client
         .get(&sidecar_url)
         .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.text())
-    {
-        Ok(text) => text,
+        .and_then(|r| r.error_for_status());
+    let sidecar_text = match sidecar_resp {
+        Ok(resp) => match read_sidecar_text_capped(resp) {
+            Ok(text) => text,
+            Err(e) => {
+                let _ = std::fs::remove_file(staged_path);
+                return Err(format!(
+                    "failed to fetch sha256 sidecar {sidecar_url}: {e}; refusing to apply unverified update"
+                ));
+            }
+        },
         Err(e) => {
             let _ = std::fs::remove_file(staged_path);
             return Err(format!(
@@ -2181,6 +2261,80 @@ mod tests {
     }
 
     #[test]
+    fn staged_tag_gate_rejects_downgrade_and_equal() {
+        // Anti-downgrade gate used by `verify_pre_staged_update`
+        // (pure form; the caller passes `env!("CARGO_PKG_VERSION")`).
+        assert!(staged_tag_is_newer("v0.7.20", "0.7.18"));
+        assert!(!staged_tag_is_newer("v0.7.18", "0.7.20")); // downgrade
+        assert!(!staged_tag_is_newer("v0.7.20", "0.7.20")); // equal
+        assert!(!staged_tag_is_newer("nightly", "0.7.20")); // unparsable
+        assert!(!staged_tag_is_newer("v0.0.1", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn magic_header_accepts_wasm_rejects_garbage_and_short() {
+        // Wasm is accepted on every platform (Radon staging shares
+        // `stream_reader_to_file` with native binaries).
+        assert!(validate_magic_header(b"\0asm\x01\0\0\0"));
+        assert!(!validate_magic_header(b"XXXX"));
+        assert!(!validate_magic_header(b"\0as"));
+        assert!(!validate_magic_header(b""));
+        assert!(!validate_magic_header(b"MZ"));
+    }
+
+    #[test]
+    fn file_magic_header_and_streaming_reject_short_and_garbage() {
+        let dir = std::env::temp_dir().join(format!("rad-magic-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `<4`-byte file: clean error, no panic.
+        let tiny = dir.join("tiny.bin");
+        std::fs::write(&tiny, b"MZ").unwrap();
+        let err = validate_file_magic_header(&tiny).unwrap_err();
+        assert!(err.contains("<4 bytes"), "{err}");
+
+        // Wasm payload stages fine through the shared helper.
+        let wasm_dest = dir.join("radon.download");
+        let wasm = b"\0asm\x01\0\0\0wasm-payload";
+        let (size, _sha) = stream_reader_to_file(
+            std::io::Cursor::new(wasm.as_slice()),
+            &wasm_dest,
+            1024,
+            false,
+        )
+        .unwrap();
+        assert_eq!(size, wasm.len() as u64);
+        assert_eq!(std::fs::read(&wasm_dest).unwrap(), wasm);
+
+        // Garbage magic is rejected and the staged dest is removed.
+        let garbage_dest = dir.join("garbage.bin");
+        let err = stream_reader_to_file(
+            std::io::Cursor::new(b"XXXXgarbage-payload".as_slice()),
+            &garbage_dest,
+            1024,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid magic header"), "{err}");
+        assert!(!garbage_dest.exists());
+
+        // `<4`-byte streamed payload errors cleanly, dest removed.
+        let tiny_dest = dir.join("tiny-stream.bin");
+        let err = stream_reader_to_file(
+            std::io::Cursor::new(b"MZ".as_slice()),
+            &tiny_dest,
+            1024,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("<4 bytes"), "{err}");
+        assert!(!tiny_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn radon_id_traversal_is_rejected() {
         assert!(is_valid_radon_id("hello"));
         assert!(is_valid_radon_id("hello-world_1"));
@@ -2309,6 +2463,39 @@ mod tests {
         let url = serve_once("200 OK", &format!("{hash}  asset"));
         verify_staged_binary_checksum(&client, &url, &staged).unwrap();
         assert!(staged.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn sidecar_capped_read_rejects_oversize() {
+        // Pure helper: exactly at cap is fine, cap+1 is refused.
+        let at_cap = vec![b'a'; MAX_SIDECAR_BYTES as usize];
+        assert!(read_sidecar_text_capped(std::io::Cursor::new(at_cap)).is_ok());
+        let over_cap = vec![b'a'; MAX_SIDECAR_BYTES as usize + 1];
+        let err = read_sidecar_text_capped(std::io::Cursor::new(over_cap)).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        // A normal short sidecar reads fine char-for-char.
+        let text =
+            read_sidecar_text_capped(std::io::Cursor::new(b"abc123  asset\n".as_slice())).unwrap();
+        assert_eq!(text, "abc123  asset\n");
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn oversized_sidecar_is_hard_failure_and_discards_staged_file() {
+        let dir = std::env::temp_dir().join(format!("rad-sidecar-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        std::fs::write(&staged, b"downloaded-bytes").unwrap();
+        let client = reqwest::blocking::Client::new();
+        let huge_body = "a".repeat(MAX_SIDECAR_BYTES as usize + 4096);
+        let url = serve_once("200 OK", &huge_body);
+        let err = verify_staged_binary_checksum(&client, &url, &staged).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains("refusing to apply"), "{err}");
+        assert!(!staged.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
