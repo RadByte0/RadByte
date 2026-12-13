@@ -63,6 +63,22 @@ impl NbtTag {
     }
 }
 
+/// Maximum cumulative allocation a single NBT document may cause while
+/// decoding (`16 MiB`). A tiny input can otherwise expand into a far larger
+/// in-memory tree (long lists of compound tags, arrays), so every allocation
+/// branch charges this budget before allocating.
+pub const MAX_NBT_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+
+/// Charges `bytes` against the remaining NBT allocation `budget`.
+fn charge_budget(budget: &mut usize, bytes: usize) -> Result<()> {
+    *budget = budget.checked_sub(bytes).ok_or_else(|| {
+        Error::Nbt(format!(
+            "NBT document exceeds the {MAX_NBT_ALLOC_BYTES} byte allocation budget"
+        ))
+    })?;
+    Ok(())
+}
+
 /// Decodes a Network NBT root tag (type ID followed directly by payload, no root name).
 pub fn decode_network_nbt(buf: &mut impl Buf) -> Result<NbtTag> {
     if !buf.has_remaining() {
@@ -72,7 +88,8 @@ pub fn decode_network_nbt(buf: &mut impl Buf) -> Result<NbtTag> {
     if tag_id == 0 {
         return Err(Error::Nbt("unexpected TAG_End at root".into()));
     }
-    decode_payload(buf, tag_id, 0)
+    let mut budget = MAX_NBT_ALLOC_BYTES;
+    decode_payload(buf, tag_id, 0, &mut budget)
 }
 
 /// Encodes a Network NBT root tag (type ID followed directly by payload, no root name).
@@ -91,7 +108,8 @@ pub fn decode_named_nbt(buf: &mut impl Buf) -> Result<(String, NbtTag)> {
         return Err(Error::Nbt("unexpected TAG_End at root".into()));
     }
     let name = read_nbt_string(buf)?;
-    let tag = decode_payload(buf, tag_id, 0)?;
+    let mut budget = MAX_NBT_ALLOC_BYTES;
+    let tag = decode_payload(buf, tag_id, 0, &mut budget)?;
     Ok((name, tag))
 }
 
@@ -137,7 +155,12 @@ fn ensure_remaining(buf: &impl Buf, needed: usize) -> Result<()> {
     }
 }
 
-fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> Result<NbtTag> {
+fn decode_payload(
+    buf: &mut impl Buf,
+    root_tag_id: u8,
+    initial_depth: usize,
+    budget: &mut usize,
+) -> Result<NbtTag> {
     enum Frame {
         List {
             elem_id: u8,
@@ -194,13 +217,18 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                 }
                 let len = len as usize;
                 ensure_remaining(buf, len)?;
+                charge_budget(budget, len)?;
                 let mut out = Vec::with_capacity(len);
                 for _ in 0..len {
                     out.push(buf.get_i8());
                 }
                 NbtTag::ByteArray(out)
             }
-            8 => NbtTag::String(read_nbt_string(buf)?),
+            8 => {
+                let s = read_nbt_string(buf)?;
+                charge_budget(budget, s.len())?;
+                NbtTag::String(s)
+            }
             9 => {
                 ensure_remaining(buf, 5)?;
                 let elem_id = buf.get_u8();
@@ -217,6 +245,9 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                 if len == 0 {
                     NbtTag::List(Vec::new())
                 } else {
+                    // Estimate the final element vector, not the initial
+                    // min(1024) capacity: the vector grows to `len` NbtTags.
+                    charge_budget(budget, len.saturating_mul(std::mem::size_of::<NbtTag>()))?;
                     stack.push(Frame::List {
                         elem_id,
                         remaining: len,
@@ -233,6 +264,7 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                     NbtTag::Compound(BTreeMap::new())
                 } else {
                     let pending_key = read_nbt_string(buf)?;
+                    charge_budget(budget, pending_key.len())?;
                     stack.push(Frame::Compound {
                         map: BTreeMap::new(),
                         pending_key,
@@ -249,6 +281,7 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                 }
                 let len = len as usize;
                 ensure_remaining(buf, len.saturating_mul(4))?;
+                charge_budget(budget, len.saturating_mul(4))?;
                 let mut out = Vec::with_capacity(len);
                 for _ in 0..len {
                     out.push(buf.get_i32());
@@ -263,6 +296,7 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                 }
                 let len = len as usize;
                 ensure_remaining(buf, len.saturating_mul(8))?;
+                charge_budget(budget, len.saturating_mul(8))?;
                 let mut out = Vec::with_capacity(len);
                 for _ in 0..len {
                     out.push(buf.get_i64());
@@ -306,6 +340,7 @@ fn decode_payload(buf: &mut impl Buf, root_tag_id: u8, initial_depth: usize) -> 
                         value = NbtTag::Compound(map);
                     } else {
                         let next_key = read_nbt_string(buf)?;
+                        charge_budget(budget, next_key.len())?;
                         stack.push(Frame::Compound {
                             map,
                             pending_key: next_key,
@@ -383,6 +418,26 @@ mod tests {
     use fastnbt::{ByteArray, DeOpts, IntArray, LongArray, SerOpts, Value as FastNbtValue};
 
     use super::*;
+
+    #[test]
+    fn allocation_budget_rejects_nested_list_bomb_before_allocating() {
+        // TAG_List of TAG_Byte claiming 1,048,576 elements: the estimated
+        // element vector (len * size_of::<NbtTag>()) exceeds the 16 MiB
+        // budget, so decoding is rejected up front even though the input
+        // is tiny.
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&[9, 1]);
+        buf.extend_from_slice(&1_048_576i32.to_be_bytes());
+        let err = decode_network_nbt(&mut buf).unwrap_err();
+        assert!(matches!(err, Error::Nbt(_)), "{err:?}");
+
+        // A small legitimate document still decodes.
+        let mut ok = BytesMut::new();
+        ok.extend_from_slice(&[7]); // TAG_Byte_Array
+        ok.extend_from_slice(&16i32.to_be_bytes());
+        ok.extend_from_slice(&[0u8; 16]);
+        assert!(decode_network_nbt(&mut ok).is_ok());
+    }
 
     #[test]
     fn network_nbt_roundtrip() {

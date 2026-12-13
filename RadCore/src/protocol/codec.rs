@@ -317,6 +317,172 @@ pub fn peek_raw_frame_prefix_into(
     Some(id)
 }
 
+/// Reusable raw-frame peeker with a persistent zlib inflate state.
+///
+/// The free [`peek_raw_frame_id`] / [`peek_raw_frame_prefix`] helpers build
+/// a fresh [`ZlibDecoder`] per call. `FramePeeker` instead keeps one
+/// [`flate2::Decompress`] alive and resets it for each frame, so hot paths
+/// (proxies peeking every frame) reuse the inflate state and the caller's
+/// `out` buffer across frames.
+pub struct FramePeeker {
+    decompress: flate2::Decompress,
+}
+
+impl FramePeeker {
+    /// Creates a peeker with a fresh zlib inflate state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            decompress: flate2::Decompress::new(true),
+        }
+    }
+
+    /// Peeks the packet ID of `frame` (a complete raw frame including its
+    /// length VarInt) and, when `need_prefix(id)` is non-zero, the first
+    /// payload bytes after the ID.
+    ///
+    /// Compressed frames are inflated only as far as needed: the ID VarInt
+    /// first (at most 5 bytes), then the requested payload prefix. `out` is
+    /// cleared first and receives at most `need_prefix(id)` payload bytes
+    /// (fewer at end of stream). Returns `None` when the ID cannot be read;
+    /// callers should fall back to full decode for the precise error. As
+    /// with the free peek helpers, a readable ID does not prove the whole
+    /// frame (checksum, output length) is valid.
+    pub fn peek_id_and_prefix(
+        &mut self,
+        frame: &[u8],
+        compression: Option<CompressionConfig>,
+        need_prefix: impl FnOnce(i32) -> usize,
+        out: &mut Vec<u8>,
+    ) -> Option<i32> {
+        out.clear();
+        let mut peek = frame;
+        let frame_len = VarInt::decode(&mut peek).ok()?.0;
+        if frame_len <= 0 || peek.len() < frame_len as usize {
+            return None;
+        }
+        let frame_len = frame_len as usize;
+        let Some(comp) = compression else {
+            return peek_plain_payload(&peek[..frame_len], need_prefix, out);
+        };
+        let before_data_len = peek.len();
+        let data_len = VarInt::decode(&mut peek).ok()?.0;
+        if data_len < 0 {
+            return None;
+        }
+        let data_len_bytes = before_data_len - peek.len();
+        // Clamp to this frame's bytes so the inflater never reads into a
+        // following frame buffered after it.
+        let content_len = frame_len.saturating_sub(data_len_bytes).min(peek.len());
+        if data_len == 0 {
+            return peek_plain_payload(&peek[..content_len], need_prefix, out);
+        }
+        let data_len = data_len as usize;
+        if data_len > comp.max_uncompressed_size {
+            return None;
+        }
+        self.peek_compressed(&peek[..content_len], data_len, need_prefix, out)
+    }
+
+    fn peek_compressed(
+        &mut self,
+        input: &[u8],
+        data_len: usize,
+        need_prefix: impl FnOnce(i32) -> usize,
+        out: &mut Vec<u8>,
+    ) -> Option<i32> {
+        use flate2::{FlushDecompress, Status};
+
+        self.decompress.reset(true);
+
+        // Stage 1: inflate just enough for the packet ID VarInt.
+        let mut head = [0u8; VarInt::MAX_BYTES];
+        let mut head_len = 0usize;
+        let mut consumed = 0usize;
+        loop {
+            let status = self
+                .decompress
+                .decompress(
+                    &input[consumed..],
+                    &mut head[head_len..],
+                    FlushDecompress::Sync,
+                )
+                .ok()?;
+            let next_consumed = self.decompress.total_in() as usize;
+            let next_head_len = (self.decompress.total_out() as usize).min(head.len());
+            let progressed = next_consumed > consumed || next_head_len > head_len;
+            consumed = next_consumed;
+            head_len = next_head_len;
+            if head_len == head.len() || status == Status::StreamEnd || !progressed {
+                break;
+            }
+        }
+
+        let mut id_slice: &[u8] = &head[..head_len];
+        let id = VarInt::decode(&mut id_slice).ok()?.0;
+        let id_len = head_len - id_slice.len();
+        let prefix_len = need_prefix(id);
+        if prefix_len == 0 {
+            return Some(id);
+        }
+        // Never inflate more than the frame claims to contain.
+        let prefix_len = prefix_len.min(data_len.saturating_sub(id_len));
+
+        // Bytes already inflated past the ID belong to the prefix.
+        let carry = &head[id_len..head_len];
+        let take = carry.len().min(prefix_len);
+        out.extend_from_slice(&carry[..take]);
+
+        // Stage 2: continue inflating until the prefix is complete or EOF.
+        let mut produced = head_len;
+        while out.len() < prefix_len {
+            let mut chunk = [0u8; 256];
+            let want = (prefix_len - out.len()).min(chunk.len());
+            let status = self
+                .decompress
+                .decompress(
+                    &input[consumed..],
+                    &mut chunk[..want],
+                    FlushDecompress::Sync,
+                )
+                .ok()?;
+            let next_consumed = self.decompress.total_in() as usize;
+            let next_produced = self.decompress.total_out() as usize;
+            let written = next_produced.saturating_sub(produced).min(want);
+            produced = next_produced;
+            out.extend_from_slice(&chunk[..written]);
+            let progressed = next_consumed > consumed || written > 0;
+            consumed = next_consumed;
+            if status == Status::StreamEnd || !progressed {
+                break;
+            }
+        }
+        Some(id)
+    }
+}
+
+impl Default for FramePeeker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared plain-payload peek: decode the ID VarInt, then copy the requested
+/// prefix (bounded by the payload actually present).
+fn peek_plain_payload(
+    payload: &[u8],
+    need_prefix: impl FnOnce(i32) -> usize,
+    out: &mut Vec<u8>,
+) -> Option<i32> {
+    let mut payload = payload;
+    let id = VarInt::decode(&mut payload).ok()?.0;
+    let prefix_len = need_prefix(id);
+    if prefix_len > 0 {
+        out.extend_from_slice(&payload[..prefix_len.min(payload.len())]);
+    }
+    Some(id)
+}
+
 fn decode_frame_body(
     mut frame_bytes: Bytes,
     compression: Option<CompressionConfig>,
@@ -360,7 +526,12 @@ fn decode_frame_body(
     }
 
     let mut decoder = ZlibDecoder::new(&frame_bytes[..]).take((expected_len + 1) as u64);
-    let mut decompressed = BytesMut::with_capacity(expected_len);
+    // The declared length is attacker-controlled and only checked against
+    // `max_uncompressed_size` above; never preallocate all of it up front.
+    // The buffer grows on demand while decompressing (bounded by the
+    // `take(expected_len + 1)` above), so a small frame claiming a huge
+    // length cannot force a huge allocation.
+    let mut decompressed = BytesMut::with_capacity(expected_len.min(16 * 1024));
     let mut chunk = [0u8; 4096];
 
     loop {
@@ -1068,6 +1239,200 @@ mod tests {
             peek_raw_frame_prefix_into(&[], Some(comp), 16, &mut scratch),
             None
         );
+    }
+
+    #[test]
+    fn compressed_frame_with_huge_claimed_length_is_rejected_cleanly() {
+        // A tiny valid zlib stream that decompresses to 5 bytes, framed
+        // with a Data Length claiming ~8 MB (just below the 8 MiB max).
+        // The decoder must not preallocate the claimed length; it hits EOF
+        // and rejects the length mismatch.
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(b"hello").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut body = BytesMut::new();
+        VarInt(8_000_000).encode(&mut body).unwrap();
+        body.extend_from_slice(&compressed);
+        let mut frame = BytesMut::new();
+        VarInt(i32::try_from(body.len()).unwrap())
+            .encode(&mut frame)
+            .unwrap();
+        frame.extend_from_slice(&body);
+
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 8 * 1024 * 1024,
+        };
+        assert!(matches!(
+            decode_frame_with_compression(&mut frame, DEFAULT_MAX_PACKET_SIZE, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+    }
+
+    #[test]
+    fn frame_peeker_matches_free_peek_functions() {
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 1_048_576,
+        };
+        let payload = vec![7u8; 512];
+        let mut cframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2B, &payload, &mut cframe, Some(4), None).unwrap();
+        let mut uframe = BytesMut::new();
+        encode_frame(0x2A, b"hello movement", &mut uframe).unwrap();
+        // data_len == 0 framing (below threshold).
+        let mut sframe = BytesMut::new();
+        encode_frame_with_compression_level(0x2C, b"hi", &mut sframe, Some(256), None).unwrap();
+
+        let mut peeker = FramePeeker::new();
+        let mut out = Vec::new();
+        for (frame, compression) in [
+            (&cframe[..], Some(comp)),
+            (&uframe[..], None),
+            (&sframe[..], Some(comp)),
+        ] {
+            for max_prefix in [0usize, 1, 16, 512, 1024] {
+                let expected = peek_raw_frame_prefix(frame, compression, max_prefix);
+                let id = peeker.peek_id_and_prefix(frame, compression, |_| max_prefix, &mut out);
+                assert_eq!(id, peek_raw_frame_id(frame, compression));
+                assert_eq!(id, expected.as_ref().map(|(id, _)| *id));
+                if let Some((_, prefix)) = &expected {
+                    assert_eq!(&out[..], &prefix[..], "max_prefix={max_prefix}");
+                }
+            }
+        }
+
+        // `need_prefix == 0` is consulted with the decoded ID and copies nothing.
+        let mut seen = None;
+        assert_eq!(
+            peeker.peek_id_and_prefix(
+                &cframe,
+                Some(comp),
+                |id| {
+                    seen = Some(id);
+                    0
+                },
+                &mut out
+            ),
+            Some(0x2B)
+        );
+        assert_eq!(seen, Some(0x2B));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn frame_peeker_rejects_corrupt_and_truncated_streams() {
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 1_048_576,
+        };
+        let mut peeker = FramePeeker::new();
+        let mut out = Vec::new();
+
+        let frame_with = |data_len: i32, content: &[u8]| {
+            let mut body = BytesMut::new();
+            VarInt(data_len).encode(&mut body).unwrap();
+            body.extend_from_slice(content);
+            let mut frame = BytesMut::new();
+            VarInt(i32::try_from(body.len()).unwrap())
+                .encode(&mut frame)
+                .unwrap();
+            frame.extend_from_slice(&body);
+            frame
+        };
+
+        // Corrupt zlib stream (invalid header) with a valid declared length.
+        let corrupt = frame_with(32, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            peeker.peek_id_and_prefix(&corrupt, Some(comp), |_| 16, &mut out),
+            None
+        );
+
+        // Truncated to the zlib header only: no packet ID can be read.
+        let truncated = frame_with(64, &[0x78, 0x9C]);
+        assert_eq!(
+            peeker.peek_id_and_prefix(&truncated, Some(comp), |_| 16, &mut out),
+            None
+        );
+
+        // data_len == 0 but no ID byte.
+        let empty_plain = frame_with(0, &[]);
+        assert_eq!(
+            peeker.peek_id_and_prefix(&empty_plain, Some(comp), |_| 16, &mut out),
+            None
+        );
+
+        // Claimed Data Length above max_uncompressed_size.
+        let oversized = frame_with(1_048_577, &[0x78, 0x9C]);
+        assert_eq!(
+            peeker.peek_id_and_prefix(&oversized, Some(comp), |_| 16, &mut out),
+            None
+        );
+
+        // Malformed frame length / empty input.
+        assert_eq!(
+            peeker.peek_id_and_prefix(&[0x80], None, |_| 16, &mut out),
+            None
+        );
+        assert_eq!(peeker.peek_id_and_prefix(&[], None, |_| 16, &mut out), None);
+
+        // Recovering after a failure: the peeker resets per frame.
+        let mut frame = BytesMut::new();
+        encode_frame_with_compression_level(0x2B, &[3u8; 64], &mut frame, Some(4), None).unwrap();
+        assert_eq!(
+            peeker.peek_id_and_prefix(&frame, Some(comp), |_| 8, &mut out),
+            Some(0x2B)
+        );
+        assert_eq!(&out[..], &[3u8; 8]);
+    }
+
+    #[test]
+    fn frame_peeker_stays_within_one_frame_of_a_back_to_back_buffer() {
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 1_048_576,
+        };
+        let mut wire = BytesMut::new();
+        encode_frame(0x10, b"abcd", &mut wire).unwrap();
+        encode_frame_with_compression_level(0x11, &[9u8; 128], &mut wire, Some(4), None).unwrap();
+        encode_frame(0x12, b"wxyz", &mut wire).unwrap();
+        let wire = wire.freeze();
+
+        // Recover each frame's span from its length prefix.
+        let mut spans = Vec::new();
+        let mut offset = 0usize;
+        while offset < wire.len() {
+            let mut peek = &wire[offset..];
+            let frame_len = VarInt::decode(&mut peek).unwrap().0 as usize;
+            let header_len = wire.len() - offset - peek.len();
+            spans.push((offset, offset + header_len + frame_len));
+            offset += header_len + frame_len;
+        }
+        assert_eq!(spans.len(), 3);
+
+        let mut peeker = FramePeeker::new();
+        let mut out = Vec::new();
+        for (i, &(start, end)) in spans.iter().enumerate() {
+            let compression = if i == 1 { Some(comp) } else { None };
+            // Request more prefix than this frame holds: following frames
+            // must never leak into the result.
+            let id = peeker.peek_id_and_prefix(&wire[start..end], compression, |_| 4096, &mut out);
+            assert_eq!(id, Some(0x10 + i as i32));
+            let expected: Vec<u8> = match i {
+                0 => b"abcd".to_vec(),
+                1 => vec![9u8; 128],
+                _ => b"wxyz".to_vec(),
+            };
+            assert_eq!(&out[..], &expected[..], "frame {i}");
+        }
+
+        // A slice spanning several frames still only peeks the first one.
+        assert_eq!(
+            peeker.peek_id_and_prefix(&wire, None, |_| 4096, &mut out),
+            Some(0x10)
+        );
+        assert_eq!(&out[..], b"abcd");
     }
 
     /// Packet whose body encoding mixes `chunk_mut`/`advance_mut`,
