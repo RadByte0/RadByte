@@ -60,15 +60,15 @@ The proxy and `RadServer` execute each `.wasm` module within a `wasmi` sandbox w
 | `rad_teleport_player` | `RadServer` | `(x: f64, y: f64, z: f64)` | Teleports player to coordinates `(x, y, z)`. |
 | `rad_set_block` | `RadServer` | `(x: i32, y: i32, z: i32, state_id: i32)` | Sets block state at coordinates `(x, y, z)`. |
 
-### Example WASM Radon in Rust (`wasm32-unknown-unknown` via `rad-api`)
+### Example WASM Radon in Rust (`wasm32-unknown-unknown` via `radon-abi`)
 
 ```toml
 [dependencies]
-rad-api = { path = "../RadAPI", default-features = false }
+radon-abi = { path = "../RadON/abi" }
 ```
 
 ```rust
-use rad_api::v1::wasm;
+use radon_abi::wasm;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn radon_on_login(_online_players: i32) -> i32 {
@@ -89,13 +89,21 @@ Copy `.wasm` into `radons/`, and its configuration (if needed) into `radonfigs/<
 
 ---
 
-## 3. The `RadAPI` Crate and Selective Loading (`v1`, `v2`, ...)
+## 3. The Shared ABI Crate (`radon-abi`)
 
-Shared interfaces are maintained in a dedicated library crate [`RadAPI`](../RadAPI/src/lib.rs) (`rad-api`) with Cargo features for each version:
-- `rad-api = { path = "../RadAPI", default-features = false, features = ["v1"] }` — loads **only `v1`** (ideal for lightweight `.wasm` radons).
-- `rad-api = { path = "../RadAPI", default-features = false, features = ["v2"] }` — loads **only `v2`** (reserved for future API revisions).
-- `rad_api::v1` (`API_VERSION = 1`) — `ProxyRadon`, `RadonContext`, `RadonAction`, `RadonManifest`, `RadonTarget`, `ServerRadon`, `ServerPlayerContext`, `ServerCommandAction`, `ServerEventResult`, and `rad_api::v1::wasm`.
-- `rad_api::latest` — alias to the currently active/enabled API version.
+The former `RadAPI` crate was removed during the RadON consolidation. Shared
+interfaces now live in [`RadON/abi`](../RadON/abi/src/lib.rs) (`radon-abi`),
+which is dependency-light and can be compiled into both WASM guests and hosts:
+- `radon_abi::wasm` — the `"radbyte"` import module constants and guest-side
+  helpers used by the example radons (same ABI/signatures as before).
+- `radon_abi::host` — `RadonHost` handle/vtable, capability bitflags,
+  `RadonPlugin` lifecycle and the hardened
+  `struct_size`/`api_version` validation for native plugins.
+- `radon_abi::package` — the `.radon` v2 package format (payload kind,
+  SHA-256 digest, Ed25519 signature and signer key id).
+- Host-only traits (`ProxyRadon`, `ServerRadon`, `ServerPlayerContext`,
+  `ServerCommandAction`, `ServerEventResult`) now live in the respective
+  host crates (`RadProxy/src/radon/mod.rs`, `RadVersions/v26_3/src/radon/mod.rs`).
 
 ---
 
@@ -112,3 +120,25 @@ For dynamic shared-library loading, `rad-api` exports:
 - `rad_api_abi_version() -> u32` (currently `1`)
 - `rad_api_supported_versions(out_ptr: *mut u32, cap: usize) -> usize`
 - `rad_api_package_version() -> *const c_char`
+
+---
+
+## 5. RadTools `.radon` Packaging Commands
+
+`rad-tools` (from `RadTools/`) provides the operator-side tooling for signed
+`.radon` v2 packages:
+
+- `rad-tools radon keygen <signer-id>` — generate an Ed25519 keypair and print
+  the public key in the server's `trusted_radon_keys` format
+  (`["<signer-id>:<64 hex public key>"]`); the private key seed is secret.
+- `rad-tools radon pack <payload> --id <id> --version <v> --kind wasm|native --target-os <os> --target-arch <arch> [--signer-key-id <id> --key-hex|--key-file <key>] [--out <file.radon>]` — build a package; without a key it writes an **unsigned** v2 package and warns.
+- `rad-tools radon sign <file.radon> --signer-key-id <id> (--key-hex|--key-file <key>)` — sign in place, upgrading v1 packages to v2.
+- `rad-tools radon verify <file.radon> [--trusted-key <id:pubkey-hex> ...]` — show format, id, signer id, content SHA-256 and trust verdict. A signature without a supplied trust key is reported as UNVERIFIED; a content-digest mismatch or failed signature verification exits non-zero.
+
+`.radon` v2 payloads are signed with Ed25519 over the signer key id and a
+SHA-256 content digest; hosts validate both the digest and the signature
+against `trusted_radon_keys` before loading. Native payloads additionally
+require the server opt-in `allow_native_radons = true` (default `false`) and a
+matching entry in `trusted_radon_keys`; unsigned or untrusted packages fail
+closed. See the [RadByte operations guide](OPERATIONS.md) for release-level
+integrity verification.

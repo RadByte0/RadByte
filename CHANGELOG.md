@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rad-tools radon keygen|pack|sign|verify` for generating Ed25519 signer keys, packing `.radon` packages, signing them (v1 -> v2 upgrade), and verifying signatures/content digests against trusted signer keys.
+
 ### Changed
+
+- Release integrity now ships a single `SHA256SUMS` manifest instead of per-asset `.sha256` sidecars. Auto-update and the Pterodactyl eggs verify the exact asset entry and fail closed on a missing manifest/entry or digest mismatch; tags `<= 0.17.0` keep the legacy sidecar fallback and `>= 0.17.1` require the manifest. An optional `SHA256SUMS.sig` (Ed25519 over the manifest) is published when a release signing key is configured.
 
 ### Fixed
 

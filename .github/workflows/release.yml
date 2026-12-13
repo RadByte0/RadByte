@@ -172,14 +172,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md
-          for f in release-assets/*; do
-            [ -f "$f" ] || continue
-            case "$f" in *.sha256) continue;; esac
-            # macOS runners ship shasum, not GNU sha256sum.
-            hash=$(sha256sum "$f" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$f" | awk '{print $1}')
-            printf '%s  %s\n' "$hash" "$(basename "$f")" > "$f.sha256"
-          done
+          # Legal notices are uploaded once by create-release; sidecars are
+          # replaced by the single SHA256SUMS produced by the checksums job.
+          rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md release-assets/*.sha256
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
       - name: Upload assets to GitHub Release (Windows)
         if: ${{ startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows' }}
@@ -188,11 +183,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Remove-Item release-assets\LICENSE-MIT, release-assets\LICENSE-APACHE, release-assets\NOTICE, release-assets\THIRD_PARTY_NOTICES.md -ErrorAction SilentlyContinue
-          Get-ChildItem release-assets -File | Where-Object { $_.Name -notlike '*.sha256' } | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            [System.IO.File]::WriteAllText("$($_.FullName).sha256", "$hash  $($_.Name)`n")
-          }
-          gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets).FullName --clobber
+          Remove-Item release-assets\*.sha256 -ErrorAction SilentlyContinue
+          gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets -File).FullName --clobber
 
   build-radbridge:
     name: Build RadBridge JAR
@@ -217,8 +209,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
-          sha256sum "$jar" | awk -v name="$(basename "$jar")" '{print $1"  "name}' > "$jar.sha256"
-          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$jar" "$jar.sha256" --clobber
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$jar" --clobber
       - name: Publish RadBridge to Modrinth
         # Never block the GitHub release (draft -> publish) on Modrinth.
         continue-on-error: true
@@ -287,9 +278,74 @@ jobs:
           fi
           jq -r '"Published Modrinth version " + .id' "$resp"
 
+  checksums:
+    name: Build SHA256SUMS release manifest
+    needs: [build, build-radbridge]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release upload of SHA256SUMS / SHA256SUMS.sig
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download release assets and build SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME#refs/tags/}"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" --dir release-assets --clobber
+          (
+            cd release-assets
+            export LC_ALL=C # bytewise glob order matches the Rust generator's sort
+            # Defense in depth: never republish legacy sidecars or a stale manifest.
+            rm -f -- *.sha256 SHA256SUMS SHA256SUMS.sig
+            : > SHA256SUMS
+            for f in *; do
+              [ -f "$f" ] || continue
+              case "$f" in
+                LICENSE-MIT|LICENSE-APACHE|NOTICE|THIRD_PARTY_NOTICES.md|SHA256SUMS|SHA256SUMS.sig|*.sha256) continue ;;
+              esac
+              sha256sum -- "$f" >> SHA256SUMS
+            done
+          )
+          test -s release-assets/SHA256SUMS || { echo "::error::No release assets to hash"; exit 1; }
+          cat release-assets/SHA256SUMS
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256SUMS --clobber
+      - name: Detect optional release signing key
+        # GitHub Actions forbids the `secrets` context in `if:` expressions,
+        # so expose presence through a step output instead.
+        id: signing
+        env:
+          SIGNING_KEY: ${{ secrets.RADBYTE_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No release signing key configured; skipping SHA256SUMS.sig (optional)"
+          fi
+      - name: Sign SHA256SUMS with Ed25519 (optional)
+        if: steps.signing.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_KEY: ${{ secrets.RADBYTE_RELEASE_SIGNING_KEY }}
+        run: |
+          tag="${GITHUB_REF_NAME#refs/tags/}"
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          # RADBYTE_RELEASE_SIGNING_KEY is a PEM-encoded Ed25519 private key.
+          printf '%s' "$SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+          # -rawin: Ed25519 signs the file bytes directly; 64-byte signature.
+          openssl pkeyutl -sign -inkey "$key" -rawin \
+            -in release-assets/SHA256SUMS -out release-assets/SHA256SUMS.sig
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256SUMS.sig --clobber
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build, build-radbridge]
+    needs: [build, build-radbridge, checksums]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:

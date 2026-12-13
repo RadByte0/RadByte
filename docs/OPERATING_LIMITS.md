@@ -38,13 +38,15 @@
 - Guests run under fuel (`WASM_HOOK_FUEL = 100 000` per hook) and 16 MiB memory limits, a 32 MiB `.wasm` file cap, and per-hook action budgets (≤64 actions, ≤4 broadcasts). Wall-clock deadlines are cooperative (host calls check 100 ms proxy / 50 ms server and trap on expiry — wasmi 0.40 has no epoch interruption).
 - Optional per-radon `fail_closed_hooks = true` (or env `RADBYTE_RADON_FAIL_CLOSED=1`): trapped/fuel-exhausted hooks deny/cancel instead of allowing. Absent exports still allow.
 - Server guests can declare `capabilities = ["chat", "broadcast", "teleport", "world_write"]` in their radonfig; with no key they keep legacy full access (load-time warning), with a key (even empty) enforcement is strict. `rad_set_block` is restricted to already-loaded chunks and valid registry states.
-- `.radon` packages are validated but **not executed** anywhere (no signature in the format yet); `.wasm` guests have no filesystem/network/env access.
+- `.radon` v2 packages carry a content SHA-256 and an optional Ed25519 signature (signer key id + digest) checked by RadTools/hosts; native payloads run only when `allow_native_radons = true` and the signer is listed in `trusted_radon_keys`; `.wasm` guests have no filesystem/network/env access.
 
 ### Updates & supply chain
-- Auto-update is fail-closed: missing/unparsable/mismatching `.sha256` sidecar (≤4096 bytes read) refuses the update; staged binaries are re-verified at apply time, downgrades are refused (strict semver-newer), and radon ids are sanitized (`^[A-Za-z0-9_-]+$`). RadServer version/RadAPI downloads verify against the *new* release sidecar before rename.
-- **Residual risk:** releases are not yet cryptographically signed — integrity rests on TLS + the same-channel SHA256 sidecar. Signing (Ed25519) is planned (plan item 4.1) and needs an owner key ceremony.
+- Auto-update is fail-closed for new releases: staged binaries are verified against the release `SHA256SUMS` manifest (`<64hex>  <filename>`) and re-verified at apply time; a missing/unparsable/oversized manifest, a missing entry, or a digest mismatch discards the staged file. Downgrades are refused (strict semver-newer), radon ids are sanitized (`^[A-Za-z0-9_-]+$`), and an optional `SHA256SUMS.sig` (Ed25519 over the manifest, published only when a release signing key is configured) authenticates the digests themselves.
+- **Legacy fallback:** tags `<= 0.17.0` shipped only per-asset `.sha256` sidecars and no manifest; the updater keeps that sidecar path for those tags (unparsable tags require the manifest). New releases no longer publish per-asset sidecars, and `>= 0.17.1` requires `SHA256SUMS`.
+- **Native Radons:** `allow_native_radons = false` by default. A signed native `.radon` payload is skipped even when correctly signed until an operator opts in and lists the signer as `trusted_radon_keys = ["<key-id>:<64 hex Ed25519 public key>"]`; unsigned or untrusted packages fail closed.
+- **Residual risk:** release signing (`SHA256SUMS.sig`) awaits an owner key ceremony (plan item 4.1). Until a signing key is configured, integrity rests on TLS plus the same-channel SHA256 manifest rather than a cryptographic signature.
 - `cargo deny check` runs in CI (`advisories ok` with one justified exception: `url` RUSTSEC-2026-0592, fix needs a newer rustc than the pinned 1.100.1, and `Url::origin()` is never called on untrusted input). `rsa` was upgraded to 0.10 for RUSTSEC-2023-0071 (Marvin timing).
-- Pterodactyl eggs verify the downloaded binary against its `.sha256` sidecar before install and reject `..`/invalid characters in `RADBYTE_VERSION`.
+- Pterodactyl eggs verify the downloaded binary against the release `SHA256SUMS` manifest before install (exact asset line, with `.exe` on Windows targets), fail closed on a missing entry or mismatch, and reject `..`/invalid characters in `RADBYTE_VERSION`.
 
 ### Metrics & status endpoints
 - `/metrics` on all three services accepts an optional `metrics_token` (`Authorization: Bearer …`, constant-time compare, header/scheme case-insensitive); `/health` stays open. Non-loopback metrics binds without a token log a warning. Limbo metrics connections are semaphore-capped (16) with 5 s write timeouts.
@@ -60,6 +62,6 @@
 ## 3. Unresolved Issues / Pending External Verification
 1. **Real Minecraft Java 26.3 client verification (`[!]`):** Automated E2E tests use headless MC 777 wire clients (including a compressed-path e2e); live playtesting with the official 26.3 client and a legitimate Mojang account is still pending.
 2. **Native Linux test run:** full workspace `cargo test` on a native Linux host/CI is pending (CI runs ubuntu + windows).
-3. **Release signing:** Ed25519 signing of release artifacts (plan 4.1) awaits an owner key ceremony; until then update integrity is TLS + same-channel SHA256 only.
+3. **Release signing:** Ed25519 signing of `SHA256SUMS` via an optional `SHA256SUMS.sig` (plan 4.1) awaits an owner key ceremony; until then update integrity is TLS + same-channel SHA256 manifest only.
 4. **Provenance audit:** Open redistribution questions documented in [docs/PROVENANCE_CLEAN_ROOM.md](PROVENANCE_CLEAN_ROOM.md) must be resolved before public binary/data redistribution.
 5. **Gameplay scope:** See [docs/GAMEPLAY_LIMITATIONS.md](GAMEPLAY_LIMITATIONS.md) for partial and unsupported vanilla 26.3 systems.

@@ -12,6 +12,7 @@ use rad_core::app::launcher::{LauncherKind, format_version_line, parse_launcher_
 fn usage() -> &'static str {
     "Usage: rad-tools stage-release <target> [build-directory] [output-directory]\n\
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
+     rad-tools sha256sums <assets-directory> [out-file]\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
      rad-tools radon keygen <signer-id>\n\
@@ -59,6 +60,14 @@ fn run() -> Result<(), String> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("release-assets"));
             release::stage(target, &build, &out)
+        }
+        "sha256sums" if (2..=3).contains(&args.len()) => {
+            let assets = PathBuf::from(&args[1]);
+            let out = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| assets.join("SHA256SUMS"));
+            release::write_sha256sums(&assets, &out)
         }
         "release-notes" if (3..=5).contains(&args.len()) => {
             let repo = args[1].to_str().ok_or("Repository must be UTF-8")?;

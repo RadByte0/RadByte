@@ -45,3 +45,33 @@ Each service exposes an optional HTTP endpoint when `metrics_bind_addr` is set (
   - `auto-update-auto-restart=true` — Enables automatic clean shutdown, self-update, and restart once an update is staged.
   - `auto-update-max-players=0` — Maximum online players allowed for automatic restart (e.g. `0` for empty only, or `10` to update when `<= 10` players are online; if more players are online, the launcher waits until player count drops to `<=` this threshold).
   - `auto-update-delay-secs=300` — Seconds to wait after staging an update before triggering automatic restart. On `RadServer`, the world and playerdata are saved cleanly before restarting.
+
+### Release Integrity Verification (`SHA256SUMS`)
+
+New RadByte releases ship a single `SHA256SUMS` manifest next to the binaries.
+Every line uses the standard `sha256sum` text format:
+`<64 hex digits>  <filename>` (two spaces, then the exact bare release-asset
+name, e.g. `rad-server-x86_64-unknown-linux-gnu`). When a release signing key
+is configured, the release also includes an optional `SHA256SUMS.sig`: an
+Ed25519 signature over the manifest bytes, which authenticates the digests
+themselves rather than only the downloaded binary.
+
+Operators can verify a downloaded asset manually (substitute the asset name
+for your service/target; Windows assets end in `.exe`):
+
+```bash
+curl -fsSL "${BASE_URL}/SHA256SUMS" -o SHA256SUMS
+LINE=$(grep "  rad-server-x86_64-unknown-linux-gnu$" SHA256SUMS)
+[ -n "$LINE" ] || { echo "missing SHA256SUMS entry"; exit 1; }
+printf '%s\n' "$LINE" | sha256sum -c -
+```
+
+The Pterodactyl eggs in `deploy/` automate this check (including the `.exe`
+suffix for Windows targets) and fail the install if the entry is absent or the
+digest mismatches. The built-in auto-updater is likewise fail-closed: a
+missing, malformed, or mismatching digest discards the staged binary.
+
+**Compatibility:** `v0.17.0` and earlier were published with per-asset
+`*.sha256` sidecars and no manifest. The auto-updater falls back to those
+sidecars for tags `<= 0.17.0`, and requires `SHA256SUMS` for `>= 0.17.1`
+(and for unparsable tags). Do not expect a manifest on old releases.
