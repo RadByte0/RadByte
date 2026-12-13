@@ -8,8 +8,9 @@ use rad_core::auto_update::{
     apply_staged_binary_and_restart, check_and_stage_launcher_update, check_and_update_radons,
     cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
     format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
-    is_auto_update_radapi_enabled, is_auto_update_radons_enabled, spawn_launcher_update_watcher,
-    stage_binary_update_from_reader, stream_reader_to_file, verify_staged_binary_checksum,
+    is_auto_update_radapi_enabled, is_auto_update_radons_enabled, should_update_to_tag,
+    spawn_launcher_update_watcher, stage_binary_update_from_reader, stream_reader_to_file,
+    verify_pre_staged_update, verify_staged_binary_checksum,
 };
 
 fn release_repo() -> &'static str {
@@ -92,9 +93,21 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
                     }
                     Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
                         Ok(()) => {
-                            tracing::info!(tag = %latest_tag, "auto-updated RadProxy; restarting");
-                            if let Err(e) = apply_staged_binary_and_restart() {
-                                tracing::warn!(error = %e, "RadProxy self-update failed");
+                            // Re-verify at apply time (§1.4) before applying.
+                            match verify_pre_staged_update(
+                                concat!("RadProxy/", env!("CARGO_PKG_VERSION")),
+                                "rad-proxy",
+                                repo,
+                            ) {
+                                Ok(()) => {
+                                    tracing::info!(tag = %latest_tag, "auto-updated RadProxy; restarting");
+                                    if let Err(e) = apply_staged_binary_and_restart() {
+                                        tracing::warn!(error = %e, "RadProxy self-update failed");
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "RadProxy apply-time verification failed; not applying")
+                                }
                             }
                         }
                         Err(e) => {
@@ -114,7 +127,8 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path) {
     let current_api_tag = std::fs::read_to_string(&api_tag_marker).unwrap_or_default();
     if is_auto_update_radapi_enabled(cfg_path)
         && api_dir.is_dir()
-        && current_api_tag.trim() != latest_tag
+        // §4.3 anti-downgrade: strictly newer tags only.
+        && should_update_to_tag(current_api_tag.trim(), latest_tag.trim())
         && let (Ok(asset), Ok(local_name)) = (api_release_asset_name(1), api_library_filename(1))
     {
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");

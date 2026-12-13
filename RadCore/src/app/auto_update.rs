@@ -76,6 +76,35 @@ pub fn is_newer_version(latest_tag: &str, current_version: &str) -> bool {
     }
 }
 
+/// Returns `true` when a component update to `latest_tag` should proceed.
+///
+/// Anti-downgrade gate (§4.3): only a strictly newer SemVer proceeds.
+/// If `latest_tag` does not parse, no update ever proceeds. If the
+/// *current* tag is empty or unparsable (e.g. no `.release_tag` marker
+/// yet, a first install), an update is allowed as long as `latest_tag`
+/// parses, since there is no known version to downgrade from.
+#[must_use]
+pub fn should_update_to_tag(current_tag: &str, latest_tag: &str) -> bool {
+    if parse_semver(latest_tag).is_none() {
+        return false;
+    }
+    if parse_semver(current_tag).is_none() {
+        return true;
+    }
+    is_newer_version(latest_tag, current_tag)
+}
+
+/// Returns `true` when `id` is safe to use as a file-name stem
+/// (`^[A-Za-z0-9_-]+$`, §4.4). Rejects path traversal such as
+/// `../../x` before any path is built from a Radon `id`.
+#[must_use]
+pub fn is_valid_radon_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Extracts the release tag from a resolved GitHub release URL (`/releases/tag/<tag>`).
 #[must_use]
 pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
@@ -269,6 +298,19 @@ pub fn scan_radon_github_targets(radons_dir: &Path) -> Vec<RadonUpdateTarget> {
                 .or(repository.as_deref())
                 .and_then(parse_github_repo),
         ) {
+            // §4.4: the `id` becomes a file name (`{id}.wasm`); reject
+            // traversal ids (`../../x`) before any path is built from it.
+            if !is_valid_radon_id(&id) {
+                // `tracing` is only available with the `updater` feature,
+                // which this (ungated) scan function must not require.
+                #[cfg(feature = "updater")]
+                tracing::warn!(
+                    radon_id = %id,
+                    manifest = %path.display(),
+                    "rejecting Radon update target with unsafe id"
+                );
+                continue;
+            }
             targets.push(RadonUpdateTarget {
                 id,
                 version,
@@ -905,6 +947,46 @@ pub fn promoted_in_process() -> bool {
     PROMOTED_IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Fail-closed verification of a pre-staged launcher update
+/// (`<current_exe>.new`) at apply time (§1.4), mirroring the
+/// `verify_pre_staged_update` pattern already used by RadProxy's
+/// `main.rs`: the tag recorded at staging time selects the release
+/// asset, whose `.sha256` sidecar must verify (removing the
+/// staged file on any failure). A missing recorded tag, an
+/// unavailable client/target, or a failed/missing sidecar is an
+/// `Err` — callers must not apply the staged binary in that case.
+///
+/// Returns `Ok` without touching the network when this process
+/// already promoted (and thus verified) the staged binary.
+#[cfg(feature = "updater")]
+pub fn verify_pre_staged_update(
+    user_agent: &str,
+    asset_prefix: &str,
+    repo: &str,
+) -> Result<(), String> {
+    if promoted_in_process() {
+        return Ok(());
+    }
+    let (_, staged_path, _) = staged_update_paths()?;
+    if !staged_path.is_file() {
+        return Err("No staged update binary found".into());
+    }
+    let Some(tag) = staged_binary_update_tag() else {
+        return Err("staged update has no recorded tag; refusing unverified apply".into());
+    };
+    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let exe_ext = if cfg!(windows) { ".exe" } else { "" };
+    let asset = format!("{asset_prefix}-{target}{exe_ext}");
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| e.to_string())?;
+    verify_staged_binary_checksum(&client, &url, &staged_path)
+}
+
 /// Atomically promotes a staged `.new` binary into the running executable path on disk,
 /// returning the updated executable path without restarting the process.
 pub fn promote_staged_binary_on_disk() -> Result<std::path::PathBuf, String> {
@@ -1101,6 +1183,17 @@ pub fn check_and_update_radons(
 ) -> bool {
     let mut updated_any = false;
     for target in scan_radon_github_targets(radons_dir) {
+        // Defense in depth (§4.4): `scan_radon_github_targets` already
+        // rejects unsafe ids, but never build a destination path from
+        // an unsanitized id here either.
+        if !is_valid_radon_id(&target.id) {
+            tracing::warn!(
+                radon_id = %target.id,
+                repo = %target.repo,
+                "skipping Radon auto-update with unsafe id"
+            );
+            continue;
+        }
         if let Ok(latest_tag) = fetch_latest_release_tag(api_client, &target.repo)
             && is_newer_version(&latest_tag, &target.version)
         {
@@ -1396,22 +1489,12 @@ pub fn run_manual_launcher_update(
     repo: &str,
 ) -> Result<bool, String> {
     if has_staged_binary_update() {
-        // Verify a pre-staged binary (possibly staged by an older build
-        // or another launcher path) before applying it.
-        if let Ok(dl_client) = reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .user_agent(user_agent)
-            .build()
-            && let Some(tag) = staged_binary_update_tag()
-            && let Ok((target, _, _)) = crate::api_runtime::api_target_info()
-            && let Ok((_, staged_path, _)) = staged_update_paths()
-        {
-            let exe_ext = if cfg!(windows) { ".exe" } else { "" };
-            let asset = format!("{asset_prefix}-{target}{exe_ext}");
-            let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
-            verify_staged_binary_checksum(&dl_client, &url, &staged_path)?;
-        }
+        // Fail closed (§1.4): verify a pre-staged binary (possibly
+        // staged by an older build or another launcher path) before
+        // applying it. If the tag/client is unavailable or the
+        // sidecar check fails, `verify_pre_staged_update` errors and
+        // the staged binary is NOT applied.
+        verify_pre_staged_update(user_agent, asset_prefix, repo)?;
         tracing::info!(
             launcher = launcher_name,
             "applying staged update and restarting..."
@@ -1432,6 +1515,9 @@ pub fn run_manual_launcher_update(
                 version = %tag,
                 "downloaded update; restarting..."
             );
+            // Re-verify at apply time (§1.4), not only at staging:
+            // the staged file may have been replaced since download.
+            verify_pre_staged_update(user_agent, asset_prefix, repo)?;
             apply_staged_binary_and_restart()?;
             Ok(true)
         }
@@ -1456,9 +1542,10 @@ pub fn run_manual_launcher_update(
 }
 
 /// Verifies a freshly staged update binary against its `<asset>.sha256`
-/// sidecar when the release publishes one. A present-but-mismatching
-/// checksum is a hard failure (staged file removed); a missing sidecar
-/// (older releases) only logs a warning for backward compatibility.
+/// sidecar. Fail-closed (§1.4, interim until Ed25519 signing in §4.1):
+/// a missing, unparsable, or unreachable sidecar is a hard failure,
+/// as is a checksum mismatch. On any failure the staged file is
+/// removed so a later check never applies an unverified binary.
 #[cfg(feature = "updater")]
 pub fn verify_staged_binary_checksum(
     dl_client: &reqwest::blocking::Client,
@@ -1469,23 +1556,30 @@ pub fn verify_staged_binary_checksum(
     use std::io::Read;
 
     let sidecar_url = format!("{asset_url}.sha256");
-    let expected = dl_client
+    let sidecar_text = match dl_client
         .get(&sidecar_url)
         .send()
         .and_then(|r| r.error_for_status())
-        .ok()
-        .and_then(|r| r.text().ok())
-        .and_then(|text| {
-            text.split_whitespace()
-                .next()
-                .map(str::to_ascii_lowercase)
-                .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-    if expected.is_none() {
-        tracing::warn!(%sidecar_url, "no usable sha256 sidecar for update asset; continuing without checksum verification");
-    }
+        .and_then(|r| r.text())
+    {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = std::fs::remove_file(staged_path);
+            return Err(format!(
+                "failed to fetch sha256 sidecar {sidecar_url}: {e}; refusing to apply unverified update"
+            ));
+        }
+    };
+    let expected = sidecar_text
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_lowercase)
+        .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
     let Some(expected) = expected else {
-        return Ok(());
+        let _ = std::fs::remove_file(staged_path);
+        return Err(format!(
+            "no usable sha256 sidecar at {sidecar_url}; refusing to apply unverified update"
+        ));
     };
     // Any verification failure discards the staged binary, so a later
     // check never applies an unverified file left behind.
@@ -1584,6 +1678,12 @@ pub fn check_and_stage_launcher_detailed_with_clients(
             .map_err(|e| format!("failed to download {url}: {e}"))?;
         let staged_path =
             stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&ready_tag))?;
+        verify_staged_binary_checksum(dl_client, &url, &staged_path)?;
+    } else {
+        // A binary staged by an earlier check is re-verified before
+        // it is reported ready to apply (§1.4): it may have been
+        // replaced or tampered with since it was staged.
+        let (_, staged_path, _) = staged_update_paths()?;
         verify_staged_binary_checksum(dl_client, &url, &staged_path)?;
     }
     Ok(UpdateCheckOutcome::Staged { tag: ready_tag })
@@ -2065,6 +2165,151 @@ mod tests {
                 tag: "v0.12.3".into()
             }
         );
+    }
+
+    #[test]
+    fn should_update_to_tag_rejects_downgrade_equal_and_unparsable_latest() {
+        assert!(should_update_to_tag("v0.7.18", "v0.7.20"));
+        assert!(!should_update_to_tag("v0.7.20", "v0.7.20")); // equal: no-op
+        assert!(!should_update_to_tag("v0.7.20", "v0.7.18")); // downgrade: no-op
+        assert!(!should_update_to_tag("v0.7.20", "nightly")); // unparsable latest
+        assert!(!should_update_to_tag("", "nightly"));
+        // No recorded current tag (first install): allowed only when
+        // the latest tag parses.
+        assert!(should_update_to_tag("", "v0.7.20"));
+        assert!(should_update_to_tag("unknown", "v0.7.20"));
+    }
+
+    #[test]
+    fn radon_id_traversal_is_rejected() {
+        assert!(is_valid_radon_id("hello"));
+        assert!(is_valid_radon_id("hello-world_1"));
+        assert!(!is_valid_radon_id(""));
+        assert!(!is_valid_radon_id("../../x"));
+        assert!(!is_valid_radon_id("a/b"));
+        assert!(!is_valid_radon_id("a\\b"));
+        assert!(!is_valid_radon_id("a.b"));
+
+        let dir = std::env::temp_dir().join(format!("rad-radon-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("evil.toml"),
+            "id = \"../../evil\"\nversion = \"0.1.0\"\ngithub = \"https://github.com/RadByte0/EvilRadon\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("good.toml"),
+            "id = \"good\"\nversion = \"0.1.0\"\ngithub = \"https://github.com/RadByte0/GoodRadon\"\n",
+        )
+        .unwrap();
+        let targets = scan_radon_github_targets(&dir);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "good");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Serves a single canned HTTP response (status + body) for one request.
+    #[cfg(feature = "updater")]
+    fn serve_once(status: &str, body: &str) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_owned();
+        let body = body.to_owned();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/asset")
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn missing_sidecar_is_hard_failure_and_discards_staged_file() {
+        let dir = std::env::temp_dir().join(format!("rad-sidecar-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        std::fs::write(&staged, b"downloaded-bytes").unwrap();
+        let client = reqwest::blocking::Client::new();
+        let url = serve_once("404 Not Found", "not found");
+        let err = verify_staged_binary_checksum(&client, &url, &staged).unwrap_err();
+        assert!(err.contains("refusing to apply"), "{err}");
+        assert!(!staged.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn unparsable_sidecar_is_hard_failure_and_discards_staged_file() {
+        let dir = std::env::temp_dir().join(format!("rad-sidecar-garbage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        std::fs::write(&staged, b"downloaded-bytes").unwrap();
+        let client = reqwest::blocking::Client::new();
+        let url = serve_once("200 OK", "not-a-hash");
+        let err = verify_staged_binary_checksum(&client, &url, &staged).unwrap_err();
+        assert!(err.contains("no usable sha256 sidecar"), "{err}");
+        assert!(!staged.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn tampered_staged_file_fails_verification() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("rad-sidecar-tamper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        let good_bytes = b"good-bytes";
+        std::fs::write(&staged, b"tampered-bytes").unwrap();
+        let good_hash = Sha256::digest(good_bytes)
+            .iter()
+            .fold(String::new(), |mut acc, b| {
+                use std::fmt::Write;
+                let _ = write!(acc, "{b:02x}");
+                acc
+            });
+        let client = reqwest::blocking::Client::new();
+        let url = serve_once("200 OK", &format!("{good_hash}  asset"));
+        let err = verify_staged_binary_checksum(&client, &url, &staged).unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert!(!staged.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn valid_sidecar_verifies_and_keeps_staged_file() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("rad-sidecar-valid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        let bytes = b"exact-downloaded-bytes";
+        std::fs::write(&staged, bytes).unwrap();
+        let hash = Sha256::digest(bytes)
+            .iter()
+            .fold(String::new(), |mut acc, b| {
+                use std::fmt::Write;
+                let _ = write!(acc, "{b:02x}");
+                acc
+            });
+        let client = reqwest::blocking::Client::new();
+        let url = serve_once("200 OK", &format!("{hash}  asset"));
+        verify_staged_binary_checksum(&client, &url, &staged).unwrap();
+        assert!(staged.is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

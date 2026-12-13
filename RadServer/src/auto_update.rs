@@ -75,9 +75,21 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
                     }
                     Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
                         Ok(()) => {
-                            tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
-                            if let Err(e) = apply_staged_binary_and_restart() {
-                                tracing::warn!(error = %e, "RadServer self-update failed");
+                            // Re-verify at apply time (§1.4) before applying.
+                            match verify_pre_staged_update(
+                                concat!("RadServer/", env!("CARGO_PKG_VERSION")),
+                                "rad-server",
+                                repo,
+                            ) {
+                                Ok(()) => {
+                                    tracing::info!(tag = %latest_tag, "auto-updated RadServer; restarting");
+                                    if let Err(e) = apply_staged_binary_and_restart() {
+                                        tracing::warn!(error = %e, "RadServer self-update failed");
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "RadServer apply-time verification failed; not applying")
+                                }
                             }
                         }
                         Err(e) => {
@@ -101,7 +113,9 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     let current_ver_tag = std::fs::read_to_string(&tag_marker).unwrap_or_default();
     if is_auto_update_versions_enabled(cfg_path)
         && manifest_path.is_file()
-        && current_ver_tag.trim() != latest_tag
+        // §4.3 anti-downgrade: strictly newer tags only (a missing
+        // marker counts as unknown and may update to a parsable latest).
+        && should_update_to_tag(current_ver_tag.trim(), latest_tag.trim())
         && let Ok(raw) = std::fs::read_to_string(&manifest_path)
         && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw)
     {
@@ -112,17 +126,54 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
             .send()
             .and_then(|r| r.error_for_status())
         {
+            let content_length = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
             let lib_path = ver_dir.join(&asset);
-            if let Ok((size_bytes, sha256)) =
-                download_stream_to_file(resp, &lib_path, 64 * 1024 * 1024, false)
-            {
-                json["library"]["path"] = serde_json::Value::String(asset);
-                json["library"]["size_bytes"] = serde_json::Value::from(size_bytes);
-                json["library"]["sha256"] = serde_json::Value::String(sha256);
-                if let Ok(updated) = serde_json::to_string_pretty(&json) {
-                    let _ = std::fs::write(&manifest_path, updated);
-                    let _ = std::fs::write(&tag_marker, &latest_tag);
-                    tracing::info!(version = %active_ver, tag = %latest_tag, "auto-updated version library");
+            // §1.3: download to a staging file, verify against the
+            // release sidecar, and only then rename into place. The
+            // manifest hash below is taken from the verified staged
+            // file (before the rename), never self-pinned from an
+            // unverified download written straight to `lib_path`.
+            let staging = lib_path.with_extension("download");
+            match stream_reader_to_file(resp, &staging, 64 * 1024 * 1024, false) {
+                Ok((size_bytes, sha256)) => {
+                    if content_length.is_some_and(|expected| expected != size_bytes) {
+                        let _ = std::fs::remove_file(&staging);
+                        tracing::warn!(
+                            version = %active_ver, tag = %latest_tag,
+                            expected = ?content_length, got = size_bytes,
+                            "version library size mismatch; keeping previous library"
+                        );
+                    } else {
+                        match verify_staged_binary_checksum(&dl_client, &url, &staging) {
+                            Ok(()) => match std::fs::rename(&staging, &lib_path) {
+                                Ok(()) => {
+                                    json["library"]["path"] = serde_json::Value::String(asset);
+                                    json["library"]["size_bytes"] =
+                                        serde_json::Value::from(size_bytes);
+                                    json["library"]["sha256"] = serde_json::Value::String(sha256);
+                                    if let Ok(updated) = serde_json::to_string_pretty(&json) {
+                                        let _ = std::fs::write(&manifest_path, updated);
+                                        let _ = std::fs::write(&tag_marker, &latest_tag);
+                                        tracing::info!(version = %active_ver, tag = %latest_tag, "auto-updated version library");
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&staging);
+                                    tracing::warn!(error = %e, "failed to install verified version library");
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(error = %e, "version library checksum verification failed; keeping previous library");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "version library download failed; keeping previous library");
                 }
             }
         }
@@ -134,7 +185,8 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     let current_api_tag = std::fs::read_to_string(&api_tag_marker).unwrap_or_default();
     if is_auto_update_radapi_enabled(cfg_path)
         && api_dir.is_dir()
-        && current_api_tag.trim() != latest_tag
+        // §4.3 anti-downgrade: strictly newer tags only.
+        && should_update_to_tag(current_api_tag.trim(), latest_tag.trim())
         && let (Ok(asset), Ok(local_name)) = (api_release_asset_name(1), api_library_filename(1))
     {
         let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
@@ -144,9 +196,25 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
             .and_then(|r| r.error_for_status())
         {
             let dest = api_dir.join(local_name);
-            if download_stream_to_file(resp, &dest, 32 * 1024 * 1024, false).is_ok() {
-                let _ = std::fs::write(&api_tag_marker, &latest_tag);
-                tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
+            // §1.3, mirroring RadProxy: stage, verify, then rename —
+            // a checksum failure leaves the previous runtime untouched.
+            let staging = dest.with_extension("download");
+            if stream_reader_to_file(resp, &staging, 32 * 1024 * 1024, false).is_ok() {
+                match verify_staged_binary_checksum(&dl_client, &url, &staging) {
+                    Ok(()) => match std::fs::rename(&staging, &dest) {
+                        Ok(()) => {
+                            let _ = std::fs::write(&api_tag_marker, &latest_tag);
+                            tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&staging);
+                            tracing::warn!(error = %e, "failed to install verified RadAPI runtime");
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(error = %e, "RadAPI runtime checksum verification failed; keeping previous runtime");
+                    }
+                }
             }
         }
     }
@@ -156,7 +224,10 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     }
 }
 
-use rad_core::auto_update::{stage_binary_update_from_reader, verify_staged_binary_checksum};
+use rad_core::auto_update::{
+    should_update_to_tag, stage_binary_update_from_reader, stream_reader_to_file,
+    verify_pre_staged_update, verify_staged_binary_checksum,
+};
 
 /// Download to a file with SHA256 verification
 fn download_stream_to_file<R: std::io::Read>(
@@ -478,7 +549,17 @@ fn download_library_with_backoff(
                         continue;
                     }
 
-                    // Validate SHA256 if provided (can be empty for new releases during rollout)
+                    // A missing/empty pin in the local manifest is possible for
+                    // operator-supplied local packages. That alone no longer
+                    // trusts the download: this is a downloaded update, so the
+                    // sidecar check below is mandatory either way.
+                    if expected_sha256.is_none_or(str::is_empty) {
+                        tracing::warn!(
+                            asset = %asset,
+                            "no pinned SHA256 in local manifest; relying on mandatory sidecar verification for downloaded library"
+                        );
+                    }
+                    // Validate SHA256 if a pin is provided
                     if let Some(expected_sha) = expected_sha256
                         && !expected_sha.is_empty()
                         && sha != expected_sha
@@ -488,6 +569,28 @@ fn download_library_with_backoff(
                             expected_sha = %expected_sha,
                             got_sha = %sha,
                             "version library SHA256 mismatch, retrying"
+                        );
+                        let _ = std::fs::remove_file(&tmp_path);
+                        attempts += 1;
+                        if attempts > 30 {
+                            return Err(format!(
+                                "timed out waiting for {} after {} attempts",
+                                asset, attempts
+                            ));
+                        }
+                        std::thread::sleep(poll_backoff_duration(attempts.saturating_sub(1)));
+                        continue;
+                    }
+
+                    // Mandatory sidecar verification of the staged download
+                    // (§1.3/§1.4): missing/unparsable sidecar or a mismatch
+                    // discards the staged file (inside the verifier) and is
+                    // retried like the other validation failures above.
+                    if let Err(e) = verify_staged_binary_checksum(client, &url, &tmp_path) {
+                        tracing::warn!(
+                            error = %e,
+                            asset = %asset,
+                            "version library sidecar verification failed, retrying"
                         );
                         let _ = std::fs::remove_file(&tmp_path);
                         attempts += 1;
@@ -564,6 +667,16 @@ fn download_library_with_backoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_gate_rejects_downgrade_for_version_and_radapi_updates() {
+        // §4.3: version DLL and RadAPI triggers use the strict gate.
+        assert!(should_update_to_tag("v0.7.18", "v0.7.20"));
+        assert!(!should_update_to_tag("v0.7.20", "v0.7.18"));
+        assert!(!should_update_to_tag("v0.7.20", "v0.7.20"));
+        assert!(should_update_to_tag("", "v0.7.20")); // no marker yet
+        assert!(!should_update_to_tag("", "nightly")); // unparsable latest
+    }
 
     #[test]
     fn poll_backoff_retries_404_until_ready() {

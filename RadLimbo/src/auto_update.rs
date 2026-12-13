@@ -9,11 +9,22 @@ use rad_core::auto_update::{
     cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
     format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radons_enabled, spawn_launcher_update_watcher, stage_binary_update_from_reader,
-    verify_staged_binary_checksum,
+    verify_pre_staged_update, verify_staged_binary_checksum,
 };
 
 fn release_repo() -> &'static str {
     option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
+}
+
+/// Re-verifies the staged binary against the recorded release tag
+/// (fail-closed, plan §1.4) before any apply path in `main` may
+/// call `apply_staged_binary_and_restart`.
+pub fn verify_staged_for_apply() -> Result<(), String> {
+    verify_pre_staged_update(
+        concat!("RadLimbo/", env!("CARGO_PKG_VERSION")),
+        "rad-limbo",
+        release_repo(),
+    )
 }
 
 /// Checks GitHub Releases for a newer `RadLimbo` launcher when enabled.
@@ -91,9 +102,21 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
                     }
                     Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
                         Ok(()) => {
-                            tracing::info!(tag = %latest_tag, "auto-updated RadLimbo; restarting");
-                            if let Err(e) = apply_staged_binary_and_restart() {
-                                tracing::warn!(error = %e, "RadLimbo self-update failed");
+                            // Re-verify at apply time (§1.4) before applying.
+                            match verify_pre_staged_update(
+                                concat!("RadLimbo/", env!("CARGO_PKG_VERSION")),
+                                "rad-limbo",
+                                repo,
+                            ) {
+                                Ok(()) => {
+                                    tracing::info!(tag = %latest_tag, "auto-updated RadLimbo; restarting");
+                                    if let Err(e) = apply_staged_binary_and_restart() {
+                                        tracing::warn!(error = %e, "RadLimbo self-update failed");
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "RadLimbo apply-time verification failed; not applying")
+                                }
                             }
                         }
                         Err(e) => {
