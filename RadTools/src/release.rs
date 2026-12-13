@@ -155,7 +155,9 @@ pub fn sha256sums_manifest(assets_dir: &Path) -> Result<String, String> {
 /// and writes the manifest to `out` (creating parent directories).
 pub fn write_sha256sums(assets_dir: &Path, out: &Path) -> Result<(), String> {
     let manifest = sha256sums_manifest(assets_dir)?;
-    if let Some(parent) = out.parent() && !parent.as_os_str().is_empty() {
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(out, manifest).map_err(|e| e.to_string())
@@ -327,11 +329,7 @@ mod tests {
     }
 
     fn hex(bytes: impl AsRef<[u8]>) -> String {
-        bytes
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]
@@ -374,7 +372,10 @@ mod tests {
         }
         assert!(manifest.ends_with('\n'));
         for excluded in ["LICENSE", "NOTICE", "THIRD_PARTY", "SHA256SUMS", ".sha256"] {
-            assert!(!manifest.contains(excluded), "leaked {excluded}: {manifest:?}");
+            assert!(
+                !manifest.contains(excluded),
+                "leaked {excluded}: {manifest:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
