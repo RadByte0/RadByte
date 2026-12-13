@@ -2888,14 +2888,39 @@ async fn e2e_hold_on_join_waits_for_offline_backend_and_connects() {
     let backend_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let backend_listener = TcpListener::bind(backend_addr).await.unwrap();
-        let (mut sock, _) = backend_listener.accept().await.unwrap();
         let mut buf = BytesMut::new();
-        let _ = read_next_frame(&mut sock, &mut buf, 65536)
-            .await
-            .unwrap()
-            .unwrap()
-            .decode_as::<Handshake>()
-            .unwrap();
+        // Answer status probes first (the hold loop probes readiness
+        // before connecting for real, plan 8.17): a Status handshake
+        // gets a StatusResponse and the loop continues accepting
+        // until the real login Handshake arrives.
+        let mut sock = loop {
+            let (mut conn, _) = backend_listener.accept().await.unwrap();
+            let hs: Handshake = read_next_frame(&mut conn, &mut buf, 65536)
+                .await
+                .unwrap()
+                .unwrap()
+                .decode_as()
+                .unwrap();
+            if hs.next_state == ConnectionState::Status {
+                let _sr: StatusRequest = read_next_frame(&mut conn, &mut buf, 65536)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decode_as()
+                    .unwrap();
+                let mut out = BytesMut::new();
+                encode_packet(
+                    &StatusResponse {
+                        json: "{}".to_owned(),
+                    },
+                    &mut out,
+                )
+                .unwrap();
+                conn.write_all(&out).await.unwrap();
+                continue;
+            }
+            break conn;
+        };
         let login = read_next_frame(&mut sock, &mut buf, 65536)
             .await
             .unwrap()
