@@ -1,170 +1,78 @@
 //! Host-side abstractions for Horizon guests.
 //!
-//! This module wraps the raw `rad_*` imports from [`sys`] in a small, safe
-//! Rust surface that the generated `horizon_mod!` glue calls into. It mirrors
-//! the host capabilities that RadON currently exposes to WASM guests:
-//! chat, teleport, block placement, config reads and logging.
+//! This module wraps the raw `rad_*` imports from [`crate::sys`] in a small,
+//! safe Rust surface that the generated `horizon_mod!` glue and mod hooks call
+//! into. It mirrors the host capabilities that RadON currently exposes to
+//! WASM guests: chat, teleport, block placement, config reads and username
+//! reads.
 
 use crate::sys;
 
-/// Result of a host call, mirroring the RadON action enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostResult {
-    /// The host processed the request successfully.
-    Ok,
-    /// The guest requested denial of the action (used by cancellable hooks).
-    Cancel,
-}
-
-/// Convert a RadON host return code into a host result.
-pub fn from_i32(code: i32) -> HostResult {
-    match code {
-        0 => HostResult::Ok,
-        _ => HostResult::Cancel,
-    }
-}
-
-/// Wrapper around the raw host handle passed to `radon_native_init`.
-#[derive(Debug, Clone, Copy)]
-pub struct HostHandle(pub *const std::os::raw::c_void);
-
-impl HostHandle {
-    /// Create a new handle from an opaque pointer.
-    pub fn new(ptr: *const std::os::raw::c_void) -> Self {
-        Self(ptr)
-    }
-
-    /// Raw pointer value.
-    pub fn as_ptr(self) -> *const std::os::raw::c_void {
-        self.0
-    }
-}
-
-impl Default for HostHandle {
-    fn default() -> Self {
-        Self(std::ptr::null())
-    }
-}
-
 /// Server-side host handle exposed to Horizon guests.
 ///
-/// This mirrors the subset of `RadonHost` that is safe to expose to WASM
-/// guests: chat, teleport, block placement, config reads and logging.
-#[derive(Debug, Clone, Copy)]
-pub struct ServerHost {
-    handle: HostHandle,
-}
+/// The handle is zero-sized: RadON WASM host imports are module-global
+/// functions, not calls through a per-instance vtable (the native ABI uses
+/// [`crate::native`] instead). It is `Copy` so hooks can pass it around
+/// freely.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServerHost;
 
 impl ServerHost {
-    /// Create a new host handle from a raw pointer obtained via
-    /// `radon_native_init`.
-    pub fn new(handle: HostHandle) -> Self {
-        Self { handle }
+    /// Creates a host handle.
+    pub const fn new() -> Self {
+        Self
     }
 
-    /// Send a chat message to a player (empty username = broadcast).
+    /// Reads the username of the player that triggered the current hook
+    /// (empty outside a player hook).
+    pub fn username(&self) -> String {
+        sys::username()
+    }
+
+    /// Reads the current radon's TOML config (`radonfigs/<name>.toml`).
+    pub fn config(&self) -> String {
+        sys::config()
+    }
+
+    /// Sends a chat message to the triggering player.
+    pub fn send_chat(&self, text: &str) {
+        sys::send_chat(text);
+    }
+
+    /// Broadcasts a chat message to every connected player.
     pub fn broadcast_chat(&self, text: &str) {
-        unsafe {
-            crate::sys::rad_broadcast_chat(text.as_ptr(), text.len() as i32);
-        }
+        sys::broadcast_chat(text);
     }
 
-    /// Send a chat message to a specific player.
-    pub fn tell(&self, player: &str, text: &str) {
-        unsafe {
-            crate::sys::rad_send_chat(
-                player.as_ptr(),
-                player.len() as i32,
-                text.as_ptr(),
-                text.len() as i32,
-            );
-        }
+    /// Teleports the triggering player to absolute coordinates.
+    pub fn teleport_player(&self, x: f64, y: f64, z: f64) {
+        sys::teleport_player(x, y, z);
     }
 
-    /// Set a block state at absolute coordinates.
-    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: i32) -> i32 {
-        unsafe { crate::sys::rad_set_block(x, y, z, state_id) }
-    }
-
-    /// Read a radon config value into a buffer.
-    pub fn read_config(&self, name: &str, out: &mut [u8]) -> i32 {
-        unsafe {
-            crate::sys::rad_read_radonfig(
-                name.as_ptr(),
-                name.len() as i32,
-                out.as_mut_ptr(),
-                out.len() as i32,
-            )
-        }
-    }
-
-    /// Log a message through the host logger.
-    pub fn log_info(&self, msg: &str) {
-        unsafe {
-            crate::sys::rad_log(0, msg.as_ptr(), msg.len() as i32);
-        }
-    }
-
-    /// Log a warning through the host logger.
-    pub fn log_warn(&self, msg: &str) {
-        unsafe {
-            crate::sys::rad_log(1, msg.as_ptr(), msg.len() as i32);
-        }
-    }
-
-    /// Log an error message through the host logger.
-    pub fn log_error(&self, msg: &str) {
-        unsafe {
-            crate::sys::rad_log(2, msg.as_ptr(), msg.len() as i32);
-        }
+    /// Sets a block state at absolute coordinates.
+    ///
+    /// The host validates coordinates and state ids and silently drops
+    /// invalid requests, so there is no status to report.
+    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: i32) {
+        sys::set_block(x, y, z, state_id);
     }
 }
 
-/// Shim host wrapper used by the `horizon_mod!` macro.
-///
-/// This is a thin wrapper around [`ServerHost`] that provides the same
-/// interface but is `Clone` so it can be stored in `OnceLock` state within
-/// guest modules.
-#[derive(Clone, Copy)]
-pub struct ShimHost {
-    handle: HostHandle,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl ShimHost {
-    pub fn new(handle: HostHandle) -> Self {
-        Self { handle }
-    }
-
-    pub fn broadcast_chat(&self, text: &str) {
-        unsafe {
-            crate::sys::rad_broadcast_chat(text.as_ptr(), text.len() as i32);
-        }
-    }
-
-    pub fn tell(&self, player: &str, text: &str) {
-        unsafe {
-            crate::sys::rad_send_chat(
-                player.as_ptr(),
-                player.len() as i32,
-                text.as_ptr(),
-                text.len() as i32,
-            );
-        }
-    }
-
-    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: i32) -> i32 {
-        unsafe { crate::sys::rad_set_block(x, y, z, state_id) }
-    }
-
-    pub fn log_info(&self, msg: &str) {
-        unsafe {
-            crate::sys::rad_log(0, msg.as_ptr(), msg.len() as i32);
-        }
-    }
-
-    pub fn log_warn(&self, msg: &str) {
-        unsafe {
-            crate::sys::rad_log(1, msg.as_ptr(), msg.len() as i32);
-        }
+    /// Off-wasm the imports are inert stubs, so every wrapper must return
+    /// defaults without panicking.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_wrappers_are_safe_no_ops_off_wasm() {
+        let host = ServerHost::new();
+        assert!(host.username().is_empty());
+        assert!(host.config().is_empty());
+        host.send_chat("hello");
+        host.broadcast_chat("hello everyone");
+        host.teleport_player(0.5, 64.0, 0.5);
+        host.set_block(0, 64, 0, 1);
     }
 }

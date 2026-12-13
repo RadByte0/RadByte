@@ -19,7 +19,7 @@ default = ["wasm-shim"]
 wasm-shim = []
 # Native-only helpers over `radon_abi::RadonHost` (no Horizon client APIs).
 native-shim = []
-# `ChunkGenerator`/`ChunkAccess` shim + `radon_worldgen_*` export generator.
+# `ChunkGenerator`/`ChunkAccess` shim + `horizon_worldgen!` export generator.
 worldgen = []
 
 [dependencies]
