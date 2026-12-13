@@ -2424,12 +2424,15 @@ mod tests {
         let tag_path = dir.join("rad-test-bin.new.tag");
         std::fs::write(&exe_path, b"known-good-v0.6.0").unwrap();
 
-        // Staged newer binary + tag, then simulate stale version check cleanup
-        // Use a valid PE header for Windows tests, or skip magic validation for test
+        // Staged newer binary + tag, then simulate stale version check cleanup.
+        // Use a valid PE header for Windows tests; elsewhere the WASM magic is
+        // accepted on every platform (see `validate_magic_header`), so the
+        // fixture works on Linux and macOS alike (an ELF header is rejected on
+        // macOS, which only accepts Mach-O).
         #[cfg(windows)]
         let staged_data = b"MZ\x90\x00staged-v0.6.1"; // PE header "MZ"
         #[cfg(not(windows))]
-        let staged_data = b"\x7fELFstaged-v0.6.1"; // ELF header
+        let staged_data = b"\0asmstaged-v0.6.1"; // WASM magic, accepted everywhere
         stream_reader_to_file(
             std::io::Cursor::new(staged_data.as_slice()),
             &new_path,
