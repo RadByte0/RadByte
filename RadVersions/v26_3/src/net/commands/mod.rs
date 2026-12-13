@@ -1963,15 +1963,25 @@ async fn handle_server_command_inner(
             return;
         }
         let started = std::time::Instant::now();
-        if std::path::Path::new("server.toml").exists()
-            && let Err(err) =
-                crate::config::ServerConfig::load_or_create(std::path::Path::new("server.toml"))
-        {
-            reply_cmd(
-                tx,
-                format!("Reload aborted: invalid server.toml ({err}). Previous config kept."),
-            );
-            return;
+        // Native radon policy follows the (re)loaded config: validate
+        // server.toml first and only then rebuild the radon set under
+        // the fresh policy, so a policy flip takes effect on reload.
+        let mut radon_policy = crate::radon::RadonLoadPolicy::from_config(&state.config);
+        if std::path::Path::new("server.toml").exists() {
+            match crate::config::ServerConfig::load_or_create(std::path::Path::new("server.toml")) {
+                Ok(reloaded_config) => {
+                    radon_policy = crate::radon::RadonLoadPolicy::from_config(&reloaded_config);
+                }
+                Err(err) => {
+                    reply_cmd(
+                        tx,
+                        format!(
+                            "Reload aborted: invalid server.toml ({err}). Previous config kept."
+                        ),
+                    );
+                    return;
+                }
+            }
         }
         let world_dir = state.world.read().world_dir().map(PathBuf::from);
         let mut kicked_whitelist = 0usize;
@@ -1980,7 +1990,10 @@ async fn handle_server_command_inner(
             *state.access.write() = loaded_access;
             kicked_whitelist = state.enforce_whitelist_online().await;
         }
-        let reloaded = crate::radon::ServerRadonManager::load_dir(std::path::Path::new("radons"));
+        let reloaded = crate::radon::ServerRadonManager::load_dir_with_policy(
+            std::path::Path::new("radons"),
+            &radon_policy,
+        );
         let radon_count = reloaded.list().len();
         // Keep the world's worldgen guests in sync with the reloaded
         // radon set (freshly generated chunks pick the new registry up

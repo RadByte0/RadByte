@@ -208,6 +208,19 @@ pub struct ServerConfigFile {
     /// Maximum X/Z world radius in blocks (`max-world-size`, `1..=29999984`, default `29999984`).
     #[serde(default = "default_max_world_size")]
     pub max_world_size: i32,
+    /// Allow loading **native** `.radon` payloads (in-process shared
+    /// libraries). Default `false`: native payloads are skipped even when
+    /// correctly signed. When `true`, a native payload still requires a
+    /// v2 package whose Ed25519 signature verifies against
+    /// `trusted_radon_keys`.
+    #[serde(default)]
+    pub allow_native_radons: bool,
+    /// Trusted Ed25519 signers for signed `.radon` packages, as a flat
+    /// list of `"key-id:hex-public-key"` strings (64 hex chars). Shown in
+    /// `server.toml` under `[radon]` and in properties as a comma-joined
+    /// list. Invalid entries fail config validation at load.
+    #[serde(default)]
+    pub trusted_radon_keys: Vec<String>,
 }
 
 fn default_config_version() -> u32 {
@@ -403,6 +416,8 @@ impl Default for ServerConfigFile {
             hardcore: false,
             player_idle_timeout: 0,
             max_world_size: default_max_world_size(),
+            allow_native_radons: false,
+            trusted_radon_keys: Vec::new(),
         }
     }
 }
@@ -520,6 +535,41 @@ pub struct ServerConfig {
     pub player_idle_timeout: i32,
     /// Maximum X/Z world radius in blocks (`1..=29999984`).
     pub max_world_size: i32,
+    /// Allow loading signed native `.radon` payloads (default `false`).
+    pub allow_native_radons: bool,
+    /// Trusted Ed25519 radon signers as `(key_id, public_key)` pairs,
+    /// parsed from `trusted_radon_keys` (`"id:hex"` entries).
+    pub trusted_radon_keys: Vec<(String, [u8; 32])>,
+}
+
+/// Parses one `trusted_radon_keys` entry of the form
+/// `"key-id:64-char-hex-ed25519-public-key"`. The split is at the *last*
+/// `:` (signer ids may themselves contain `:`); the id is validated by
+/// `radon_abi` and the key must be exactly 64 hex chars (32 bytes).
+pub fn parse_trusted_radon_key(entry: &str) -> Result<(String, [u8; 32]), String> {
+    let entry = entry.trim();
+    let (id, hex) = entry.rsplit_once(':').ok_or_else(|| {
+        format!("invalid trusted_radon_keys entry '{entry}': expected \"key-id:<64 hex chars>\"")
+    })?;
+    radon_abi::package::validate_signer_key_id(id)
+        .map_err(|e| format!("invalid trusted_radon_keys entry '{entry}': {e}"))?;
+    if hex.len() != 64 {
+        return Err(format!(
+            "invalid trusted_radon_keys entry '{entry}': public key must be 64 hex chars, got {}",
+            hex.len()
+        ));
+    }
+    let mut key = [0u8; 32];
+    for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16).ok_or_else(|| {
+            format!("invalid trusted_radon_keys entry '{entry}': non-hex character in public key")
+        })?;
+        let lo = (pair[1] as char).to_digit(16).ok_or_else(|| {
+            format!("invalid trusted_radon_keys entry '{entry}': non-hex character in public key")
+        })?;
+        key[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok((id.to_owned(), key))
 }
 
 /// True when `addr` is loopback (incl. IPv4-mapped IPv6 loopback).
@@ -720,6 +770,17 @@ impl ServerConfig {
                 "metrics endpoint binds a non-loopback address without authentication (set metrics_token for Bearer auth)"
             );
         }
+        let mut trusted_radon_keys: Vec<(String, [u8; 32])> = Vec::new();
+        for entry in &file.trusted_radon_keys {
+            let parsed = parse_trusted_radon_key(entry)?;
+            if trusted_radon_keys.iter().any(|(id, _)| *id == parsed.0) {
+                return Err(format!(
+                    "invalid trusted_radon_keys entry '{entry}': duplicate signer key id '{}'",
+                    parsed.0
+                ));
+            }
+            trusted_radon_keys.push(parsed);
+        }
         let difficulty = if file.hardcore { 3 } else { file.difficulty };
         Ok(Self {
             bind_addr,
@@ -771,6 +832,8 @@ impl ServerConfig {
             hardcore: file.hardcore,
             player_idle_timeout: file.player_idle_timeout.clamp(0, 1440),
             max_world_size: file.max_world_size.clamp(1, 29_999_984),
+            allow_native_radons: file.allow_native_radons,
+            trusted_radon_keys,
         })
     }
 
@@ -888,6 +951,7 @@ fn parse_server_toml(raw: &str) -> Result<ServerConfigFile, String> {
         "proxy_links",
         "metrics",
         "timeouts",
+        "radon",
     ] {
         if let Some(toml::Value::Table(sub)) = table.remove(section) {
             for (k, v) in sub {
@@ -1100,6 +1164,20 @@ play_read_timeout_secs = {play_timeout}
     } else {
         out.push_str("\n[proxy_links]\n# lobby_server = \"lobby\"\n");
     }
+    out.push_str(&format!(
+        "\n[radon]\n# Allow signed native .radon payloads (in-process libraries run with the server's privileges;\n# default false keeps them skipped even when correctly signed).\nallow_native_radons = {}\n",
+        file.allow_native_radons
+    ));
+    if file.trusted_radon_keys.is_empty() {
+        out.push_str("# trusted_radon_keys = [\"key-id:<64 hex chars of the Ed25519 public key>\"]. Required to verify signed native .radon packages.\n");
+    } else {
+        let keys: Vec<String> = file
+            .trusted_radon_keys
+            .iter()
+            .map(|k| format!("{k:?}"))
+            .collect();
+        out.push_str(&format!("trusted_radon_keys = [{}]\n", keys.join(", ")));
+    }
     out
 }
 
@@ -1205,6 +1283,8 @@ fn is_extra_property(key: &str) -> bool {
             | "max_mobs"
             | "autosave_interval_secs"
             | "world_type"
+            | "allow_native_radons"
+            | "trusted_radon_keys"
     )
 }
 fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String, String> {
@@ -1241,6 +1321,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
             ),
             ("Messages and lobby", &["brand", "lobby_server"]),
             ("Legacy administrators", &["admins"]),
+            ("Radons", &["allow_native_radons", "trusted_radon_keys"]),
         ]
     } else {
         &[
@@ -2133,6 +2214,82 @@ max-world-size=500
         assert_eq!(
             ServerConfig::from_file_struct(empty).unwrap().metrics_token,
             None
+        );
+    }
+
+    #[test]
+    fn radon_trusted_keys_roundtrip_and_validate() {
+        let hex_key = "ab".repeat(32); // 64 hex chars -> 32 bytes of 0xab
+        let entry = format!("ci-signer:{hex_key}");
+        let file = ServerConfigFile {
+            allow_native_radons: true,
+            trusted_radon_keys: vec![entry.clone()],
+            ..Default::default()
+        };
+
+        // TOML roundtrip through [radon].
+        let toml_text = write_server_toml(&file);
+        assert!(toml_text.contains("[radon]"), "{toml_text}");
+        assert!(
+            toml_text.contains("allow_native_radons = true"),
+            "{toml_text}"
+        );
+        assert!(toml_text.contains(&format!("\"{entry}\"")), "{toml_text}");
+        let parsed = parse_server_toml(&toml_text).unwrap();
+        assert!(parsed.allow_native_radons);
+        assert_eq!(parsed.trusted_radon_keys, vec![entry.clone()]);
+        let cfg = ServerConfig::from_file_struct(parsed).unwrap();
+        assert!(cfg.allow_native_radons);
+        assert_eq!(
+            cfg.trusted_radon_keys,
+            vec![("ci-signer".to_owned(), [0xAB; 32])]
+        );
+
+        // Properties roundtrip (flat comma-joined list in the extra file).
+        let extra = write_extra_properties(&file).unwrap();
+        assert!(extra.contains("allow-native-radons=true"), "{extra}");
+        assert!(extra.contains(&entry), "{extra}");
+        let decoded = read_properties(&extra).unwrap();
+        assert!(decoded.allow_native_radons);
+        assert_eq!(decoded.trusted_radon_keys, vec![entry.clone()]);
+        let cfg = ServerConfig::from_file_struct(decoded).unwrap();
+        assert_eq!(cfg.trusted_radon_keys.len(), 1);
+
+        // Defaults: native denied, no trusted keys, hints in TOML.
+        let default_cfg = ServerConfig::from_file_struct(ServerConfigFile::default()).unwrap();
+        assert!(!default_cfg.allow_native_radons);
+        assert!(default_cfg.trusted_radon_keys.is_empty());
+        let default_toml = write_server_toml(&ServerConfigFile::default());
+        assert!(default_toml.contains("# trusted_radon_keys = ["));
+        assert!(default_toml.contains("allow_native_radons = false"));
+
+        // Invalid entries fail validation at load (not silently skipped).
+        for bad in [
+            "no-colon-here".to_owned(),
+            format!("ci-signer:{}", "ab".repeat(31)), // 62 hex chars
+            format!("ci-signer:{}", "zz".repeat(32)), // non-hex
+            format!("bad id:{}", "ab".repeat(32)),    // invalid signer id
+            ":".to_owned(),
+        ] {
+            let bad_file = ServerConfigFile {
+                trusted_radon_keys: vec![bad.clone()],
+                ..Default::default()
+            };
+            assert!(
+                ServerConfig::from_file_struct(bad_file).is_err(),
+                "entry {bad:?} must be rejected"
+            );
+        }
+
+        // Duplicate signer ids are rejected.
+        let dup = ServerConfigFile {
+            trusted_radon_keys: vec![entry.clone(), entry],
+            ..Default::default()
+        };
+        assert!(
+            ServerConfig::from_file_struct(dup)
+                .unwrap_err()
+                .contains("duplicate")
         );
     }
 }

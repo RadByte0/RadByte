@@ -802,6 +802,51 @@ pub fn write_guest_str<T>(caller: &mut Caller<'_, T>, ptr: i32, max_len: i32, s:
     write_guest_bytes(caller, ptr, max_len, s.as_bytes())
 }
 
+/// Verifies a signed `.radon` v2 package: SHA-256 content digest first, then
+/// the Ed25519 signature over [`RadonPackage::signing_payload`] against the
+/// trusted key whose id exactly matches `pkg.signer_key_id`.
+///
+/// Returns the signer key id on success. Fail-closed: every failure mode
+/// (missing digest/signature/signer id, unknown signer, malformed trusted
+/// key, bad signature) is an `Err` with a human-readable reason.
+pub fn verify_radon_signature(
+    pkg: &radon_abi::package::RadonPackage,
+    trusted: &[(String, [u8; 32])],
+) -> Result<String, String> {
+    pkg.verify_content_sha256()
+        .map_err(|e| format!("radon package integrity check failed: {e}"))?;
+    let signature = pkg
+        .signature
+        .ok_or_else(|| "unsigned radon package: missing signature".to_owned())?;
+    let signer_key_id = pkg
+        .signer_key_id
+        .clone()
+        .ok_or_else(|| "signed radon package without signer_key_id".to_owned())?;
+    let (_, public_key) = trusted
+        .iter()
+        .find(|(id, _)| *id == signer_key_id)
+        .ok_or_else(|| format!("unknown radon signer '{signer_key_id}'"))?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
+        .map_err(|e| format!("invalid trusted radon public key for '{signer_key_id}': {e}"))?;
+    let signature = ed25519_dalek::Signature::from_bytes(&signature);
+    use ed25519_dalek::Verifier as _;
+    verifying_key
+        .verify(&pkg.signing_payload(), &signature)
+        .map_err(|_| format!("radon signature verification failed for '{signer_key_id}'"))?;
+    Ok(signer_key_id)
+}
+
+/// Combined SHA-256 + Ed25519 verification for `.radon` package loaders.
+/// Currently identical to [`verify_radon_signature`] (which already checks
+/// the content digest before the signature); loaders hostile to surprises
+/// should call this name so the intent ("fully verified package") is clear.
+pub fn verify_radon_package(
+    pkg: &radon_abi::package::RadonPackage,
+    trusted: &[(String, [u8; 32])],
+) -> Result<String, String> {
+    verify_radon_signature(pkg, trusted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1489,5 +1534,69 @@ mod tests {
             err.contains("interrupt"),
             "trap should be the epoch-deadline interrupt, got: {err}"
         );
+    }
+
+    /// Builds a properly signed v2 package with a deterministic test key
+    /// (fixed seed bytes; never a real credential).
+    fn signed_test_package() -> (radon_abi::package::RadonPackage, [u8; 32]) {
+        use ed25519_dalek::Signer;
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut pkg = radon_abi::package::RadonPackage::builder("verify-test", "1.0.0")
+            .target_nodes(radon_abi::targets::SERVER)
+            .signer_key_id("test-signer")
+            .payload(b"payload-bytes".to_vec())
+            .build()
+            .expect("valid v2 package");
+        let sig = signing_key.sign(&pkg.signing_payload());
+        pkg.signature = Some(sig.to_bytes());
+        (pkg, signing_key.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn verify_radon_signature_accepts_valid_and_rejects_tampering() {
+        let (pkg, public_key) = signed_test_package();
+        let trusted = vec![("test-signer".to_owned(), public_key)];
+
+        // Happy path (both helpers).
+        assert_eq!(
+            verify_radon_signature(&pkg, &trusted).as_deref(),
+            Ok("test-signer")
+        );
+        assert_eq!(
+            verify_radon_package(&pkg, &trusted).as_deref(),
+            Ok("test-signer")
+        );
+
+        // Wrong key under the same signer id.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let wrong_trusted = vec![("test-signer".to_owned(), other.verifying_key().to_bytes())];
+        assert!(verify_radon_signature(&pkg, &wrong_trusted).is_err());
+
+        // Tampered payload after signing: stored SHA no longer matches.
+        let mut tampered = pkg.clone();
+        tampered.payload[0] ^= 0xFF;
+        assert!(verify_radon_signature(&tampered, &trusted).is_err());
+
+        // Tampered signer id: trusted under the new id with the original
+        // key, but the signature covered the original id.
+        let mut wrong_signer = pkg.clone();
+        wrong_signer.signer_key_id = Some("attacker".into());
+        let attacker_trusted = vec![("attacker".to_owned(), public_key)];
+        assert!(verify_radon_signature(&wrong_signer, &attacker_trusted).is_err());
+
+        // Tampered signature bytes.
+        let mut bad_sig = pkg.clone();
+        bad_sig.signature = Some([0xA5; 64]);
+        assert!(verify_radon_signature(&bad_sig, &trusted).is_err());
+
+        // Unsigned package.
+        let mut unsigned = pkg.clone();
+        unsigned.signature = None;
+        let err = verify_radon_signature(&unsigned, &trusted).unwrap_err();
+        assert!(err.contains("unsigned"), "{err}");
+
+        // Unknown signer id.
+        let empty: Vec<(String, [u8; 32])> = Vec::new();
+        assert!(verify_radon_signature(&pkg, &empty).is_err());
     }
 }

@@ -752,7 +752,10 @@ impl ServerState {
         // Load radons first so any worldgen guests detected during the
         // scan can be handed to the world (generation reads them via
         // `WorldState::prepare_generation`).
-        let radon_manager = ServerRadonManager::load_dir(std::path::Path::new("radons"));
+        let radon_manager = ServerRadonManager::load_dir_with_policy(
+            std::path::Path::new("radons"),
+            &crate::radon::RadonLoadPolicy::from_config(&config),
+        );
         let worldgen_guests = radon_manager.worldgen_registry();
         let (play_dispatch, play_inputs) = tokio::sync::mpsc::channel(1024);
         Self {

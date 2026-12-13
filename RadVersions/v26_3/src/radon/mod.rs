@@ -1091,6 +1091,742 @@ impl WorldgenGuestRegistry {
     }
 }
 
+/// Loading policy for `.radon` packages (Stage 2c).
+///
+/// Default is fail-closed for native payloads: `allow_native_radons` is
+/// `false` and there are no trusted keys, so [`ServerRadonManager::load_dir`]
+/// (which uses the default policy) never loads a native payload. Wasm
+/// payloads inside `.radon` packages load under the historical policy
+/// (unsigned v1/v2 wasm packages warn and load; a *signed* wasm package
+/// whose signature does not verify is rejected).
+#[derive(Debug, Clone, Default)]
+pub struct RadonLoadPolicy {
+    /// Master switch for native (in-process) `.radon` payloads.
+    pub allow_native_radons: bool,
+    /// Trusted Ed25519 signers as `(signer_key_id, public_key)` pairs.
+    pub trusted_radon_keys: Vec<(String, [u8; 32])>,
+}
+
+impl RadonLoadPolicy {
+    /// Builds a policy from explicit parts.
+    #[must_use]
+    pub fn new(allow_native_radons: bool, trusted_radon_keys: Vec<(String, [u8; 32])>) -> Self {
+        Self {
+            allow_native_radons,
+            trusted_radon_keys,
+        }
+    }
+
+    /// Builds the policy from the validated server configuration.
+    #[must_use]
+    pub fn from_config(config: &crate::config::ServerConfig) -> Self {
+        Self {
+            allow_native_radons: config.allow_native_radons,
+            trusted_radon_keys: config.trusted_radon_keys.clone(),
+        }
+    }
+}
+
+/// Native guest ABI v1 (signed native `.radon` payloads only).
+///
+/// A native guest is a shared library exporting:
+/// - `radon_native_init(host_vtable: *const RadonHostVTable, host: RadonHostHandle) -> i32`
+///   (`extern "C-unwind"`; called once at load; `0` = ok). The guest
+///   stores the vtable/handle and may call host functions
+///   (`send_chat`, `kick_player`, `read_radonfig`, `log`, ...) through
+///   them during hooks. `send_chat` with a non-empty player maps to the
+///   current hook's entity (MVP simplification; there is no name lookup).
+/// - Optional hook exports mirroring the wasm guest names with scalar
+///   signatures: `radon_on_player_join(i32)`, `radon_on_player_quit(i32)`,
+///   `radon_on_player_chat(i32) -> i32`,
+///   `radon_on_block_break(i32, i32, i32, i32) -> i32`,
+///   `radon_on_block_place(i32, i32, i32, i32) -> i32`,
+///   `radon_on_player_damage(i32, f32) -> i32`,
+///   `radon_on_server_tick(i64)`. Return `1` cancels cancellable hooks
+///   (same `ACTION_CANCEL` convention as wasm guests).
+///
+/// ## Panic isolation (mechanism and limits)
+/// Two layers. (1) Guests are **required** to wrap each hook body in
+/// their own `catch_unwind` and, for cancellable hooks, return
+/// [`NATIVE_HOOK_PANICKED_CODE`] on panic (void hooks just swallow):
+/// on Windows/MSVC a panic in a separately built cdylib aborts with
+/// "Rust cannot catch foreign exceptions" *before* unwinding reaches
+/// the host — cross-DLL unwinding does not reach a host
+/// `catch_unwind` there (verified by the fixture test). (2) The host
+/// additionally wraps every guest call in `catch_unwind`, which does
+/// catch unwinding where it crosses (ELF targets, same-binary static
+/// guests) and guards the init handshake. A plain `extern "C"` Rust
+/// guest without the guest-side wrap aborts the process on panic, and
+/// C/C++ exceptions are never caught. Native guests run in-process
+/// with the server's privileges — the signature/allowlist gate is the
+/// trust decision, not a sandbox. Guests must also be thread-safe:
+/// unlike wasm guests (fresh instance per hook), native hooks share
+/// guest statics and may run concurrently.
+/// MVP scope cut: the standard `RadonHostVTable` has no teleport /
+/// set-block host functions, so native guests cannot queue
+/// `TeleportPlayer`/`SetBlock` actions yet.
+/// Return code a native guest's cancellable hook returns when its own
+/// `catch_unwind` caught a panic (see the ABI panic-isolation docs).
+/// The host treats it exactly like a caught panic: queued actions are
+/// dropped and the fail-open/fail-closed policy applies.
+pub const NATIVE_HOOK_PANICKED_CODE: i32 = i32::MIN;
+
+type NativeInitFn = unsafe extern "C-unwind" fn(
+    *const radon_abi::host::RadonHostVTable,
+    radon_abi::host::RadonHostHandle,
+) -> i32;
+type NativeEntityHookFn = unsafe extern "C-unwind" fn(i32);
+type NativeChatHookFn = unsafe extern "C-unwind" fn(i32) -> i32;
+type NativeBlockHookFn = unsafe extern "C-unwind" fn(i32, i32, i32, i32) -> i32;
+type NativeDamageHookFn = unsafe extern "C-unwind" fn(i32, f32) -> i32;
+type NativeTickHookFn = unsafe extern "C-unwind" fn(i64);
+
+/// Per-call state behind the native host vtable handle. The `Box` heap
+/// allocation is stable for the radon's lifetime, so its address is a
+/// valid `RadonHostHandle` pointer while the library is loaded.
+struct NativeCallState {
+    name: String,
+    config: String,
+    entity_id: i32,
+    actions: Vec<ServerCommandAction>,
+    broadcast_count: usize,
+    warned: bool,
+}
+
+impl NativeCallState {
+    fn push_action(&mut self, action: ServerCommandAction) {
+        let is_broadcast = matches!(action, ServerCommandAction::BroadcastChat(_));
+        if self.actions.len() >= MAX_ACTIONS_PER_HOOK
+            || (is_broadcast && self.broadcast_count >= MAX_BROADCASTS_PER_HOOK)
+        {
+            if !self.warned {
+                warn!(
+                    radon = %self.name,
+                    "native radon exceeded per-hook action budget; dropping excess actions"
+                );
+                self.warned = true;
+            }
+            return;
+        }
+        if is_broadcast {
+            self.broadcast_count += 1;
+        }
+        self.actions.push(action);
+    }
+}
+
+fn native_state(
+    host: radon_abi::host::RadonHostHandle,
+) -> std::sync::MutexGuard<'static, NativeCallState> {
+    let state = host.ptr.cast::<std::sync::Mutex<NativeCallState>>();
+    // SAFETY: the handle is only ever minted by `NativeServerRadon::load`
+    // pointing at its own boxed state, which outlives the library.
+    let mutex = unsafe { &*state };
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+unsafe extern "C" fn native_host_send_chat(
+    host: radon_abi::host::RadonHostHandle,
+    player: radon_abi::host::RadonStrView,
+    msg: radon_abi::host::RadonStrView,
+) {
+    let player = unsafe { player.as_str() }.to_owned();
+    let msg = unsafe { msg.as_str() }.to_owned();
+    let mut state = native_state(host);
+    if player.is_empty() {
+        state.push_action(ServerCommandAction::BroadcastChat(msg));
+    } else {
+        let entity_id = state.entity_id;
+        state.push_action(ServerCommandAction::SendMessage {
+            entity_id,
+            message: msg,
+        });
+    }
+}
+
+unsafe extern "C" fn native_host_kick_player(
+    host: radon_abi::host::RadonHostHandle,
+    _player: radon_abi::host::RadonStrView,
+    reason: radon_abi::host::RadonStrView,
+) {
+    let reason = unsafe { reason.as_str() }.to_owned();
+    let mut state = native_state(host);
+    let entity_id = state.entity_id;
+    state.push_action(ServerCommandAction::KickPlayer { entity_id, reason });
+}
+
+unsafe extern "C" fn native_host_read_radonfig(
+    host: radon_abi::host::RadonHostHandle,
+    _name: radon_abi::host::RadonStrView,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let state = native_state(host);
+    let bytes = state.config.as_bytes();
+    let len = bytes.len().min(out_cap);
+    if !out_ptr.is_null() && len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, len) };
+    }
+    len
+}
+
+unsafe extern "C" fn native_host_log(
+    host: radon_abi::host::RadonHostHandle,
+    level: u8,
+    msg: radon_abi::host::RadonStrView,
+) {
+    let msg = unsafe { msg.as_str() }.to_owned();
+    let name = native_state(host).name.clone();
+    match level {
+        1 => warn!(radon = %name, "{}", msg),
+        2 => tracing::error!(radon = %name, "{}", msg),
+        _ => info!(radon = %name, "{}", msg),
+    }
+}
+
+/// Writes a native payload to a unique shadow file (`create_new`, the
+/// `rad_core::logic_reload::prepare` pattern) and returns its path.
+fn write_native_shadow(payload: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SHADOW: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join("radbyte-native-radons");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create native radon shadow dir: {e}"))?;
+    let extension = std::env::consts::DLL_EXTENSION;
+    for _ in 0..16 {
+        let counter = NEXT_SHADOW.fetch_add(1, Ordering::Relaxed);
+        let shadow = dir.join(format!(
+            "rad_native_{}_{}.{}",
+            std::process::id(),
+            counter,
+            extension
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&shadow)
+        {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(payload)
+                    .and_then(|()| file.flush())
+                    .map_err(|e| format!("failed to write native radon shadow copy: {e}"));
+                drop(file);
+                if let Err(error) = written {
+                    let _ = fs::remove_file(&shadow);
+                    return Err(error);
+                }
+                return Ok(shadow);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create native radon shadow copy: {e}")),
+        }
+    }
+    Err("failed to allocate a unique native radon shadow path".to_owned())
+}
+
+/// A signed native `.radon` payload loaded in-process (see the ABI docs
+/// on the `Native*Fn` types above). Keeps the library and its shadow
+/// file alive; dropping it unloads the library first, then removes the
+/// shadow file.
+pub struct NativeServerRadon {
+    name: String,
+    version_str: String,
+    fail_closed_hooks: bool,
+    library: Option<libloading::Library>,
+    shadow: std::path::PathBuf,
+    host_state: Box<std::sync::Mutex<NativeCallState>>,
+    /// Kept alive (never read) so the pointer handed to the guest at
+    /// `radon_native_init` stays valid for the library's lifetime.
+    _host_vtable: Box<radon_abi::host::RadonHostVTable>,
+    on_player_join: Option<NativeEntityHookFn>,
+    on_player_quit: Option<NativeEntityHookFn>,
+    on_player_chat: Option<NativeChatHookFn>,
+    on_block_break: Option<NativeBlockHookFn>,
+    on_block_place: Option<NativeBlockHookFn>,
+    on_player_damage: Option<NativeDamageHookFn>,
+    on_server_tick: Option<NativeTickHookFn>,
+}
+
+impl NativeServerRadon {
+    /// Shadow-copies, loads, and initializes a verified native payload.
+    /// Callers must apply the signature/allowlist policy first (see
+    /// `load_radon_package_file`); this runs the payload's constructors
+    /// and `radon_native_init`, i.e. trusted code execution by design.
+    fn load(
+        name: String,
+        version_str: String,
+        payload: &[u8],
+        config: String,
+    ) -> Result<Self, String> {
+        let shadow = write_native_shadow(payload)?;
+        // SAFETY: the caller verified the payload signature against the
+        // trusted list and the native allowlist is enabled. Native
+        // constructors run on load — this is trusted code by design.
+        let load_result = unsafe { libloading::Library::new(&shadow) };
+        let mut library = match load_result {
+            Ok(library) => Some(library),
+            Err(e) => {
+                let _ = fs::remove_file(&shadow);
+                return Err(format!("failed to load native radon library: {e}"));
+            }
+        };
+        let lib = library.as_ref().expect("library present");
+        // SAFETY: symbol types below mirror the documented native ABI v1;
+        // the pointers are copied out and stay valid while `library` lives.
+        let init: NativeInitFn = match unsafe { lib.get::<NativeInitFn>(b"radon_native_init\0") } {
+            Ok(symbol) => *symbol,
+            Err(e) => {
+                drop(library.take());
+                let _ = fs::remove_file(&shadow);
+                return Err(format!("native radon missing radon_native_init: {e}"));
+            }
+        };
+        macro_rules! hook {
+            ($name:literal, $ty:ty) => {
+                unsafe { lib.get::<$ty>($name).map(|s| *s).ok() }
+            };
+        }
+        let on_player_join = hook!(b"radon_on_player_join\0", NativeEntityHookFn);
+        let on_player_quit = hook!(b"radon_on_player_quit\0", NativeEntityHookFn);
+        let on_player_chat = hook!(b"radon_on_player_chat\0", NativeChatHookFn);
+        let on_block_break = hook!(b"radon_on_block_break\0", NativeBlockHookFn);
+        let on_block_place = hook!(b"radon_on_block_place\0", NativeBlockHookFn);
+        let on_player_damage = hook!(b"radon_on_player_damage\0", NativeDamageHookFn);
+        let on_server_tick = hook!(b"radon_on_server_tick\0", NativeTickHookFn);
+
+        let fail_closed_hooks = radon_fail_closed(&config);
+        let host_state = Box::new(std::sync::Mutex::new(NativeCallState {
+            name: name.clone(),
+            config: config.clone(),
+            entity_id: 0,
+            actions: Vec::new(),
+            broadcast_count: 0,
+            warned: false,
+        }));
+        let host_vtable = Box::new(radon_abi::host::RadonHostVTable {
+            struct_size: std::mem::size_of::<radon_abi::host::RadonHostVTable>() as u32,
+            api_version: radon_abi::host::RADON_HOST_API_VERSION,
+            capabilities: radon_abi::host::capabilities::SERVER,
+            send_chat: Some(native_host_send_chat),
+            kick_player: Some(native_host_kick_player),
+            register_command: None,
+            read_radonfig: Some(native_host_read_radonfig),
+            log: Some(native_host_log),
+        });
+        let handle = radon_abi::host::RadonHostHandle {
+            ptr: std::ptr::from_ref(&*host_state)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+        };
+        let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: vtable/state boxes are heap-stable and outlive the call.
+            unsafe { init(std::ptr::from_ref(&*host_vtable), handle) }
+        }));
+        match init_result {
+            Ok(0) => {}
+            Ok(status) => {
+                drop(library.take());
+                let _ = fs::remove_file(&shadow);
+                return Err(format!("native radon radon_native_init returned {status}"));
+            }
+            Err(_) => {
+                drop(library.take());
+                let _ = fs::remove_file(&shadow);
+                return Err("native radon radon_native_init panicked".to_owned());
+            }
+        }
+        Ok(Self {
+            name,
+            version_str,
+            fail_closed_hooks,
+            library,
+            shadow,
+            host_state,
+            _host_vtable: host_vtable,
+            on_player_join,
+            on_player_quit,
+            on_player_chat,
+            on_block_break,
+            on_block_place,
+            on_player_damage,
+            on_server_tick,
+        })
+    }
+
+    fn begin_call(&self, entity_id: i32) {
+        let mut state = self
+            .host_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entity_id = entity_id;
+        state.actions.clear();
+        state.broadcast_count = 0;
+    }
+
+    fn take_actions(&self) -> Vec<ServerCommandAction> {
+        let mut state = self
+            .host_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.actions)
+    }
+
+    fn warn_hook_error(&self, hook: &str) {
+        if self.fail_closed_hooks {
+            warn!(radon = %self.name, hook, "native radon hook panicked (fail-closed)");
+        }
+    }
+
+    fn hook_error_result(&self, hook: &str) -> ServerEventResult {
+        self.warn_hook_error(hook);
+        if self.fail_closed_hooks {
+            ServerEventResult::Cancel
+        } else {
+            ServerEventResult::Allow
+        }
+    }
+}
+
+impl Drop for NativeServerRadon {
+    fn drop(&mut self) {
+        drop(self.library.take());
+        let _ = fs::remove_file(&self.shadow);
+    }
+}
+
+impl ServerRadon for NativeServerRadon {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn version(&self) -> &str {
+        &self.version_str
+    }
+
+    fn on_player_join(&self, player: &ServerPlayerContext, actions: &mut Vec<ServerCommandAction>) {
+        let Some(hook) = self.on_player_join else {
+            return;
+        };
+        self.begin_call(player.entity_id);
+        // SAFETY: guest ABI v1 scalar signature; see module ABI docs.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(player.entity_id)
+        }));
+        match result {
+            Ok(()) => actions.extend(self.take_actions()),
+            Err(_) => {
+                let _ = self.take_actions();
+                self.warn_hook_error("radon_on_player_join");
+            }
+        }
+    }
+
+    fn on_player_quit(&self, player: &ServerPlayerContext, actions: &mut Vec<ServerCommandAction>) {
+        let Some(hook) = self.on_player_quit else {
+            return;
+        };
+        self.begin_call(player.entity_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(player.entity_id)
+        }));
+        match result {
+            Ok(()) => actions.extend(self.take_actions()),
+            Err(_) => {
+                let _ = self.take_actions();
+                self.warn_hook_error("radon_on_player_quit");
+            }
+        }
+    }
+
+    fn on_player_chat(
+        &self,
+        player: &ServerPlayerContext,
+        _message: &str,
+        actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        let Some(hook) = self.on_player_chat else {
+            return ServerEventResult::Allow;
+        };
+        self.begin_call(player.entity_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(player.entity_id)
+        }));
+        match result {
+            Ok(res) if res == NATIVE_HOOK_PANICKED_CODE => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_player_chat")
+            }
+            Ok(res) => {
+                actions.extend(self.take_actions());
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_player_chat")
+            }
+        }
+    }
+
+    fn on_block_break(
+        &self,
+        player: &ServerPlayerContext,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u16,
+        actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        let Some(hook) = self.on_block_break else {
+            return ServerEventResult::Allow;
+        };
+        self.begin_call(player.entity_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(x, y, z, i32::from(state_id))
+        }));
+        match result {
+            Ok(res) if res == NATIVE_HOOK_PANICKED_CODE => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_block_break")
+            }
+            Ok(res) => {
+                actions.extend(self.take_actions());
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_block_break")
+            }
+        }
+    }
+
+    fn on_block_place(
+        &self,
+        player: &ServerPlayerContext,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u16,
+        actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        let Some(hook) = self.on_block_place else {
+            return ServerEventResult::Allow;
+        };
+        self.begin_call(player.entity_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(x, y, z, i32::from(state_id))
+        }));
+        match result {
+            Ok(res) if res == NATIVE_HOOK_PANICKED_CODE => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_block_place")
+            }
+            Ok(res) => {
+                actions.extend(self.take_actions());
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_block_place")
+            }
+        }
+    }
+
+    fn on_player_damage(
+        &self,
+        player: &ServerPlayerContext,
+        amount: f32,
+        actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        let Some(hook) = self.on_player_damage else {
+            return ServerEventResult::Allow;
+        };
+        self.begin_call(player.entity_id);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(player.entity_id, amount)
+        }));
+        match result {
+            Ok(res) if res == NATIVE_HOOK_PANICKED_CODE => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_player_damage")
+            }
+            Ok(res) => {
+                actions.extend(self.take_actions());
+                if res == ACTION_CANCEL {
+                    ServerEventResult::Cancel
+                } else {
+                    ServerEventResult::Allow
+                }
+            }
+            Err(_) => {
+                let _ = self.take_actions();
+                self.hook_error_result("radon_on_player_damage")
+            }
+        }
+    }
+
+    fn on_server_tick(&self, tick: u64, actions: &mut Vec<ServerCommandAction>) {
+        let Some(hook) = self.on_server_tick else {
+            return;
+        };
+        self.begin_call(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            hook(tick as i64)
+        }));
+        match result {
+            Ok(()) => actions.extend(self.take_actions()),
+            Err(_) => {
+                let _ = self.take_actions();
+                self.warn_hook_error("radon_on_server_tick");
+            }
+        }
+    }
+}
+
+/// Registers a loaded wasm radon (worldgen probe + hook registration),
+/// shared by the `*.wasm` scan and the `.radon` wasm-payload path.
+fn register_loaded_wasm(mgr: &mut ServerRadonManager, name: &str, radon: WasmServerRadon) {
+    if mgr
+        .worldgen
+        .register_module(name, Arc::clone(&radon.module), radon.engine.clone())
+    {
+        info!(radon = name, "registered WASM radon as worldgen guest");
+    }
+    info!(radon = name, "loaded WASM server radon");
+    mgr.register(Arc::new(radon));
+}
+
+/// Reads `radonfigs/<name>.toml` next to the radons directory (the same
+/// layout the `*.wasm` scan uses), defaulting to an empty string.
+fn radon_config_for(dir: &Path, name: &str) -> String {
+    let config = dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("radonfigs")
+        .join(format!("{name}.toml"));
+    fs::read_to_string(config).unwrap_or_default()
+}
+
+/// Loads one `.radon` package under `policy` (fail-closed for native):
+/// compatibility first, then per-kind integrity/signature policy.
+fn load_radon_package_file(
+    mgr: &mut ServerRadonManager,
+    path: &Path,
+    dir: &Path,
+    policy: &RadonLoadPolicy,
+) {
+    let bytes = match read_wasm_file_capped(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "skipping .radon server radon");
+            return;
+        }
+    };
+    let pkg = match radon_abi::package::RadonPackage::decode(&bytes) {
+        Ok(pkg) => pkg,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "skipping malformed .radon package");
+            return;
+        }
+    };
+    if let Err(e) = pkg.check_compatibility(
+        radon_abi::targets::SERVER,
+        radon_abi::targets::SERVER,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) {
+        warn!(path = %path.display(), radon = %pkg.id, error = %e, "skipping incompatible .radon package");
+        return;
+    }
+    let name = if pkg.id.is_empty() {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("radon-package")
+            .to_owned()
+    } else {
+        pkg.id.clone()
+    };
+    let config_str = radon_config_for(dir, &name);
+    match pkg.payload_kind {
+        radon_abi::package::PayloadKind::Wasm => {
+            // Integrity policy (historical compat mode): v2 SHA must
+            // match when present; a present signature must verify;
+            // unsigned packages (v1 or v2) warn and load, as bare
+            // `.wasm` files always have.
+            if pkg.content_sha256.is_some()
+                && let Err(e) = pkg.verify_content_sha256()
+            {
+                warn!(radon = %name, error = %e, "skipping .radon wasm package with mismatched content digest");
+                return;
+            }
+            if pkg.signature.is_some() {
+                if let Err(e) =
+                    rad_core::wasm_host::verify_radon_signature(&pkg, &policy.trusted_radon_keys)
+                {
+                    warn!(radon = %name, error = %e, "skipping signed .radon wasm package that failed verification");
+                    return;
+                }
+            } else {
+                warn!(radon = %name, "loading unsigned radon package (wasm payloads keep historical allow-unsigned policy)");
+            }
+            match WasmServerRadon::from_bytes_with_config(name.clone(), &pkg.payload, config_str) {
+                Ok(radon) => register_loaded_wasm(mgr, &name, radon),
+                Err(e) => {
+                    warn!(radon = %name, error = %e, "failed to load .radon wasm server radon")
+                }
+            }
+        }
+        radon_abi::package::PayloadKind::Native => {
+            // Fail-closed gate: every condition must hold, in this order.
+            if !policy.allow_native_radons {
+                warn!(radon = %name, "skipping native radon package: allow_native_radons is false");
+                return;
+            }
+            if pkg.format_version != radon_abi::package::RADON_PACKAGE_FORMAT_VERSION_V2 {
+                warn!(radon = %name, "skipping native radon package: format v2 required for native payloads");
+                return;
+            }
+            if pkg.target_os.is_empty() || pkg.target_arch.is_empty() {
+                warn!(radon = %name, "skipping native radon package: target_os/target_arch must be set");
+                return;
+            }
+            if let Err(e) =
+                rad_core::wasm_host::verify_radon_package(&pkg, &policy.trusted_radon_keys)
+            {
+                warn!(radon = %name, error = %e, "skipping native radon package that failed signature verification");
+                return;
+            }
+            match NativeServerRadon::load(
+                name.clone(),
+                pkg.version.clone(),
+                &pkg.payload,
+                config_str,
+            ) {
+                Ok(radon) => {
+                    info!(radon = %name, signer = %pkg.signer_key_id.as_deref().unwrap_or_default(), "loaded signed native server radon");
+                    mgr.register(Arc::new(radon));
+                }
+                Err(e) => warn!(radon = %name, error = %e, "failed to load native server radon"),
+            }
+        }
+    }
+}
+
 /// Manages all registered native and `.wasm` [`ServerRadon`] plugins.
 #[derive(Default)]
 pub struct ServerRadonManager {
@@ -1107,53 +1843,48 @@ impl ServerRadonManager {
         Self::default()
     }
 
-    /// Loads `*.wasm` server radons from `dir` if it exists.
+    /// Loads `*.wasm` and `*.radon` server radons from `dir` if it
+    /// exists, under the default deny-all-native policy.
     #[must_use]
     pub fn load_dir(dir: &Path) -> Self {
+        Self::load_dir_with_policy(dir, &RadonLoadPolicy::default())
+    }
+
+    /// Loads `*.wasm` and `*.radon` server radons from `dir` under an
+    /// explicit policy. Native `.radon` payloads are fail-closed: they
+    /// load only when `policy.allow_native_radons` is set *and* the v2
+    /// package signature verifies against `policy.trusted_radon_keys`.
+    #[must_use]
+    pub fn load_dir_with_policy(dir: &Path, policy: &RadonLoadPolicy) -> Self {
         let mut mgr = Self::new();
         let Ok(entries) = fs::read_dir(dir) else {
             return mgr;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("wasm") {
-                let bytes = match read_wasm_file_capped(&path) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warn!(path = %path.display(), error = %e, "skipping WASM server radon");
-                        continue;
-                    }
-                };
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("wasm-radon");
-                let config = dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("radonfigs")
-                    .join(format!("{name}.toml"));
-                let config_str = fs::read_to_string(config).unwrap_or_default();
-                match WasmServerRadon::from_bytes_with_config(name, &bytes, config_str) {
-                    Ok(radon) => {
-                        // Worldgen detection: probe a throwaway instance
-                        // against the minimal worldgen linker. A hit
-                        // registers the same module as a worldgen guest;
-                        // hook loading below is unaffected either way.
-                        if mgr.worldgen.register_module(
-                            name,
-                            Arc::clone(&radon.module),
-                            radon.engine.clone(),
-                        ) {
-                            info!(radon = name, "registered WASM radon as worldgen guest");
+            match path.extension().and_then(|s| s.to_str()) {
+                Some("wasm") => {
+                    let bytes = match read_wasm_file_capped(&path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            warn!(path = %path.display(), error = %e, "skipping WASM server radon");
+                            continue;
                         }
-                        info!(radon = name, "loaded WASM server radon");
-                        mgr.register(Arc::new(radon));
-                    }
-                    Err(e) => {
-                        warn!(radon = name, error = %e, "failed to load WASM server radon");
+                    };
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("wasm-radon");
+                    let config_str = radon_config_for(dir, name);
+                    match WasmServerRadon::from_bytes_with_config(name, &bytes, config_str) {
+                        Ok(radon) => register_loaded_wasm(&mut mgr, name, radon),
+                        Err(e) => {
+                            warn!(radon = name, error = %e, "failed to load WASM server radon");
+                        }
                     }
                 }
+                Some("radon") => load_radon_package_file(&mut mgr, &path, dir, policy),
+                _ => {}
             }
         }
         mgr
@@ -2260,5 +2991,306 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Deterministic test signing key (fixed seed; never a credential).
+    const TEST_SIGNER_SEED: [u8; 32] = [7u8; 32];
+
+    fn test_signer_public(seed: [u8; 32]) -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes()
+    }
+
+    /// Builds an encoded v2 `.radon` package, signed with `seed` when given.
+    fn make_radon_bytes(
+        id: &str,
+        kind: radon_abi::package::PayloadKind,
+        payload: Vec<u8>,
+        signer: Option<(&str, [u8; 32])>,
+    ) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        let mut builder = radon_abi::package::RadonPackage::builder(id, "1.0.0")
+            .target_nodes(radon_abi::targets::SERVER)
+            .capabilities(radon_abi::targets::SERVER)
+            .payload_kind(kind)
+            .target_os(std::env::consts::OS)
+            .target_arch(std::env::consts::ARCH)
+            .payload(payload);
+        if let Some((signer_id, _)) = signer {
+            builder = builder.signer_key_id(signer_id);
+        }
+        let mut pkg = builder.build().expect("valid test package");
+        if let Some((_, seed)) = signer {
+            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            pkg.signature = Some(key.sign(&pkg.signing_payload()).to_bytes());
+        }
+        pkg.try_encode_v2().expect("test package encodes")
+    }
+
+    /// Writes one `.radon` file into a fresh temp dir and loads it under
+    /// `policy`, returning the manager (the load dir is cleaned up; the
+    /// native shadow copy lives in the shared shadow temp dir).
+    fn load_single_radon(bytes: &[u8], policy: &RadonLoadPolicy) -> ServerRadonManager {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "radbyte_radon_pkg_{}_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pkg.radon"), bytes).unwrap();
+        let mgr = ServerRadonManager::load_dir_with_policy(&dir, policy);
+        let _ = fs::remove_dir_all(&dir);
+        mgr
+    }
+
+    /// Compiles the native test guest with `rustc` (same pattern as the
+    /// `rad_core::logic_reload` fixture): a cdylib exporting the native
+    /// ABI v1 scalar hooks as `extern "C-unwind"`. Its chat hook catches
+    /// its own panic guest-side and returns the panicked sentinel —
+    /// on Windows an unwinding panic in a cdylib aborts before it can
+    /// reach the host's `catch_unwind` ("cannot catch foreign
+    /// exceptions"), which the ABI docs describe.
+    fn build_native_fixture_payload(work_dir: &Path) -> Vec<u8> {
+        let source = r#"
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[repr(C)] struct StrView { ptr: *const u8, len: usize }
+impl StrView { fn of(s: &'static str) -> Self { Self { ptr: s.as_ptr(), len: s.len() } } }
+#[repr(C)] struct Handle { ptr: *mut c_void }
+type SendChat = unsafe extern "C" fn(Handle, StrView, StrView);
+type Kick = unsafe extern "C" fn(Handle, StrView, StrView);
+type Register = unsafe extern "C" fn(Handle, StrView);
+type ReadCfg = unsafe extern "C" fn(Handle, StrView, *mut u8, usize) -> usize;
+type Log = unsafe extern "C" fn(Handle, u8, StrView);
+#[repr(C)] struct VTable { struct_size: u32, api_version: u32, capabilities: u32, send_chat: Option<SendChat>, kick_player: Option<Kick>, register_command: Option<Register>, read_radonfig: Option<ReadCfg>, log: Option<Log> }
+static VTABLE: AtomicUsize = AtomicUsize::new(0);
+static HANDLE: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)] pub extern "C-unwind" fn radon_native_init(vt: *const VTable, h: Handle) -> i32 {
+    VTABLE.store(vt as usize, Ordering::SeqCst);
+    HANDLE.store(h.ptr as usize, Ordering::SeqCst);
+    0
+}
+fn send_chat(msg: &'static str) {
+    let vt = unsafe { &*(VTABLE.load(Ordering::SeqCst) as *const VTable) };
+    let f = vt.send_chat.expect("host send_chat");
+    unsafe { f(Handle { ptr: HANDLE.load(Ordering::SeqCst) as *mut c_void }, StrView::of("Steve"), StrView::of(msg)) };
+}
+#[unsafe(no_mangle)] pub extern "C-unwind" fn radon_on_player_join(_entity_id: i32) {
+    send_chat("native-joined");
+}
+#[unsafe(no_mangle)] pub extern "C-unwind" fn radon_on_player_chat(entity_id: i32) -> i32 {
+    // Guest-side panic isolation (required on Windows/PE cdylibs, where
+    // unwinding never reaches the host): catch locally and return the
+    // host's panicked sentinel (i32::MIN) so the host drops the hook.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if entity_id == 999 { panic!("native guest panic"); }
+        send_chat("native-chat");
+        0
+    })) {
+        Ok(code) => code,
+        Err(_) => i32::MIN,
+    }
+}
+#[unsafe(no_mangle)] pub extern "C-unwind" fn radon_on_server_tick(tick: i64) {
+    if tick == 42 { send_chat("native-tick"); }
+}
+"#;
+        fs::create_dir_all(work_dir).unwrap();
+        let src = work_dir.join("native_guest.rs");
+        let out = work_dir.join(format!("native_guest.{}", std::env::consts::DLL_EXTENSION));
+        fs::write(&src, source).unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=cdylib",
+                "-C",
+                "panic=unwind",
+            ])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("rustc for native fixture");
+        assert!(status.success(), "native fixture build should succeed");
+        fs::read(&out).expect("read native fixture payload")
+    }
+
+    #[test]
+    fn radon_package_native_policy_matrix_and_panic_isolation() {
+        let work_dir = std::env::temp_dir().join(format!(
+            "radbyte_native_fixture_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let payload = build_native_fixture_payload(&work_dir);
+        let trusted = vec![(
+            "test-signer".to_owned(),
+            test_signer_public(TEST_SIGNER_SEED),
+        )];
+        let allow_policy = RadonLoadPolicy::new(true, trusted.clone());
+        let native = radon_abi::package::PayloadKind::Native;
+        let wasm_kind = radon_abi::package::PayloadKind::Wasm;
+
+        let signed_native = make_radon_bytes(
+            "native-test",
+            native,
+            payload.clone(),
+            Some(("test-signer", TEST_SIGNER_SEED)),
+        );
+
+        // Signed native + allow_native + trusted key: loads and hooks run.
+        let mgr = load_single_radon(&signed_native, &allow_policy);
+        assert_eq!(mgr.list(), vec!["native-test"]);
+        let ctx = ServerPlayerContext {
+            entity_id: 7,
+            username: "Steve".into(),
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+            hp: 20.0,
+        };
+        assert_eq!(
+            mgr.dispatch_join(&ctx),
+            vec![ServerCommandAction::SendMessage {
+                entity_id: 7,
+                message: "native-joined".into()
+            }]
+        );
+        let (res, actions) = mgr.dispatch_chat(&ctx, "hello");
+        assert_eq!(res, ServerEventResult::Allow);
+        assert_eq!(
+            actions,
+            vec![ServerCommandAction::SendMessage {
+                entity_id: 7,
+                message: "native-chat".into()
+            }]
+        );
+        assert_eq!(
+            mgr.dispatch_tick(42),
+            vec![ServerCommandAction::SendMessage {
+                entity_id: 0,
+                message: "native-tick".into()
+            }]
+        );
+
+        // Panic isolation: entity 999 panics in the guest chat hook; the
+        // host survives, the hook fails open, and later hooks still work.
+        let mut panic_ctx = ctx.clone();
+        panic_ctx.entity_id = 999;
+        let (res, actions) = mgr.dispatch_chat(&panic_ctx, "boom");
+        assert_eq!(res, ServerEventResult::Allow);
+        assert!(actions.is_empty());
+        let (res, actions) = mgr.dispatch_chat(&ctx, "again");
+        assert_eq!(res, ServerEventResult::Allow);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(mgr.dispatch_join(&ctx).len(), 1);
+        drop(mgr);
+
+        // allow_native_radons = false rejects even a validly signed package.
+        assert!(
+            load_single_radon(&signed_native, &RadonLoadPolicy::default())
+                .list()
+                .is_empty(),
+            "default policy must deny native payloads"
+        );
+        assert!(
+            load_single_radon(
+                &signed_native,
+                &RadonLoadPolicy::new(false, trusted.clone()),
+            )
+            .list()
+            .is_empty()
+        );
+
+        // Unsigned native package: rejected even with the master switch on.
+        let unsigned_native = make_radon_bytes("native-test", native, payload.clone(), None);
+        assert!(
+            load_single_radon(&unsigned_native, &allow_policy)
+                .list()
+                .is_empty()
+        );
+
+        // Wrong signer key (signed by a different key under the trusted id).
+        let wrong_key = make_radon_bytes(
+            "native-test",
+            native,
+            payload.clone(),
+            Some(("test-signer", [9u8; 32])),
+        );
+        assert!(
+            load_single_radon(&wrong_key, &allow_policy)
+                .list()
+                .is_empty()
+        );
+
+        // Unknown signer id.
+        let unknown_signer = make_radon_bytes(
+            "native-test",
+            native,
+            payload.clone(),
+            Some(("unknown-signer", TEST_SIGNER_SEED)),
+        );
+        assert!(
+            load_single_radon(&unknown_signer, &allow_policy)
+                .list()
+                .is_empty()
+        );
+
+        // Tampered payload after signing: the signature no longer verifies.
+        let mut tampered_pkg = radon_abi::package::RadonPackage::builder("native-test", "1.0.0")
+            .target_nodes(radon_abi::targets::SERVER)
+            .capabilities(radon_abi::targets::SERVER)
+            .payload_kind(native)
+            .signer_key_id("test-signer")
+            .payload(payload.clone())
+            .build()
+            .unwrap();
+        {
+            use ed25519_dalek::Signer as _;
+            let key = ed25519_dalek::SigningKey::from_bytes(&TEST_SIGNER_SEED);
+            tampered_pkg.signature = Some(key.sign(&tampered_pkg.signing_payload()).to_bytes());
+        }
+        tampered_pkg.payload[0] ^= 0xFF;
+        let tampered = tampered_pkg.try_encode_v2().unwrap();
+        assert!(
+            load_single_radon(&tampered, &allow_policy)
+                .list()
+                .is_empty()
+        );
+
+        // Signed wasm payload loads under a trusted policy and runs.
+        let signed_wasm = make_radon_bytes(
+            "wasm-test",
+            wasm_kind,
+            minimal_test_wasm(),
+            Some(("test-signer", TEST_SIGNER_SEED)),
+        );
+        let mgr = load_single_radon(&signed_wasm, &allow_policy);
+        assert_eq!(mgr.list(), vec!["wasm-test"]);
+        assert_eq!(
+            mgr.dispatch_join(&ctx),
+            vec![ServerCommandAction::SendMessage {
+                entity_id: 7,
+                message: "hi".into()
+            }]
+        );
+        drop(mgr);
+
+        // Unsigned wasm payload keeps the historical allow-with-warn policy
+        // even under the default (deny-native) policy.
+        let unsigned_wasm = make_radon_bytes("wasm-test", wasm_kind, minimal_test_wasm(), None);
+        let mgr = load_single_radon(&unsigned_wasm, &RadonLoadPolicy::default());
+        assert_eq!(mgr.list(), vec!["wasm-test"]);
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

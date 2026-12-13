@@ -1241,6 +1241,8 @@ mod tests {
             hardcore: false,
             player_idle_timeout: 0,
             max_world_size: 29_999_984,
+            allow_native_radons: false,
+            trusted_radon_keys: Vec::new(),
             tcp_fast_open: false,
             metrics_token: None,
         };

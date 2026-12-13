@@ -521,6 +521,19 @@ impl RadonManager {
                 return;
             }
         };
+        // RadProxy NEVER executes native payloads: `.radon` packages are
+        // validated only here, and native kinds are rejected explicitly
+        // (they remain excluded even if wasm `.radon` payload execution
+        // is added in a later stage).
+        if pkg.payload_kind == radon_abi::package::PayloadKind::Native {
+            warn!(
+                path = %path.display(),
+                id = %pkg.id,
+                version = %pkg.version,
+                "native radon packages are never executed by RadProxy; skipping"
+            );
+            return;
+        }
         if let Err(reason) = pkg.check_compatibility(
             radon_abi::targets::PROXY,
             radon_abi::targets::PROXY,
@@ -946,5 +959,43 @@ mod tests {
             manager.dispatch_login(ctx, &hs, &login),
             RadonAction::Continue
         ));
+    }
+
+    #[test]
+    fn native_radon_package_is_never_executed_by_proxy() {
+        let dir = std::env::temp_dir().join(format!(
+            "radbyte_proxy_native_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // A compatible native `.radon` package: the proxy validates it
+        // but must never register/execute its payload.
+        let pkg = radon_abi::package::RadonPackage::builder("native-only", "1.0.0")
+            .target_nodes(radon_abi::targets::PROXY)
+            .capabilities(radon_abi::targets::PROXY)
+            .payload_kind(radon_abi::package::PayloadKind::Native)
+            .target_os(std::env::consts::OS)
+            .target_arch(std::env::consts::ARCH)
+            .payload(b"not a real library".to_vec())
+            .build()
+            .unwrap();
+        fs::write(dir.join("native-only.radon"), pkg.try_encode_v2().unwrap()).unwrap();
+
+        let mut manager = RadonManager::new();
+        manager.load_from_dir(&dir).unwrap();
+        assert_eq!(
+            manager.len(),
+            0,
+            "native .radon must not register on the proxy"
+        );
+        assert!(manager.list().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

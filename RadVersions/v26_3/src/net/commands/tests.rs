@@ -54,6 +54,8 @@ fn test_server_state() -> ServerState {
         hardcore: false,
         player_idle_timeout: 0,
         max_world_size: 29_999_984,
+        allow_native_radons: false,
+        trusted_radon_keys: Vec::new(),
     };
     let pkg = Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[
         ("minecraft:air", 0),
