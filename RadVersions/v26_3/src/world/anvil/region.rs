@@ -238,10 +238,15 @@ const HEADER_CACHE_MAX_ENTRIES: usize = 128;
 ///
 /// A hit is used only when the live `(len, modified)` metadata matches
 /// exactly, so any rewrite that changes the file length or modification
-/// time (every `write_subdir_chunk_payload_batch` commit does at least one
-/// of these) invalidates the entry. This cache is read-path only: the
-/// writer always reads the on-disk header from its own handle and never
-/// consults it, so the append-before-header commit ordering is untouched.
+/// time invalidates the entry. Writers additionally remove the entry
+/// outright on every commit (see `invalidate_header_cache`), which also
+/// covers same-length rewrites (hole reuse) whose modification time may
+/// fall in the same filesystem timestamp tick as the cached read. This
+/// cache is read-path only: the writer always reads the on-disk header
+/// from its own handle and never consults it, so the
+/// append-before-header commit ordering is untouched. Modification by
+/// another *process* can still race the `(len, modified)` validation;
+/// that residual risk is unchanged (see `read_header_cached`).
 struct CachedHeader {
     len: u64,
     modified: std::time::SystemTime,
@@ -255,6 +260,70 @@ fn header_cache() -> &'static std::sync::RwLock<std::collections::HashMap<PathBu
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
+/// Drops any cached header for `path`. Called by the writer (under the
+/// per-region lock, so a same-process reader cannot re-cache a stale
+/// header between the invalidation and the writer finishing) whenever
+/// the on-disk location entries or the file length may have changed:
+/// before the changed entries are written, after they are synced, and
+/// again after a tail truncation. Removal (rather than updating the
+/// entry with freshly-stat'ed metadata) is the sound choice — the next
+/// read simply re-reads the 8 KiB header from disk. The `(len, modified)`
+/// check in `read_header_cached` remains as a second line of defence for
+/// paths that never go through this writer (external modification,
+/// whose races remain a documented residual).
+fn invalidate_header_cache(path: &Path) {
+    let mut cache = header_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(path);
+}
+
+/// Locks `mutex`, recovering the inner value if a previous holder panicked
+/// while holding it instead of propagating the poison as a panic on every
+/// subsequent lock. Mirrors `lock_or_recover` in `net/mod.rs`.
+fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::warn!("mutex poisoned by a panicked holder; recovering guarded value");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Registry of per-region-file writer locks, keyed by the region path as
+/// constructed by the callers (`world_dir.join(subdir).join(file)` in the
+/// batch writer, the same construction the read paths use), so the
+/// `save_all` spawn-blocking batch writer and the synchronous eviction
+/// flush in `world/mod.rs` serialize on the same lock for a given `.mca`
+/// file. Entries are never removed: a process touches a bounded set of
+/// region files, and removing an entry while another thread still holds
+/// a clone of its `Arc` would let a third caller create a second lock
+/// for the same file. A `std` mutex is fine — every holder is doing
+/// synchronous file I/O and never holds it across an `.await`.
+fn region_locks() -> &'static std::sync::Mutex<
+    std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
+> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Returns the shared lock serializing writers of the region file at
+/// `path`, creating it on first use. The path is used as given (cloned):
+/// all in-process callers build it the same way, so keys match across
+/// the read and write paths. Path spellings that differ textually for
+/// the same file (relative vs absolute, `..` segments) would get
+/// distinct locks; no current caller mixes spellings for one world.
+fn region_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let mut locks = lock_or_recover(region_locks());
+    locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Anvil `.mca` region file helper.
 pub struct AnvilRegion;
 
@@ -264,7 +333,40 @@ impl AnvilRegion {
     /// and reading the header (then caching it) otherwise. Returns `None`
     /// when the header cannot be read (short/corrupt file), matching the
     /// previous unconditional `read_exact` behaviour at both call sites.
+    ///
+    /// On a cache miss the header read and cache insertion happen under
+    /// the per-region lock (the same lock writers hold), so a concurrent
+    /// same-process writer cannot commit and invalidate the cache between
+    /// this read and the insertion and thereby leave a stale header
+    /// resurrected in the cache: the writer either finished before this
+    /// read (the fresh header is cached) or runs after it (its
+    /// invalidation removes the entry). The batch writer never calls
+    /// this while holding the lock — it reads the header directly from
+    /// its own handle — so the non-reentrant `std` mutex cannot
+    /// self-deadlock. Writers of *other* processes are not excluded by
+    /// this lock; the post-read metadata re-check below only narrows
+    /// that residual race.
     fn read_header_cached(file: &mut File, path: &Path) -> Option<[u8; HEADER_BYTES]> {
+        let metadata = file.metadata().ok();
+        let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+        if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
+            let cache = header_cache()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(path)
+                && hit.len == meta.len()
+                && hit.modified == modified_time
+            {
+                return Some(hit.header);
+            }
+        }
+        // Cache miss: serialize with same-process writers for the
+        // read+insert (see the doc comment above). Re-stat and re-check
+        // the cache under the lock — a writer that ran while this thread
+        // waited invalidated the old entry, and a reader that ran first
+        // may have populated a fresh one.
+        let region = region_lock(path);
+        let _region_guard = lock_or_recover(&region);
         let metadata = file.metadata().ok();
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
@@ -281,7 +383,16 @@ impl AnvilRegion {
         let mut header = [0u8; HEADER_BYTES];
         file.seek(SeekFrom::Start(0)).ok()?;
         file.read_exact(&mut header).ok()?;
-        if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
+        // Cache the header only if the file metadata is unchanged since
+        // the read: an external writer racing this read must not leave
+        // a header cached under pre-write `(len, modified)`.
+        let unchanged = match (metadata.as_ref(), modified, file.metadata().ok()) {
+            (Some(before), Some(before_modified), Some(after)) => {
+                before.len() == after.len() && after.modified().ok() == Some(before_modified)
+            }
+            _ => false,
+        };
+        if unchanged && let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
             let mut cache = header_cache()
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -547,6 +658,20 @@ impl AnvilRegion {
     ///   locate chunks from the location table only.
     /// - A batch spanning several region files commits file by file (each
     ///   file fully synced before the next); there is no cross-file journal.
+    ///
+    /// Concurrency: every write entry point funnels through this batch
+    /// function (`write_chunk_payload` → `write_subdir_chunk_payload` →
+    /// here), and each region file's whole write phase — header read,
+    /// payload writes, syncs, location-entry writes, tail truncation —
+    /// runs under that file's per-region lock (`region_lock`), released
+    /// between region files so a multi-region batch never holds two
+    /// region locks at once. This serializes the `save_all` batch writer
+    /// (spawn-blocking) against the synchronous eviction flush, which
+    /// otherwise could interleave sector writes/truncation on the same
+    /// `.mca` and corrupt it. The lock is in-process only; concurrent
+    /// writers in other processes remain uncoordinated (residual risk).
+    /// The read-path header cache entry for the file is invalidated
+    /// under the same lock (see `invalidate_header_cache`).
     pub fn write_subdir_chunk_payload_batch(
         world_dir: &Path,
         subdir: &str,
@@ -568,6 +693,15 @@ impl AnvilRegion {
         let zero_pad = [0u8; SECTOR_BYTES];
         for ((rx, rz), region_chunks) in by_region {
             let path = world_dir.join(subdir).join(format!("r.{rx}.{rz}.mca"));
+            // Serialize the whole per-file write phase (directory/file
+            // creation, header read, payload writes, syncs, location-entry
+            // writes, tail truncation, cache invalidation) against any
+            // other same-process writer of this region file. The guard is
+            // scoped to this loop iteration: it is released before the
+            // next region file is processed, so no lock-ordering hazard
+            // arises across regions.
+            let region = region_lock(&path);
+            let _region_guard = lock_or_recover(&region);
             let parent_preexisted = path.parent().is_none_or(|parent| parent.exists());
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -698,6 +832,13 @@ impl AnvilRegion {
             // keeps every old entry pointing at its intact old payload.
             file.sync_all()?;
 
+            // The on-disk header is about to change: drop any cached copy
+            // now (under the region lock) so that even a failed commit
+            // below cannot leave readers serving the stale header. The
+            // entry is removed again after the sync and after any
+            // truncation, covering every successful-write path.
+            invalidate_header_cache(&path);
+
             // Write only the changed 4-byte location entries (deduplicated;
             // a chunk repeated in one batch publishes its last payload).
             // Neighbouring entries and the whole timestamp half keep their
@@ -714,6 +855,10 @@ impl AnvilRegion {
             // unbuffered `File`), makes the header update durable before
             // success is reported to callers that clear dirty flags.
             file.sync_all()?;
+            // Successful header commit: no cached header may describe the
+            // pre-write location entries (a same-length hole-reuse commit
+            // might not change `(len, modified)` at all).
+            invalidate_header_cache(&path);
 
             // Reclaim an unreferenced EOF tail (e.g. the last chunk moved
             // into a hole below its old sectors). Only sectors at or beyond
@@ -737,6 +882,11 @@ impl AnvilRegion {
             if live_end_bytes >= HEADER_BYTES as u64 && live_end_bytes < file.metadata()?.len() {
                 file.set_len(live_end_bytes)?;
                 file.sync_all()?;
+                // Truncation changed the file length (possibly within the
+                // same timestamp tick as a cached read): drop the cached
+                // header again so no reader can validate against the
+                // pre-truncation metadata.
+                invalidate_header_cache(&path);
             }
 
             if file_was_empty && let Some(parent) = path.parent() {
@@ -1185,6 +1335,214 @@ mod storage_boundary_tests {
                 .unwrap(),
             b"second-chunk-payload"
         );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    // Concurrent same-process writers (the `save_all` batch writer vs the
+    // synchronous eviction flush shape): four threads hammer one region
+    // file, each owning a distinct chunk and all rewriting one shared
+    // chunk with mixed-size payloads (forcing appends, relocations and
+    // hole reuse). One thread goes through the batch API while the
+    // others use single-chunk writes. After joining, every distinct
+    // chunk must hold its owner's last payload, the shared chunk must
+    // hold exactly one written version (never a torn mix), and
+    // `read_all_payloads_from_file` must parse every present chunk.
+    #[test]
+    fn concurrent_writers_same_region_never_tear_payloads() {
+        fn make_payload(shared: bool, thread: usize, iteration: usize) -> Vec<u8> {
+            let size = match iteration % 3 {
+                0 => SECTOR_BYTES + 17 + thread,
+                1 => 53,
+                _ => SECTOR_BYTES / 2,
+            };
+            let prefix = format!(
+                "{}-{thread}-{iteration}-",
+                if shared { "shared" } else { "distinct" }
+            );
+            let fill = b'a' + (((thread * 7 + iteration) % 26) as u8);
+            let mut payload = prefix.into_bytes();
+            payload.resize(size, fill);
+            payload
+        }
+
+        let world = temporary_world();
+        const THREADS: usize = 4;
+        const ITERATIONS: usize = 12;
+        const SHARED: (i32, i32) = (8, 0);
+
+        let shared_versions: Vec<Vec<u8>> = (0..THREADS)
+            .flat_map(|thread| {
+                (0..ITERATIONS).map(move |iteration| make_payload(true, thread, iteration))
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let world = &world;
+                scope.spawn(move || {
+                    for iteration in 0..ITERATIONS {
+                        let distinct = make_payload(false, thread, iteration);
+                        let shared = make_payload(true, thread, iteration);
+                        if thread == THREADS - 1 {
+                            AnvilRegion::write_subdir_chunk_payload_batch(
+                                world,
+                                "region",
+                                &[
+                                    (thread as i32, 0, &distinct[..]),
+                                    (SHARED.0, SHARED.1, &shared[..]),
+                                ],
+                            )
+                            .unwrap();
+                        } else {
+                            AnvilRegion::write_chunk_payload(world, thread as i32, 0, &distinct)
+                                .unwrap();
+                            AnvilRegion::write_chunk_payload(world, SHARED.0, SHARED.1, &shared)
+                                .unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        // Distinct chunks have a single writer: the final read (through
+        // the header cache) must be that writer's last payload exactly.
+        for thread in 0..THREADS {
+            assert_eq!(
+                AnvilRegion::read_chunk_payload_checked(&world, thread as i32, 0)
+                    .unwrap()
+                    .unwrap(),
+                make_payload(false, thread, ITERATIONS - 1),
+                "distinct chunk written by thread {thread}"
+            );
+        }
+        // The contended chunk must be byte-identical to one written
+        // version — a torn/interleaved write would match none of them.
+        let shared_final = AnvilRegion::read_chunk_payload_checked(&world, SHARED.0, SHARED.1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            shared_versions.contains(&shared_final),
+            "shared chunk read back a torn payload (len {})",
+            shared_final.len()
+        );
+
+        // Header consistency over the whole file: every present entry
+        // parses and every payload is an intact written version.
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let all = AnvilRegion::read_all_payloads_from_file(&path);
+        assert_eq!(all.len(), THREADS + 1, "present chunk count");
+        let mut allowed = shared_versions.clone();
+        for thread in 0..THREADS {
+            allowed.push(make_payload(false, thread, ITERATIONS - 1));
+        }
+        for payload in &all {
+            assert!(
+                allowed.contains(payload),
+                "read_all_payloads_from_file returned a torn payload (len {})",
+                payload.len()
+            );
+        }
+        for thread in 0..THREADS {
+            assert!(
+                all.contains(&make_payload(false, thread, ITERATIONS - 1)),
+                "read_all_payloads_from_file missing distinct chunk {thread} final payload"
+            );
+        }
+        assert!(all.contains(&shared_final));
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    // Hole reuse must be visible to the cache-backed read path: after A
+    // shrinks out of its large sectors, B is written into the resulting
+    // hole (file length unchanged, so `(len, modified)` validation alone
+    // could serve the pre-B cached header on a coarse timestamp tick).
+    // Every read below goes through `read_chunk_payload_checked`, i.e.
+    // the header cache, and must observe the new layout.
+    #[test]
+    fn hole_reuse_reread_uses_fresh_header_not_cache() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let entry_offset = |bytes: &[u8], cx: i32, cz: i32| -> usize {
+            let idx = AnvilRegion::header_index(cx, cz);
+            ((u32::from(bytes[idx]) << 16)
+                | (u32::from(bytes[idx + 1]) << 8)
+                | u32::from(bytes[idx + 2])) as usize
+        };
+        let assert_reads = |expected_a: &[u8], expected_b: Option<&[u8]>| {
+            assert_eq!(
+                AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                expected_a,
+                "chunk A"
+            );
+            if let Some(expected_b) = expected_b {
+                assert_eq!(
+                    AnvilRegion::read_chunk_payload_checked(&world, 1, 0)
+                        .unwrap()
+                        .unwrap()
+                        .as_slice(),
+                    expected_b,
+                    "chunk B"
+                );
+            }
+        };
+
+        // A large (2 sectors), then read it so the header cache holds the
+        // entry pointing at those sectors.
+        let large_a = vec![b'A'; SECTOR_BYTES + 100];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &large_a).unwrap();
+        assert_reads(&large_a, None);
+        let hole_offset = entry_offset(&std::fs::read(&path).unwrap(), 0, 0);
+
+        // Rewrite A small: the replacement appends past EOF (live sectors
+        // are never overwritten), leaving A's old 2 sectors as a hole.
+        // A stale cached header would still read back the large payload.
+        let small_a = b"a-small".to_vec();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &small_a).unwrap();
+        assert_reads(&small_a, None);
+        let len_before_b = std::fs::metadata(&path).unwrap().len();
+
+        // Write B with a 2-sector payload sized to the hole: it must land
+        // at the hole start (not append), so the file length is unchanged
+        // and only the invalidated cache can reveal B's new entry.
+        let payload_b = vec![b'B'; SECTOR_BYTES + 904];
+        AnvilRegion::write_chunk_payload(&world, 1, 0, &payload_b).unwrap();
+        assert_eq!(
+            entry_offset(&std::fs::read(&path).unwrap(), 1, 0),
+            hole_offset,
+            "B should reuse A's abandoned hole"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            len_before_b,
+            "hole reuse must not grow the file"
+        );
+        assert_reads(&small_a, Some(&payload_b));
+        let all = AnvilRegion::read_all_payloads_from_file(&path);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&small_a));
+        assert!(all.contains(&payload_b));
+
+        // Churn once more: growing B relocates it to appended sectors
+        // (new hole at the old offset), and rewriting A large reuses that
+        // hole. Both reads must still resolve through the fresh header.
+        let payload_b2 = vec![b'C'; SECTOR_BYTES + 10];
+        AnvilRegion::write_chunk_payload(&world, 1, 0, &payload_b2).unwrap();
+        assert_reads(&small_a, Some(&payload_b2));
+        let large_a2 = vec![b'D'; SECTOR_BYTES + 10];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &large_a2).unwrap();
+        assert_eq!(
+            entry_offset(&std::fs::read(&path).unwrap(), 0, 0),
+            hole_offset,
+            "A's rewrite should reuse the hole B vacated"
+        );
+        assert_reads(&large_a2, Some(&payload_b2));
+        let all = AnvilRegion::read_all_payloads_from_file(&path);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&large_a2));
+        assert!(all.contains(&payload_b2));
         std::fs::remove_dir_all(world).unwrap();
     }
 

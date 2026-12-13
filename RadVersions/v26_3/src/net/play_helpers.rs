@@ -517,12 +517,16 @@ impl ChunkStream {
                 neighbors.map(|n| self.columns.get(&n).map(|arc| &**arc));
             let section_range = ChunkColumn::section_range_for(self.dim.min_y(), self.dim.height());
             // Reuse the world-shared framed packet when this exact column
-            // version (revision, dirty/vanilla-light state, neighbour
-            // light borders, dimension window, light tables) was already
-            // encoded for another player or an earlier sync (plan 8.10).
-            // The key is derived from this stream's own column snapshots,
-            // so snapshot semantics are unchanged.
+            // version (dimension, revision, dirty/vanilla-light state,
+            // neighbour light borders, dimension window, light tables) was
+            // already encoded for another player or an earlier sync
+            // (plan 8.10). The dimension is part of the key (plan item
+            // A2): Nether and End share a section window, so without it
+            // their packets at the same coordinates would alias. The key
+            // is derived from this stream's own column snapshots, so
+            // snapshot semantics are unchanged.
             let cache_key = col.packet_cache_key(
+                self.dim,
                 cx,
                 cz,
                 std::sync::Arc::as_ptr(&self.light_tables) as usize,
@@ -1538,6 +1542,7 @@ mod streamer_tests {
             white_list: None,
             enforce_whitelist: false,
             metrics_bind_addr: None,
+            metrics_token: None,
             op_permission_level: 4,
             spawn_protection: 0,
             enable_status: true,

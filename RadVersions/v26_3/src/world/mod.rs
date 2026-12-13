@@ -401,7 +401,15 @@ pub struct WorldState {
     /// streamers via [`Self::packet_cache_arc`]. Interior-locked so packet
     /// encoding never holds the world lock; cleared wholesale when columns
     /// are replaced without revision bumps (checkpoint restore, generator
-    /// or datapack change).
+    /// or datapack change). Per-coordinate entries are dropped via
+    /// `remove_chunk` on eviction and on fresh insert (plan item A2):
+    /// reload resets a column's `revision`, so a pre-edit key can collide
+    /// with the reloaded column's key and replay the pre-edit packet
+    /// unless the previous lifetime's entries are invalidated. External
+    /// `.mca` modification while a chunk is loaded is not covered (the
+    /// in-memory column itself is already stale then, exactly as with the
+    /// region header cache); it becomes visible only after eviction,
+    /// which is covered by the eviction invalidation.
     packet_cache: Arc<anvil::ChunkPacketCache>,
 }
 
@@ -1109,9 +1117,21 @@ impl WorldState {
                 // Never overwrite an already-cached column with freshly
                 // generated content; return the actual in-world column.
                 // Already-cached columns keep their load-time access stamp
-                // (plan 8.3): recency is updated only on insert.
+                // (plan 8.3): recency is updated only on insert. No packet
+                // invalidation here: the column (and therefore every key
+                // derived from it) is unchanged.
                 results.push((cx, cz, existing.clone()));
             } else {
+                // Fresh column for this coordinate (plan item A2): its
+                // revision starts at the generated/loaded value, which can
+                // collide with a previous lifetime's packet-cache key, so
+                // drop any entries for the coordinate first. This also
+                // catches a stale entry a streamer re-inserted from a
+                // pre-eviction snapshot after the eviction invalidation
+                // ran. (When this insert previously replaced an existing
+                // column this would be the replacement hook; today
+                // existing columns are never overwritten, above.)
+                self.packet_cache.remove_chunk(dim, cx, cz);
                 self.record_access(key);
                 let shared = Arc::new(col);
                 self.chunks.insert(key, Arc::clone(&shared));
@@ -1196,6 +1216,14 @@ impl WorldState {
             if protected {
                 self.protected_chunks.insert((dim, cx, cz));
             }
+            // Plan item A2: the freshly loaded/generated column's revision
+            // can match a previous lifetime's packet-cache key (reload
+            // resets it), so invalidate the coordinate's cached packets
+            // before the new column becomes visible. The eviction hook in
+            // `evict_if_full` handles the normal path; this also drops a
+            // stale entry a streamer re-inserted from a pre-eviction
+            // snapshot between eviction and this reload.
+            self.packet_cache.remove_chunk(dim, cx, cz);
             self.record_access((dim, cx, cz));
             self.chunks.insert((dim, cx, cz), Arc::new(col));
         }
@@ -1281,6 +1309,9 @@ impl WorldState {
             // (with a loud log) instead of being silently discarded.
             let Some(col) = self.chunks.get(&coord) else {
                 self.forget_access(&coord);
+                // Column already gone from the store: its cached packets
+                // belong to a dead lifetime (plan item A2).
+                self.packet_cache.remove_chunk(coord.0, coord.1, coord.2);
                 continue;
             };
             if col.dirty
@@ -1319,6 +1350,16 @@ impl WorldState {
             }
             self.forget_access(&coord);
             self.chunks.remove(&coord);
+            // Plan item A2: drop this coordinate's cached packets with the
+            // column. Without this a later reload (revision reset to the
+            // loaded value) could hit the pre-eviction entry — e.g. the
+            // packet encoded before an edit that was saved and flushed by
+            // this very eviction — and replay stale bytes. A streamer
+            // still encoding its pre-eviction snapshot may re-insert an
+            // entry afterwards, but the fresh-insert hooks in
+            // `ensure_loaded`/`insert_generated_chunks` drop it again
+            // before the reloaded column is served.
+            self.packet_cache.remove_chunk(coord.0, coord.1, coord.2);
         }
         // Plan 7.3: every remaining candidate failed its flush in this
         // round (e.g. disk full), so the cache stays over its limit with
@@ -1799,6 +1840,125 @@ mod tests {
         // Reload (0, 0) from disk and confirm dirty mutation was flushed on eviction
         assert_eq!(world.get_block(1, 64, 1), 7);
         assert!(world.cached_chunk_count() <= 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packet_cache_no_stale_hit_after_edit_save_evict_reload() {
+        // Plan item A2 bug 2 (integration half): a chunk encoded and
+        // cached before an edit must not serve its pre-edit packet after
+        // edit -> save -> evict -> reload. Reload resets `revision` to
+        // the loaded value (0) and the saved column is clean with no
+        // preserved light, so the reloaded column's packet-cache key
+        // collides exactly with the pre-edit key; only the eviction /
+        // fresh-insert invalidation (`remove_chunk`) prevents the stale
+        // hit. Byte-equality with a fresh direct encode is the assert.
+        fn direct_framed(
+            col: &ChunkColumn,
+            dim: worldgen::DimensionId,
+            cx: i32,
+            cz: i32,
+            tables: &anvil::LightTables,
+        ) -> bytes::Bytes {
+            let pkt = col.to_packet_with_tables_and_neighbors_dim(
+                cx,
+                cz,
+                tables,
+                [None; 4],
+                ChunkColumn::section_range_for(dim.min_y(), dim.height()),
+            );
+            let mut out = BytesMut::new();
+            rad_core::codec::encode_packet(&pkt, &mut out).expect("packet encodes");
+            out.freeze()
+        }
+
+        fn cached_framed(
+            cache: &anvil::ChunkPacketCache,
+            tables: &anvil::LightTables,
+            tables_id: usize,
+            col: &ChunkColumn,
+            dim: worldgen::DimensionId,
+            cx: i32,
+            cz: i32,
+        ) -> (bytes::Bytes, bool) {
+            let key = col.packet_cache_key(
+                dim,
+                cx,
+                cz,
+                tables_id,
+                [None; 4],
+                &ChunkColumn::section_range_for(dim.min_y(), dim.height()),
+            );
+            if let Some(hit) = cache.get(&key) {
+                return (hit, true);
+            }
+            let bytes = direct_framed(col, dim, cx, cz, tables);
+            cache.insert(key, bytes.clone());
+            (bytes, false)
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rad_world_packet_cache_stale_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dim = worldgen::DimensionId::Overworld;
+        let mut world = WorldState::new_with_registries(Some(dir.clone()), test_registries());
+        world.set_max_cached_chunks(1);
+        let cache = world.packet_cache_arc();
+        let tables = world.light_tables_arc();
+        let tables_id = Arc::as_ptr(&tables) as usize;
+
+        // Encode chunk (0, 0) through the cache (streamer path shape):
+        // first encode misses and inserts, the repeat hits.
+        let original = world.get_or_load_arc(dim, 0, 0);
+        assert_eq!(original.revision, 0);
+        assert!(!original.dirty);
+        let (before, hit) = cached_framed(&cache, &tables, tables_id, &original, dim, 0, 0);
+        assert!(!hit);
+        let (repeat, hit) = cached_framed(&cache, &tables, tables_id, &original, dim, 0, 0);
+        assert!(hit, "repeat encode of the same column must hit");
+        assert_eq!(repeat, before);
+        assert_eq!(before, direct_framed(&original, dim, 0, 0, &tables));
+
+        // Edit (revision bump), save (dirty cleared, revision kept), then
+        // evict by loading chunk (1, 0) into the size-1 store.
+        assert!(world.set_block(1, 64, 1, 7));
+        assert_eq!(world.save_dirty_chunks().unwrap(), 1);
+        let _ = world.get_block(17, 64, 1); // loads (1, 0), evicts (0, 0)
+        assert!(
+            !world.chunks.contains_key(&(dim, 0, 0)),
+            "chunk (0, 0) must be evicted"
+        );
+        assert!(
+            cache.is_empty(),
+            "eviction must invalidate the evicted coordinate's cached packets"
+        );
+
+        // Reload from disk: content carries the edit, but revision resets
+        // to 0 and the column is clean — its key matches the pre-edit
+        // key, so this is exactly where a stale hit would replay `before`.
+        let reloaded = world.get_or_load_arc(dim, 0, 0);
+        assert_eq!(reloaded.get_block(1, 64, 1), 7, "edit persisted to disk");
+        assert_eq!(
+            reloaded.revision, 0,
+            "reload resets revision (the collision this test guards)"
+        );
+        assert!(!reloaded.dirty);
+
+        let (after, hit) = cached_framed(&cache, &tables, tables_id, &reloaded, dim, 0, 0);
+        assert!(!hit, "reloaded column must not hit the pre-edit entry");
+        assert_ne!(after, before, "post-reload packet must reflect the edit");
+        assert_eq!(
+            after,
+            direct_framed(&reloaded, dim, 0, 0, &tables),
+            "post-reload cached bytes must equal a fresh uncached encode"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -20,6 +20,7 @@ use rad_core::packet::play::{HeightmapEntry, LevelChunkWithLight};
 use rad_core::types::{Encode, VarInt};
 
 use crate::world::OVERWORLD_SECTIONS;
+use crate::world::worldgen::DimensionId;
 
 /// Minimum world Y coordinate in standard Overworld.
 pub const MIN_WORLD_Y: i32 = -64;
@@ -284,13 +285,20 @@ pub const CHUNK_PACKET_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Key for a framed `LevelChunkWithLight` packet held by [`ChunkPacketCache`].
 ///
 /// Built by [`ChunkColumn::packet_cache_key`] from every input the packet
-/// encoder reads (see that method for the soundness argument): chunk
-/// coordinates, the section window, an identity for the `LightTables`
-/// allocation, a fingerprint of the centre column's packet-relevant state,
-/// and one fingerprint per orthogonal neighbour capturing exactly the
-/// neighbour input the encoder consumes (its preserved light borders).
+/// encoder reads (see that method for the soundness argument): dimension,
+/// chunk coordinates, the section window, an identity for the
+/// `LightTables` allocation, a fingerprint of the centre column's
+/// packet-relevant state, and one fingerprint per orthogonal neighbour
+/// capturing exactly the neighbour input the encoder consumes (its
+/// preserved light borders). The dimension is part of the key even though
+/// Nether and End share the same `4..20` section window: identical
+/// windows and coordinates in different dimensions must never alias, so
+/// e.g. a packet encoded for a Nether column can never be served for the
+/// End column at the same `(chunk_x, chunk_z)` if their contents or
+/// neighbour light later diverge.
 #[derive(Debug, Clone, PartialEq, Eq, std::hash::Hash)]
 pub struct ChunkPacketCacheKey {
+    dimension: DimensionId,
     tables_id: usize,
     chunk_x: i32,
     chunk_z: i32,
@@ -398,7 +406,11 @@ impl ChunkPacketCacheInner {
 /// (e.g. `Arc::as_ptr`) for as long as entries made with it are used, and
 /// the whole cache must be cleared when columns are replaced wholesale
 /// (checkpoint restore, generator change) rather than mutated through the
-/// revision-bumping setters.
+/// revision-bumping setters. A single coordinate's entries must also be
+/// dropped via [`Self::remove_chunk`] when its column is evicted from the
+/// chunk store or a fresh column is inserted for it: reload resets
+/// `revision`, so without that invalidation a pre-edit key can collide
+/// with the reloaded column's key (see [`Self::remove_chunk`]).
 pub struct ChunkPacketCache {
     inner: std::sync::RwLock<ChunkPacketCacheInner>,
 }
@@ -462,6 +474,39 @@ impl ChunkPacketCache {
         {
             inner.evict_half();
         }
+    }
+
+    /// Drops every cached packet for one chunk coordinate `(dim, cx, cz)`,
+    /// across all section windows, tables identities, and fingerprints,
+    /// returning how many entries were removed.
+    ///
+    /// This is the eviction/reload invalidation hook (plan item A2):
+    /// [`ChunkColumn::packet_cache_key`] identifies centre content only by
+    /// the in-memory `revision`, which resets to the loaded value (0 for a
+    /// freshly decoded column) on reload, so a key built before an
+    /// edit → save → evict → reload cycle can collide exactly with the key
+    /// built from the reloaded, edited column and silently replay the
+    /// pre-edit packet. `WorldState` therefore calls this for a coordinate
+    /// whenever its column leaves the chunk store (eviction) and whenever
+    /// a fresh column is inserted for it (load/generation), so a packet
+    /// from a previous lifetime of the coordinate can never be served for
+    /// the new column — including a stale entry a still-running streamer
+    /// re-inserted from its pre-eviction snapshot after the eviction but
+    /// before the reload insert.
+    pub fn remove_chunk(&self, dim: DimensionId, chunk_x: i32, chunk_z: i32) -> usize {
+        let mut inner = self.lock_inner();
+        let before = inner.entries.len();
+        let mut removed_bytes = 0usize;
+        inner.entries.retain(|key, packet| {
+            let keep = !(key.dimension == dim && key.chunk_x == chunk_x && key.chunk_z == chunk_z);
+            if !keep {
+                removed_bytes += packet.len();
+            }
+            keep
+        });
+        let removed = before - inner.entries.len();
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
+        removed
     }
 
     /// Drops every cached packet.
@@ -775,6 +820,15 @@ impl ChunkColumn {
 
     /// Builds the [`ChunkPacketCacheKey`] for this column's framed packet.
     ///
+    /// `dim` is the dimension the packet is encoded for. It is part of the
+    /// key (plan item A2): Nether and End share the clamped `4..20`
+    /// section window, so without it the same `(chunk_x, chunk_z)`,
+    /// window, neighbours, and tables would alias across dimensions and a
+    /// packet encoded for one dimension's column could be served for the
+    /// other dimension's column at the same coordinates. Callers that
+    /// know the dimension (the chunk streamer, `WorldState`) must pass it;
+    /// the column itself does not know which dimension it belongs to.
+    ///
     /// `tables_id` must identify the `LightTables` allocation passed to the
     /// encoder (callers with an `Arc<LightTables>` pass `Arc::as_ptr` cast
     /// to `usize`) and stay valid while entries keyed by it are used.
@@ -782,10 +836,7 @@ impl ChunkColumn {
     /// [`Self::to_packet_with_tables_and_neighbors_dim`], and
     /// `section_range` is clamped exactly as the encoder clamps it, so
     /// dimension windows (e.g. Nether/End `4..20`) get distinct keys from
-    /// the full range. The windowed path computes lighting over the full
-    /// container and slices it, so the key needs no dimension-specific
-    /// terms beyond the clamped range: identical columns, neighbours,
-    /// window, and tables always produce identical framed bytes.
+    /// the full range.
     ///
     /// Soundness of the fingerprints (audited mutation paths):
     ///
@@ -796,7 +847,12 @@ impl ChunkColumn {
     ///   generation writer `set_block_generated` does not bump, but it is
     ///   only called on freshly built columns before their first encode.
     ///   Wholesale column replacement that bypasses revisions (checkpoint
-    ///   restore, generator swap) must clear the cache instead.
+    ///   restore, generator swap) must clear the cache instead, and a
+    ///   column that leaves the store and is later reloaded (revision
+    ///   resets, so fingerprints alone can collide with the previous
+    ///   lifetime's entry) must have its entries dropped via
+    ///   [`ChunkPacketCache::remove_chunk`] on eviction and on the fresh
+    ///   insert (see [`ChunkPacketCache::remove_chunk`]).
     /// - `dirty` and vanilla-light presence are folded in separately
     ///   because saving clears `dirty` without bumping `revision`; with
     ///   preserved light present that toggle alone switches the encoder
@@ -813,6 +869,7 @@ impl ChunkColumn {
     #[must_use]
     pub fn packet_cache_key(
         &self,
+        dim: DimensionId,
         chunk_x: i32,
         chunk_z: i32,
         tables_id: usize,
@@ -839,6 +896,7 @@ impl ChunkColumn {
             }
         }
         ChunkPacketCacheKey {
+            dimension: dim,
             tables_id,
             chunk_x,
             chunk_z,
@@ -2097,7 +2155,30 @@ mod packet_cache_tests {
         neighbors: [Option<&ChunkColumn>; 4],
         range: std::ops::Range<usize>,
     ) -> (Bytes, bool) {
-        let key = column.packet_cache_key(cx, cz, TABLES_ID, neighbors, &range);
+        cached_framed_dim(
+            cache,
+            DimensionId::Overworld,
+            column,
+            cx,
+            cz,
+            tables,
+            neighbors,
+            range,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cached_framed_dim(
+        cache: &ChunkPacketCache,
+        dim: DimensionId,
+        column: &ChunkColumn,
+        cx: i32,
+        cz: i32,
+        tables: &LightTables,
+        neighbors: [Option<&ChunkColumn>; 4],
+        range: std::ops::Range<usize>,
+    ) -> (Bytes, bool) {
+        let key = column.packet_cache_key(dim, cx, cz, TABLES_ID, neighbors, &range);
         if let Some(hit) = cache.get(&key) {
             return (hit, true);
         }
@@ -2290,12 +2371,124 @@ mod packet_cache_tests {
     }
 
     #[test]
+    fn nether_and_end_same_coordinates_and_window_do_not_alias() {
+        // Plan item A2 bug 1: Nether and End both use the `4..20` section
+        // window, so without the dimension in the key their packets at the
+        // same `(cx, cz)` would collide and one dimension's packet could
+        // be served for the other's column.
+        let tables = tables();
+        let cache = ChunkPacketCache::new();
+        let mut column = ChunkColumn::flat();
+        assert!(column.set_block(8, 100, 8, 1));
+        let window = ChunkColumn::section_range_for(
+            DimensionId::Nether.min_y(),
+            DimensionId::Nether.height(),
+        );
+        assert_eq!(window, 4..20);
+        assert_eq!(
+            window,
+            ChunkColumn::section_range_for(DimensionId::End.min_y(), DimensionId::End.height())
+        );
+
+        let nether_key =
+            column.packet_cache_key(DimensionId::Nether, 1, 1, TABLES_ID, [None; 4], &window);
+        let end_key =
+            column.packet_cache_key(DimensionId::End, 1, 1, TABLES_ID, [None; 4], &window);
+        assert_ne!(nether_key, end_key, "dimension must separate the keys");
+
+        let (nether, hit) = cached_framed_dim(
+            &cache,
+            DimensionId::Nether,
+            &column,
+            1,
+            1,
+            &tables,
+            [None; 4],
+            window.clone(),
+        );
+        assert!(!hit);
+        let (end, hit) = cached_framed_dim(
+            &cache,
+            DimensionId::End,
+            &column,
+            1,
+            1,
+            &tables,
+            [None; 4],
+            window.clone(),
+        );
+        assert!(!hit, "End encode must miss the Nether entry, not alias it");
+        // Identical column content and window produce identical bytes;
+        // the entries must nevertheless be kept separate.
+        assert_eq!(nether, end);
+        assert_eq!(cache.len(), 2, "one entry per dimension");
+
+        let (nether2, hit) = cached_framed_dim(
+            &cache,
+            DimensionId::Nether,
+            &column,
+            1,
+            1,
+            &tables,
+            [None; 4],
+            window.clone(),
+        );
+        assert!(hit, "second Nether encode reuses the Nether entry");
+        let (end2, hit) = cached_framed_dim(
+            &cache,
+            DimensionId::End,
+            &column,
+            1,
+            1,
+            &tables,
+            [None; 4],
+            window,
+        );
+        assert!(hit, "second End encode reuses the End entry");
+        assert_eq!(nether2, nether);
+        assert_eq!(end2, end);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn remove_chunk_drops_only_matching_dimension_and_coord() {
+        // Plan item A2 bug 2 (cache-level half): eviction invalidation
+        // must drop exactly the evicted coordinate's entries — across
+        // windows/tables — and leave other dimensions/coordinates alone.
+        let cache = ChunkPacketCache::new();
+        let column = ChunkColumn::flat();
+        let full = 0..OVERWORLD_SECTIONS;
+        let nether =
+            column.packet_cache_key(DimensionId::Nether, 2, 3, TABLES_ID, [None; 4], &full);
+        let end = column.packet_cache_key(DimensionId::End, 2, 3, TABLES_ID, [None; 4], &full);
+        let other_coord =
+            column.packet_cache_key(DimensionId::Nether, 9, 3, TABLES_ID, [None; 4], &full);
+        cache.insert(nether.clone(), Bytes::from_static(b"nether"));
+        cache.insert(end.clone(), Bytes::from_static(b"end"));
+        cache.insert(other_coord.clone(), Bytes::from_static(b"other"));
+        assert_eq!(cache.len(), 3);
+
+        assert_eq!(cache.remove_chunk(DimensionId::Nether, 2, 3), 1);
+        assert!(cache.get(&nether).is_none(), "evicted coord entry gone");
+        assert!(cache.get(&end).is_some(), "other dimension untouched");
+        assert!(cache.get(&other_coord).is_some(), "other coord untouched");
+        assert_eq!(cache.remove_chunk(DimensionId::Nether, 2, 3), 0);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
     fn cache_evicts_half_past_entry_bound() {
         let cache = ChunkPacketCache::new();
         let column = ChunkColumn::flat();
         for cx in 0..(CHUNK_PACKET_CACHE_CAPACITY as i32 + 16) {
-            let key =
-                column.packet_cache_key(cx, 0, TABLES_ID, [None; 4], &(0..OVERWORLD_SECTIONS));
+            let key = column.packet_cache_key(
+                DimensionId::Overworld,
+                cx,
+                0,
+                TABLES_ID,
+                [None; 4],
+                &(0..OVERWORLD_SECTIONS),
+            );
             cache.insert(key, Bytes::from_static(b"x"));
         }
         assert!(
@@ -2313,8 +2506,14 @@ mod packet_cache_tests {
         let chunk = Bytes::from(vec![7u8; 100_000]);
         let inserts = CHUNK_PACKET_CACHE_MAX_BYTES / 100_000 + 8;
         for cx in 0..inserts as i32 {
-            let key =
-                column.packet_cache_key(cx, 0, TABLES_ID, [None; 4], &(0..OVERWORLD_SECTIONS));
+            let key = column.packet_cache_key(
+                DimensionId::Overworld,
+                cx,
+                0,
+                TABLES_ID,
+                [None; 4],
+                &(0..OVERWORLD_SECTIONS),
+            );
             cache.insert(key, chunk.clone());
         }
         assert!(
