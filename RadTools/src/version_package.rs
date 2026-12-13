@@ -2,6 +2,15 @@ use rad_core::version_package::{
     LoadedVersionPackage, VersionLibraryMeta, VersionManifest, VersionPackageFile,
 };
 use sha2::{Digest, Sha256};
+
+/// Lowercase hex of a digest output (`digest 0.11`'s `Array` has no `LowerHex`).
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
 use std::{
     io::Write,
     path::Path,
@@ -115,7 +124,7 @@ pub fn create(data: &Path, library: &Path, versions: &Path) -> Result<(), String
                 id: id.into(),
                 path: format!("data/{id}.json"),
                 size_bytes: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                sha256: hex_lower(&Sha256::digest(&bytes)),
                 entry_count: count,
             });
         }
@@ -135,7 +144,7 @@ pub fn create(data: &Path, library: &Path, versions: &Path) -> Result<(), String
                 target_os: std::env::consts::OS.into(),
                 target_arch: std::env::consts::ARCH.into(),
                 size_bytes: lib_bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(&lib_bytes)),
+                sha256: hex_lower(&Sha256::digest(&lib_bytes)),
             }),
             files,
         };

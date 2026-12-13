@@ -755,7 +755,7 @@ impl LoadedVersionPackage {
             }
             hasher.update(&buf[..n]);
         }
-        let actual_sha256 = format!("{:x}", hasher.finalize());
+        let actual_sha256 = hex_lower(&hasher.finalize());
         if actual_sha256 != lib.sha256 {
             return Err(VersionPackageError::new(
                 &lib_path,
@@ -1054,6 +1054,16 @@ fn validate_manifest_header(
     Ok(())
 }
 
+/// Lowercase hex of a digest output (`digest 0.11`'s `Array` does not
+/// implement `LowerHex` like the old `GenericArray` did).
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
 fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -1112,7 +1122,7 @@ fn read_and_verify_data_file(
         ));
     }
     let digest = Sha256::digest(&bytes);
-    let actual_hex = format!("{digest:x}");
+    let actual_hex = hex_lower(&digest);
     if actual_hex != entry.sha256 {
         return Err(VersionPackageError::new(
             path,
@@ -1864,7 +1874,7 @@ mod tests {
                 id: id.to_owned(),
                 path: rel.to_owned(),
                 size_bytes: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
+                sha256: hex_lower(&Sha256::digest(bytes)),
                 entry_count: count,
             });
         }

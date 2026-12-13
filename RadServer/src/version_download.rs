@@ -7,6 +7,15 @@ use std::time::Duration;
 use rad_core::version_package::{LoadedVersionPackage, RAD_VERSION_ABI_VERSION};
 use sha2::{Digest, Sha256};
 
+/// Lowercase hex of a digest output (`digest 0.11`'s `Array` has no `LowerHex`).
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
 const MAX_LIBRARY_SIZE: u64 = 256 * 1024 * 1024;
 
 /// Validate downloaded binary/library magic header for all supported platforms.
@@ -106,7 +115,7 @@ pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
         .take(lib.size_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = hex_lower(&Sha256::digest(&bytes));
     if bytes.len() as u64 != lib.size_bytes || hash != lib.sha256 {
         return Err(
             "downloaded library does not match the package size and SHA-256; no file installed"

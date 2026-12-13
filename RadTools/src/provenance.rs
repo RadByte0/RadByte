@@ -1,6 +1,15 @@
 //! Automated markers and file hashes; these do not prove authorship or rights.
 use regex::Regex;
 use sha2::{Digest, Sha256};
+
+/// Lowercase hex of a digest output (`digest 0.11`'s `Array` has no `LowerHex`).
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -117,7 +126,7 @@ pub fn audit(root: &Path) -> Result<(), String> {
                     continue;
                 }
             };
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest = hex_lower(&Sha256::digest(&bytes));
             let mut hits = Vec::new();
             if !bytes.iter().take(4096).any(|b| *b == 0) {
                 let text = String::from_utf8_lossy(&bytes);

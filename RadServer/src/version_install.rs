@@ -5,6 +5,15 @@ use rad_core::version_package::{
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+
+/// Lowercase hex of a digest output (`digest 0.11`'s `Array` has no `LowerHex`).
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
 use std::{
     io::{BufRead, IsTerminal, Read, Write},
     path::Path,
@@ -302,7 +311,7 @@ fn install_with_source(
                 id: id.into(),
                 path: format!("data/{id}.json"),
                 size_bytes: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                sha256: hex_lower(&Sha256::digest(&bytes)),
                 entry_count: count,
             });
         }
@@ -328,7 +337,7 @@ fn install_with_source(
                 id: "tags".into(),
                 path: "data/tags.json".into(),
                 size_bytes: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                sha256: hex_lower(&Sha256::digest(&bytes)),
                 entry_count: count,
             });
         }
@@ -349,7 +358,7 @@ fn install_with_source(
                 id: "biomes".into(),
                 path: "data/biomes.json".into(),
                 size_bytes: bytes.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(&bytes)),
+                sha256: hex_lower(&Sha256::digest(&bytes)),
                 entry_count: count,
             });
         }
@@ -1097,7 +1106,7 @@ fn install_version_from_mojang_with_progress(
             .read_to_end(&mut jar_bytes)
             .map_err(|e| e.to_string())?;
 
-        let actual_sha1 = format!("{:x}", Sha1::digest(&jar_bytes));
+        let actual_sha1 = hex_lower(&Sha1::digest(&jar_bytes));
         if jar_bytes.is_empty()
             || jar_bytes.len() > 256 * 1024 * 1024
             || actual_sha1 != expected_sha1
@@ -1306,7 +1315,7 @@ fn resolve_or_fetch_portable_java(
     resp.take(256 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let actual_sha256 = hex_lower(&Sha256::digest(&bytes));
     if bytes.is_empty() || bytes.len() > 256 * 1024 * 1024 || actual_sha256 != expected_sha256 {
         return Err("Downloaded portable JRE failed SHA-256 verification".into());
     }
