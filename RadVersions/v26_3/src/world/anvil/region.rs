@@ -231,10 +231,83 @@ pub(super) fn encode_section_block_states_with(
     Ok(bs)
 }
 
+/// Maximum number of region headers retained by the read-path header cache.
+const HEADER_CACHE_MAX_ENTRIES: usize = 128;
+
+/// A cached 8 KiB region header plus the file metadata it was read under.
+///
+/// A hit is used only when the live `(len, modified)` metadata matches
+/// exactly, so any rewrite that changes the file length or modification
+/// time (every `write_subdir_chunk_payload_batch` commit does at least one
+/// of these) invalidates the entry. This cache is read-path only: the
+/// writer always reads the on-disk header from its own handle and never
+/// consults it, so the append-before-header commit ordering is untouched.
+struct CachedHeader {
+    len: u64,
+    modified: std::time::SystemTime,
+    header: [u8; HEADER_BYTES],
+}
+
+fn header_cache() -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, CachedHeader>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, CachedHeader>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
 /// Anvil `.mca` region file helper.
 pub struct AnvilRegion;
 
 impl AnvilRegion {
+    /// Returns the 8 KiB region header for an already-open file, serving a
+    /// metadata-validated cached copy when `(len, modified)` still match
+    /// and reading the header (then caching it) otherwise. Returns `None`
+    /// when the header cannot be read (short/corrupt file), matching the
+    /// previous unconditional `read_exact` behaviour at both call sites.
+    fn read_header_cached(file: &mut File, path: &Path) -> Option<[u8; HEADER_BYTES]> {
+        let metadata = file.metadata().ok();
+        let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+        if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
+            let cache = header_cache()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(path)
+                && hit.len == meta.len()
+                && hit.modified == modified_time
+            {
+                return Some(hit.header);
+            }
+        }
+        let mut header = [0u8; HEADER_BYTES];
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
+            let mut cache = header_cache()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cache.contains_key(path) && cache.len() >= HEADER_CACHE_MAX_ENTRIES {
+                // Bounded cache: drop half the entries (arbitrary order).
+                let evict: Vec<PathBuf> = cache
+                    .keys()
+                    .take(HEADER_CACHE_MAX_ENTRIES / 2)
+                    .cloned()
+                    .collect();
+                for key in evict {
+                    cache.remove(&key);
+                }
+            }
+            cache.insert(
+                path.to_path_buf(),
+                CachedHeader {
+                    len: meta.len(),
+                    modified: modified_time,
+                    header,
+                },
+            );
+        }
+        Some(header)
+    }
+
     fn region_path_in(world_dir: &Path, subdir: &str, chunk_x: i32, chunk_z: i32) -> PathBuf {
         let rx = chunk_x.div_euclid(32);
         let rz = chunk_z.div_euclid(32);
@@ -270,15 +343,14 @@ impl AnvilRegion {
         chunk_z: i32,
     ) -> std::result::Result<Option<Vec<u8>>, AnvilDecodeError> {
         let path = Self::region_path_in(world_dir, subdir, chunk_x, chunk_z);
-        let mut file = match File::open(path) {
+        let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(AnvilDecodeError::ForeignOrCorrupt),
         };
-        let mut header = [0u8; HEADER_BYTES];
-        if file.read_exact(&mut header).is_err() {
+        let Some(header) = Self::read_header_cached(&mut file, &path) else {
             return Err(AnvilDecodeError::ForeignOrCorrupt);
-        }
+        };
 
         let idx = Self::header_index(chunk_x, chunk_z);
         let offset_sectors = ((u32::from(header[idx]) << 16)
@@ -324,10 +396,9 @@ impl AnvilRegion {
         let Ok(mut file) = File::open(path) else {
             return Vec::new();
         };
-        let mut header = [0u8; HEADER_BYTES];
-        if file.read_exact(&mut header).is_err() {
+        let Some(header) = Self::read_header_cached(&mut file, path) else {
             return Vec::new();
-        }
+        };
         let mut out = Vec::new();
         for idx in (0..4096).step_by(4) {
             let offset_sectors = ((u32::from(header[idx]) << 16)
@@ -1065,6 +1136,55 @@ mod storage_boundary_tests {
                 payload
             );
         }
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn header_cache_invalidates_after_rewrite_with_changed_length() {
+        let world = temporary_world();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"first-version").unwrap();
+        // First read populates the metadata-validated header cache.
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"first-version"
+        );
+        // A second chunk in the same region file changes the file length,
+        // so the cached header must be revalidated (and re-read) rather
+        // than serving the stale entry: with a stale header the new chunk
+        // would be reported absent and the old chunk's sector could be
+        // misread.
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"second-chunk-payload").unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"first-version"
+        );
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 1, 0)
+                .unwrap()
+                .unwrap(),
+            b"second-chunk-payload"
+        );
+        // Growing (0,0) past one sector relocates it to appended sectors
+        // and changes the file length again; the read must follow the new
+        // header entry, not the cached one.
+        let big = vec![b'y'; SECTOR_BYTES];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 1, 0)
+                .unwrap()
+                .unwrap(),
+            b"second-chunk-payload"
+        );
         std::fs::remove_dir_all(world).unwrap();
     }
 

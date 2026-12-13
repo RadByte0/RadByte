@@ -1,5 +1,7 @@
 //! Entity & basic mob AI simulation with chunk-bucket spatial indexing for `RadServer`.
 
+use std::collections::VecDeque;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use rad_core::nbt::NbtTag;
@@ -18,7 +20,11 @@ use crate::world::worldgen::DimensionId;
 #[derive(Debug)]
 struct MobPath {
     goal: GridPos,
-    points: Vec<GridPos>,
+    /// Remaining waypoints, front-first. `VecDeque` so consuming reached
+    /// points (`pop_front`) is O(1) instead of an O(n) `Vec::remove(0)` shift.
+    /// Never persisted (paths are recomputed on demand), so no save-format
+    /// conversion is needed at any boundary.
+    points: VecDeque<GridPos>,
 }
 
 /// Supported mob archetypes in `RadServer`.
@@ -726,9 +732,80 @@ pub struct EntityManager {
     chunk_buckets: FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
     projectiles: FxHashMap<i32, ProjectileEntity>,
     dropped_items: FxHashMap<i32, DroppedItemEntity>,
+    /// Spatial mirror of `dropped_items`, keyed like `chunk_buckets`.
+    /// Invariant: every live dropped item appears in exactly the bucket for
+    /// its current chunk (maintained at spawn/insert/remove/merge/physics
+    /// chunk-crossing sites, mirroring the mob buckets).
+    dropped_chunk_buckets: FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
     /// Chunks that held entities at some point during this process. Saves use it to
     /// distinguish "entities were removed" from "chunk was never loaded".
     session_chunks: FxHashSet<(DimensionId, i32, i32)>,
+}
+
+/// Pushes `entity_id` into `chunk`'s bucket unless already present (duplicate
+/// spawns/inserts of the same ID must not duplicate bucket entries).
+fn bucket_push(
+    buckets: &mut FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
+    chunk: (DimensionId, i32, i32),
+    entity_id: i32,
+) {
+    let bucket = buckets.entry(chunk).or_default();
+    if !bucket.contains(&entity_id) {
+        bucket.push(entity_id);
+    }
+}
+
+/// Removes `entity_id` from `chunk`'s bucket. Returns `true` if it was there.
+fn bucket_remove(
+    buckets: &mut FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
+    chunk: (DimensionId, i32, i32),
+    entity_id: i32,
+) -> bool {
+    let Some(bucket) = buckets.get_mut(&chunk) else {
+        return false;
+    };
+    let before = bucket.len();
+    bucket.retain(|&id| id != entity_id);
+    let removed = bucket.len() != before;
+    if bucket.is_empty() {
+        buckets.remove(&chunk);
+    }
+    removed
+}
+
+/// Removes `entity_id` from whichever bucket holds it (fallback when the
+/// caller's chunk snapshot disagrees with the indexed chunk, e.g. a mob that
+/// crossed a chunk boundary in the same tick it died).
+fn bucket_remove_anywhere(
+    buckets: &mut FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
+    entity_id: i32,
+) -> bool {
+    let mut removed = false;
+    buckets.retain(|_, ids| {
+        let before = ids.len();
+        ids.retain(|&id| id != entity_id);
+        removed |= ids.len() != before;
+        !ids.is_empty()
+    });
+    removed
+}
+
+/// Sorted, de-duplicated entity IDs indexed in buckets whose chunk lies in
+/// `area`. Sorting makes tick order deterministic (lowest ID first); the
+/// previous `HashMap::values_mut` order was already nondeterministic, so no
+/// observable ordering contract changes.
+fn bucket_candidate_ids(
+    buckets: &FxHashMap<(DimensionId, i32, i32), Vec<i32>>,
+    area: &SimulationArea,
+) -> Vec<i32> {
+    let mut ids: Vec<i32> = buckets
+        .iter()
+        .filter(|(chunk, _)| area.contains_chunk(chunk.0, chunk.1, chunk.2))
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 impl EntityManager {
@@ -736,6 +813,41 @@ impl EntityManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Removes a mob's bucket entry (from `chunk`, falling back to any
+    /// bucket) and its cached path. Pair with removing the `mobs` record.
+    fn remove_mob_from_index(&mut self, entity_id: i32, chunk: (DimensionId, i32, i32)) {
+        if !bucket_remove(&mut self.chunk_buckets, chunk, entity_id) {
+            bucket_remove_anywhere(&mut self.chunk_buckets, entity_id);
+        }
+        self.mob_paths.remove(&entity_id);
+    }
+
+    /// Removes a dropped item's bucket entry (from `chunk`, falling back to
+    /// any bucket). Pair with removing the `dropped_items` record.
+    fn remove_dropped_from_index(&mut self, entity_id: i32, chunk: (DimensionId, i32, i32)) {
+        if !bucket_remove(&mut self.dropped_chunk_buckets, chunk, entity_id) {
+            bucket_remove_anywhere(&mut self.dropped_chunk_buckets, entity_id);
+        }
+    }
+
+    /// If `entity_id` is being re-spawned/re-inserted over a live mob record,
+    /// drop the old record's bucket entry and path first, so the index never
+    /// holds the ID under its previous chunk.
+    fn detach_existing_mob(&mut self, entity_id: i32) {
+        if let Some(old) = self.mobs.get(&entity_id) {
+            let old_chunk = old.chunk_coords();
+            self.remove_mob_from_index(entity_id, old_chunk);
+        }
+    }
+
+    /// Dropped-item counterpart of [`Self::detach_existing_mob`].
+    fn detach_existing_dropped(&mut self, entity_id: i32) {
+        if let Some(old) = self.dropped_items.get(&entity_id) {
+            let old_chunk = old.chunk_coords();
+            self.remove_dropped_from_index(entity_id, old_chunk);
+        }
     }
 
     /// Number of active mobs.
@@ -800,7 +912,8 @@ impl EntityManager {
         };
         let chunk = mob.chunk_coords();
         self.session_chunks.insert(chunk);
-        self.chunk_buckets.entry(chunk).or_default().push(entity_id);
+        self.detach_existing_mob(entity_id);
+        bucket_push(&mut self.chunk_buckets, chunk, entity_id);
         self.mobs.insert(entity_id, mob);
         &self.mobs[&entity_id]
     }
@@ -1063,19 +1176,25 @@ impl EntityManager {
             age_ticks: 0,
             on_ground: false,
         };
-        self.dropped_items.insert(entity_id, item);
-        self.session_chunks.insert((
+        let chunk = (
             dimension,
             (pos[0].floor() as i32).div_euclid(16),
             (pos[2].floor() as i32).div_euclid(16),
-        ));
+        );
+        self.detach_existing_dropped(entity_id);
+        bucket_push(&mut self.dropped_chunk_buckets, chunk, entity_id);
+        self.dropped_items.insert(entity_id, item);
+        self.session_chunks.insert(chunk);
         self.dropped_items.get(&entity_id)
     }
 
     /// Inserts a pre-built/restored [`DroppedItemEntity`] (used on world load).
     pub fn insert_dropped_item(&mut self, item: DroppedItemEntity) {
         if item.stack.item_id > 0 && item.stack.count > 0 {
-            self.session_chunks.insert(item.chunk_coords());
+            let chunk = item.chunk_coords();
+            self.session_chunks.insert(chunk);
+            self.detach_existing_dropped(item.entity_id);
+            bucket_push(&mut self.dropped_chunk_buckets, chunk, item.entity_id);
             self.dropped_items.insert(item.entity_id, item);
         }
     }
@@ -1088,11 +1207,9 @@ impl EntityManager {
                 (mob.x.floor() as i32).div_euclid(16),
                 (mob.z.floor() as i32).div_euclid(16),
             );
-            self.chunk_buckets
-                .entry(chunk)
-                .or_default()
-                .push(mob.entity_id);
             self.session_chunks.insert(chunk);
+            self.detach_existing_mob(mob.entity_id);
+            bucket_push(&mut self.chunk_buckets, chunk, mob.entity_id);
             self.mobs.insert(mob.entity_id, mob);
         }
     }
@@ -1120,13 +1237,23 @@ impl EntityManager {
     }
 
     /// Mutable reference to a dropped item by entity ID.
+    ///
+    /// Callers must not relocate the item or change its dimension through
+    /// this reference: the spatial bucket index cannot observe such a move,
+    /// so an item moved this way would stay indexed under its old chunk
+    /// until a bucket-maintaining path (spawn/tick/remove) re-registers it.
+    /// In-tree callers only mutate the stack (pickup).
     pub fn get_dropped_item_mut(&mut self, entity_id: i32) -> Option<&mut DroppedItemEntity> {
         self.dropped_items.get_mut(&entity_id)
     }
 
-    /// Removes and returns a dropped item by entity ID.
+    /// Removes and returns a dropped item by entity ID, also dropping its
+    /// spatial bucket entry.
     pub fn remove_dropped_item(&mut self, entity_id: i32) -> Option<DroppedItemEntity> {
-        self.dropped_items.remove(&entity_id)
+        let item = self.dropped_items.remove(&entity_id)?;
+        let chunk = item.chunk_coords();
+        self.remove_dropped_from_index(entity_id, chunk);
+        Some(item)
     }
 
     /// Returns all active mobs.
@@ -1142,6 +1269,8 @@ impl EntityManager {
     }
 
     /// Chunks that currently hold at least one live mob or dropped item.
+    /// Derived from the bucket indexes alone (both invariants are maintained
+    /// at every insert/remove/move site).
     #[must_use]
     pub fn live_entity_chunks(&self) -> FxHashSet<(DimensionId, i32, i32)> {
         let mut live: FxHashSet<(DimensionId, i32, i32)> = self
@@ -1150,10 +1279,12 @@ impl EntityManager {
             .filter(|(_, ids)| !ids.is_empty())
             .map(|(chunk, _)| *chunk)
             .collect();
-        live.extend(self.dropped_items.values().map(|item| item.chunk_coords()));
-        // Mobs always sit in a bucket, but keep the set honest if a mob
-        // record ever outlives its bucket entry.
-        live.extend(self.mobs.values().map(MobEntity::chunk_coords));
+        live.extend(
+            self.dropped_chunk_buckets
+                .iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .map(|(chunk, _)| *chunk),
+        );
         live
     }
 
@@ -1226,12 +1357,7 @@ impl EntityManager {
         if outcome.killed {
             let chunk = mob.chunk_coords();
             self.mobs.remove(&entity_id);
-            if let Some(bucket) = self.chunk_buckets.get_mut(&chunk) {
-                bucket.retain(|&id| id != entity_id);
-                if bucket.is_empty() {
-                    self.chunk_buckets.remove(&chunk);
-                }
-            }
+            self.remove_mob_from_index(entity_id, chunk);
         }
 
         Some(outcome)
@@ -1299,11 +1425,32 @@ impl EntityManager {
         let mut exploded_mobs = Vec::new();
         let mut sunburned_mobs = Vec::new();
         let mut sky_cache = FxHashMap::default();
-        self.mob_paths.retain(|id, _| self.mobs.contains_key(id));
+        // Snapshot candidate mob IDs from the spatial buckets of chunks
+        // intersecting `area` at tick start, instead of scanning every mob.
+        // Mobs spawned during this tick are bucketed immediately but are not
+        // in the snapshot, so they first tick next tick (the old
+        // `values_mut` scan had no such guarantee for spawns racing the
+        // iteration; nothing in-tree spawns mobs mid-tick, and events are
+        // only emitted, never applied, inside the loop). Mobs that die or
+        // are removed before their turn are skipped by the `get_mut` below.
+        let candidate_ids = bucket_candidate_ids(&self.chunk_buckets, area);
+        // Path cleanup is candidate-scoped: only candidates can have died
+        // since the last tick through in-tick/projectile paths that did not
+        // already clear their path (exploded mobs and `damage_mob` kills do).
+        // Paths of mobs outside `area` are intentionally kept, so a mob
+        // re-entering the sim area resumes its cached path.
+        for &candidate_id in &candidate_ids {
+            if !self.mobs.contains_key(&candidate_id) {
+                self.mob_paths.remove(&candidate_id);
+            }
+        }
         let mut path_budget = 4;
         self.tick_number = self.tick_number.wrapping_add(1);
 
-        for mob in self.mobs.values_mut() {
+        for mob_id in &candidate_ids {
+            let Some(mob) = self.mobs.get_mut(mob_id) else {
+                continue;
+            };
             if !area.contains_pos(mob.dimension, mob.x, mob.z) {
                 continue;
             }
@@ -1558,7 +1705,7 @@ impl EntityManager {
                         .entry(mob.entity_id)
                         .or_insert_with(|| MobPath {
                             goal,
-                            points: Vec::new(),
+                            points: VecDeque::new(),
                         });
                     if should_recalc_path(
                         mob.entity_id,
@@ -1603,17 +1750,18 @@ impl EntityManager {
                                     })
                             },
                         )
+                        .map(VecDeque::from)
                         .unwrap_or_default();
                     }
-                    while entry.points.first().is_some_and(|point| {
+                    while entry.points.front().is_some_and(|point| {
                         ((f64::from(point.x) + 0.5 - mob.x).powi(2)
                             + (f64::from(point.z) + 0.5 - mob.z).powi(2))
                             < 0.09
                             && (f64::from(point.y) - mob.y).abs() < 0.6
                     }) {
-                        entry.points.remove(0);
+                        entry.points.pop_front();
                     }
-                    let (steer_x, steer_z) = entry.points.first().map_or((dx, dz), |point| {
+                    let (steer_x, steer_z) = entry.points.front().map_or((dx, dz), |point| {
                         (
                             f64::from(point.x) + 0.5 - mob.x,
                             f64::from(point.z) + 0.5 - mob.z,
@@ -1624,7 +1772,7 @@ impl EntityManager {
                     mob.vz = mob.vz * 0.5 + (steer_z / steer_len) * speed * 0.5;
                     if entry
                         .points
-                        .first()
+                        .front()
                         .is_some_and(|point| f64::from(point.y) > mob.y + 0.5)
                         && mob.vy.abs() < 0.001
                     {
@@ -1832,30 +1980,28 @@ impl EntityManager {
 
         for (dimension, entity_id, x, y, z) in exploded_mobs {
             if let Some(mob) = self.mobs.remove(&entity_id) {
+                // `chunk_coords()` is post-move; the bucket still holds the
+                // pre-move chunk, so fall back to an anywhere-removal.
                 let chunk = mob.chunk_coords();
-                if let Some(bucket) = self.chunk_buckets.get_mut(&chunk) {
-                    bucket.retain(|&id| id != entity_id);
-                    if bucket.is_empty() {
-                        self.chunk_buckets.remove(&chunk);
-                    }
-                }
-                self.mob_paths.remove(&entity_id);
+                self.remove_mob_from_index(entity_id, chunk);
                 let _ = (dimension, x, y, z);
             }
         }
         for (dimension, entity_id, killed) in sunburned_mobs {
             if killed && let Some(mob) = self.mobs.remove(&entity_id) {
                 let chunk = mob.chunk_coords();
-                if let Some(bucket) = self.chunk_buckets.get_mut(&chunk) {
-                    bucket.retain(|&id| id != entity_id);
-                    if bucket.is_empty() {
-                        self.chunk_buckets.remove(&chunk);
-                    }
-                }
+                self.remove_mob_from_index(entity_id, chunk);
                 events.push(MobTickEvent::MobKilled {
                     dimension,
                     entity_id,
                 });
+            }
+        }
+        // Post-phase path cleanup for candidates removed above by exotic
+        // paths that did not clear their own entry.
+        for &candidate_id in &candidate_ids {
+            if !self.mobs.contains_key(&candidate_id) {
+                self.mob_paths.remove(&candidate_id);
             }
         }
 
@@ -1865,13 +2011,10 @@ impl EntityManager {
             }
             self.session_chunks.insert(old_c);
             self.session_chunks.insert(new_c);
-            if let Some(bucket) = self.chunk_buckets.get_mut(&old_c) {
-                bucket.retain(|&id| id != eid);
-                if bucket.is_empty() {
-                    self.chunk_buckets.remove(&old_c);
-                }
+            if !bucket_remove(&mut self.chunk_buckets, old_c, eid) {
+                bucket_remove_anywhere(&mut self.chunk_buckets, eid);
             }
-            self.chunk_buckets.entry(new_c).or_default().push(eid);
+            bucket_push(&mut self.chunk_buckets, new_c, eid);
         }
 
         // Advance active projectiles and resolve block/mob/player impacts.
@@ -1914,20 +2057,41 @@ impl EntityManager {
                 continue;
             }
 
-            let hit_mob = self.mobs.iter().find_map(|(&mid, mob)| {
-                if mid == proj.shooter_entity_id || mob.dimension != proj.dimension {
-                    return None;
+            // Target lookup via the mob buckets of the projectile's chunk
+            // and its 8 neighbors: a hit requires |dx|, |dz| <= hw + 0.25
+            // (< 1 block), so any hittable mob is in one of those chunks.
+            // Bucket keys are dimension-scoped, so no dimension check needed.
+            let proj_cx = (nx.floor() as i32).div_euclid(16);
+            let proj_cz = (nz.floor() as i32).div_euclid(16);
+            let mut hit_mob: Option<i32> = None;
+            'hit_search: for dcx in -1..=1 {
+                for dcz in -1..=1 {
+                    let chunk = (
+                        proj.dimension,
+                        proj_cx.wrapping_add(dcx),
+                        proj_cz.wrapping_add(dcz),
+                    );
+                    let Some(ids) = self.chunk_buckets.get(&chunk) else {
+                        continue;
+                    };
+                    for &mid in ids {
+                        if mid == proj.shooter_entity_id {
+                            continue;
+                        }
+                        let Some(mob) = self.mobs.get(&mid) else {
+                            continue;
+                        };
+                        let (hw, h) = mob.kind.dimensions();
+                        let dx = (mob.x - nx).abs();
+                        let dz = (mob.z - nz).abs();
+                        let in_y = ny >= mob.y && ny <= mob.y + h;
+                        if dx <= hw + 0.25 && dz <= hw + 0.25 && in_y {
+                            hit_mob = Some(mid);
+                            break 'hit_search;
+                        }
+                    }
                 }
-                let (hw, h) = mob.kind.dimensions();
-                let dx = (mob.x - nx).abs();
-                let dz = (mob.z - nz).abs();
-                let in_y = ny >= mob.y && ny <= mob.y + h;
-                if dx <= hw + 0.25 && dz <= hw + 0.25 && in_y {
-                    Some(mid)
-                } else {
-                    None
-                }
-            });
+            }
 
             if let Some(mid) = hit_mob {
                 if let Some(outcome) = self.damage_mob(mid, proj.kind.damage(), proj.vx, proj.vz) {
@@ -2011,12 +2175,15 @@ impl EntityManager {
         }
 
         // Advance dropped item physics, pickup delay, despawn timer, and stack merging.
-        let item_ids: Vec<i32> = self.dropped_items.keys().copied().collect();
+        // Candidates come from the dropped-item buckets intersecting `area`
+        // (snapshot at phase start, like mobs); items outside `area` are
+        // not ticked at all, including their age/pickup-delay timers.
+        let item_ids = bucket_candidate_ids(&self.dropped_chunk_buckets, area);
         let mut expired_items = Vec::new();
         let mut merge_candidates: Vec<i32> = Vec::new();
-        type ItemChunkMove = ((DimensionId, i32, i32), (DimensionId, i32, i32));
+        type ItemChunkMove = (i32, (DimensionId, i32, i32), (DimensionId, i32, i32));
         let mut item_chunk_moves: Vec<ItemChunkMove> = Vec::new();
-        for iid in item_ids {
+        for &iid in &item_ids {
             let Some(item) = self.dropped_items.get_mut(&iid) else {
                 continue;
             };
@@ -2116,7 +2283,7 @@ impl EntityManager {
             );
             let new_chunk = item.chunk_coords();
             if old_chunk != new_chunk {
-                item_chunk_moves.push((old_chunk, new_chunk));
+                item_chunk_moves.push((iid, old_chunk, new_chunk));
             }
             if dx != 0 || dy != 0 || dz != 0 {
                 events.push(MobTickEvent::ItemMoved {
@@ -2137,13 +2304,19 @@ impl EntityManager {
             }
         }
 
-        for (old_chunk, new_chunk) in item_chunk_moves {
+        for (iid, old_chunk, new_chunk) in item_chunk_moves {
             self.session_chunks.insert(old_chunk);
             self.session_chunks.insert(new_chunk);
+            if self.dropped_items.contains_key(&iid) {
+                if !bucket_remove(&mut self.dropped_chunk_buckets, old_chunk, iid) {
+                    bucket_remove_anywhere(&mut self.dropped_chunk_buckets, iid);
+                }
+                bucket_push(&mut self.dropped_chunk_buckets, new_chunk, iid);
+            }
         }
 
         for (dim, iid) in expired_items {
-            self.dropped_items.remove(&iid);
+            self.remove_dropped_item(iid);
             events.push(MobTickEvent::ItemDespawned {
                 dimension: dim,
                 entity_id: iid,
@@ -2164,22 +2337,40 @@ impl EntityManager {
             if keeper.stack.count >= max_stack {
                 continue;
             }
-            let other_ids: Vec<i32> = self
-                .dropped_items
-                .iter()
-                .filter(|&(&oid, other)| {
-                    oid > keeper_id
-                        && other.dimension == keeper.dimension
-                        && other.pickup_delay_ticks < u16::MAX
-                        && other.stack.item_id == keeper.stack.item_id
-                        && other.stack.components == keeper.stack.components
-                        && other.stack.count < max_stack
-                        && (other.x - keeper.x).abs() <= 0.5
-                        && (other.y - keeper.y).abs() <= 0.5
-                        && (other.z - keeper.z).abs() <= 0.5
-                })
-                .map(|(&oid, _)| oid)
-                .collect();
+            // Candidates restricted to the keeper's chunk + 8 neighbors via
+            // the dropped-item buckets: merge requires <= 0.5 blocks on each
+            // axis, so any mergeable item is necessarily in one of those
+            // chunks. (Dimension is in the bucket key; the per-item checks
+            // below re-validate the remaining original filters.)
+            let (_, keeper_cx, keeper_cz) = keeper.chunk_coords();
+            let mut other_ids: Vec<i32> = Vec::new();
+            for dcx in -1..=1 {
+                for dcz in -1..=1 {
+                    let chunk = (
+                        keeper.dimension,
+                        keeper_cx.wrapping_add(dcx),
+                        keeper_cz.wrapping_add(dcz),
+                    );
+                    if let Some(ids) = self.dropped_chunk_buckets.get(&chunk) {
+                        other_ids.extend(ids.iter().copied());
+                    }
+                }
+            }
+            other_ids.sort_unstable();
+            other_ids.dedup();
+            other_ids.retain(|&oid| {
+                oid > keeper_id
+                    && self.dropped_items.get(&oid).is_some_and(|other| {
+                        other.dimension == keeper.dimension
+                            && other.pickup_delay_ticks < u16::MAX
+                            && other.stack.item_id == keeper.stack.item_id
+                            && other.stack.components == keeper.stack.components
+                            && other.stack.count < max_stack
+                            && (other.x - keeper.x).abs() <= 0.5
+                            && (other.y - keeper.y).abs() <= 0.5
+                            && (other.z - keeper.z).abs() <= 0.5
+                    })
+            });
 
             for oid in other_ids {
                 let Some(keeper_mut) = self.dropped_items.get(&keeper_id) else {
@@ -2198,7 +2389,7 @@ impl EntityManager {
                     keeper_mut.age_ticks = keeper_mut.age_ticks.min(other.age_ticks);
                     let updated_stack = keeper_mut.stack.clone();
                     let dim = keeper_mut.dimension;
-                    self.dropped_items.remove(&oid);
+                    self.remove_dropped_item(oid);
                     events.push(MobTickEvent::ItemMerged {
                         dimension: dim,
                         kept_entity_id: keeper_id,
@@ -3089,6 +3280,165 @@ mod tests {
         let events = mgr.tick_in_area(&mut world, &[], &near_area);
         assert!(!events.is_empty());
         assert!(mgr.get(400).unwrap().y < 70.0);
+    }
+
+    #[test]
+    fn bucket_snapshot_excludes_far_mobs_and_preserves_inactive_paths() {
+        let mut world = test_world();
+        let mut mgr = EntityManager::new();
+
+        // Near mob in chunk (0, 0), far mob in chunk (10, 0); both airborne.
+        mgr.spawn_mob(500, MobKind::Zombie, 0.5, 70.0, 0.5);
+        mgr.spawn_mob(501, MobKind::Zombie, 160.5, 70.0, 0.5);
+        assert_eq!(mgr.mobs_in_chunk(10, 0), &[501]);
+        assert!(
+            mgr.live_entity_chunks()
+                .contains(&(DimensionId::Overworld, 10, 0))
+        );
+
+        // A cached path for the far mob must survive ticks of a distant area.
+        mgr.mob_paths.insert(
+            501,
+            MobPath {
+                goal: GridPos::new(164, 70, 0),
+                points: VecDeque::from([GridPos::new(161, 70, 0), GridPos::new(162, 70, 0)]),
+            },
+        );
+
+        let far_area = SimulationArea::new(1, [(DimensionId::Overworld, 0.5, 0.5)]);
+        for _ in 0..5 {
+            let events = mgr.tick_in_area(&mut world, &[], &far_area);
+            assert!(
+                events
+                    .iter()
+                    .all(|ev| !matches!(ev, MobTickEvent::Moved { entity_id: 501, .. })),
+                "far mob must not tick under a distant area: {events:?}"
+            );
+        }
+        assert!(mgr.get(500).unwrap().y < 70.0, "near mob should fall");
+        assert_eq!(mgr.get(501).unwrap().y, 70.0, "far mob must be untouched");
+
+        // VecDeque path consumed from the front in O(1).
+        let path = mgr.mob_paths.get_mut(&501).unwrap();
+        assert_eq!(path.points.front(), Some(&GridPos::new(161, 70, 0)));
+        assert_eq!(path.points.pop_front(), Some(GridPos::new(161, 70, 0)));
+        assert_eq!(path.points.len(), 1);
+
+        // Killing the far mob clears both its bucket entry and its path.
+        let hit = mgr.damage_mob(501, 999.0, 1.0, 0.0).unwrap();
+        assert!(hit.killed);
+        assert!(mgr.mobs_in_chunk(10, 0).is_empty());
+        assert!(!mgr.mob_paths.contains_key(&501));
+    }
+
+    #[test]
+    fn projectile_hits_mob_in_neighbor_chunk_via_buckets() {
+        let mut world = test_world();
+        let mut mgr = EntityManager::new();
+
+        // Zombie sits in chunk (1, 0); the arrow starts in chunk (0, 0) and
+        // must still hit it through the neighbor-chunk bucket lookup.
+        mgr.spawn_mob(600, MobKind::Zombie, 16.5, 64.0, 0.5);
+        assert_eq!(mgr.mobs_in_chunk(1, 0), &[600]);
+        assert!(mgr.mobs_in_chunk(0, 0).is_empty());
+        mgr.spawn_projectile(
+            601,
+            ProjectileKind::Arrow,
+            1,
+            [14.5, 65.0, 0.5],
+            [1.0, 0.05, 0.0],
+        );
+
+        for _ in 0..10 {
+            let _ = mgr.tick(&mut world, &[]);
+        }
+        assert_eq!(mgr.projectile_count(), 0);
+        assert!(mgr.get(600).unwrap().hp < MobKind::Zombie.max_hp());
+    }
+
+    #[test]
+    fn dropped_item_buckets_track_spawn_merge_across_chunks_and_removal() {
+        use rad_core::packet::play::ItemComponentPatch;
+        let mut world = test_world();
+        // Floors under chunk (0, 0) and chunk (1, 0) at y=63.
+        world.set_block_in(DimensionId::Overworld, 15, 63, 0, 1);
+        world.set_block_in(DimensionId::Overworld, 16, 63, 0, 1);
+
+        let mut mgr = EntityManager::new();
+        let stack = |count: i32| ItemStack {
+            item_id: 5,
+            count,
+            components: ItemComponentPatch::default(),
+        };
+        assert!(
+            mgr.spawn_dropped_item_in(
+                DimensionId::Overworld,
+                700,
+                [15.8, 65.0, 0.5],
+                [0.0, 0.0, 0.0],
+                stack(2),
+                40,
+            )
+            .is_some()
+        );
+        assert!(
+            mgr.spawn_dropped_item_in(
+                DimensionId::Overworld,
+                701,
+                [16.2, 65.0, 0.5],
+                [0.0, 0.0, 0.0],
+                stack(3),
+                40,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            mgr.dropped_chunk_buckets[&(DimensionId::Overworld, 0, 0)].as_slice(),
+            &[700]
+        );
+        assert_eq!(
+            mgr.dropped_chunk_buckets[&(DimensionId::Overworld, 1, 0)].as_slice(),
+            &[701]
+        );
+
+        // Merge reaches across the chunk boundary via neighbor buckets.
+        let area = SimulationArea::new(2, [(DimensionId::Overworld, 0.5, 0.5)]);
+        let mut saw_merge = false;
+        for _ in 0..20 {
+            for ev in mgr.tick_in_area(&mut world, &[], &area) {
+                if let MobTickEvent::ItemMerged {
+                    kept_entity_id,
+                    removed_entity_id,
+                    stack,
+                    ..
+                } = ev
+                {
+                    assert_eq!(kept_entity_id, 700);
+                    assert_eq!(removed_entity_id, 701);
+                    assert_eq!(stack.count, 5);
+                    saw_merge = true;
+                }
+            }
+        }
+        assert!(saw_merge);
+        assert_eq!(mgr.dropped_item_count(), 1);
+        assert!(
+            !mgr.dropped_chunk_buckets
+                .contains_key(&(DimensionId::Overworld, 1, 0)),
+            "absorbed item's bucket must be gone"
+        );
+        assert_eq!(
+            mgr.dropped_chunk_buckets[&(DimensionId::Overworld, 0, 0)].as_slice(),
+            &[700]
+        );
+
+        // Removal (pickup/despawn API) clears the bucket entry too.
+        assert!(mgr.remove_dropped_item(700).is_some());
+        assert!(mgr.dropped_chunk_buckets.is_empty());
+        assert!(
+            !mgr.live_entity_chunks()
+                .contains(&(DimensionId::Overworld, 0, 0))
+        );
     }
 
     #[test]

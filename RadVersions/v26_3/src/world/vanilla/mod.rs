@@ -31,6 +31,42 @@ pub const SEA_LEVEL: i32 = 63;
 /// Number of vertical blocks in an Overworld column (`height`).
 const COLUMN_HEIGHT: usize = OVERWORLD_SECTIONS * 16;
 
+thread_local! {
+    /// Free-list of per-chunk column-density scratch buffers (8.19), one
+    /// stack per thread so rayon workers reuse their own allocation
+    /// instead of zero-allocating ~768 KiB per chunk. The stack (rather
+    /// than a single buffer) also keeps `generate_chunk` safe if it is
+    /// ever re-entered on the same thread: a nested call pops a second
+    /// buffer. Holds at most a few buffers per thread.
+    static COLUMN_DENSITY_SCRATCH: std::cell::RefCell<Vec<Vec<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes a `256 * COLUMN_HEIGHT` scratch buffer from this thread's
+/// free-list, allocating one only when the list is empty.
+fn take_column_density_scratch() -> Vec<f64> {
+    let mut buffer = COLUMN_DENSITY_SCRATCH
+        .with(|scratch| scratch.borrow_mut().pop())
+        .unwrap_or_default();
+    // Every element is overwritten by the columns pass before it is read;
+    // `resize` only zero-fills when growing a fresh/undersized buffer.
+    buffer.resize(256 * COLUMN_HEIGHT, 0.0);
+    buffer
+}
+
+/// Returns a scratch buffer to this thread's free-list (capped so idle
+/// workers do not retain unbounded buffers).
+fn return_column_density_scratch(buffer: Vec<f64>) {
+    COLUMN_DENSITY_SCRATCH.with(|scratch| {
+        let mut free_list = scratch.borrow_mut();
+        if free_list.len() < 4 {
+            // Keep the length: the next take resizes to the same size, so
+            // no re-zeroing of the reused allocation happens.
+            free_list.push(buffer);
+        }
+    });
+}
+
 /// Evaluates a piecewise-linear spline over sorted `(x, y)` control points.
 #[must_use]
 pub fn piecewise_spline(x: f64, points: &[(f64, f64)]) -> f64 {
@@ -778,7 +814,10 @@ impl VanillaOverworldGenerator {
         // pass, because the steepness test reads the west and south neighbours.
         // The refined density of every column is computed here once and reused
         // by the block pass below instead of being evaluated a second time.
-        let mut column_densities = vec![0.0_f64; 256 * COLUMN_HEIGHT];
+        // Reused per-thread scratch (8.19): the loop below writes every
+        // element before any of it is read, so a recycled buffer's stale
+        // contents are never observed.
+        let mut column_densities = take_column_density_scratch();
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = base_x + (lx as i32);
@@ -1016,7 +1055,15 @@ impl VanillaOverworldGenerator {
                 }
             }
         }
+        // Last use of the column densities: hand the scratch buffer back
+        // to this thread's free-list for the next chunk (8.19).
+        return_column_density_scratch(column_densities);
 
+        // Biome cells are sampled at each cell's band-start Y. They are
+        // deliberately not reused from the per-column `band_cache` above
+        // (8.19 audit): that cache is keyed by the first *solid* Y in the
+        // band, and climate may depend on Y (e.g. `depth`), so the inputs
+        // are not provably identical.
         if self.climate_router.is_some() {
             for bx in 0..4 {
                 for bz in 0..4 {
@@ -1496,6 +1543,29 @@ mod tests {
 
         let other = VanillaOverworldGenerator::new(99999).generate_chunk(10, -10, &palette);
         assert_eq!(other.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
+    }
+
+    #[test]
+    fn generate_chunk_scratch_reuse_is_deterministic() {
+        // The thread-local column-density scratch (8.19) is recycled
+        // between calls on this thread; generating a different chunk in
+        // between must not leak stale densities into the repeat result.
+        let generator = VanillaOverworldGenerator::new(42);
+        let palette = VanillaBlockPalette::default();
+        let first = generator.generate_chunk(3, -2, &palette);
+        let _other = generator.generate_chunk(4, -2, &palette);
+        let second = generator.generate_chunk(3, -2, &palette);
+        for lx in 0..16 {
+            for lz in 0..16 {
+                for wy in MIN_WORLD_Y..320 {
+                    assert_eq!(
+                        first.get_block(lx, wy, lz),
+                        second.get_block(lx, wy, lz),
+                        "scratch reuse changed block at ({lx}, {wy}, {lz})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

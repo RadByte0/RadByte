@@ -384,45 +384,73 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     );
                 }
                 for eid in pending_ids_scratch.drain(..) {
+                    // Phase 1 (plan 9.2): credit accumulation + front-chunk
+                    // peek under a short `players.write()`. No world access
+                    // and no encoding happen while this lock is held (the
+                    // former code nested `world.write()` + chunk encode
+                    // inside it). Eligibility is pre-checked on a copy of
+                    // the batch state so a creditless tick skips the encode;
+                    // `attempt_front_pending_chunk` rechecks authoritatively
+                    // in phase 3.
+                    let pending_work = {
+                        let mut players = state.players.write();
+                        let Some(player) = players.get_mut(&eid) else {
+                            continue;
+                        };
+                        // Accumulate credit
+                        player.chunk_batch_state.chunk_credit +=
+                            player.chunk_batch_state.desired_chunks_per_tick / 20.0;
+                        let eligible = {
+                            let mut copy = player.chunk_batch_state;
+                            copy.try_consume_credit(1)
+                        };
+                        match (eligible, player.pending_chunks.front().copied()) {
+                            (true, Some((cx, cz))) => {
+                                Some((player.dimension, player.tx.clone(), (cx, cz)))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let Some((dimension, tx, (cx, cz))) = pending_work else {
+                        continue;
+                    };
+                    // Phase 2: build the chunk packet under `world.write()`
+                    // alone, then encode it with no locks held.
+                    let chunk_pkt = {
+                        let mut world = state.world.write();
+                        world.chunk_packet_in(dimension, cx, cz)
+                    };
+                    let mut chunk_batch = BytesMut::with_capacity(4096);
+                    let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
+                    let _ = encode_packet(
+                        &rad_core::packet::play::ChunkBatchFinished {
+                            batch_size: VarInt(1),
+                        },
+                        &mut chunk_batch,
+                    );
+                    let framed = chunk_batch.freeze();
+                    // Phase 3: peek-and-retain under `players.write()` — the
+                    // front chunk is only removed (and credit only consumed)
+                    // after the outbound queue accepts the pre-encoded frame;
+                    // a failed send retains it at the head for a later tick.
+                    // The `front == (cx, cz)` guard keeps the pre-encoded
+                    // bytes matched to the queue head they were built for.
                     let mut players = state.players.write();
                     let Some(player) = players.get_mut(&eid) else {
                         continue;
                     };
-                    // Accumulate credit
-                    player.chunk_batch_state.chunk_credit +=
-                        player.chunk_batch_state.desired_chunks_per_tick / 20.0;
-
-                    if !player.pending_chunks.is_empty() {
-                        let dimension = player.dimension;
-                        let tx = player.tx.clone();
-                        // Peek-and-retain: the front chunk is only removed
-                        // (and credit only consumed) after the outbound queue
-                        // accepts it; a failed `try_send` retains it at the
-                        // head for a later tick instead of dropping it.
-                        attempt_front_pending_chunk(
-                            &mut player.pending_chunks,
-                            &mut player.chunk_batch_state,
-                            |(cx, cz)| {
-                                let mut chunk_batch = BytesMut::with_capacity(4096);
-                                {
-                                    let mut world = state.world.write();
-                                    let chunk_pkt = world.chunk_packet_in(dimension, cx, cz);
-                                    let _ = encode_packet(&chunk_pkt, &mut chunk_batch);
-                                }
-                                let _ = encode_packet(
-                                    &rad_core::packet::play::ChunkBatchFinished {
-                                        batch_size: VarInt(1),
-                                    },
-                                    &mut chunk_batch,
-                                );
-                                // Droppable (plan 6.3): on budget overflow the
-                                // frame is dropped without disconnecting, and
-                                // attempt_front_pending_chunk retains the chunk
-                                // for a later tick.
-                                tx.try_send_droppable(chunk_batch.freeze())
-                            },
-                        );
-                    }
+                    let framed_for_attempt = framed.clone();
+                    attempt_front_pending_chunk(
+                        &mut player.pending_chunks,
+                        &mut player.chunk_batch_state,
+                        |front| {
+                            // Droppable (plan 6.3): on budget overflow the
+                            // frame is dropped without disconnecting, and
+                            // attempt_front_pending_chunk retains the chunk
+                            // for a later tick.
+                            front == (cx, cz) && tx.try_send_droppable(framed_for_attempt.clone())
+                        },
+                    );
                 }
             }
             if tick_num.is_multiple_of(tps) {

@@ -168,6 +168,51 @@ pub(crate) fn lock_or_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::Mute
     }
 }
 
+/// Maximum on-disk size accepted for a single playerdata file (plan 5.2):
+/// the gzipped `.dat`, the legacy JSON fallback, and the stats JSON are all
+/// bounded by this cap, checked against file metadata before any bytes are
+/// read and again via a `take(cap + 1)` reader so a file growing between
+/// the two checks cannot slip past. Legitimate files are orders of
+/// magnitude smaller (player NBT is capped at 4 MiB decompressed below).
+const MAX_PLAYERDATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads `path` only when its on-disk size is at most `max_bytes`.
+///
+/// Returns `None` for missing/unreadable files and for oversized files
+/// (callers treat both as "no usable data", matching the previous
+/// `fs::read`/`read_to_string` failure handling).
+fn read_capped_file(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.len() > max_bytes
+    {
+        warn!(
+            path = %path.display(),
+            len = metadata.len(),
+            cap = max_bytes,
+            "skipping oversized playerdata file"
+        );
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        warn!(
+            path = %path.display(),
+            cap = max_bytes,
+            "skipping oversized playerdata file"
+        );
+        return None;
+    }
+    Some(buf)
+}
+
+/// [`read_capped_file`] decoded as UTF-8 (legacy/stats JSON loads).
+fn read_capped_string(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_capped_file(path, max_bytes)?).ok()
+}
+
 use crate::config::{ServerConfig, ServerForwardingMode};
 use crate::gameplay::entity::{EntityManager, MobKind, MobTickEvent};
 use crate::gameplay::inventory::PlayerInventory;
@@ -539,7 +584,11 @@ pub struct ServerState {
     /// Registered native and WASM server radons (`RadAPI v3`).
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
-    pub recipes: RwLock<Vec<crate::gameplay::inventory::DataPackRecipe>>,
+    ///
+    /// Shared as an `Arc` (plan 8.16): joins and crafting-table opens clone
+    /// the `Arc` instead of deep-cloning every recipe; `/reload` swaps in a
+    /// freshly loaded `Arc` in one assignment.
+    pub recipes: RwLock<Arc<Vec<crate::gameplay::inventory::DataPackRecipe>>>,
     /// Total TCP connections accepted since boot.
     pub total_connections: std::sync::atomic::AtomicU64,
     /// Active runtime difficulty (`0` = peaceful, `1` = easy, `2` = normal, `3` = hard).
@@ -744,7 +793,7 @@ impl ServerState {
             vehicles: RwLock::new(FxHashMap::default()),
             bosses: RwLock::new(FxHashMap::default()),
             radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
-            recipes: RwLock::new(recipes),
+            recipes: RwLock::new(Arc::new(recipes)),
             total_connections: std::sync::atomic::AtomicU64::new(0),
             difficulty: std::sync::atomic::AtomicU8::new(initial_difficulty),
             version_package,
@@ -851,16 +900,32 @@ impl ServerState {
         (meta.time, meta.day_time)
     }
 
+    /// Snapshots the outbound senders matching `include` under a short
+    /// `players.read()` (plan 9.1 stage 1): broadcast callers encode and
+    /// send with no players lock held, so joins/removals and other
+    /// broadcasts never queue behind a long recipient loop. A player who
+    /// joins after the snapshot misses this packet; one who leaves after
+    /// it simply fails the (ignored) send.
+    fn snapshot_broadcast_targets(
+        &self,
+        exclude_entity_id: Option<i32>,
+        mut include: impl FnMut(&PlayerSession) -> bool,
+    ) -> Vec<OutboundSender> {
+        let players = self.players.read();
+        players
+            .iter()
+            .filter(|(eid, session)| Some(**eid) != exclude_entity_id && include(session))
+            .map(|(_, session)| session.tx.clone())
+            .collect()
+    }
+
     /// Broadcasts an encoded packet to all players except `exclude_entity_id`.
     pub async fn broadcast_except<P: Packet>(&self, pkt: &P, exclude_entity_id: Option<i32>) {
         let Ok(bytes) = encode_to_bytes(pkt) else {
             return;
         };
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        for tx in self.snapshot_broadcast_targets(exclude_entity_id, |_| true) {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -870,11 +935,8 @@ impl ServerState {
         bytes: bytes::Bytes,
         exclude_entity_id: Option<i32>,
     ) {
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        for tx in self.snapshot_broadcast_targets(exclude_entity_id, |_| true) {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -888,11 +950,10 @@ impl ServerState {
         let Ok(bytes) = encode_to_bytes(pkt) else {
             return;
         };
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id && session.dimension == dim {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        for tx in
+            self.snapshot_broadcast_targets(exclude_entity_id, |session| session.dimension == dim)
+        {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -903,11 +964,10 @@ impl ServerState {
         bytes: bytes::Bytes,
         exclude_entity_id: Option<i32>,
     ) {
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id && session.dimension == dim {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        for tx in
+            self.snapshot_broadcast_targets(exclude_entity_id, |session| session.dimension == dim)
+        {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -923,18 +983,15 @@ impl ServerState {
             return;
         };
         let vd = self.config.view_distance;
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id
-                && session.dimension == dim
+        for tx in self.snapshot_broadcast_targets(exclude_entity_id, |session| {
+            session.dimension == dim
                 && crate::world::async_chunks::is_within_view_distance(
                     (session.x, session.z),
                     entity_pos,
                     vd,
                 )
-            {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        }) {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -947,18 +1004,15 @@ impl ServerState {
         exclude_entity_id: Option<i32>,
     ) {
         let vd = self.config.view_distance;
-        let players = self.players.read();
-        for (&eid, session) in players.iter() {
-            if Some(eid) != exclude_entity_id
-                && session.dimension == dim
+        for tx in self.snapshot_broadcast_targets(exclude_entity_id, |session| {
+            session.dimension == dim
                 && crate::world::async_chunks::is_within_view_distance(
                     (session.x, session.z),
                     entity_pos,
                     vd,
                 )
-            {
-                let _ = session.tx.try_send(bytes.clone());
-            }
+        }) {
+            let _ = tx.try_send(bytes.clone());
         }
     }
 
@@ -983,29 +1037,40 @@ impl ServerState {
         if to_load.is_empty() {
             return;
         }
-        let mut all_bes = Vec::new();
-        let mut all_ticks = Vec::new();
-        let mut all_items = Vec::new();
-        let mut all_mobs = Vec::new();
-        let mut tmp_eid = 1_i32;
-        for (cx, cz) in to_load {
-            let (bes, ticks) =
-                crate::world::WorldState::load_chunk_block_entities_and_ticks_from_mca(
-                    &world_dir, dim, cx, cz,
+        // Plan 8.15: all .mca reads + decompression for the batch run in ONE
+        // spawn_blocking (owned world_dir/coords/registries Arc), in the same
+        // coordinate order as before (including the sequential temporary
+        // entity ids, which are discarded and reassigned on insertion below).
+        // The aggregation/insertion under the store locks is unchanged.
+        let registries = Arc::clone(&self.registries);
+        let (all_bes, all_ticks, all_items, all_mobs) = tokio::task::spawn_blocking(move || {
+            let mut all_bes = Vec::new();
+            let mut all_ticks = Vec::new();
+            let mut all_items = Vec::new();
+            let mut all_mobs = Vec::new();
+            let mut tmp_eid = 1_i32;
+            for (cx, cz) in to_load {
+                let (bes, ticks) =
+                    crate::world::WorldState::load_chunk_block_entities_and_ticks_from_mca(
+                        &world_dir, dim, cx, cz,
+                    );
+                all_bes.extend(bes);
+                all_ticks.extend(ticks);
+                let (items, mobs) = crate::gameplay::entity::load_entities_in_chunk_from_mca(
+                    &world_dir,
+                    dim,
+                    cx,
+                    cz,
+                    &mut tmp_eid,
+                    &registries,
                 );
-            all_bes.extend(bes);
-            all_ticks.extend(ticks);
-            let (items, mobs) = crate::gameplay::entity::load_entities_in_chunk_from_mca(
-                &world_dir,
-                dim,
-                cx,
-                cz,
-                &mut tmp_eid,
-                &self.registries,
-            );
-            all_items.extend(items);
-            all_mobs.extend(mobs);
-        }
+                all_items.extend(items);
+                all_mobs.extend(mobs);
+            }
+            (all_bes, all_ticks, all_items, all_mobs)
+        })
+        .await
+        .unwrap_or_default();
         if !all_bes.is_empty() {
             let mut containers = self.containers.write();
             let mut furnaces = self.furnaces.write();
@@ -1163,32 +1228,59 @@ impl ServerState {
         );
         let _ = tx.try_send(batch.freeze());
 
-        // Update player visibility across old_dim and target_dim
+        // Update player visibility across old_dim and target_dim.
+        // Snapshot-then-encode (plan 9.1 stage 1): minimal clones of the
+        // other players are taken under `players.read()`, then every
+        // encode/send below happens with no players lock held.
+        struct OtherPlayerSnapshot {
+            entity_id: i32,
+            dimension: crate::world::worldgen::DimensionId,
+            tx: OutboundSender,
+            uuid: Uuid,
+            x: f64,
+            y: f64,
+            z: f64,
+        }
+        let others: Vec<OtherPlayerSnapshot> = {
+            let players = self.players.read();
+            players
+                .iter()
+                .filter(|(eid, _)| **eid != entity_id)
+                .map(|(&eid, other)| OtherPlayerSnapshot {
+                    entity_id: eid,
+                    dimension: other.dimension,
+                    tx: other.tx.clone(),
+                    uuid: other.uuid,
+                    x: other.x,
+                    y: other.y,
+                    z: other.z,
+                })
+                .collect()
+        };
         let mut old_dim_eids = Vec::new();
-        let players = self.players.read();
-        if let Ok(remove_switcher) = encode_to_bytes(&RemoveEntities {
-            entity_ids: vec![VarInt(entity_id)],
-        }) && let Ok(spawn_switcher) = encode_to_bytes(&rad_core::packet::play::SpawnEntity {
-            entity_id: VarInt(entity_id),
-            uuid,
-            entity_type: VarInt(self.registries.entities.player),
-            x: px,
-            y: py,
-            z: pz,
-            velocity: rad_core::types::LpVec3::ZERO,
-            pitch: 0,
-            yaw: 0,
-            head_yaw: 0,
-            data: VarInt(0),
-        }) {
+        if let (Ok(remove_switcher), Ok(spawn_switcher)) = (
+            encode_to_bytes(&RemoveEntities {
+                entity_ids: vec![VarInt(entity_id)],
+            }),
+            encode_to_bytes(&rad_core::packet::play::SpawnEntity {
+                entity_id: VarInt(entity_id),
+                uuid,
+                entity_type: VarInt(self.registries.entities.player),
+                x: px,
+                y: py,
+                z: pz,
+                velocity: rad_core::types::LpVec3::ZERO,
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: VarInt(0),
+            }),
+        ) {
             let _ = username;
             let _ = properties;
-            for (&other_eid, other) in players.iter() {
-                if other_eid == entity_id {
-                    continue;
-                }
+            for other in &others {
                 if other.dimension == old_dim {
-                    old_dim_eids.push(VarInt(other_eid));
+                    old_dim_eids.push(VarInt(other.entity_id));
                     let _ = other.tx.try_send(remove_switcher.clone());
                 } else if other.dimension == target_dim {
                     let _ = other.tx.try_send(spawn_switcher.clone());
@@ -1211,29 +1303,38 @@ impl ServerState {
             }
         }
         {
-            let entities = self.entities.read();
-            for mob in entities.mobs_in_dimension(old_dim) {
-                old_dim_eids.push(VarInt(mob.entity_id));
-            }
-            for item in entities.dropped_items_in_dimension(old_dim) {
-                old_dim_eids.push(VarInt(item.entity_id));
-            }
-            for mob in entities.mobs_in_dimension(target_dim) {
-                if let Ok(bytes) =
-                    encode_to_bytes(&mob.to_spawn_packet_with(&self.registries.entities))
-                {
-                    let _ = tx.try_send(bytes);
+            // Collect old-dimension entity ids and pre-encode the target
+            // dimension spawn/metadata frames under `entities.read()`, then
+            // send them after the guard drops (plan 9.1 stage 1).
+            let mut entity_frames: Vec<bytes::Bytes> = Vec::new();
+            {
+                let entities = self.entities.read();
+                for mob in entities.mobs_in_dimension(old_dim) {
+                    old_dim_eids.push(VarInt(mob.entity_id));
+                }
+                for item in entities.dropped_items_in_dimension(old_dim) {
+                    old_dim_eids.push(VarInt(item.entity_id));
+                }
+                for mob in entities.mobs_in_dimension(target_dim) {
+                    if let Ok(bytes) =
+                        encode_to_bytes(&mob.to_spawn_packet_with(&self.registries.entities))
+                    {
+                        entity_frames.push(bytes);
+                    }
+                }
+                for item in entities.dropped_items_in_dimension(target_dim) {
+                    if let Ok(bytes) =
+                        encode_to_bytes(&item.to_spawn_packet_with(&self.registries.entities))
+                    {
+                        entity_frames.push(bytes);
+                    }
+                    if let Ok(bytes) = encode_to_bytes(&item.to_metadata_packet()) {
+                        entity_frames.push(bytes);
+                    }
                 }
             }
-            for item in entities.dropped_items_in_dimension(target_dim) {
-                if let Ok(bytes) =
-                    encode_to_bytes(&item.to_spawn_packet_with(&self.registries.entities))
-                {
-                    let _ = tx.try_send(bytes);
-                }
-                if let Ok(bytes) = encode_to_bytes(&item.to_metadata_packet()) {
-                    let _ = tx.try_send(bytes);
-                }
+            for bytes in entity_frames {
+                let _ = tx.try_send(bytes);
             }
         }
         if !old_dim_eids.is_empty()
@@ -1313,7 +1414,11 @@ impl ServerState {
         tokio::task::spawn_blocking(move || {
             let mut loaded = None;
             for dat_path in &dat_candidates {
-                if let Ok(compressed) = std::fs::read(dat_path) {
+                // Plan 5.2: compressed size is metadata-capped before the
+                // read (the decompressed stream below stays capped at
+                // 4 MiB), so a hostile/corrupt `.dat` cannot force a huge
+                // allocation just by existing on disk.
+                if let Some(compressed) = read_capped_file(dat_path, MAX_PLAYERDATA_FILE_BYTES) {
                     use flate2::read::GzDecoder;
                     use std::io::Read;
                     let mut dec = GzDecoder::new(compressed.as_slice()).take(4 * 1024 * 1024);
@@ -1330,13 +1435,14 @@ impl ServerState {
                 }
             }
             if loaded.is_none()
-                && let Ok(raw) = std::fs::read_to_string(&legacy_json)
+                && let Some(raw) = read_capped_string(&legacy_json, MAX_PLAYERDATA_FILE_BYTES)
             {
                 loaded = serde_json::from_str(&raw).ok();
             }
             if let Some(ref mut data) = loaded {
                 for stats_path in &stats_candidates {
-                    if let Ok(raw_stats) = std::fs::read_to_string(stats_path)
+                    if let Some(raw_stats) =
+                        read_capped_string(stats_path, MAX_PLAYERDATA_FILE_BYTES)
                         && let Ok(parsed_stats) = parse_vanilla_player_stats(&raw_stats)
                     {
                         data.stats = parsed_stats;
@@ -2528,6 +2634,61 @@ fn sync_block_ticks_to_world(
 #[cfg(test)]
 mod playerdata_nbt_tests {
     use super::*;
+
+    #[test]
+    fn capped_playerdata_reads_reject_oversized_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad_capped_read_test_{}_{}",
+            std::process::id(),
+            epoch_secs_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("probe.json");
+
+        std::fs::write(&path, b"12345678").expect("write at-cap file");
+        assert_eq!(
+            read_capped_string(&path, 8).as_deref(),
+            Some("12345678"),
+            "a file exactly at the cap is accepted"
+        );
+        assert_eq!(
+            read_capped_string(&path, 4),
+            None,
+            "a file over the cap is rejected before reading"
+        );
+        assert_eq!(
+            read_capped_file(&path, 4),
+            None,
+            "the byte reader applies the same cap"
+        );
+        assert_eq!(
+            read_capped_string(&dir.join("missing.json"), 8),
+            None,
+            "missing files fail closed like the former fs::read errors"
+        );
+        // The production cap is the documented 16 MiB playerdata bound.
+        assert_eq!(MAX_PLAYERDATA_FILE_BYTES, 16 * 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recipe_arc_assignment_is_shared_not_deep_cloned() {
+        // Plan 8.16: ServerState.recipes and PlayerInventory.custom_recipes
+        // are Arc<Vec<_>>; cloning hands out the same allocation.
+        let recipes: Arc<Vec<crate::gameplay::inventory::DataPackRecipe>> = Arc::new(vec![{
+            crate::gameplay::inventory::DataPackRecipe {
+                id: "radbyte:test".into(),
+                ingredients: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+                result_item_id: 5,
+                result_count: 1,
+            }
+        }]);
+        let shared = Arc::clone(&recipes);
+        assert!(Arc::ptr_eq(&recipes, &shared));
+        assert_eq!(shared.len(), 1);
+    }
 
     #[test]
     fn playerdata_nbt_roundtrip_preserves_state_and_inventory() {

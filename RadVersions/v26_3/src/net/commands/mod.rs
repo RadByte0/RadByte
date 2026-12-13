@@ -1991,7 +1991,7 @@ async fn handle_server_command_inner(
                 .unwrap_or_default()
         };
         let rcount = loaded_recipes.len();
-        *state.recipes.write() = loaded_recipes;
+        *state.recipes.write() = std::sync::Arc::new(loaded_recipes);
 
         // Push refreshed declare_commands to all online players without disconnecting them.
         let targets: Vec<super::OutboundSender> = {

@@ -40,7 +40,10 @@ pub struct PlayerInventory {
     /// Transient 3x3 Crafting Table window slots (`0` = result, `1..=9` = 3x3 grid).
     pub craft3x3: [SimpleSlot; 10],
     /// Custom recipes loaded from `<world_dir>/datapacks/recipes/*.json`.
-    pub custom_recipes: Vec<DataPackRecipe>,
+    ///
+    /// Shared `Arc` (plan 8.16): assigning the server-wide recipe set is a
+    /// refcount bump, not a deep clone of every recipe.
+    pub custom_recipes: Arc<Vec<DataPackRecipe>>,
     /// Item currently carried on the cursor.
     pub carried: SimpleSlot,
     /// Data components on the carried cursor item.
@@ -83,7 +86,7 @@ impl PlayerInventory {
             slots,
             slot_components: vec![ItemComponentPatch::default(); PLAYER_INVENTORY_SLOTS],
             craft3x3: [SimpleSlot::default(); 10],
-            custom_recipes: Vec::new(),
+            custom_recipes: Arc::new(Vec::new()),
             carried: SimpleSlot::default(),
             carried_components: ItemComponentPatch::default(),
             selected_hotbar: 0,

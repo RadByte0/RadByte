@@ -642,6 +642,132 @@ pub(super) async fn run_play(
     // cannot slip between the recheck and the insert.
     let max_players = usize::try_from(cfg.max_players).unwrap_or(usize::MAX);
     let mut registration_reject: Option<&'static str> = None;
+
+    // Snapshot-then-encode (plan 8.16): minimal clones of the existing
+    // players are taken under `players.read()`, every tab-list/spawn packet
+    // is encoded with no players lock held, and the registration claim is
+    // rechecked atomically under `access -> players` at insert time below.
+    // Sends happen after the insert, in the original per-recipient order
+    // (existing spawns then the full tab list to the newcomer; newcomer
+    // info then newcomer spawn to each existing player).
+    struct JoinTarget {
+        entity_id: i32,
+        dimension: crate::world::worldgen::DimensionId,
+        tx: OutboundSender,
+        spawn_uuid: Uuid,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    }
+    fn snapshot_existing_players(
+        players: &FxHashMap<i32, PlayerSession>,
+    ) -> (Vec<PlayerInfoAddEntry>, Vec<JoinTarget>) {
+        let mut entries = Vec::with_capacity(players.len());
+        let mut targets = Vec::with_capacity(players.len());
+        for other in players.values() {
+            entries.push(PlayerInfoAddEntry {
+                uuid: other.uuid,
+                name: other.username.clone(),
+                properties: other.properties.clone(),
+                game_mode: VarInt(i32::from(other.game_mode)),
+                listed: true,
+                latency: VarInt(0),
+            });
+            targets.push(JoinTarget {
+                entity_id: other.entity_id,
+                dimension: other.dimension,
+                tx: other.tx.clone(),
+                spawn_uuid: other.uuid,
+                x: other.x,
+                y: other.y,
+                z: other.z,
+                yaw: other.yaw,
+                pitch: other.pitch,
+            });
+        }
+        (entries, targets)
+    }
+    fn encode_join_spawn(
+        state: &ServerState,
+        target: &JoinTarget,
+        init_dim: crate::world::worldgen::DimensionId,
+    ) -> Option<Bytes> {
+        if target.dimension != init_dim {
+            return None;
+        }
+        encode_to_bytes(&SpawnEntity {
+            entity_id: VarInt(target.entity_id),
+            uuid: target.spawn_uuid,
+            entity_type: VarInt(state.registries.entities.player),
+            x: target.x,
+            y: target.y,
+            z: target.z,
+            velocity: LpVec3::ZERO,
+            pitch: deg_to_angle(target.pitch),
+            yaw: deg_to_angle(target.yaw),
+            head_yaw: deg_to_angle(target.yaw),
+            data: VarInt(0),
+        })
+        .ok()
+    }
+
+    let (mut existing_entries, existing_targets) = {
+        let players = state.players.read();
+        snapshot_existing_players(&players)
+    };
+    let existing_ids: std::collections::HashSet<i32> =
+        existing_targets.iter().map(|t| t.entity_id).collect();
+    let existing_spawn_bytes: Vec<Option<Bytes>> = existing_targets
+        .iter()
+        .map(|t| encode_join_spawn(&state, t, init_dim))
+        .collect();
+    existing_entries.push(PlayerInfoAddEntry {
+        uuid: player_uuid,
+        name: username.clone(),
+        properties: properties.clone(),
+        game_mode: VarInt(i32::from(init_mode)),
+        listed: true,
+        latency: VarInt(0),
+    });
+    let info_bytes = encode_to_bytes(&PlayerInfoUpdate {
+        entries: existing_entries,
+    })
+    .ok();
+    let newcomer_packets = match (
+        encode_to_bytes(&PlayerInfoUpdate {
+            entries: vec![PlayerInfoAddEntry {
+                uuid: player_uuid,
+                name: username.clone(),
+                properties: properties.clone(),
+                game_mode: VarInt(i32::from(init_mode)),
+                listed: true,
+                latency: VarInt(0),
+            }],
+        }),
+        encode_to_bytes(&SpawnEntity {
+            entity_id: VarInt(entity_id),
+            uuid: player_uuid,
+            entity_type: VarInt(state.registries.entities.player),
+            x: init_x,
+            y: init_y,
+            z: init_z,
+            velocity: LpVec3::ZERO,
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: VarInt(0),
+        }),
+    ) {
+        (Ok(new_info), Ok(new_spawn)) => Some((new_info, new_spawn)),
+        _ => None,
+    };
+
+    // Atomic registration claim: access recheck + duplicate/full checks +
+    // insert under one `access -> players` acquisition, exactly as before,
+    // so a rejected login never ghosts itself to existing clients.
+    let (mut late_entries, mut late_targets) = (Vec::new(), Vec::new());
     {
         // Scoped so the non-Send access guard is dropped at the end of
         // this block (which contains no awaits) before any later await.
@@ -656,8 +782,6 @@ pub(super) async fn run_play(
             is_config_admin,
         );
         let mut players = state.players.write();
-        // Decide the claim BEFORE any tab-list/spawn broadcasts, so a
-        // rejected login never ghosts itself to existing clients.
         if let Some(reason) = access_reject {
             registration_reject = Some(reason);
         } else if players.values().any(|p| p.uuid == player_uuid) {
@@ -666,83 +790,54 @@ pub(super) async fn run_play(
             registration_reject = Some("The server is full!");
         }
         if registration_reject.is_none() {
-            // Send existing players to the newcomer + newcomer to existing players
-            let mut all_entries = Vec::with_capacity(players.len() + 1);
-            for other in players.values() {
-                all_entries.push(PlayerInfoAddEntry {
-                    uuid: other.uuid,
-                    name: other.username.clone(),
-                    properties: other.properties.clone(),
-                    game_mode: VarInt(i32::from(other.game_mode)),
-                    listed: true,
-                    latency: VarInt(0),
-                });
-                if other.dimension == init_dim
-                    && let Ok(spawn_bytes) = encode_to_bytes(&SpawnEntity {
-                        entity_id: VarInt(other.entity_id),
-                        uuid: other.uuid,
-                        entity_type: VarInt(state.registries.entities.player),
-                        x: other.x,
-                        y: other.y,
-                        z: other.z,
-                        velocity: LpVec3::ZERO,
-                        pitch: deg_to_angle(other.pitch),
-                        yaw: deg_to_angle(other.yaw),
-                        head_yaw: deg_to_angle(other.yaw),
-                        data: VarInt(0),
-                    })
-                {
-                    let _ = tx.try_send(spawn_bytes);
+            // Players who completed registration between the snapshot and
+            // this claim are not in the pre-encoded packets; snapshot them
+            // now (still under the write lock) so neither side ghosts the
+            // other. Their own join cannot have seen this newcomer (not
+            // yet inserted), so these sends cannot duplicate theirs.
+            let (entries, targets) = snapshot_existing_players(&players);
+            for (entry, target) in entries.into_iter().zip(targets) {
+                if !existing_ids.contains(&target.entity_id) {
+                    late_entries.push(entry);
+                    late_targets.push(target);
                 }
             }
-            all_entries.push(PlayerInfoAddEntry {
-                uuid: player_uuid,
-                name: username.clone(),
-                properties: properties.clone(),
-                game_mode: VarInt(i32::from(init_mode)),
-                listed: true,
-                latency: VarInt(0),
-            });
-            if let Ok(info_bytes) = encode_to_bytes(&PlayerInfoUpdate {
-                entries: all_entries,
-            }) {
-                let _ = tx.try_send(info_bytes);
-            }
-
-            if let (Ok(new_info), Ok(new_spawn)) = (
-                encode_to_bytes(&PlayerInfoUpdate {
-                    entries: vec![PlayerInfoAddEntry {
-                        uuid: player_uuid,
-                        name: username.clone(),
-                        properties,
-                        game_mode: VarInt(i32::from(init_mode)),
-                        listed: true,
-                        latency: VarInt(0),
-                    }],
-                }),
-                encode_to_bytes(&SpawnEntity {
-                    entity_id: VarInt(entity_id),
-                    uuid: player_uuid,
-                    entity_type: VarInt(state.registries.entities.player),
-                    x: session.x,
-                    y: session.y,
-                    z: session.z,
-                    velocity: LpVec3::ZERO,
-                    pitch: 0,
-                    yaw: 0,
-                    head_yaw: 0,
-                    data: VarInt(0),
-                }),
-            ) {
-                for other in players.values() {
-                    let _ = other.tx.try_send(new_info.clone());
-                    if other.dimension == init_dim {
-                        let _ = other.tx.try_send(new_spawn.clone());
-                    }
-                }
-            }
-
             players.insert(entity_id, session);
+        }
+    }
+    if registration_reject.is_none() {
+        // Existing players to the newcomer, then newcomer to existing
+        // players — same packets in the same per-recipient order as the
+        // former under-lock sends. Late joiners (see above) follow in the
+        // same pattern: their spawns/info to the newcomer, then the
+        // newcomer's info/spawn to them.
+        for spawn_bytes in existing_spawn_bytes.iter().flatten() {
+            let _ = tx.try_send(spawn_bytes.clone());
+        }
+        let late_spawn_bytes: Vec<Option<Bytes>> = late_targets
+            .iter()
+            .map(|t| encode_join_spawn(&state, t, init_dim))
+            .collect();
+        for spawn_bytes in late_spawn_bytes.iter().flatten() {
+            let _ = tx.try_send(spawn_bytes.clone());
+        }
+        if let Some(info_bytes) = &info_bytes {
+            let _ = tx.try_send(info_bytes.clone());
+        }
+        if !late_entries.is_empty()
+            && let Ok(extra_info) = encode_to_bytes(&PlayerInfoUpdate {
+                entries: late_entries,
+            })
+        {
+            let _ = tx.try_send(extra_info);
+        }
+        if let Some((new_info, new_spawn)) = &newcomer_packets {
+            for target in existing_targets.iter().chain(late_targets.iter()) {
+                let _ = target.tx.try_send(new_info.clone());
+                if target.dimension == init_dim {
+                    let _ = target.tx.try_send(new_spawn.clone());
+                }
+            }
         }
     }
     if let Some(reason) = registration_reject {

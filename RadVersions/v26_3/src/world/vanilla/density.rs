@@ -364,31 +364,45 @@ impl DensityFunction {
                 let cell_z = (z / 4).max(-1);
 
                 let key = (x >> 4, z >> 4, cell_x, cell_y, cell_z); // chunk-relative
-                // Double-checked locking: hits take the read lock; the
-                // compute-and-insert path stays under the write lock exactly
-                // as before, so first-caller-wins cell semantics (and thus
-                // deterministic parallel generation) are unchanged.
                 if let Ok(cache_guard) = cache.read() {
                     if let Some(&v) = cache_guard.get(&key) {
                         return v;
                     }
                 }
+                // Compute off-lock (8.13) at the cell origin so every caller
+                // in the same cell computes the identical value and race
+                // losers can safely discard theirs (first-wins insert below).
+                // The origin is `div_euclid` floor-snapped rather than the
+                // clamped `cell_x * 4` above: the key's `.max(-1)` /
+                // `.max(-8)` clamping (and truncating division) would snap
+                // grid-aligned negative points such as x = -16 to -4,
+                // changing values for on-grid callers. Floor snapping equals
+                // `cell_x * 4` / `cell_y * 8` / `cell_z * 4` for all
+                // non-negative coordinates and for every grid-aligned point
+                // (multiples of 4 / 8 / 4, as `NoiseChunk` evaluates), so
+                // grid-populated cells keep their previous values exactly.
+                let snapped_x = x.div_euclid(4) * 4;
+                let snapped_y = y.div_euclid(8) * 8;
+                let snapped_z = z.div_euclid(4) * 4;
+                let v = inner.compute(snapped_x, snapped_y, snapped_z);
                 if let Ok(mut cache_guard) = cache.write() {
-                    if let Some(&v) = cache_guard.get(&key) {
-                        return v;
+                    if let Some(&stored) = cache_guard.get(&key) {
+                        return stored;
                     }
-                    let v = inner.compute(x, y, z);
                     if cache_guard.len() >= MAX_DENSITY_CACHE_ENTRIES {
                         cache_guard.clear();
                     }
                     cache_guard.insert(key, v);
-                    v
-                } else {
-                    inner.compute(x, y, z)
                 }
+                v
             }
             Self::Cache2D { inner, cache } => {
-                // Cache column at (x, z) for vertical stack
+                // Cache column at (x, z) for vertical stack. The key ignores
+                // Y, so this is only value-correct for Y-independent inputs
+                // (vanilla `cache_2d`); datapack resolution applies it
+                // generically, so no cell snap can make off-lock compute
+                // deterministic here without changing first-caller values.
+                // Compute therefore stays under the write lock (8.13 audit).
                 let key = (x >> 4, z >> 4, x & 0xF, z & 0xF);
                 if let Ok(cache_guard) = cache.read() {
                     if let Some(&v) = cache_guard.get(&key) {
@@ -410,6 +424,12 @@ impl DensityFunction {
                 }
             }
             Self::CacheOnce { inner, cache } => {
+                // The key is the exact coordinate triple, so (unlike
+                // `Cache2D`) the computed value is a pure function of the
+                // key and compute can safely run off-lock (8.13). Racing
+                // callers for the same key discard theirs for the stored
+                // value; a different key overwrites the single slot exactly
+                // as the previous under-lock implementation did.
                 let key = (x, y, z);
                 if let Ok(guard) = cache.read() {
                     if let Some((cx, cy, cz, value)) = *guard {
@@ -418,18 +438,16 @@ impl DensityFunction {
                         }
                     }
                 }
+                let value = inner.compute(x, y, z);
                 if let Ok(mut guard) = cache.write() {
-                    if let Some((cx, cy, cz, value)) = *guard {
+                    if let Some((cx, cy, cz, stored)) = *guard {
                         if (cx, cy, cz) == key {
-                            return value;
+                            return stored;
                         }
                     }
-                    let value = inner.compute(x, y, z);
                     *guard = Some((x, y, z, value));
-                    value
-                } else {
-                    inner.compute(x, y, z)
                 }
+                value
             }
             Self::Interpolated(inner) => inner.compute(x, y, z),
             Self::SplineTree(tree) => tree.eval(x, y, z),
@@ -561,5 +579,121 @@ impl NoiseChunk {
         let y0 = x00 + fy * (x10 - x00);
         let y1 = x01 + fy * (x11 - x01);
         y0 + fz * (y1 - y0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// `DistanceToPoint` at the origin reveals the exact coordinates the
+    /// inner function was evaluated at.
+    fn distance_function() -> DensityFunction {
+        DensityFunction::DistanceToPoint {
+            point: [0.0, 0.0, 0.0],
+        }
+    }
+
+    fn flat_cache() -> DensityFunction {
+        DensityFunction::FlatCache {
+            inner: Box::new(distance_function()),
+            cache: Arc::new(RwLock::new(FxHashMap::default())),
+        }
+    }
+
+    #[test]
+    fn flat_cache_snaps_to_cell_origin() {
+        let cache = flat_cache();
+        // Cell (4..8, 8..16, 4..8): every point in the cell resolves to the
+        // origin corner (4, 8, 4), distance sqrt(16 + 64 + 16).
+        let expected = 96.0_f64.sqrt();
+        assert_eq!(cache.compute(5, 9, 6), expected);
+        assert_eq!(cache.compute(7, 15, 7), expected);
+        assert_eq!(cache.compute(4, 8, 4), expected);
+        // A neighbouring cell is unaffected.
+        assert_eq!(cache.compute(8, 16, 12), (64.0 + 256.0 + 144.0_f64).sqrt());
+    }
+
+    #[test]
+    fn flat_cache_snap_preserves_grid_aligned_negative_points() {
+        let cache = flat_cache();
+        // Grid-aligned negative points snap to themselves (floor origin),
+        // not to the clamped key cell (-1 * 4 = -4).
+        assert_eq!(
+            cache.compute(-16, -64, -16),
+            (256.0 + 4096.0 + 256.0_f64).sqrt()
+        );
+        // Points in the floor cell [-8, -5) x [8, 16) share the snapped
+        // origin (-8, 8, -8).
+        let negative = flat_cache();
+        let expected = 192.0_f64.sqrt();
+        assert_eq!(negative.compute(-6, 9, -6), expected);
+        assert_eq!(negative.compute(-5, 15, -7), expected);
+    }
+
+    #[test]
+    fn flat_cache_concurrent_compute_is_deterministic_per_cell() {
+        let cache = Arc::new(flat_cache());
+        let expected = 96.0_f64.sqrt();
+        let points = [
+            (4, 8, 4),
+            (5, 9, 6),
+            (6, 12, 5),
+            (7, 15, 7),
+            (4, 15, 7),
+            (7, 8, 4),
+            (5, 10, 5),
+            (6, 14, 6),
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|thread| {
+                    let cache = Arc::clone(&cache);
+                    scope.spawn(move || {
+                        let mut mismatches = 0;
+                        for iteration in 0..200 {
+                            let (x, y, z) = points[(thread + iteration) % points.len()];
+                            if cache.compute(x, y, z) != expected {
+                                mismatches += 1;
+                            }
+                        }
+                        mismatches
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().expect("worker panicked"), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn cache_once_off_lock_preserves_exact_key_values() {
+        let cache = DensityFunction::CacheOnce {
+            inner: Box::new(distance_function()),
+            cache: Arc::new(RwLock::new(None)),
+        };
+        assert_eq!(cache.compute(3, 4, 0), 5.0);
+        assert_eq!(cache.compute(3, 4, 0), 5.0);
+        // A different coordinate overwrites the single slot, as before, and
+        // still returns the value for its own coordinates.
+        assert_eq!(cache.compute(0, 0, 2), 2.0);
+        assert_eq!(cache.compute(3, 4, 0), 5.0);
+    }
+
+    #[test]
+    fn cache2d_keeps_first_caller_value_across_y() {
+        // Documented (8.13 audit): the Y-blind key makes the first caller's
+        // Y win for the whole column; this preserved semantics is why
+        // `Cache2D` compute is not moved off-lock without a Y snap.
+        let cache = DensityFunction::Cache2D {
+            inner: Box::new(distance_function()),
+            cache: Arc::new(RwLock::new(FxHashMap::default())),
+        };
+        let first = cache.compute(1, 10, 1);
+        assert_eq!(first, (1.0 + 100.0 + 1.0_f64).sqrt());
+        assert_eq!(cache.compute(1, 20, 1), first);
     }
 }

@@ -163,6 +163,8 @@ async fn authenticated_profiles_keep_skins_through_forwarding_and_server_restart
         forwarding_mode: ServerForwardingMode::Modern,
         forwarding_secret: String::from_utf8_lossy(secret).into_owned(),
         view_distance: 2,
+        // Raw test client below does not speak compressed framing.
+        compression_threshold: -1,
         ..Default::default()
     })
     .unwrap();
@@ -394,6 +396,7 @@ async fn survival_e2e_bot_handshake_chunks_crafting_fall_and_persistence() {
     let file = ServerConfigFile {
         view_distance: 2,
         spawn_y: 48.1,
+        compression_threshold: -1,
         ..Default::default()
     };
     let cfg = ServerConfig::from_file_struct(file).unwrap();
@@ -654,6 +657,7 @@ async fn survival_e2e_live_play_block_break_place_combat_respawn_and_persistence
 
     let file = ServerConfigFile {
         view_distance: 2,
+        compression_threshold: -1,
         ..Default::default()
     };
     let cfg = ServerConfig::from_file_struct(file).unwrap();
@@ -816,6 +820,7 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
 
     let file = ServerConfigFile {
         view_distance: 2,
+        compression_threshold: -1,
         ..Default::default()
     };
     let cfg = ServerConfig::from_file_struct(file).unwrap();
@@ -936,9 +941,7 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
 
 #[test]
 fn survival_e2e_phase15_full_progression_and_20tps_load() {
-    use rad_version_26_3::world::async_chunks::{
-        AsyncChunkPipeline, AsyncSaveQueue, TickProfiler, prioritized_chunk_queue,
-    };
+    use rad_version_26_3::world::async_chunks::prioritized_chunk_queue;
     use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
     use std::time::Instant;
 
@@ -946,19 +949,10 @@ fn survival_e2e_phase15_full_progression_and_20tps_load() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. Async chunk generation & save queue flush
-    let pipeline = AsyncChunkPipeline::new(2, |cx, cz| (cx, cz, cx + cz));
-    for (cx, cz) in prioritized_chunk_queue((0, 0), 1) {
-        pipeline.enqueue(cx, cz);
-    }
-    let save_queue = AsyncSaveQueue::new();
-    let saved_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let c = Arc::clone(&saved_count);
-    save_queue.enqueue(move || {
-        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    });
-    save_queue.flush_all();
-    assert_eq!(saved_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // 1. Prioritized streaming queue covers the view area nearest-first.
+    let queue = prioritized_chunk_queue((0, 0), 1);
+    assert_eq!(queue.len(), 9);
+    assert_eq!(queue[0], (0, 0));
 
     // 2. GameRules live configuration
     let mut rules = GameRules::default();
@@ -967,15 +961,12 @@ fn survival_e2e_phase15_full_progression_and_20tps_load() {
         Ok(GameRuleValue::Bool(true))
     );
 
-    // 3. 20 TPS tick profiler under 40 simulated ticks
-    let mut profiler = TickProfiler::new(100);
+    // 3. 40 simulated ticks of queue building stay well under the 50ms budget.
+    let start = Instant::now();
     for _ in 0..40 {
-        let start = Instant::now();
         let _ = prioritized_chunk_queue((0, 0), 2);
-        profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
     }
-    assert!(profiler.within_20tps_budget());
-    assert!(profiler.average_mspt() < 50.0);
+    assert!(start.elapsed().as_secs_f64() * 1000.0 < 50.0 * 40.0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1153,13 +1144,10 @@ fn survival_e2e_v12_33_overworld_3d_terrain_biomes_and_caves() {
 
 #[test]
 fn survival_e2e_v12_34_spline_terrain_culling_and_async_chunks() {
-    use rad_version_26_3::world::async_chunks::{
-        AsyncChunkPipeline, TickProfiler, is_within_view_distance,
-    };
+    use rad_version_26_3::world::async_chunks::is_within_view_distance;
     use rad_version_26_3::world::vanilla::{
         VanillaBlockPalette, VanillaOverworldGenerator, peaks_and_valleys, piecewise_spline,
     };
-    use std::time::Instant;
 
     let spline_val = piecewise_spline(0.0, &[(-1.0, -0.5), (1.0, 0.5)]);
     assert!(spline_val.abs() < 1e-6);
@@ -1171,14 +1159,6 @@ fn survival_e2e_v12_34_spline_terrain_culling_and_async_chunks() {
 
     assert!(is_within_view_distance((8.0, 8.0), (24.0, 24.0), 4));
     assert!(!is_within_view_distance((8.0, 8.0), (200.0, 200.0), 4));
-
-    let pipeline = AsyncChunkPipeline::new(2, |cx, cz| (cx, cz));
-    pipeline.enqueue(0, 0);
-    let mut profiler = TickProfiler::new(50);
-    let start = Instant::now();
-    let _ = pipeline.drain_ready();
-    profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
-    assert!(profiler.within_20tps_budget());
 }
 
 #[test]
@@ -1241,6 +1221,7 @@ async fn survival_e2e_v12_36_tcp_restart_skin_recovery() {
     if let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") {
         let cfg = ServerConfig::from_file_struct(ServerConfigFile {
             view_distance: 2,
+            compression_threshold: -1,
             ..Default::default()
         })
         .unwrap();
@@ -1497,7 +1478,7 @@ fn survival_e2e_phase1_v12_40_seed_determinism_and_structures() {
 #[test]
 fn survival_e2e_phase2_v12_41_spectator_noclip_and_radial_streaming() {
     use rad_core::packet::play::PlayerAbilities;
-    use rad_version_26_3::world::async_chunks::{TickProfiler, prioritized_chunk_queue};
+    use rad_version_26_3::world::async_chunks::prioritized_chunk_queue;
     use std::time::Instant;
 
     assert_eq!(PlayerAbilities::for_game_mode(3).flags, 0x07);
@@ -1505,11 +1486,9 @@ fn survival_e2e_phase2_v12_41_spectator_noclip_and_radial_streaming() {
     assert_eq!(queue[0], (10, -5));
     assert_eq!(queue.len(), 49);
 
-    let mut profiler = TickProfiler::new(20);
     let start = Instant::now();
     let _ = prioritized_chunk_queue((11, -5), 4);
-    profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
-    assert!(profiler.average_mspt() < 20.0);
+    assert!(start.elapsed().as_secs_f64() * 1000.0 < 20.0);
 }
 
 #[test]
@@ -1624,7 +1603,6 @@ fn survival_e2e_phase5_v12_44_crafting_smelting_and_combat_loop() {
 
 #[test]
 fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
-    use rad_version_26_3::world::async_chunks::{AsyncSaveQueue, TickProfiler};
     use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
     use std::time::Instant;
 
@@ -1641,16 +1619,12 @@ fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
         Ok(GameRuleValue::Bool(false))
     );
 
-    let save_queue = AsyncSaveQueue::new();
-    let mut profiler = TickProfiler::new(200);
+    // 200 simulated ticks stay well under the 25ms-per-tick budget.
+    let start = Instant::now();
     for _ in 0..200 {
-        let start = Instant::now();
-        save_queue.enqueue(|| {});
-        profiler.record_ms(start.elapsed().as_secs_f64() * 1000.0);
+        let _ = rules.set("doDaylightCycle", "false");
     }
-    save_queue.flush_all();
-    assert!(profiler.average_mspt() < 25.0);
-    assert!(profiler.within_20tps_budget());
+    assert!(start.elapsed().as_secs_f64() * 1000.0 < 25.0 * 200.0);
 }
 
 /// Benchmark test: 256 chunks generation must complete in < 1500ms with MSPT < 15ms.

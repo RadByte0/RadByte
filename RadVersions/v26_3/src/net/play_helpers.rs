@@ -232,52 +232,71 @@ pub(super) async fn handle_player_move(
         });
     let yaw_byte = deg_to_angle(nyaw);
     let pitch_byte = deg_to_angle(npitch);
-    if let (Some(dx), Some(dy), Some(dz)) = delta_i16 {
-        state
-            .broadcast_in_dimension_except(
-                cur_dim,
-                &MoveEntityPosRot {
-                    entity_id: VarInt(entity_id),
-                    steps: Vec::new(),
-                    dx,
-                    dy,
-                    dz,
-                    yaw: yaw_byte,
-                    pitch: pitch_byte,
-                    on_ground,
-                },
-                Some(entity_id),
-            )
-            .await;
+    // View-distance-filtered broadcast (plan 8.16), matching mob movement in
+    // `tick.rs`: only players in the same dimension within view distance of
+    // the mover receive the update. Move (or teleport fallback) and
+    // RotateHead are framed into one buffer — move first, rotate second,
+    // exactly as the two former broadcasts ordered them — so each recipient
+    // gets a single outbound frame. A failed move encode falls through to
+    // the rotate-only broadcast, preserving the former independent sends.
+    let mut move_batch = BytesMut::with_capacity(64);
+    let move_encoded = if let (Some(dx), Some(dy), Some(dz)) = delta_i16 {
+        encode_packet(
+            &MoveEntityPosRot {
+                entity_id: VarInt(entity_id),
+                steps: Vec::new(),
+                dx,
+                dy,
+                dz,
+                yaw: yaw_byte,
+                pitch: pitch_byte,
+                on_ground,
+            },
+            &mut move_batch,
+        )
+        .is_ok()
     } else {
-        state
-            .broadcast_in_dimension_except(
-                cur_dim,
-                &rad_core::packet::play::TeleportEntity {
-                    entity_id: VarInt(entity_id),
-                    x: nx,
-                    y: ny,
-                    z: nz,
-                    vx: 0.0,
-                    vy: 0.0,
-                    vz: 0.0,
-                    yaw: nyaw,
-                    pitch: npitch,
-                    flags: 0,
-                    on_ground,
-                },
-                Some(entity_id),
-            )
-            .await;
+        encode_packet(
+            &rad_core::packet::play::TeleportEntity {
+                entity_id: VarInt(entity_id),
+                x: nx,
+                y: ny,
+                z: nz,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                yaw: nyaw,
+                pitch: npitch,
+                flags: 0,
+                on_ground,
+            },
+            &mut move_batch,
+        )
+        .is_ok()
+    };
+    if !move_encoded {
+        move_batch.clear();
     }
     if new_rot.is_some() {
+        let mut head_batch = BytesMut::with_capacity(16);
+        if encode_packet(
+            &RotateHead {
+                entity_id: VarInt(entity_id),
+                head_yaw: yaw_byte,
+            },
+            &mut head_batch,
+        )
+        .is_ok()
+        {
+            move_batch.extend_from_slice(&head_batch);
+        }
+    }
+    if !move_batch.is_empty() {
         state
-            .broadcast_in_dimension_except(
+            .broadcast_bytes_in_view_distance_except(
                 cur_dim,
-                &RotateHead {
-                    entity_id: VarInt(entity_id),
-                    head_yaw: yaw_byte,
-                },
+                (nx, nz),
+                move_batch.freeze(),
                 Some(entity_id),
             )
             .await;
@@ -332,7 +351,7 @@ pub(super) fn initial_chunk_waves(coords: &[(i32, i32)]) -> impl Iterator<Item =
 fn ready_chunk_coords<S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
     order: &[(i32, i32)],
     planned: &HashSet<(i32, i32), S1>,
-    columns: &HashMap<(i32, i32), ChunkColumn, S2>,
+    columns: &HashMap<(i32, i32), std::sync::Arc<ChunkColumn>, S2>,
     sent: &HashSet<(i32, i32), S3>,
 ) -> Vec<(i32, i32)> {
     order
@@ -353,8 +372,11 @@ fn ready_chunk_coords<S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
 ///
 /// Columns are generated through [`crate::world::GenerationHandles`] on
 /// rayon's pool without holding the world lock, inserted under a short write
-/// lock, and encoded from the stream's own copies. A chunk is encoded at
-/// most once, and only when its planned orthogonal neighbours are available.
+/// lock, and encoded from the stream's own `Arc` snapshots (plan 8.5): the
+/// world detaches its copy via `Arc::make_mut` on later mutation, so the
+/// streamer's allocation — and therefore the packet it encodes — can never
+/// observe post-insert world edits. A chunk is encoded at most once, and
+/// only when its planned orthogonal neighbours are available.
 pub(super) struct ChunkStream {
     dim: crate::world::worldgen::DimensionId,
     generation: crate::world::GenerationHandles,
@@ -365,7 +387,10 @@ pub(super) struct ChunkStream {
     packet_cache: std::sync::Arc<ChunkPacketCache>,
     order: Vec<(i32, i32)>,
     planned: FxHashSet<(i32, i32)>,
-    columns: FxHashMap<(i32, i32), ChunkColumn>,
+    /// Snapshot `Arc`s returned by `insert_generated_chunks` (plan 8.5):
+    /// shared with the world until a world-side `Arc::make_mut` mutation
+    /// detaches the world's copy, never the other way around.
+    columns: FxHashMap<(i32, i32), std::sync::Arc<ChunkColumn>>,
     sent: FxHashSet<(i32, i32)>,
     /// Ready coords from the last scan, reused across encode groups:
     /// rescanning the whole order per 4-packet group was O(order) with
@@ -405,8 +430,30 @@ impl ChunkStream {
 
     /// Generates one `wave` (rayon, no world lock held) and inserts the
     /// resulting columns under a short write lock.
+    ///
+    /// Synchronous: only for the join path's `step` (see `play/mod.rs`),
+    /// which cannot await. Async callers must use
+    /// [`Self::generate_wave_async`] so rayon generation never parks a
+    /// tokio worker (plan 8.15).
     pub(super) fn generate_wave(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
         let generated = self.generation.generate(wave.to_vec());
+        self.insert_generated(state, generated);
+    }
+
+    /// Async variant of [`Self::generate_wave`]: the rayon/`spawn_blocking`
+    /// batch runs off the tokio runtime (see
+    /// [`crate::world::GenerationHandles::generate_wave_async`]), then the
+    /// columns are inserted under a short write lock exactly as above.
+    pub(super) async fn generate_wave_async(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
+        let generated = self.generation.generate_wave_async(wave.to_vec()).await;
+        self.insert_generated(state, generated);
+    }
+
+    fn insert_generated(
+        &mut self,
+        state: &ServerState,
+        generated: Vec<(i32, i32, ChunkColumn, bool)>,
+    ) {
         let inserted = state
             .world
             .write()
@@ -466,14 +513,15 @@ impl ChunkStream {
                 continue;
             };
             let neighbors = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
-            let neighbor_cols: [Option<&ChunkColumn>; 4] = neighbors.map(|n| self.columns.get(&n));
+            let neighbor_cols: [Option<&ChunkColumn>; 4] =
+                neighbors.map(|n| self.columns.get(&n).map(|arc| &**arc));
             let section_range = ChunkColumn::section_range_for(self.dim.min_y(), self.dim.height());
             // Reuse the world-shared framed packet when this exact column
             // version (revision, dirty/vanilla-light state, neighbour
             // light borders, dimension window, light tables) was already
             // encoded for another player or an earlier sync (plan 8.10).
-            // The key is derived from this stream's own column clones, so
-            // snapshot semantics are unchanged.
+            // The key is derived from this stream's own column snapshots,
+            // so snapshot semantics are unchanged.
             let cache_key = col.packet_cache_key(
                 cx,
                 cz,
@@ -786,7 +834,7 @@ async fn run_chunk_sync_once(
         if shared.has_pending() {
             return true;
         }
-        stream.generate_wave(state, wave);
+        stream.generate_wave_async(state, wave).await;
         loop {
             if shared.has_pending() {
                 return true;
@@ -1129,11 +1177,11 @@ pub(super) fn block_state_to_pick_item_id(
 mod chunk_stream_tests {
     use super::*;
 
-    fn flat_columns(coords: &[(i32, i32)]) -> HashMap<(i32, i32), ChunkColumn> {
+    fn flat_columns(coords: &[(i32, i32)]) -> HashMap<(i32, i32), std::sync::Arc<ChunkColumn>> {
         coords
             .iter()
             .copied()
-            .map(|coord| (coord, ChunkColumn::flat()))
+            .map(|coord| (coord, std::sync::Arc::new(ChunkColumn::flat())))
             .collect()
     }
 
@@ -1522,7 +1570,9 @@ mod streamer_tests {
             &coords,
         );
         for &(cx, cz) in &coords {
-            stream.columns.insert((cx, cz), ChunkColumn::flat());
+            stream
+                .columns
+                .insert((cx, cz), std::sync::Arc::new(ChunkColumn::flat()));
         }
         stream
     }
@@ -1557,12 +1607,10 @@ mod streamer_tests {
         );
         assert_eq!(second.packet_cache.len(), 9, "all hits, no new entries");
 
-        // Mutating the centre clone (revision bump via set_block) misses.
+        // Mutating the centre snapshot (revision bump via set_block on the
+        // Arc::make_mut copy) misses the shared packet cache.
         let mut third = flat_stream(&state);
-        third
-            .columns
-            .get_mut(&(0, 0))
-            .expect("centre column")
+        Arc::make_mut(third.columns.get_mut(&(0, 0)).expect("centre column"))
             .set_block(3, 64, 3, 1);
         let mut out_third = BytesMut::new();
         let encoded = third.encode_ready_limited(&state, &mut out_third, usize::MAX);
@@ -1576,6 +1624,127 @@ mod streamer_tests {
             third.packet_cache.len(),
             10,
             "only the mutated centre chunk adds an entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn player_move_broadcast_is_view_distance_filtered_and_batched() {
+        use rad_core::packet::Packet as _;
+
+        fn observer(entity_id: i32, x: f64, tx: OutboundSender) -> PlayerSession {
+            PlayerSession {
+                entity_id,
+                uuid: Uuid::from_u128(900 + u128::try_from(entity_id).unwrap_or(0)),
+                username: format!("Observer{entity_id}"),
+                properties: Vec::new(),
+                x,
+                y: 65.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                hp: 20.0,
+                food: 20,
+                saturation: 5.0,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                on_ground: true,
+                fall_start_y: None,
+                dead: false,
+                game_mode: 0,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+                inventory: Vec::new(),
+                selected_hotbar: 0,
+                open_chest: None,
+                chest_sync_tx: None,
+                pending_teleport_id: None,
+                pending_keep_alive: None,
+                last_activity: AtomicU64::new(epoch_secs_now()),
+                tx,
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
+            }
+        }
+
+        let state = Arc::new(packet_cache_test_state());
+        let (mover_tx, _mover_rx, _mover_cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        let (near_tx, mut near_rx, _near_cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        let (far_tx, mut far_rx, _far_cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        state
+            .players
+            .write()
+            .insert(1, observer(1, 0.5, mover_tx.clone()));
+        state.players.write().insert(2, observer(2, 8.0, near_tx));
+        state.players.write().insert(3, observer(3, 128.5, far_tx));
+
+        let streamer = ChunkStreamerHandle::spawn(
+            Arc::clone(&state),
+            mover_tx.clone(),
+            ChunkSyncRequest {
+                dim: crate::world::worldgen::DimensionId::Overworld,
+                cx: 0,
+                cz: 0,
+                view_distance: 2,
+                force: false,
+            },
+            HashSet::new(),
+        );
+        let (mut cx, mut cy, mut cz) = (0.5, 65.0, 0.5);
+        let (mut cyaw, mut cpitch) = (0.0, 0.0);
+        handle_player_move(
+            &state,
+            1,
+            &mover_tx,
+            &streamer,
+            &mut cx,
+            &mut cy,
+            &mut cz,
+            &mut cyaw,
+            &mut cpitch,
+            Some((1.5, 65.0, 0.5)),
+            Some((45.0, 0.0)),
+            0.05,
+            &mut rad_version::physics::MovementBudget::new(),
+            2,
+        )
+        .await;
+        assert_eq!((cx, cy, cz), (1.5, 65.0, 0.5), "small move is accepted");
+
+        // The nearby observer receives ONE batched frame: MoveEntityPosRot
+        // first, RotateHead second (the former separate-broadcast order).
+        let frame = tokio::time::timeout(Duration::from_secs(2), near_rx.recv())
+            .await
+            .expect("nearby observer receives the movement broadcast")
+            .expect("movement frame");
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&frame);
+        let first = rad_core::codec::decode_frame(&mut buf, DEFAULT_MAX_PACKET_SIZE)
+            .expect("first framed packet")
+            .expect("a packet is present");
+        assert_eq!(first.id, MoveEntityPosRot::ID);
+        let mv = first.decode_as::<MoveEntityPosRot>().expect("move body");
+        assert_eq!(mv.entity_id, VarInt(1));
+        assert_eq!(mv.dx, 4096);
+        assert_eq!((mv.dy, mv.dz), (0, 0));
+        assert_eq!(mv.yaw, 32);
+        let second = rad_core::codec::decode_frame(&mut buf, DEFAULT_MAX_PACKET_SIZE)
+            .expect("second framed packet")
+            .expect("rotate head is batched in the same frame");
+        assert_eq!(second.id, RotateHead::ID);
+        let head = second.decode_as::<RotateHead>().expect("rotate body");
+        assert_eq!(
+            head,
+            RotateHead {
+                entity_id: VarInt(1),
+                head_yaw: 32,
+            }
+        );
+        assert!(buf.is_empty(), "exactly two packets in the batched frame");
+
+        // The far observer (chunk 8 vs view distance 2) receives nothing.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), far_rx.recv())
+                .await
+                .is_err(),
+            "observer beyond view distance must not receive the move broadcast"
         );
     }
 }

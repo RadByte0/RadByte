@@ -8,7 +8,6 @@ pub mod containers;
 #[allow(missing_docs, dead_code)]
 pub mod gamerules;
 pub mod migrate;
-pub mod parallel_tick;
 pub mod physics;
 pub mod portals;
 pub mod sim;
@@ -46,12 +45,13 @@ pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 256;
 /// `(dimension, chunk_x, chunk_z, revision, encoded_storage_bytes)` snapshot for async disk saving.
 pub type DirtyChunkSnapshot = (worldgen::DimensionId, i32, i32, u64, Vec<u8>);
 
-/// Point-in-time clone of a dirty chunk `(dimension, chunk_x, chunk_z, revision, column)`
+/// Point-in-time snapshot of a dirty chunk `(dimension, chunk_x, chunk_z, revision, column)`
 /// used to move NBT encoding off the world lock (see
-/// [`WorldState::snapshot_dirty_chunk_columns`]). `ChunkColumn` has no `Arc`
-/// indirection, so the snapshot clones the column; a clone is still far
-/// cheaper than a full NBT + zlib encode.
-pub type DirtyChunkColumnSnapshot = (worldgen::DimensionId, i32, i32, u64, ChunkColumn);
+/// [`WorldState::snapshot_dirty_chunk_columns`]). The column is an
+/// `Arc<ChunkColumn>` clone (plan 8.5): the snapshot shares the allocation
+/// until the world mutates its copy through `Arc::make_mut`, so taking a
+/// snapshot is a pointer clone, not a deep column clone.
+pub type DirtyChunkColumnSnapshot = (worldgen::DimensionId, i32, i32, u64, Arc<ChunkColumn>);
 
 /// Cached chunk coordinate `(dimension, chunk_x, chunk_z)`.
 type ChunkCoord = (worldgen::DimensionId, i32, i32);
@@ -374,7 +374,10 @@ pub struct WorldState {
     registries: Arc<Version26_3Registries>,
     light_tables: Arc<anvil::LightTables>,
     worldgen_palette: Option<worldgen::WorldgenPalette>,
-    chunks: FxHashMap<(worldgen::DimensionId, i32, i32), ChunkColumn>,
+    /// Chunk columns behind `Arc` (plan 8.5): streamers and dirty-save
+    /// snapshots hold cheap `Arc` clones, and every world-side mutation
+    /// goes through `Arc::make_mut` so those snapshots stay isolated.
+    chunks: FxHashMap<(worldgen::DimensionId, i32, i32), Arc<ChunkColumn>>,
     protected_chunks: FxHashSet<(worldgen::DimensionId, i32, i32)>,
     access_order: FxHashMap<(worldgen::DimensionId, i32, i32), u64>,
     /// Secondary LRU index keyed by `(access_counter, dim as u8, cx, cz)`
@@ -489,7 +492,7 @@ impl WorldState {
             column.dirty = flags & 1 != 0;
             column.revision = revision;
             let coord = (dim, x, z);
-            if chunks.insert(coord, column).is_some() {
+            if chunks.insert(coord, Arc::new(column)).is_some() {
                 return Err(invalid());
             }
             access_order.insert(coord, access);
@@ -609,13 +612,14 @@ impl WorldState {
         cz: i32,
     ) -> LevelChunkWithLight {
         let light_tables = Arc::clone(&self.light_tables);
-        let _ = self.get_or_load_mut(dim, cx, cz);
-        let col = &self.chunks[&(dim, cx, cz)];
+        // Read/encode path: share the column Arc instead of `make_mut`,
+        // so encoding a chunk a streamer also holds never clones it.
+        let col = self.get_or_load_arc(dim, cx, cz);
         let neighbors = [
-            self.chunks.get(&(dim, cx - 1, cz)),
-            self.chunks.get(&(dim, cx + 1, cz)),
-            self.chunks.get(&(dim, cx, cz - 1)),
-            self.chunks.get(&(dim, cx, cz + 1)),
+            self.chunks.get(&(dim, cx - 1, cz)).map(|arc| &**arc),
+            self.chunks.get(&(dim, cx + 1, cz)).map(|arc| &**arc),
+            self.chunks.get(&(dim, cx, cz - 1)).map(|arc| &**arc),
+            self.chunks.get(&(dim, cx, cz + 1)).map(|arc| &**arc),
         ];
         col.to_packet_with_tables_and_neighbors_dim(
             cx,
@@ -706,7 +710,8 @@ impl WorldState {
         let cz = z.div_euclid(16);
         let lx = x.rem_euclid(16) as usize;
         let lz = z.rem_euclid(16) as usize;
-        self.get_or_load_mut(dim, cx, cz).get_block(lx, y, lz)
+        // Read-only: an `Arc` clone, never a copy-on-write clone.
+        self.get_or_load_arc(dim, cx, cz).get_block(lx, y, lz)
     }
 
     /// Reads a cached block without loading or generating a chunk.
@@ -740,13 +745,15 @@ impl WorldState {
         let cz = z.div_euclid(16);
         let lx = x.rem_euclid(16) as usize;
         let lz = z.rem_euclid(16) as usize;
-        let _ = self.get_or_load_mut(dim, cx, cz);
+        // Load (and peek) through the shared Arc first: the protected
+        // check must not trigger a copy-on-write clone, and `set_block`
+        // below runs on the `make_mut` copy so streamer/save snapshots
+        // keep pointing at the pre-mutation column.
+        let _ = self.get_or_load_arc(dim, cx, cz);
         if self.protected_chunks.contains(&(dim, cx, cz)) {
             return false;
         }
-        self.chunks
-            .get_mut(&(dim, cx, cz))
-            .expect("chunk was just loaded")
+        self.get_or_load_mut(dim, cx, cz)
             .set_block(lx, y, lz, state_id)
     }
 
@@ -767,8 +774,11 @@ impl WorldState {
         cz: i32,
         block_entities: Vec<BTreeMap<String, NbtTag>>,
     ) {
-        let col = self.get_or_load_mut(dim, cx, cz);
-        if col.block_entities != block_entities {
+        // Peek through the shared Arc so an unchanged value never pays
+        // the copy-on-write clone; a changed value mutates only the
+        // `make_mut` copy (see `get_or_load_mut`).
+        if self.get_or_load_arc(dim, cx, cz).block_entities != block_entities {
+            let col = self.get_or_load_mut(dim, cx, cz);
             col.block_entities = block_entities;
             col.dirty = true;
             col.revision = col.revision.wrapping_add(1);
@@ -783,8 +793,8 @@ impl WorldState {
         cz: i32,
         block_ticks: Vec<BTreeMap<String, NbtTag>>,
     ) {
-        let col = self.get_or_load_mut(dim, cx, cz);
-        if col.block_ticks != block_ticks {
+        if self.get_or_load_arc(dim, cx, cz).block_ticks != block_ticks {
+            let col = self.get_or_load_mut(dim, cx, cz);
             col.block_ticks = block_ticks;
             col.dirty = true;
             col.revision = col.revision.wrapping_add(1);
@@ -916,16 +926,16 @@ impl WorldState {
         Self::load_all_block_entities_and_ticks_from_mca(world_dir).1
     }
 
-    /// Clones dirty non-protected chunk columns `(dim, cx, cz, revision, column)`
+    /// Snapshots dirty non-protected chunk columns `(dim, cx, cz, revision, column)`
     /// for async saving.
     ///
-    /// Only the (relatively cheap) column clones happen here, i.e. under the
-    /// caller's world lock; the expensive NBT + zlib encode is left to the
-    /// caller via [`encode_chunk_column_for_storage`], which can run after
-    /// the lock is dropped. The clones are a point-in-time snapshot:
-    /// mutations after this call do not affect them, and their recorded
-    /// revisions are what [`Self::mark_chunks_saved`] guards on, so a chunk
-    /// mutated again in the meantime stays dirty.
+    /// Only cheap `Arc` clones happen here, i.e. under the caller's world
+    /// lock; the expensive NBT + zlib encode is left to the caller via
+    /// [`encode_chunk_column_for_storage`], which can run after the lock is
+    /// dropped. The snapshots are point-in-time: later world mutations go
+    /// through `Arc::make_mut` and never touch the snapshotted allocation,
+    /// and their recorded revisions are what [`Self::mark_chunks_saved`]
+    /// guards on, so a chunk mutated again in the meantime stays dirty.
     #[must_use]
     pub fn snapshot_dirty_chunk_columns(&self) -> Vec<DirtyChunkColumnSnapshot> {
         if self.world_dir.is_none() {
@@ -963,10 +973,17 @@ impl WorldState {
     /// Marks chunks clean only if their in-memory revision still matches `expected_revision`.
     pub fn mark_chunks_saved(&mut self, saved: &[(worldgen::DimensionId, i32, i32, u64)]) {
         for &(dim, cx, cz, expected_rev) in saved {
-            if let Some(col) = self.chunks.get_mut(&(dim, cx, cz))
-                && col.revision == expected_rev
-            {
-                col.dirty = false;
+            // Peek first so a revision mismatch (or an already-clean
+            // chunk) never pays the copy-on-write clone; clearing `dirty`
+            // on a shared column must go through `make_mut` or streamer /
+            // save snapshots would observe the flag flip (it feeds the
+            // packet-cache fingerprint and the vanilla-light fast path).
+            let clear = self
+                .chunks
+                .get(&(dim, cx, cz))
+                .is_some_and(|col| col.dirty && col.revision == expected_rev);
+            if clear && let Some(col) = self.chunks.get_mut(&(dim, cx, cz)) {
+                Arc::make_mut(col).dirty = false;
             }
         }
     }
@@ -1006,8 +1023,14 @@ impl WorldState {
                 .collect();
             AnvilRegion::write_subdir_chunk_payload_batch(&dim_dir, "region", &batch)?;
             for (cx, cz, _) in entries {
-                if let Some(col_mut) = self.chunks.get_mut(&(*dim, *cx, *cz)) {
-                    col_mut.dirty = false;
+                // `make_mut`, as in `mark_chunks_saved`: snapshots holding
+                // this column's Arc must not observe the dirty flip.
+                let clear = self
+                    .chunks
+                    .get(&(*dim, *cx, *cz))
+                    .is_some_and(|col| col.dirty);
+                if clear && let Some(col_mut) = self.chunks.get_mut(&(*dim, *cx, *cz)) {
+                    Arc::make_mut(col_mut).dirty = false;
                 }
                 saved += 1;
             }
@@ -1062,11 +1085,17 @@ impl WorldState {
     /// and every insert advances the access counter. Coordinates that are
     /// already cached are left untouched (never overwritten by generated
     /// content); `results` returns the actual in-world column for each input.
+    ///
+    /// Generated columns are wrapped in one `Arc` each (plan 8.5): the map
+    /// and the returned results share that allocation, so inserting a wave
+    /// for a streamer no longer deep-clones every column. The world-side
+    /// copy is detached by `Arc::make_mut` on the first later mutation,
+    /// which is exactly what preserves the streamer's snapshot isolation.
     pub fn insert_generated_chunks(
         &mut self,
         dim: worldgen::DimensionId,
         generated: Vec<(i32, i32, ChunkColumn, bool)>,
-    ) -> Vec<(i32, i32, ChunkColumn)> {
+    ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
         let mut results = Vec::with_capacity(generated.len());
         for (cx, cz, col, protected) in generated {
             let key = (dim, cx, cz);
@@ -1084,8 +1113,9 @@ impl WorldState {
                 results.push((cx, cz, existing.clone()));
             } else {
                 self.record_access(key);
-                self.chunks.insert(key, col.clone());
-                results.push((cx, cz, col));
+                let shared = Arc::new(col);
+                self.chunks.insert(key, Arc::clone(&shared));
+                results.push((cx, cz, shared));
             }
         }
         results
@@ -1104,7 +1134,7 @@ impl WorldState {
         &mut self,
         dim: worldgen::DimensionId,
         coords: Vec<(i32, i32)>,
-    ) -> Vec<(i32, i32, ChunkColumn)> {
+    ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
         let handles = self.prepare_generation(dim);
         let generated = handles.generate(coords);
         self.insert_generated_chunks(dim, generated)
@@ -1119,7 +1149,7 @@ impl WorldState {
         dim: worldgen::DimensionId,
         coords: Vec<(i32, i32)>,
         batch_size: usize,
-    ) -> Vec<(i32, i32, ChunkColumn)> {
+    ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
         if batch_size == 0 || batch_size >= coords.len() {
             return self.generate_chunks_parallel(dim, coords);
         }
@@ -1149,19 +1179,16 @@ impl WorldState {
         }
     }
 
-    fn get_or_load_mut(
-        &mut self,
-        dim: worldgen::DimensionId,
-        cx: i32,
-        cz: i32,
-    ) -> &mut ChunkColumn {
-        // Plan 8.3: the LRU access stamp is recorded only when a NEW chunk
-        // is inserted, so eviction recency reflects load time. Repeated
-        // reads of an already-cached chunk (the overwhelmingly common
-        // case via `get_block_in`/`cached_block_in`) skip the
-        // `access_order`/`access_index` updates entirely. Tradeoff: a hot
-        // chunk that stays loaded a long time can become the eviction
-        // victim ahead of a colder but newer chunk.
+    /// Loads `(cx, cz)` in `dim` if absent ([`Self::evict_if_full`] first).
+    ///
+    /// Plan 8.3: the LRU access stamp is recorded only when a NEW chunk is
+    /// inserted, so eviction recency reflects load time. Repeated reads of
+    /// an already-cached chunk (the overwhelmingly common case via
+    /// `get_block_in`/`cached_block_in`) skip the `access_order`/
+    /// `access_index` updates entirely. Tradeoff: a hot chunk that stays
+    /// loaded a long time can become the eviction victim ahead of a colder
+    /// but newer chunk.
+    fn ensure_loaded(&mut self, dim: worldgen::DimensionId, cx: i32, cz: i32) {
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
             let handles = self.prepare_generation(dim);
@@ -1170,11 +1197,50 @@ impl WorldState {
                 self.protected_chunks.insert((dim, cx, cz));
             }
             self.record_access((dim, cx, cz));
-            self.chunks.insert((dim, cx, cz), col);
+            self.chunks.insert((dim, cx, cz), Arc::new(col));
         }
-        self.chunks
-            .get_mut(&(dim, cx, cz))
-            .expect("chunk was just inserted")
+    }
+
+    /// Ensures `(cx, cz)` in `dim` is loaded and returns a shared handle to
+    /// its column (plan 8.5).
+    ///
+    /// Read/encode paths should use this: cloning the `Arc` is O(1) and,
+    /// unlike [`Self::get_or_load_mut`], never triggers a copy-on-write
+    /// clone. The returned snapshot is isolated from later world mutations
+    /// (they detach via `Arc::make_mut`).
+    #[must_use]
+    pub fn get_or_load_arc(
+        &mut self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+    ) -> Arc<ChunkColumn> {
+        self.ensure_loaded(dim, cx, cz);
+        Arc::clone(&self.chunks[&(dim, cx, cz)])
+    }
+
+    /// Ensures `(cx, cz)` in `dim` is loaded and returns its column mutably.
+    ///
+    /// This is the world's copy-on-write boundary (plan 8.5):
+    /// `Arc::make_mut` clones the column iff a streamer or save snapshot
+    /// still shares the allocation, so every mutation made through the
+    /// returned reference (block/biome writes and their revision bumps,
+    /// `block_entities`/`block_ticks` updates) leaves those snapshots
+    /// pointing at the pre-mutation column. Callers that may not need to
+    /// mutate (protected-chunk and unchanged-value checks) should peek
+    /// through [`Self::get_or_load_arc`] first to avoid the clone.
+    fn get_or_load_mut(
+        &mut self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+    ) -> &mut ChunkColumn {
+        self.ensure_loaded(dim, cx, cz);
+        Arc::make_mut(
+            self.chunks
+                .get_mut(&(dim, cx, cz))
+                .expect("chunk was just inserted"),
+        )
     }
 
     fn evict_if_full(&mut self) {
@@ -1582,6 +1648,26 @@ impl GenerationHandles {
         })
     }
 
+    /// Async variant of [`Self::generate`] for tokio callers (plan 8.15).
+    ///
+    /// The rayon batch (`.mca` reads via [`Self::load_or_generate`] plus
+    /// generation) runs inside a single `tokio::task::spawn_blocking` with
+    /// owned inputs (a cloned [`GenerationHandles`] and the coordinate
+    /// vector), so a tokio worker is never parked on rayon/file I/O. If the
+    /// blocking task panics, an empty wave is returned (the caller simply
+    /// inserts nothing, matching a wave that produced no new columns);
+    /// input order is otherwise preserved exactly as in [`Self::generate`].
+    #[must_use]
+    pub async fn generate_wave_async(
+        &self,
+        coords: Vec<(i32, i32)>,
+    ) -> Vec<(i32, i32, ChunkColumn, bool)> {
+        let handles = self.clone();
+        tokio::task::spawn_blocking(move || handles.generate(coords))
+            .await
+            .unwrap_or_default()
+    }
+
     /// Batched variant of [`Self::generate`] for better rayon work-stealing.
     #[must_use]
     pub fn generate_sized(
@@ -1811,6 +1897,62 @@ mod tests {
         assert!(unbacked.snapshot_dirty_chunks().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc_snapshot_is_isolated_from_later_world_mutations() {
+        // Plan 8.5 acceptance test: `insert_generated_chunks` hands the
+        // streamer an `Arc` sharing the world's allocation (no deep
+        // clone); later world mutations must detach via `Arc::make_mut`
+        // and never be observable through the snapshot — including the
+        // `dirty` clear in `mark_chunks_saved`.
+        let dim = worldgen::DimensionId::Overworld;
+        let key = (dim, 0, 0);
+        let mut world = WorldState::new_with_registries(None, test_registries());
+
+        let handles = world.prepare_generation(dim);
+        let generated = handles.generate(vec![(0, 0)]);
+        let inserted = world.insert_generated_chunks(dim, generated);
+        assert_eq!(inserted.len(), 1);
+        let snapshot = Arc::clone(&inserted[0].2);
+        assert!(
+            Arc::ptr_eq(&snapshot, &world.chunks[&key]),
+            "insert shares one allocation with the world (no deep clone)"
+        );
+        let snapshot_revision = snapshot.revision;
+        let pkt_before = world.chunk_packet_from_column(&snapshot, dim, 0, 0, &[None; 4]);
+        let mut col_before = Vec::new();
+        snapshot.encode_raw_checkpoint(&mut col_before);
+
+        // Mutate the world column: `set_block` bumps revision on the
+        // `make_mut` copy only.
+        assert!(world.set_block_in(dim, 1, 64, 1, 7));
+        assert!(
+            !Arc::ptr_eq(&snapshot, &world.chunks[&key]),
+            "world mutation detached its copy via make_mut"
+        );
+        assert_eq!(snapshot.get_block(1, 64, 1), 0, "snapshot block unchanged");
+        assert_eq!(snapshot.revision, snapshot_revision);
+        assert_eq!(world.get_block_in(dim, 1, 64, 1), 7);
+        let mut col_after = Vec::new();
+        snapshot.encode_raw_checkpoint(&mut col_after);
+        assert_eq!(col_before, col_after, "snapshot column bytes unchanged");
+        let pkt_after = world.chunk_packet_from_column(&snapshot, dim, 0, 0, &[None; 4]);
+        assert_eq!(pkt_before.data, pkt_after.data);
+        assert_eq!(pkt_before.sky_lights, pkt_after.sky_lights);
+        assert_eq!(pkt_before.block_lights, pkt_after.block_lights);
+
+        // Clearing `dirty` is a mutation too: it must not leak into a
+        // snapshot taken before the save completed.
+        let shared = world.get_or_load_arc(dim, 0, 0);
+        let rev = shared.revision;
+        assert!(shared.dirty);
+        world.mark_chunks_saved(&[(dim, 0, 0, rev)]);
+        assert!(!world.chunks[&key].dirty, "world copy is clean after save");
+        assert!(
+            shared.dirty,
+            "dirty clear went through make_mut; snapshot still dirty"
+        );
     }
 
     #[test]

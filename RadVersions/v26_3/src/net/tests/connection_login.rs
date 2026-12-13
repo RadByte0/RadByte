@@ -294,7 +294,11 @@ async fn headless_client_status_play_and_unsupported_protocol_rejection() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cfg = test_server_config(ServerForwardingMode::None);
+    let mut cfg = test_server_config(ServerForwardingMode::None);
+    // Exercise the compressed path permanently: the RadCore
+    // HeadlessClient negotiates SetCompression like a real client
+    // (plan 8.9), unlike the hand-rolled raw test clients.
+    cfg.compression_threshold = 256;
     let state = Arc::new(test_state(cfg));
     spawn_tick_loop(Arc::clone(&state));
 
