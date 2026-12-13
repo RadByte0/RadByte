@@ -1,4 +1,4 @@
-use rad_api::v1::wasm;
+use radon_abi::wasm;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn radon_on_player_join(_entity_id: i32) {

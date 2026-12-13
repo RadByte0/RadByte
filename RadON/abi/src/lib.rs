@@ -1,8 +1,41 @@
-//! Zero-dependency `#[repr(C)]` ABI contract for `RadON` plugins.
+//! Minimal-dependency `#[repr(C)]` ABI contract for `RadON` plugins
+//! (`sha2` only, for `.radon` package digests).
+//!
+//! Besides the `RadonHeader`/`*.radon` package contract below, this crate
+//! hosts the native host contract ([`host`]: `RadonHost` handle/vtable,
+//! capability bitflags, [`RadonPlugin`] lifecycle trait) and the WASM guest
+//! SDK ([`wasm`]) moved here from the former `RadAPI` crate in Stage 1a of
+//! the RadON consolidation. Layouts and the `"radbyte"` WASM import
+//! signatures are unchanged.
 
 #![warn(missing_docs)]
 
+pub mod host;
 pub mod package;
+pub mod wasm;
+
+pub use host::{
+    RAD_API_VERSION, RADON_HOST_API_VERSION, RadonHost, RadonHostHandle, RadonHostVTable,
+    RadonLifecycleVTable, RadonPlugin, RadonPluginDescriptor, RadonStrView, capabilities,
+};
+
+/// Legacy `v1` path shim mirroring the former `RadAPI` `v1` surface for the
+/// host/wasm contracts that moved in Stage 1a (`radon_abi::v1::wasm`,
+/// `radon_abi::v1::{RadonHost, capabilities, RAD_API_VERSION, API_VERSION}`),
+/// so hosts migrating off `RadAPI` can mechanical-replace the path prefix.
+/// The `ProxyRadon`/`ServerRadon` traits did *not* move here (Stage 1b):
+/// `ProxyRadon` depends on `rad-core` packet types, which this
+/// zero-dependency crate must not pull in.
+pub mod v1 {
+    pub use crate::host::{
+        RAD_API_VERSION, RADON_HOST_API_VERSION, RadonHost, RadonHostHandle, RadonHostVTable,
+        RadonLifecycleVTable, RadonPlugin, RadonPluginDescriptor, RadonStrView, capabilities,
+    };
+    pub use crate::wasm;
+
+    /// Current legacy-v1 host API version (== [`RADON_HOST_API_VERSION`]).
+    pub const API_VERSION: u32 = RADON_HOST_API_VERSION;
+}
 
 /// Current `RadON` C-ABI version.
 pub const RADON_ABI_VERSION: u32 = 1;

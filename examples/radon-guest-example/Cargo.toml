@@ -10,4 +10,4 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-rad-api = { path = "../../RadAPI", default-features = false, features = ["v1"] }
+radon-abi = { path = "../../RadON/abi" }

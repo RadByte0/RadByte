@@ -1,4 +1,4 @@
-use rad_api::v1::wasm;
+use radon_abi::wasm;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn radon_on_handshake(protocol: i32, _port: i32, _next_state: i32) -> i32 {

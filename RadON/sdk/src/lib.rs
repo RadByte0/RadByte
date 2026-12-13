@@ -3,7 +3,12 @@
 #![warn(missing_docs)]
 
 pub use radon_abi as abi;
-pub use radon_abi::{Flow, Handle, HookMask, RADON_ABI_VERSION, targets};
+pub use radon_abi::wasm;
+pub use radon_abi::{
+    Flow, Handle, HookMask, RAD_API_VERSION, RADON_ABI_VERSION, RADON_HOST_API_VERSION, RadonHost,
+    RadonHostHandle, RadonHostVTable, RadonLifecycleVTable, RadonPlugin, RadonPluginDescriptor,
+    RadonStrView, capabilities, targets,
+};
 
 /// Pre-resolved block registry ID (resolved once on load for zero-alloc hot paths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,8 +78,10 @@ where
 /// Common `RadON` SDK prelude.
 pub mod prelude {
     pub use crate::{
-        BlockId, EntityTypeId, Flow, Handle, HookMask, ItemId, RADON_ABI_VERSION, Radon, TickHook,
-        WorldGenProvider, run_isolated, targets,
+        BlockId, EntityTypeId, Flow, Handle, HookMask, ItemId, RAD_API_VERSION, RADON_ABI_VERSION,
+        RADON_HOST_API_VERSION, Radon, RadonHost, RadonHostHandle, RadonHostVTable,
+        RadonLifecycleVTable, RadonPlugin, RadonPluginDescriptor, RadonStrView, TickHook,
+        WorldGenProvider, capabilities, run_isolated, targets, wasm,
     };
 }
 
@@ -91,6 +98,32 @@ mod tests {
                 Flow::Pass
             }
         }
+    }
+
+    #[test]
+    fn radon_host_and_wasm_contracts_reexported_from_abi() {
+        // Host contract moved from `RadAPI` v1 into `radon-abi` (Stage 1a);
+        // the SDK re-exports it so guests/hosts need only depend on `radon`.
+        assert_eq!(RADON_HOST_API_VERSION, 1);
+        assert_eq!(RAD_API_VERSION, RADON_HOST_API_VERSION);
+        assert_eq!(capabilities::LIMBO, targets::LIMBO);
+        let handle = RadonHostHandle {
+            ptr: std::ptr::null_mut(),
+        };
+        assert!(unsafe { RadonHost::try_from_raw(handle, std::ptr::null()) }.is_none());
+        let inert = unsafe { RadonHost::from_raw(handle, std::ptr::null()) };
+        assert_eq!(inert.capabilities(), 0);
+        let _descriptor = RadonPluginDescriptor {
+            struct_size: std::mem::size_of::<RadonPluginDescriptor>() as u32,
+            api_version: RADON_HOST_API_VERSION,
+            capabilities: capabilities::SERVER,
+            id: RadonStrView::from_str("demo"),
+            version: RadonStrView::from_str("0.1.0"),
+        };
+        let _lifecycle: Option<RadonLifecycleVTable> = None;
+        let _vtable: Option<RadonHostVTable> = None;
+        assert_eq!(wasm::ACTION_ALLOW, 0);
+        assert!(wasm::username().is_empty());
     }
 
     #[test]
