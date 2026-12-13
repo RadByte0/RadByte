@@ -46,6 +46,39 @@ pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 256;
 /// `(dimension, chunk_x, chunk_z, revision, encoded_storage_bytes)` snapshot for async disk saving.
 pub type DirtyChunkSnapshot = (worldgen::DimensionId, i32, i32, u64, Vec<u8>);
 
+/// Point-in-time clone of a dirty chunk `(dimension, chunk_x, chunk_z, revision, column)`
+/// used to move NBT encoding off the world lock (see
+/// [`WorldState::snapshot_dirty_chunk_columns`]). `ChunkColumn` has no `Arc`
+/// indirection, so the snapshot clones the column; a clone is still far
+/// cheaper than a full NBT + zlib encode.
+pub type DirtyChunkColumnSnapshot = (worldgen::DimensionId, i32, i32, u64, ChunkColumn);
+
+/// Cached chunk coordinate `(dimension, chunk_x, chunk_z)`.
+type ChunkCoord = (worldgen::DimensionId, i32, i32);
+
+/// LRU index key `(access_counter, dim as u8, chunk_x, chunk_z)`.
+type ChunkAccessKey = (u64, u8, i32, i32);
+
+/// Encodes a cloned chunk column as a vanilla Anvil storage payload.
+///
+/// Free function (rather than a [`WorldState`] method) so async callers can
+/// run it on a blocking thread pool without borrowing the world: the column
+/// is an owned snapshot and `provider` is an `Arc`-shared registry provider.
+pub fn encode_chunk_column_for_storage(
+    col: &ChunkColumn,
+    cx: i32,
+    cz: i32,
+    provider: &dyn rad_core::registry_provider::RegistryProvider,
+) -> std::io::Result<Vec<u8>> {
+    col.export_to_vanilla_storage_bytes_with(None, cx, cz, provider)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vanilla Anvil chunk export failed",
+            )
+        })
+}
+
 /// Returns the Anvil directory for a given dimension under `base`.
 #[must_use]
 pub fn dimension_dir_for(base: &Path, dim: worldgen::DimensionId) -> PathBuf {
@@ -344,6 +377,13 @@ pub struct WorldState {
     chunks: FxHashMap<(worldgen::DimensionId, i32, i32), ChunkColumn>,
     protected_chunks: FxHashSet<(worldgen::DimensionId, i32, i32)>,
     access_order: FxHashMap<(worldgen::DimensionId, i32, i32), u64>,
+    /// Secondary LRU index keyed by `(access_counter, dim as u8, cx, cz)`
+    /// (the dim discriminant breaks counter ties; `DimensionId` itself is
+    /// not `Ord`). Kept in sync with `access_order` by
+    /// [`Self::record_access`]/[`Self::forget_access`] so eviction can find
+    /// the least-recently-accessed victim in O(log N) instead of scanning
+    /// every cached chunk.
+    access_index: BTreeMap<ChunkAccessKey, ChunkCoord>,
     access_counter: u64,
     max_cached_chunks: usize,
     generator: worldgen::WorldGenerator,
@@ -455,6 +495,10 @@ impl WorldState {
             return Err(invalid());
         }
         self.chunks = chunks;
+        self.access_index = access_order
+            .iter()
+            .map(|(coord, access)| ((*access, coord.0 as u8, coord.1, coord.2), *coord))
+            .collect();
         self.access_order = access_order;
         self.protected_chunks = protected_chunks;
         self.access_counter = access_counter;
@@ -480,6 +524,7 @@ impl WorldState {
             chunks: FxHashMap::default(),
             protected_chunks: FxHashSet::default(),
             access_order: FxHashMap::default(),
+            access_index: BTreeMap::new(),
             access_counter: 0,
             max_cached_chunks: DEFAULT_MAX_CACHED_CHUNKS,
             generator: worldgen::WorldGenerator::Flat,
@@ -688,13 +733,7 @@ impl WorldState {
         cx: i32,
         cz: i32,
     ) -> std::io::Result<Vec<u8>> {
-        col.export_to_vanilla_storage_bytes_with(None, cx, cz, self.registries.provider().as_ref())
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "vanilla Anvil chunk export failed",
-                )
-            })
+        encode_chunk_column_for_storage(col, cx, cz, self.registries.provider().as_ref())
     }
 
     /// Updates Vanilla Anvil `block_entities` on `(dim, cx, cz)` and marks the chunk dirty.
@@ -854,22 +893,46 @@ impl WorldState {
         Self::load_all_block_entities_and_ticks_from_mca(world_dir).1
     }
 
-    /// Snapshots dirty non-protected chunks `(dim, cx, cz, revision, encoded_bytes)` for async saving.
-    pub fn snapshot_dirty_chunks(&self) -> std::io::Result<Vec<DirtyChunkSnapshot>> {
+    /// Clones dirty non-protected chunk columns `(dim, cx, cz, revision, column)`
+    /// for async saving.
+    ///
+    /// Only the (relatively cheap) column clones happen here, i.e. under the
+    /// caller's world lock; the expensive NBT + zlib encode is left to the
+    /// caller via [`encode_chunk_column_for_storage`], which can run after
+    /// the lock is dropped. The clones are a point-in-time snapshot:
+    /// mutations after this call do not affect them, and their recorded
+    /// revisions are what [`Self::mark_chunks_saved`] guards on, so a chunk
+    /// mutated again in the meantime stays dirty.
+    #[must_use]
+    pub fn snapshot_dirty_chunk_columns(&self) -> Vec<DirtyChunkColumnSnapshot> {
         if self.world_dir.is_none() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mut out = Vec::new();
         for (&(dim, cx, cz), col) in &self.chunks {
             if col.dirty && !self.protected_chunks.contains(&(dim, cx, cz)) {
-                out.push((
-                    dim,
-                    cx,
-                    cz,
-                    col.revision,
-                    self.encode_chunk_for_storage(col, cx, cz)?,
-                ));
+                out.push((dim, cx, cz, col.revision, col.clone()));
             }
+        }
+        out
+    }
+
+    /// Snapshots dirty non-protected chunks `(dim, cx, cz, revision, encoded_bytes)` for async saving.
+    ///
+    /// Encodes every dirty chunk inline, so prefer
+    /// [`Self::snapshot_dirty_chunk_columns`] + [`encode_chunk_column_for_storage`]
+    /// when a world lock is held; this convenience form is kept for callers
+    /// that do not hold the lock across the encode.
+    pub fn snapshot_dirty_chunks(&self) -> std::io::Result<Vec<DirtyChunkSnapshot>> {
+        let mut out = Vec::new();
+        for (dim, cx, cz, revision, col) in self.snapshot_dirty_chunk_columns() {
+            out.push((
+                dim,
+                cx,
+                cz,
+                revision,
+                self.encode_chunk_for_storage(&col, cx, cz)?,
+            ));
         }
         Ok(out)
     }
@@ -990,8 +1053,7 @@ impl WorldState {
             if protected {
                 self.protected_chunks.insert(key);
             }
-            self.access_counter = self.access_counter.wrapping_add(1);
-            self.access_order.insert(key, self.access_counter);
+            self.record_access(key);
             if let Some(existing) = self.chunks.get(&key) {
                 // Never overwrite an already-cached column with freshly
                 // generated content; return the actual in-world column.
@@ -1041,14 +1103,34 @@ impl WorldState {
         self.insert_generated_chunks(dim, generated)
     }
 
+    /// Advances the access counter and records `coord` as most-recently used
+    /// in both the checkpoint-facing `access_order` map and the LRU index.
+    fn record_access(&mut self, coord: (worldgen::DimensionId, i32, i32)) {
+        self.access_counter = self.access_counter.wrapping_add(1);
+        let counter = self.access_counter;
+        if let Some(old) = self.access_order.insert(coord, counter) {
+            self.access_index
+                .remove(&(old, coord.0 as u8, coord.1, coord.2));
+        }
+        self.access_index
+            .insert((counter, coord.0 as u8, coord.1, coord.2), coord);
+    }
+
+    /// Removes `coord` from both access maps (eviction).
+    fn forget_access(&mut self, coord: &(worldgen::DimensionId, i32, i32)) {
+        if let Some(old) = self.access_order.remove(coord) {
+            self.access_index
+                .remove(&(old, coord.0 as u8, coord.1, coord.2));
+        }
+    }
+
     fn get_or_load_mut(
         &mut self,
         dim: worldgen::DimensionId,
         cx: i32,
         cz: i32,
     ) -> &mut ChunkColumn {
-        self.access_counter = self.access_counter.wrapping_add(1);
-        self.access_order.insert((dim, cx, cz), self.access_counter);
+        self.record_access((dim, cx, cz));
 
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
@@ -1068,21 +1150,40 @@ impl WorldState {
         // Coordinates whose flush failed during this pass: skipped for
         // the remaining evictions instead of wedging the whole pass
         // (and retried on the next pass, after the chunk may change).
+        //
+        // The victim is picked from the BTree LRU index (smallest access
+        // counter first). The old O(N) `min_by_key` scan over `chunks` is
+        // kept only as a fallback for a chunk missing from the index
+        // (treated as counter 0, i.e. oldest, as before).
+        //
+        // Flush still encodes + writes synchronously before removal: this
+        // runs under `&mut self` from synchronous callers
+        // (`get_or_load_mut`, `insert_generated_chunks`) that hold the
+        // caller's world write guard, so the lock cannot be dropped here
+        // without an async/deferred-eviction redesign. Removing first and
+        // encoding after would lose the chunk if the flush failed, so
+        // save-before-evict order is preserved exactly.
         let mut failed = FxHashSet::default();
         while self.chunks.len() >= self.max_cached_chunks {
             let oldest = self
-                .chunks
-                .keys()
-                .filter(|coord| !failed.contains(*coord))
-                .min_by_key(|coord| self.access_order.get(*coord).copied().unwrap_or(0))
-                .copied();
+                .access_index
+                .values()
+                .find(|coord| !failed.contains(*coord) && self.chunks.contains_key(*coord))
+                .copied()
+                .or_else(|| {
+                    self.chunks
+                        .keys()
+                        .filter(|coord| !failed.contains(*coord))
+                        .min_by_key(|coord| self.access_order.get(*coord).copied().unwrap_or(0))
+                        .copied()
+                });
             let Some(coord) = oldest else {
                 break;
             };
             // Peek first: a dirty chunk whose flush fails stays cached
             // (with a loud log) instead of being silently discarded.
             let Some(col) = self.chunks.get(&coord) else {
-                self.access_order.remove(&coord);
+                self.forget_access(&coord);
                 continue;
             };
             if col.dirty
@@ -1119,7 +1220,7 @@ impl WorldState {
                     }
                 }
             }
-            self.access_order.remove(&coord);
+            self.forget_access(&coord);
             self.chunks.remove(&coord);
         }
     }
@@ -1562,6 +1663,64 @@ mod tests {
         // Reload (0, 0) from disk and confirm dirty mutation was flushed on eviction
         assert_eq!(world.get_block(1, 64, 1), 7);
         assert!(world.cached_chunk_count() <= 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_dirty_chunk_columns_matches_encoded_snapshot_and_is_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad_world_snapshot_columns_test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let regs = test_registries();
+        let mut world = WorldState::new_with_registries(Some(dir.clone()), Arc::clone(&regs));
+        assert!(world.set_block(1, 64, 1, 7)); // chunk (0, 0), dirty
+
+        let columns = world.snapshot_dirty_chunk_columns();
+        assert_eq!(columns.len(), 1);
+        let (dim, cx, cz, revision, col) = &columns[0];
+        assert_eq!((*dim, *cx, *cz), (worldgen::DimensionId::Overworld, 0, 0));
+        assert_eq!(
+            *revision,
+            world.chunks[&(*dim, *cx, *cz)].revision,
+            "snapshot carries the column revision at clone time"
+        );
+
+        // Off-lock encoding of the cloned column matches the legacy
+        // encode-under-lock snapshot byte-for-byte.
+        let encoded =
+            encode_chunk_column_for_storage(col, *cx, *cz, regs.provider().as_ref()).unwrap();
+        let legacy = world.snapshot_dirty_chunks().unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].3, *revision);
+        assert_eq!(legacy[0].4, encoded);
+
+        // Mutating after the snapshot must not leak into the cloned column,
+        // and the stale revision must not clear the now-newer dirty flag.
+        assert!(world.set_block(2, 64, 2, 9));
+        let new_revision = world.chunks[&(*dim, *cx, *cz)].revision;
+        assert_ne!(new_revision, *revision);
+        assert_eq!(
+            encode_chunk_column_for_storage(col, *cx, *cz, regs.provider().as_ref()).unwrap(),
+            encoded,
+            "snapshot column is isolated from later mutations"
+        );
+        world.mark_chunks_saved(&[(*dim, *cx, *cz, *revision)]);
+        assert_eq!(world.snapshot_dirty_chunk_columns().len(), 1);
+        world.mark_chunks_saved(&[(*dim, *cx, *cz, new_revision)]);
+        assert!(world.snapshot_dirty_chunk_columns().is_empty());
+
+        // Without a world dir nothing is ever snapshotted for saving.
+        let mut unbacked = WorldState::new_with_registries(None, Arc::clone(&regs));
+        assert!(unbacked.set_block(1, 64, 1, 7));
+        assert!(unbacked.snapshot_dirty_chunk_columns().is_empty());
+        assert!(unbacked.snapshot_dirty_chunks().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

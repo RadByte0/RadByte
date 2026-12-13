@@ -373,8 +373,9 @@ impl AnvilRegion {
             .flatten()
     }
 
-    /// Writes a zlib-compressed chunk payload into `<world_dir>/region/r.<rx>.<rz>.mca`, reusing in-place
-    /// sectors when large enough and rejecting payloads exceeding 255 sectors (`1020 KiB`).
+    /// Writes a zlib-compressed chunk payload into `<world_dir>/region/r.<rx>.<rz>.mca`, writing the
+    /// replacement to free/appended sectors (never over live sectors) and rejecting payloads exceeding
+    /// 255 sectors (`1020 KiB`).
     /// Crash-durability ordering and limitations: see `write_subdir_chunk_payload_batch`.
     pub fn write_chunk_payload(
         world_dir: &Path,
@@ -414,27 +415,65 @@ impl AnvilRegion {
         }
     }
 
+    /// First sector of a run of `needed` sectors within `[2, limit_end)` not
+    /// covered by any `[start, end)` range in `taken`, or `None` if every run
+    /// is too short. Ranges may overlap and be unsorted (corrupt headers can
+    /// reference the same sectors from several entries).
+    fn first_free_run(taken: &[(u32, u32)], needed: u32, limit_end: u32) -> Option<u32> {
+        let mut ranges: Vec<(u32, u32)> = taken
+            .iter()
+            .copied()
+            .filter(|&(start, end)| end > 2 && start < limit_end)
+            .map(|(start, end)| (start.max(2), end.min(limit_end)))
+            .filter(|&(start, end)| start < end)
+            .collect();
+        ranges.sort_unstable();
+        let mut cursor = 2u32;
+        for (start, end) in ranges {
+            if start > cursor && start - cursor >= needed {
+                return Some(cursor);
+            }
+            cursor = cursor.max(end);
+        }
+        if limit_end.saturating_sub(cursor) >= needed {
+            Some(cursor)
+        } else {
+            None
+        }
+    }
+
     /// Writes a batch of zlib-compressed chunk payloads into `<world_dir>/<subdir>/r.<rx>.<rz>.mca`,
     /// grouping by region file so each `.mca` file and its 8 KiB header are opened once per batch.
     ///
-    /// Crash-durability ordering per region file (no on-disk format change):
-    /// payload sectors are written, then `sync_all()` makes them and any file
-    /// extension (new-file `set_len` header reservation / appended sectors)
-    /// durable, then the rewritten header image is written, then a second
-    /// `sync_all()` makes the header durable before returning. That is two
-    /// storage flushes per region file per batch call (grouped by region, not
-    /// per chunk); the flush latency is the accepted cost of crash safety.
-    /// New files/subdirectories additionally get the best-effort directory
-    /// sync described on `sync_dir_best_effort`.
+    /// Crash-durability ordering per region file (no on-disk format change;
+    /// the file stays a standard Anvil `.mca` that other readers can read):
+    /// replacement payloads are written only to sectors the on-disk header
+    /// does not reference at batch start — an unreferenced hole left by an
+    /// earlier relocation, or fresh sectors appended past EOF — never to a
+    /// live chunk's sectors (including the rewritten chunk's own old ones,
+    /// which stay referenced until the header commits). Then `sync_all()`
+    /// makes payloads and any file extension durable, then only the changed
+    /// 4-byte location entries are written (the timestamp half and all other
+    /// entries are left untouched), then a second `sync_all()` makes the
+    /// header update durable. Finally, if the highest referenced sector now
+    /// ends before EOF, the unreferenced tail is truncated and synced
+    /// again; interior holes are left in place (standard readers ignore
+    /// unreferenced sectors) and become reusable by later batches. That is
+    /// two or three storage flushes per region file per batch call (grouped
+    /// by region, not per chunk); the flush latency is the accepted cost of
+    /// crash safety. New files/subdirectories additionally get the
+    /// best-effort directory sync described on `sync_dir_best_effort`.
     ///
     /// This is *not* full transactionality:
-    /// - In-place sector reuse overwrites a live chunk whose existing header
-    ///   entry already points at those sectors; power loss mid-payload-write
-    ///   can leave a torn old/new mix. The pre-header sync only protects the
-    ///   payload once that sync has completed.
-    /// - The single 8 KiB header rewrite is not atomic; power loss during it
-    ///   can mix old and new location entries. Any new entry that does land
-    ///   points at payload already synced by the first `sync_all()`.
+    /// - Power loss during the payload write leaves the old header entry
+    ///   pointing at the old, untouched payload, so readers still see the
+    ///   previous chunk version (the half-written sectors are unreferenced).
+    /// - The 4-byte location-entry write is not atomic at the storage
+    ///   layer; a torn write (or torn underlying filesystem block) can in
+    ///   the worst case corrupt that chunk's entry. Entries of chunks not
+    ///   in this batch cannot be affected: they are never rewritten.
+    ///   Stale timestamps for rewritten chunks are harmless — readers
+    ///   locate chunks from the location table only.
     /// - A batch spanning several region files commits file by file (each
     ///   file fully synced before the next); there is no cross-file journal.
     pub fn write_subdir_chunk_payload_batch(
@@ -495,6 +534,32 @@ impl AnvilRegion {
                         "Anvil region offset too large",
                     )
                 })?;
+            // Sectors referenced by the on-disk header at batch start, plus
+            // sectors reserved by this batch as allocations are made. A
+            // replacement payload must never land in these ranges: they hold
+            // the currently readable chunk versions until the header commit
+            // below repoints the entries. Ranges from corrupt/overlapping
+            // entries are all treated as taken (conservative). Only complete
+            // sectors below EOF are hole candidates; a partial final sector
+            // (file length not a sector multiple) is never allocated into,
+            // preserving the append-past-partial-sector behaviour.
+            let mut taken: Vec<(u32, u32)> = Vec::new();
+            for idx in (0..HEADER_BYTES / 2).step_by(4) {
+                let offset = (u32::from(header[idx]) << 16)
+                    | (u32::from(header[idx + 1]) << 8)
+                    | u32::from(header[idx + 2]);
+                let sectors = u32::from(header[idx + 3]);
+                if offset >= 2 && sectors > 0 {
+                    taken.push((offset, offset + sectors));
+                }
+            }
+            let complete_eof_sector = u32::try_from(file_len / SECTOR_BYTES).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Anvil region offset too large",
+                )
+            })?;
+            let mut changed_indices: Vec<usize> = Vec::new();
 
             for (chunk_x, chunk_z, zlib_payload) in region_chunks {
                 let total_chunk_bytes = 5 + zlib_payload.len();
@@ -507,19 +572,28 @@ impl AnvilRegion {
                 })?;
 
                 let idx = Self::header_index(chunk_x, chunk_z);
-                let existing_offset = (u32::from(header[idx]) << 16)
-                    | (u32::from(header[idx + 1]) << 8)
-                    | u32::from(header[idx + 2]);
-                let existing_sectors = header[idx + 3];
 
-                let sector_offset = if existing_offset >= 2 && existing_sectors >= needed_sectors {
-                    existing_offset
-                } else {
+                // Allocate an unreferenced hole first, else append past EOF.
+                // The chunk's own current sectors are in `taken` (snapshot of
+                // the on-disk header), so they cannot be chosen here, and
+                // sectors allocated earlier in this batch are reserved in
+                // `taken` as soon as they are picked.
+                let sector_offset = Self::first_free_run(
+                    &taken,
+                    u32::from(needed_sectors),
+                    complete_eof_sector.max(2),
+                )
+                .unwrap_or_else(|| {
                     let off = next_append_sector;
                     next_append_sector =
                         next_append_sector.saturating_add(u32::from(needed_sectors));
                     off
-                };
+                });
+                taken.push((
+                    sector_offset,
+                    sector_offset.saturating_add(u32::from(needed_sectors)),
+                ));
+                changed_indices.push(idx);
                 if sector_offset > 0x00FF_FFFF {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -547,20 +621,52 @@ impl AnvilRegion {
 
             // Publish ordering: payloads (and the file extension from
             // `set_len` on a new file / appending past EOF) must be durable
-            // before the header that points at them is written. For chunks
-            // relocated to fresh sectors the on-disk header does not point at
-            // them yet, so power loss before this header write keeps the old
-            // (absent/previous) entry. In-place reuse is the exception noted
-            // on `write_subdir_chunk_payload_batch`: its entry already points
-            // at the sectors just overwritten.
+            // before the header entries that point at them are written.
+            // Payloads were written only to sectors no on-disk entry
+            // referenced at batch start, so power loss before this point
+            // keeps every old entry pointing at its intact old payload.
             file.sync_all()?;
 
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&header)?;
+            // Write only the changed 4-byte location entries (deduplicated;
+            // a chunk repeated in one batch publishes its last payload).
+            // Neighbouring entries and the whole timestamp half keep their
+            // on-disk bytes, so header damage from a torn write can only
+            // affect entries this batch intentionally repoints.
+            let mut written_indices = std::collections::BTreeSet::new();
+            for &idx in &changed_indices {
+                if written_indices.insert(idx) {
+                    file.seek(SeekFrom::Start(idx as u64))?;
+                    file.write_all(&header[idx..idx + 4])?;
+                }
+            }
             // `sync_all`, unlike the previous `flush()` (a no-op on an
-            // unbuffered `File`), makes the rewritten header durable before
+            // unbuffered `File`), makes the header update durable before
             // success is reported to callers that clear dirty flags.
             file.sync_all()?;
+
+            // Reclaim an unreferenced EOF tail (e.g. the last chunk moved
+            // into a hole below its old sectors). Only sectors at or beyond
+            // the end of every live entry in the final header are dropped,
+            // so truncation can never cut live data; an entry pointing past
+            // EOF (corrupt header) makes the computed end exceed the file
+            // length and disables truncation. Interior holes stay in place
+            // for later batches to reuse and are ignored by readers.
+            let live_end_sector = (0..HEADER_BYTES / 2)
+                .step_by(4)
+                .filter_map(|idx| {
+                    let offset = (u32::from(header[idx]) << 16)
+                        | (u32::from(header[idx + 1]) << 8)
+                        | u32::from(header[idx + 2]);
+                    let sectors = u32::from(header[idx + 3]);
+                    (offset >= 2 && sectors > 0).then(|| offset + sectors)
+                })
+                .max()
+                .unwrap_or(2);
+            let live_end_bytes = u64::from(live_end_sector) * SECTOR_BYTES as u64;
+            if live_end_bytes >= HEADER_BYTES as u64 && live_end_bytes < file.metadata()?.len() {
+                file.set_len(live_end_bytes)?;
+                file.sync_all()?;
+            }
 
             if file_was_empty && let Some(parent) = path.parent() {
                 Self::sync_dir_best_effort(parent);
@@ -803,12 +909,13 @@ mod storage_boundary_tests {
     }
 
     // Behavioural coverage for the write paths that now sync before/after the
-    // header rewrite: fresh directory + file creation, growth relocation to
-    // appended sectors, and in-place sector reuse on shrink. Durability /
-    // fsync ordering itself has no unit-test seam and is deliberately not
-    // asserted here.
+    // header update: fresh directory + file creation, growth relocation to
+    // appended sectors, and free-sector reuse on shrink. Durability / fsync
+    // ordering itself has no unit-test seam and is deliberately not asserted
+    // here; the companion test below asserts the observable invariant that a
+    // rewrite never touches the sectors the old header entry points at.
     #[test]
-    fn write_path_covers_create_grow_and_in_place_reuse() {
+    fn write_path_covers_create_grow_and_free_sector_reuse() {
         // Unlike `temporary_world`, nothing exists yet: create_dir_all and
         // new-file creation (plus best-effort directory sync) are exercised.
         let world = std::env::temp_dir().join(format!(
@@ -846,8 +953,10 @@ mod storage_boundary_tests {
             HEADER_BYTES + 3 * SECTOR_BYTES
         );
 
-        // Shrink back within the relocated allocation: sectors are reused in
-        // place and the file does not grow.
+        // Shrink back to one sector: the replacement reuses the sector the
+        // growth relocation abandoned (now an unreferenced hole) instead of
+        // the chunk's live sectors, and the orphaned tail sectors beyond the
+        // last live entry are truncated after the header commit.
         AnvilRegion::write_chunk_payload(&world, 0, 0, b"small").unwrap();
         assert_eq!(
             AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
@@ -857,8 +966,85 @@ mod storage_boundary_tests {
         );
         assert_eq!(
             std::fs::metadata(&path).unwrap().len() as usize,
-            HEADER_BYTES + 3 * SECTOR_BYTES
+            HEADER_BYTES + SECTOR_BYTES
         );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    // Crash-safety invariant observable without power-loss injection: a
+    // rewrite must leave the previous version's sectors byte-identical (so a
+    // crash before the header commit still reads the old payload) and must
+    // repoint the header entry at different sectors. Covers grow, shrink,
+    // and interleaved rewrites of several chunks in one region file.
+    #[test]
+    fn rewrites_preserve_old_sectors_and_read_back_latest() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let entry_range = |bytes: &[u8], cx: i32, cz: i32| {
+            let idx = AnvilRegion::header_index(cx, cz);
+            let offset = ((u32::from(bytes[idx]) << 16)
+                | (u32::from(bytes[idx + 1]) << 8)
+                | u32::from(bytes[idx + 2])) as usize;
+            let sectors = bytes[idx + 3] as usize;
+            (
+                offset * SECTOR_BYTES..(offset + sectors) * SECTOR_BYTES,
+                offset,
+            )
+        };
+        let assert_latest = |expected: &[(i32, i32, &[u8])]| {
+            for &(cx, cz, payload) in expected {
+                assert_eq!(
+                    AnvilRegion::read_chunk_payload_checked(&world, cx, cz)
+                        .unwrap()
+                        .unwrap(),
+                    payload,
+                    "chunk ({cx}, {cz})"
+                );
+            }
+        };
+
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"alpha-v1").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"beta-v1").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 2, 0, b"gamma-v1").unwrap();
+
+        // Grow (0,0) past its single sector: old sector bytes must survive.
+        let before = std::fs::read(&path).unwrap();
+        let (old_range, old_offset) = entry_range(&before, 0, 0);
+        let alpha_v2 = vec![b'y'; SECTOR_BYTES];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &alpha_v2).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(&after[old_range.clone()], &before[old_range]);
+        assert_ne!(entry_range(&after, 0, 0).1, old_offset);
+        assert_latest(&[
+            (0, 0, &alpha_v2[..]),
+            (1, 0, b"beta-v1"),
+            (2, 0, b"gamma-v1"),
+        ]);
+
+        // Shrink (0,0) again: reads back the small payload (the replacement
+        // lands in the hole the growth abandoned; the now-unreferenced tail
+        // may then be truncated after the header commit, so byte-level
+        // preservation is only asserted for the still-referenced case above).
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"alpha-v3").unwrap();
+        assert_latest(&[(0, 0, b"alpha-v3"), (1, 0, b"beta-v1"), (2, 0, b"gamma-v1")]);
+
+        // Interleave rewrites of the other chunks (grow and shrink) and
+        // confirm every chunk still reads back its latest payload.
+        let beta_v2 = vec![b'z'; SECTOR_BYTES + 1];
+        AnvilRegion::write_chunk_payload(&world, 1, 0, &beta_v2).unwrap();
+        AnvilRegion::write_chunk_payload(&world, 2, 0, b"gamma-v2").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &alpha_v2).unwrap();
+        assert_latest(&[
+            (0, 0, &alpha_v2[..]),
+            (1, 0, &beta_v2[..]),
+            (2, 0, b"gamma-v2"),
+        ]);
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"beta-v3").unwrap();
+        assert_latest(&[
+            (0, 0, &alpha_v2[..]),
+            (1, 0, b"beta-v3"),
+            (2, 0, b"gamma-v2"),
+        ]);
         std::fs::remove_dir_all(world).unwrap();
     }
 
