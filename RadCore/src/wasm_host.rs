@@ -19,6 +19,10 @@
 //! deadline taken from [`WasmLimits::deadline`] and drops/returns early once
 //! it passes, while fuel remains the hard bound for guests that never call
 //! host functions. Deadline values: proxy `100ms`, server tick hooks `50ms`.
+//! Server *action* host functions (`RadVersions/v26_3` radon) go one step
+//! further: on deadline expiry they return `Err(wasmi::Error)` from the host
+//! closure, trapping the guest immediately so the existing fail-closed hook
+//! handling applies; read-only getters keep the cheap `-1` drop.
 //!
 //! ## Instance pooling decision (plan item 8.18)
 //! Stores/instances are deliberately **not** pooled. Both hosts cache the
@@ -110,11 +114,35 @@ impl WasmLimits {
             .build()
     }
 
-    /// Engine [`Config`] with fuel consumption enabled.
+    /// Engine [`Config`] with fuel consumption enabled and extra Wasm
+    /// proposals disabled (plan item 3.4).
+    ///
+    /// Vendored wasmi 0.40 (`engine/config.rs`) exposes toggles only for
+    /// mutable-global, sign-extension, saturating-float-to-int, multi-value,
+    /// multi-memory, bulk-memory, reference-types, tail-call and
+    /// extended-const (plus floats/fuel). There are **no** toggles for
+    /// memory64, threads or SIMD/relaxed-SIMD in 0.40 (no such features
+    /// exist in `wasmi_core` 0.40), so modules using those proposals already
+    /// fail validation/translation — nothing to switch off there.
+    /// `wasm_multi_memory`, `wasm_tail_call` and `wasm_extended_const` are
+    /// disabled: plain wasm32 radon guests need none of them. The features
+    /// modern rustc emits by default for `wasm32-unknown-unknown` (bulk
+    /// memory, reference types, sign-extension, saturating float-to-int,
+    /// multi-value, mutable globals) are explicitly kept enabled —
+    /// disabling them would reject ordinary compiled guests.
     #[must_use]
     pub fn engine_config(&self) -> Config {
         let mut cfg = Config::default();
         cfg.consume_fuel(true);
+        cfg.wasm_multi_memory(false);
+        cfg.wasm_tail_call(false);
+        cfg.wasm_extended_const(false);
+        cfg.wasm_mutable_global(true);
+        cfg.wasm_multi_value(true);
+        cfg.wasm_bulk_memory(true);
+        cfg.wasm_reference_types(true);
+        cfg.wasm_sign_extension(true);
+        cfg.wasm_saturating_float_to_int(true);
         cfg
     }
 
@@ -281,6 +309,31 @@ mod tests {
             config_line_value("capabilities = []", "capabilities").as_deref(),
             Some("[]")
         );
+    }
+
+    #[test]
+    fn engine_config_rejects_multi_memory_and_memory64_modules() {
+        let engine = wasmi::Engine::new(&WasmLimits::server().engine_config());
+        // Two memories (multi-memory proposal, disabled in engine_config).
+        let mut multi = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        multi.extend_from_slice(&[5, 5, 2, 0, 1, 0, 1]);
+        assert!(
+            Module::new(&engine, &multi).is_err(),
+            "multi-memory module must be rejected"
+        );
+        // Memory64 (limits flag 0x04): no wasmi 0.40 toggle exists, so the
+        // proposal must already fail validation/translation.
+        let mut mem64 = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        mem64.extend_from_slice(&[5, 3, 1, 4, 1]);
+        assert!(
+            Module::new(&engine, &mem64).is_err(),
+            "memory64 module must be rejected by wasmi 0.40"
+        );
+        // A plain single-memory MVP module still compiles (rustc defaults
+        // such as bulk memory / reference types stay enabled).
+        let mut plain = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        plain.extend_from_slice(&[5, 3, 1, 0, 1]);
+        assert!(Module::new(&engine, &plain).is_ok());
     }
 
     #[test]

@@ -803,6 +803,13 @@ impl ServerState {
 
     /// Executes imperative [`ServerCommandAction`]s emitted by radons.
     pub async fn execute_radon_actions(&self, actions: Vec<ServerCommandAction>) {
+        // SetBlock guards below snapshot loaded chunks lazily (first
+        // SetBlock in the batch) and report skips with a single warn.
+        let mut loaded_chunks: Option<
+            rustc_hash::FxHashSet<(crate::world::worldgen::DimensionId, i32, i32)>,
+        > = None;
+        let mut skipped_unknown_state = 0usize;
+        let mut skipped_unloaded_chunk = 0usize;
         for action in actions {
             match action {
                 ServerCommandAction::BroadcastChat(msg) => {
@@ -836,6 +843,22 @@ impl ServerState {
                     }
                 }
                 ServerCommandAction::SetBlock { x, y, z, state_id } => {
+                    // Backstop for the radon host validation: states the
+                    // registries do not know are dropped, never applied.
+                    if self.registries.block_by_state_ref(state_id).is_none() {
+                        skipped_unknown_state += 1;
+                        continue;
+                    }
+                    // Loaded-chunk guard (plan 1.10): SetBlock must not
+                    // force generation of arbitrary far chunks. The world
+                    // `set_block` would load/generate on demand, so skip
+                    // when the target chunk is not already cached.
+                    let loaded = loaded_chunks
+                        .get_or_insert_with(|| self.world.read().loaded_chunk_coords());
+                    if !crate::radon::radon_set_block_chunk_loaded(loaded, x, z) {
+                        skipped_unloaded_chunk += 1;
+                        continue;
+                    }
                     if self.world.write().set_block(x, y, z, state_id) {
                         self.broadcast_in_dimension_except(
                             crate::world::worldgen::DimensionId::Overworld,
@@ -859,6 +882,13 @@ impl ServerState {
                     }
                 }
             }
+        }
+        if skipped_unknown_state > 0 || skipped_unloaded_chunk > 0 {
+            warn!(
+                skipped_unknown_state,
+                skipped_unloaded_chunk,
+                "radon SetBlock actions skipped (unknown state or unloaded chunk)"
+            );
         }
     }
 
