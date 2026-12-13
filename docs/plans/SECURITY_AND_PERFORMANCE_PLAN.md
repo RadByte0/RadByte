@@ -73,6 +73,36 @@
   Залишки: 5.2 читання в `net/mod.rs` (playerdata/level.dat/legacy без капів),
   deferred-eviction encode-out-of-lock (5.4), streamer droppable-міграція (6.3),
   metrics-token (2.11), 8.10 для join/respawn шляхів.
+- **2026-12-13 — Хвиля 5 виконана:** пункти 3.2 (fallback: wasmi 0.40 не має
+  epoch interruption — кооперативний wall-clock дедлайн), 3.3 (capabilities
+  із legacy-міграційним дефолтом), 5.2 (капи в net/mod; level.dat/recipe-loader
+  лишилися), 7.5 (bounded PlayerControl 64 + Arc<str>), 8.5 (Arc<ChunkColumn>),
+  8.13 (FlatCache snap div_euclid + off-lock; Cache2D свідомо лишено як є),
+  8.14 (spatial buckets + dropped buckets; знайдено й виправлено stale-bucket баг),
+  8.15 (spawn_blocking extras/generation; header-кеш регіонів),
+  8.16 (join снапшоти, recipes Arc, move broadcast view-distance),
+  8.17 (probe-гейти), 8.18 (linker-once на сервері; пул свідомо відхилено —
+  ізоляція гостя), 8.19 (thread-local scratch; climate reuse відхилено
+  з доказом), 9.2 (legacy pending шлях перебудовано на snapshot-encode;
+  продуцентів у проді немає), 9.4 (RadCore wasm_host), 9.6 (мертву
+  інфраструктуру видалено), 9.8 (mimalloc у DLL після FFI-аудиту),
+  10.1 (restart-MOTD і limbo-ескалацію підключено; dead config — warn-on-load),
+  10.2 (hold bound 15–25 с + queue control), 10.3 (ProbeOutcome fail-closed),
+  10.7, 11.1/11.2 (fuzz-регресії: ~10k мутацій, панік не знайдено),
+  2.11 (metrics_token Bearer), 4.5 (eggs: sha256sum звірка + валідація тегу).
+  Інтеграційно: оживлено осиротілий `anvil/tests.rs` (9 тестів, synthetic
+  provider замість видаленого mc777), `cargo deny check` доведено до зеленого
+  й додано в CI (знайдено й виправлено: yanked serde 1.0.229→230,
+  serde_json адвізорі →1.0.157, pin-project-lite yanked →0.2.19,
+  rsa 0.9→0.10 Marvin RUSTSEC-2023-0071; url RUSTSEC-2026-0592 — обґрунтований
+  ignore до підняття тулчейну).
+  **Свідомо відкладено (із причинами в коді/плані):** 4.1 підпис релізів
+  (потрібен ключ власника — сама механіка готова до підключення),
+  9.1 shard (етап 2), 9.3 DashMap, 9.5 intra-chunk parallel, 9.7 auto_update
+  уніфікація, 9.9 lto=fat експеримент, 7.4 глобальний бюджет density-кешів,
+  deferred-eviction encode (5.4), streamer droppable-міграція (6.3),
+  join/respawn packet-кеш (8.10), 8.15 join-path spawn_blocking (2 рядки
+  у play/mod.rs), 10.4 дедуп hot-upgrade експорту, eggs digest-пін образу.
 
 **Легенда зусиль:** S — години, M — дні, L — тижні/багато зміни.
 **Верифікація скорочено:** `cargo test -p <crate>`, `cargo clippy --workspace --all-targets`,
