@@ -72,7 +72,13 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
                     Err(e) => {
                         tracing::warn!(error = %e, "RadServer update download failed");
                     }
-                    Ok(staged) => match verify_staged_binary_checksum(&dl_client, &url, &staged) {
+                    Ok(staged) => match verify_staged_binary_for_release(
+                        &dl_client,
+                        repo,
+                        &latest_tag,
+                        &asset,
+                        &staged,
+                    ) {
                         Ok(()) => {
                             // Re-verify at apply time (§1.4) before applying.
                             match verify_pre_staged_update(
@@ -132,7 +138,8 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
                 .and_then(|s| s.parse::<u64>().ok());
             let lib_path = ver_dir.join(&asset);
             // §1.3: download to a staging file, verify against the
-            // release sidecar, and only then rename into place. The
+            // release checksum source (SHA256SUMS manifest for new
+            // tags, legacy sidecar for old), and only then rename into place. The
             // manifest hash below is taken from the verified staged
             // file (before the rename), never self-pinned from an
             // unverified download written straight to `lib_path`.
@@ -147,7 +154,13 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
                             "version library size mismatch; keeping previous library"
                         );
                     } else {
-                        match verify_staged_binary_checksum(&dl_client, &url, &staging) {
+                        match verify_staged_binary_for_release(
+                            &dl_client,
+                            repo,
+                            &latest_tag,
+                            &asset,
+                            &staging,
+                        ) {
                             Ok(()) => match std::fs::rename(&staging, &lib_path) {
                                 Ok(()) => {
                                     json["library"]["path"] = serde_json::Value::String(asset);
@@ -185,7 +198,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
 
 use rad_core::auto_update::{
     should_update_to_tag, stage_binary_update_from_reader, stream_reader_to_file,
-    verify_pre_staged_update, verify_staged_binary_checksum,
+    verify_pre_staged_update, verify_staged_binary_for_release,
 };
 
 /// Download to a file with SHA256 verification
@@ -453,9 +466,10 @@ fn download_binary_with_backoff(
         match client.get(&url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => {
                 // Use stage_binary_update_from_reader which creates exe.new,
-                // then verify against the .sha256 sidecar before returning.
+                // then verify against the release checksum source (SHA256SUMS
+                // manifest for tags >= 0.17.1, legacy sidecar before that).
                 let staged = stage_binary_update_from_reader(resp, max_bytes, Some(tag))?;
-                verify_staged_binary_checksum(client, &url, &staged)?;
+                verify_staged_binary_for_release(client, release_repo(), tag, asset, &staged)?;
                 return Ok(());
             }
             Err(e) => {
@@ -478,9 +492,10 @@ fn download_binary_with_backoff(
 
 /// Downloads and verifies a version library with backoff retrying.
 /// Uses HTTP Content-Length header validation instead of comparing against old file size.
-/// The downloaded file is verified against the NEW release's
-/// `.sha256` sidecar — never against the old local manifest pin,
-/// which describes the previously installed file.
+/// The downloaded file is verified against the NEW release's checksum
+/// source (`SHA256SUMS` manifest for tags >= 0.17.1, legacy sidecar
+/// before that) — never against the old local manifest pin, which
+/// describes the previously installed file.
 fn download_library_with_backoff(
     client: &reqwest::blocking::Client,
     tag: &str,
@@ -542,18 +557,24 @@ fn download_library_with_backoff(
                         continue;
                     }
 
-                    // Mandatory sidecar verification of the staged download
-                    // against the NEW release sidecar (see fn docs): the
-                    // old local-manifest pin is intentionally not compared
-                    // here, as it describes the previously installed file.
-                    // (§1.3/§1.4): missing/unparsable sidecar or a mismatch
-                    // discards the staged file (inside the verifier) and is
-                    // retried like the other validation failures above.
-                    if let Err(e) = verify_staged_binary_checksum(client, &url, &tmp_path) {
+                    // Mandatory verification of the staged download against
+                    // the NEW release checksum source (see fn docs): the old
+                    // local-manifest pin is intentionally not compared here,
+                    // as it describes the previously installed file. Missing
+                    // manifest/entry or a mismatch discards the staged file
+                    // (inside the verifier) and is retried like the other
+                    // validation failures above.
+                    if let Err(e) = verify_staged_binary_for_release(
+                        client,
+                        release_repo(),
+                        tag,
+                        asset,
+                        &tmp_path,
+                    ) {
                         tracing::warn!(
                             error = %e,
                             asset = %asset,
-                            "version library sidecar verification failed, retrying"
+                            "version library checksum verification failed, retrying"
                         );
                         let _ = std::fs::remove_file(&tmp_path);
                         attempts += 1;

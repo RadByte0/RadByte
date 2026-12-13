@@ -999,10 +999,12 @@ pub fn promoted_in_process() -> bool {
 /// (`<current_exe>.new`) at apply time (§1.4), mirroring the
 /// `verify_pre_staged_update` pattern already used by RadProxy's
 /// `main.rs`: the tag recorded at staging time selects the release
-/// asset, whose `.sha256` sidecar must verify (removing the
-/// staged file on any failure). A missing recorded tag, an
-/// unavailable client/target, or a failed/missing sidecar is an
-/// `Err` — callers must not apply the staged binary in that case.
+/// asset, which must verify against the release `SHA256SUMS`
+/// manifest (tags `> v0.17.0` carrying one) or its legacy `.sha256`
+/// sidecar (older tags), removing the staged file on any failure.
+/// A missing recorded tag, an unavailable client/target, or a
+/// failed/missing checksum source is an `Err` — callers must not
+/// apply the staged binary in that case.
 ///
 /// Returns `Ok` without touching the network when this process
 /// already promoted (and thus verified) the staged binary.
@@ -1034,14 +1036,13 @@ pub fn verify_pre_staged_update(
     let (target, _, _) = target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let asset = format!("{asset_prefix}-{target}{exe_ext}");
-    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(user_agent)
         .build()
         .map_err(|e| e.to_string())?;
-    verify_staged_binary_checksum(&client, &url, &staged_path)
+    verify_staged_binary_for_release(&client, repo, &tag, &asset, &staged_path)
 }
 
 /// Atomically promotes a staged `.new` binary into the running executable path on disk,
@@ -1273,8 +1274,12 @@ pub fn check_and_update_radons(
                 .is_ok_and(|resp| {
                     stream_reader_to_file(resp, &staging, 32 * 1024 * 1024, false).is_ok()
                 });
+            // Third-party Radons come from arbitrary GitHub repos
+            // that do not publish RadByte's `SHA256SUMS` manifest, so
+            // this path intentionally keeps legacy per-asset sidecar
+            // verification (separated from the manifest path below).
             let verified =
-                downloaded && verify_staged_binary_checksum(dl_client, &url, &staging).is_ok();
+                downloaded && verify_staged_binary_sidecar(dl_client, &url, &staging).is_ok();
             // Install with backup + manifest rollback: never leave the
             // new .wasm installed under the old manifest version.
             let backup = wasm_dest.with_extension("bak");
@@ -1548,7 +1553,7 @@ pub fn run_manual_launcher_update(
         // Fail closed (§1.4): verify a pre-staged binary (possibly
         // staged by an older build or another launcher path) before
         // applying it. If the tag/client is unavailable or the
-        // sidecar check fails, `verify_pre_staged_update` errors and
+        // checksum check fails, `verify_pre_staged_update` errors and
         // the staged binary is NOT applied.
         verify_pre_staged_update(user_agent, asset_prefix, repo)?;
         tracing::info!(
@@ -1602,33 +1607,179 @@ pub fn run_manual_launcher_update(
 #[cfg(feature = "updater")]
 const MAX_SIDECAR_BYTES: u64 = 4096;
 
-/// Reads a sha256 sidecar body with a hard size cap, so a hostile or
-/// compromised endpoint cannot OOM the updater with a huge response.
-/// Reads at most `MAX_SIDECAR_BYTES + 1` bytes; more than the cap is
-/// an `Err`.
+/// Maximum accepted release `SHA256SUMS` manifest size in bytes
+/// (256 KiB covers ~2500 asset lines at ~85 bytes each).
 #[cfg(feature = "updater")]
-fn read_sidecar_text_capped<R: std::io::Read>(reader: R) -> Result<String, String> {
+pub const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
+
+/// Reads a response body with a hard size cap, so a hostile or
+/// compromised endpoint cannot OOM the updater with a huge response.
+/// Reads at most `cap + 1` bytes; more than the cap is an `Err`.
+#[cfg(feature = "updater")]
+fn read_text_capped<R: std::io::Read>(reader: R, cap: u64, what: &str) -> Result<String, String> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     reader
-        .take(MAX_SIDECAR_BYTES + 1)
+        .take(cap + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("failed reading sha256 sidecar: {e}"))?;
-    if buf.len() as u64 > MAX_SIDECAR_BYTES {
+        .map_err(|e| format!("failed reading {what}: {e}"))?;
+    if buf.len() as u64 > cap {
         return Err(format!(
-            "sha256 sidecar exceeds {MAX_SIDECAR_BYTES} byte cap; refusing oversized sidecar"
+            "{what} exceeds {cap} byte cap; refusing oversized {what}"
         ));
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Verifies a freshly staged update binary against its `<asset>.sha256`
-/// sidecar. Fail-closed (§1.4, interim until Ed25519 signing in §4.1):
-/// a missing, unparsable, or unreachable sidecar is a hard failure,
-/// as is a checksum mismatch. On any failure the staged file is
-/// removed so a later check never applies an unverified binary.
+/// Reads a sha256 sidecar body capped at [`MAX_SIDECAR_BYTES`].
 #[cfg(feature = "updater")]
-pub fn verify_staged_binary_checksum(
+fn read_sidecar_text_capped<R: std::io::Read>(reader: R) -> Result<String, String> {
+    read_text_capped(reader, MAX_SIDECAR_BYTES, "sha256 sidecar")
+}
+
+/// Reads a `SHA256SUMS` manifest body capped at [`MAX_SHA256SUMS_BYTES`].
+#[cfg(feature = "updater")]
+fn read_sha256sums_text_capped<R: std::io::Read>(reader: R) -> Result<String, String> {
+    read_text_capped(reader, MAX_SHA256SUMS_BYTES, "SHA256SUMS manifest")
+}
+
+/// Returns `true` when downloads from `tag` of a RadByte release must
+/// verify against the single release `SHA256SUMS` manifest instead of
+/// per-asset `.sha256` sidecars.
+///
+/// Boundary: `>= 0.17.1`. v0.17.0 was already published with per-asset
+/// sidecars only (86 assets verified) and no `SHA256SUMS`, so
+/// requiring the manifest for `0.17.0` itself would break updates to
+/// it; the first release that ships `SHA256SUMS` is the next one
+/// (`0.17.1` or later). Tags `<= 0.17.0` keep the legacy sidecar path.
+/// An unparsable tag is treated as new (manifest required), failing
+/// closed: RadByte release tags are SemVer, so anything else is not a
+/// release this client should trust via the legacy fallback.
+#[must_use]
+pub fn manifest_required(tag: &str) -> bool {
+    match parse_semver(tag) {
+        Some(version) => version >= (0, 17, 1),
+        None => true,
+    }
+}
+
+fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    // `as_chunks` is not stable in the pinned 1.100 toolchain.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn hex32_to_string(bytes: &[u8; 32]) -> String {
+    bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+/// Parses a release `SHA256SUMS` manifest (sha256sum format) into a
+/// filename -> digest map. Strict and fail-closed: every line must be
+/// `"<64hex>  <filename>"` (text marker, two spaces) or
+/// `"<64hex> *<filename>"` (binary marker); malformed lines, invalid
+/// hex, duplicate filenames, filenames containing `/`, `\` or `..`,
+/// comment lines, blank lines, and an empty manifest are all `Err`.
+/// Our generated manifest contains no comments, so none are accepted.
+pub fn parse_sha256sums(
+    text: &str,
+) -> Result<std::collections::HashMap<String, [u8; 32]>, String> {
+    use std::collections::HashMap;
+    let mut map: HashMap<String, [u8; 32]> = HashMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let malformed = |why: &str| format!("malformed SHA256SUMS line {}: {why}: {line:?}", idx + 1);
+        if line.is_empty() {
+            return Err(malformed("empty line"));
+        }
+        let bytes = line.as_bytes();
+        // 64 hex chars + separator (space + (' ' | '*')) + filename.
+        if bytes.len() < 67 {
+            return Err(malformed("line too short for <64hex><sep><filename>"));
+        }
+        let Some(digest) = decode_hex32(&line[..64]) else {
+            return Err(malformed("first 64 chars are not hex"));
+        };
+        if bytes[64] != b' ' || !matches!(bytes[65], b' ' | b'*') {
+            return Err(malformed("separator is not <space><space|*>"));
+        }
+        let filename = &line[66..];
+        if filename.is_empty()
+            || filename.trim() != filename
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+            || filename.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(malformed("unsafe or empty filename"));
+        }
+        if map.insert(filename.to_owned(), digest).is_some() {
+            return Err(format!(
+                "duplicate filename in SHA256SUMS line {}: {filename:?}",
+                idx + 1
+            ));
+        }
+    }
+    if map.is_empty() {
+        return Err("SHA256SUMS manifest is empty; refusing unverified update".to_owned());
+    }
+    Ok(map)
+}
+
+/// Looks up the expected digest for `asset_name` in a parsed
+/// [`parse_sha256sums`] manifest; `Err` when absent.
+pub fn lookup_sha256(
+    map: &std::collections::HashMap<String, [u8; 32]>,
+    asset_name: &str,
+) -> Result<[u8; 32], String> {
+    map.get(asset_name).copied().ok_or_else(|| {
+        format!("no SHA256SUMS entry for asset {asset_name:?}; refusing unverified update")
+    })
+}
+
+/// Streams a file through SHA-256 in bounded chunks (never reads the
+/// whole staged file into RAM).
+fn hash_file_sha256(path: &Path) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open staged update: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|e| format!("read staged update: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Legacy per-asset sidecar verification: verifies a freshly staged
+/// binary against its `<asset>.sha256` sidecar next to `asset_url`.
+/// Fail-closed (§1.4, interim until Ed25519 signing in §4.1): a
+/// missing, unparsable, or unreachable sidecar is a hard failure, as
+/// is a checksum mismatch. On any failure the staged file is removed
+/// so a later check never applies an unverified binary.
+///
+/// Used for RadByte releases `<= v0.17.0` (see [`manifest_required`])
+/// and, unchanged, for third-party Radon updates from arbitrary
+/// GitHub repositories that do not publish our `SHA256SUMS` manifest.
+#[cfg(feature = "updater")]
+pub fn verify_staged_binary_sidecar(
     dl_client: &reqwest::blocking::Client,
     asset_url: &str,
     staged_path: &Path,
@@ -1714,6 +1865,186 @@ pub fn verify_staged_binary_checksum(
     Ok(())
 }
 
+/// Fetches the text of a release `SHA256SUMS` manifest from `url`
+/// with the [`MAX_SHA256SUMS_BYTES`] cap; non-200 (via
+/// `error_for_status`) and oversize responses are `Err`.
+#[cfg(feature = "updater")]
+fn fetch_sha256sums_text(
+    dl_client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<String, String> {
+    let resp = dl_client
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("failed to fetch SHA256SUMS manifest {url}: {e}"))?;
+    read_sha256sums_text_capped(resp)
+}
+
+/// Fetches `https://github.com/{repo}/releases/download/{tag}/SHA256SUMS`
+/// (capped at [`MAX_SHA256SUMS_BYTES`]); a missing manifest (404),
+/// oversize body, or non-200 status is an `Err`.
+#[cfg(feature = "updater")]
+pub fn fetch_release_sha256sums(
+    dl_client: &reqwest::blocking::Client,
+    repo: &str,
+    tag: &str,
+) -> Result<String, String> {
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
+    fetch_sha256sums_text(dl_client, &url)
+}
+
+/// Process-lifetime cache of parsed `SHA256SUMS` manifests, keyed by
+/// the full manifest URL. Release assets are immutable once a tag is
+/// published, so caching within (and across) update cycles of one
+/// process is safe; keying by full URL also keeps tests using local
+/// servers with unique ports from colliding. Bounded: cleared when
+/// it grows past 8 entries.
+#[cfg(feature = "updater")]
+type ParsedSha256Sums = std::sync::Arc<std::collections::HashMap<String, [u8; 32]>>;
+#[cfg(feature = "updater")]
+type Sha256SumsCache = std::sync::Mutex<std::collections::HashMap<String, ParsedSha256Sums>>;
+
+#[cfg(feature = "updater")]
+static SHA256SUMS_CACHE: std::sync::OnceLock<Sha256SumsCache> = std::sync::OnceLock::new();
+
+#[cfg(feature = "updater")]
+fn sha256sums_cache() -> &'static Sha256SumsCache {
+    SHA256SUMS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Returns the parsed manifest for `manifest_url`, fetching and
+/// caching it on first use in this process.
+#[cfg(feature = "updater")]
+fn get_cached_sha256sums(
+    dl_client: &reqwest::blocking::Client,
+    manifest_url: &str,
+) -> Result<std::sync::Arc<std::collections::HashMap<String, [u8; 32]>>, String> {
+    if let Ok(cache) = sha256sums_cache().lock()
+        && let Some(hit) = cache.get(manifest_url)
+    {
+        return Ok(hit.clone());
+    }
+    let text = fetch_sha256sums_text(dl_client, manifest_url)?;
+    let parsed = std::sync::Arc::new(parse_sha256sums(&text)?);
+    let mut cache = sha256sums_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() > 8 {
+        cache.clear();
+    }
+    cache.insert(manifest_url.to_owned(), parsed.clone());
+    Ok(parsed)
+}
+
+/// Verifies a staged file against `asset_name`'s entry in the
+/// manifest at `manifest_url` (fetching/caching via
+/// [`get_cached_sha256sums`]). Fail-closed like the sidecar path: any
+/// fetch/parse/lookup/hash failure or mismatch removes the staged
+/// file and returns `Err`.
+#[cfg(feature = "updater")]
+fn verify_staged_binary_sha256sums_url(
+    dl_client: &reqwest::blocking::Client,
+    manifest_url: &str,
+    asset_name: &str,
+    staged_path: &Path,
+) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        let manifest = get_cached_sha256sums(dl_client, manifest_url)?;
+        let expected = lookup_sha256(&manifest, asset_name)?;
+        let actual = hash_file_sha256(staged_path)?;
+        if actual != expected {
+            return Err(format!(
+                "staged update sha256 mismatch for {asset_name} (expected {}, got {}); refusing to apply",
+                hex32_to_string(&expected),
+                hex32_to_string(&actual)
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(staged_path);
+    }
+    result?;
+    tracing::info!(%manifest_url, asset = %asset_name, "staged update verified against SHA256SUMS manifest");
+    Ok(())
+}
+
+/// Verifies a staged file against the `SHA256SUMS` manifest of a
+/// RadByte release (`https://github.com/{repo}/releases/download/{tag}/SHA256SUMS`).
+/// The manifest is fetched once per URL per process (see the cache
+/// note on `SHA256SUMS_CACHE`). Fail-closed: missing/unparsable
+/// manifest, missing asset entry, or mismatch discards the staged
+/// file and returns `Err`.
+#[cfg(feature = "updater")]
+pub fn verify_staged_binary_sha256sums(
+    dl_client: &reqwest::blocking::Client,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    staged_path: &Path,
+) -> Result<(), String> {
+    let manifest_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS");
+    verify_staged_binary_sha256sums_url(dl_client, &manifest_url, asset_name, staged_path)
+}
+
+/// Verifies a staged RadByte release asset, dispatching on
+/// [`manifest_required`]: tags `>= 0.17.1` (and unparsable tags) use
+/// the `SHA256SUMS` manifest, older tags use the legacy per-asset
+/// `.sha256` sidecar. This is the entry point for all RadByte's own
+/// releases (launchers and version libraries).
+#[cfg(feature = "updater")]
+pub fn verify_staged_binary_for_release(
+    dl_client: &reqwest::blocking::Client,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    staged_path: &Path,
+) -> Result<(), String> {
+    if manifest_required(tag) {
+        verify_staged_binary_sha256sums(dl_client, repo, tag, asset_name, staged_path)
+    } else {
+        let asset_url = format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}");
+        verify_staged_binary_sidecar(dl_client, &asset_url, staged_path)
+    }
+}
+
+/// Splits a GitHub release asset URL
+/// (`https://github.com/{repo}/releases/download/{tag}/{asset}`) into
+/// `(repo, tag, asset)`; `None` for any other shape.
+#[cfg(feature = "updater")]
+fn parse_release_asset_url(url: &str) -> Option<(&str, &str, &str)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let (repo, after) = rest.split_once("/releases/download/")?;
+    let (tag, asset) = after.split_once('/')?;
+    if repo.is_empty() || tag.is_empty() || asset.is_empty() || asset.contains('/') {
+        return None;
+    }
+    Some((repo, tag, asset))
+}
+
+/// Compatibility dispatcher retained under the historical name:
+/// parses `asset_url` as a RadByte GitHub release asset URL and
+/// delegates to [`verify_staged_binary_for_release`] (manifest for
+/// new tags, sidecar for `<= v0.17.0`); any other URL shape falls
+/// back to legacy sidecar verification
+/// ([`verify_staged_binary_sidecar`]). New code should call the
+/// explicit helpers; third-party Radon updates call the sidecar
+/// verifier directly.
+#[cfg(feature = "updater")]
+pub fn verify_staged_binary_checksum(
+    dl_client: &reqwest::blocking::Client,
+    asset_url: &str,
+    staged_path: &Path,
+) -> Result<(), String> {
+    match parse_release_asset_url(asset_url) {
+        Some((repo, tag, asset)) => {
+            verify_staged_binary_for_release(dl_client, repo, tag, asset, staged_path)
+        }
+        None => verify_staged_binary_sidecar(dl_client, asset_url, staged_path),
+    }
+}
+
 /// Checks for a newer launcher release and stages it, distinguishing missing/building assets from up-to-date.
 #[cfg(feature = "updater")]
 pub fn check_and_stage_launcher_detailed_with_clients(
@@ -1768,13 +2099,13 @@ pub fn check_and_stage_launcher_detailed_with_clients(
             .map_err(|e| format!("failed to download {url}: {e}"))?;
         let staged_path =
             stage_binary_update_from_reader(resp, 64 * 1024 * 1024, Some(&ready_tag))?;
-        verify_staged_binary_checksum(dl_client, &url, &staged_path)?;
+        verify_staged_binary_for_release(dl_client, repo, &ready_tag, &asset, &staged_path)?;
     } else {
         // A binary staged by an earlier check is re-verified before
         // it is reported ready to apply (§1.4): it may have been
         // replaced or tampered with since it was staged.
         let (_, staged_path, _) = staged_update_paths()?;
-        verify_staged_binary_checksum(dl_client, &url, &staged_path)?;
+        verify_staged_binary_for_release(dl_client, repo, &ready_tag, &asset, &staged_path)?;
     }
     Ok(UpdateCheckOutcome::Staged { tag: ready_tag })
 }
@@ -2504,6 +2835,131 @@ mod tests {
         assert!(err.contains("exceeds"), "{err}");
         assert!(err.contains("refusing to apply"), "{err}");
         assert!(!staged.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn manifest_required_boundary_is_0_17_1_and_unparsable_tags_fail_closed() {
+        assert!(!manifest_required("v0.16.18"));
+        assert!(!manifest_required("v0.17.0"));
+        assert!(manifest_required("v0.17.1"));
+        assert!(manifest_required("v0.18.0"));
+        // Unparsable tags are treated as new releases (manifest required).
+        assert!(manifest_required("nightly-2026-12-13"));
+        assert!(manifest_required(""));
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn parse_sha256sums_rejects_duplicates_traversal_and_malformed_lines() {
+        let h = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        // Valid text/binary markers and multiple entries.
+        let parsed = parse_sha256sums(&format!("{h}  rad-proxy-x86_64-pc-windows-msvc.exe\n{h2} *rad-server\n"))
+            .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            hex32_to_string(&parsed["rad-proxy-x86_64-pc-windows-msvc.exe"]),
+            h
+        );
+        // Duplicate filename.
+        let dup = parse_sha256sums(&format!("{h}  asset\n{h2}  asset\n")).unwrap_err();
+        assert!(dup.contains("duplicate"), "{dup}");
+        // Path traversal / separators in names.
+        for bad in ["../evil", "a/b", "a\\b", "..", "with..dots"] {
+            let err = parse_sha256sums(&format!("{h}  {bad}\n")).unwrap_err();
+            assert!(err.contains("unsafe"), "{err}");
+        }
+        // Malformed lines: short, bad hex, bad separator, empty, comment, empty manifest.
+        for bad in [
+            format!("{h} asset\n"),
+            format!("{}\n", "z".repeat(64)),
+            format!("{h}    asset\n"),
+            "\n".to_owned(),
+            "# comment\n".to_owned(),
+            String::new(),
+        ] {
+            assert!(parse_sha256sums(&bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn sha256sums_capped_read_rejects_oversize() {
+        let at_cap = vec![b'a'; MAX_SHA256SUMS_BYTES as usize];
+        assert!(read_sha256sums_text_capped(std::io::Cursor::new(at_cap)).is_ok());
+        let over_cap = vec![b'a'; MAX_SHA256SUMS_BYTES as usize + 1];
+        let err = read_sha256sums_text_capped(std::io::Cursor::new(over_cap)).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn manifest_verification_is_fail_closed_and_keeps_valid_staged_file() {
+        use sha2::{Digest, Sha256};
+        fn hash_hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .fold(String::new(), |mut acc, b| {
+                    use std::fmt::Write;
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                })
+        }
+        let dir = std::env::temp_dir().join(format!("rad-sums-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("asset.new");
+        let bytes = b"exact-downloaded-bytes";
+        std::fs::write(&staged, bytes).unwrap();
+
+        // Missing manifest (404) and oversized manifest discard the staged file.
+        {
+            let client = reqwest::blocking::Client::new();
+            let url = serve_once("404 Not Found", "nope");
+            let err = verify_staged_binary_sha256sums_url(&client, &url, "rad-proxy", &staged)
+                .unwrap_err();
+            assert!(err.contains("failed to fetch"), "{err}");
+            assert!(!staged.exists());
+        }
+        std::fs::write(&staged, bytes).unwrap();
+        {
+            let client = reqwest::blocking::Client::new();
+            let url = serve_once("200 OK", &"a".repeat(MAX_SHA256SUMS_BYTES as usize + 1));
+            let err = verify_staged_binary_sha256sums_url(&client, &url, "rad-proxy", &staged)
+                .unwrap_err();
+            assert!(err.contains("exceeds"), "{err}");
+            assert!(!staged.exists());
+        }
+        std::fs::write(&staged, bytes).unwrap();
+        // Manifest present but no line for the requested asset.
+        {
+            let client = reqwest::blocking::Client::new();
+            let url = serve_once("200 OK", &format!("{}  other-asset\n", hash_hex(bytes)));
+            let err = verify_staged_binary_sha256sums_url(&client, &url, "rad-proxy", &staged)
+                .unwrap_err();
+            assert!(err.contains("no SHA256SUMS entry"), "{err}");
+            assert!(!staged.exists());
+        }
+        std::fs::write(&staged, bytes).unwrap();
+        // Manifest has a tampered (wrong) hash for the asset.
+        {
+            let client = reqwest::blocking::Client::new();
+            let url = serve_once("200 OK", &format!("{}  rad-proxy\n", "c".repeat(64)));
+            let err = verify_staged_binary_sha256sums_url(&client, &url, "rad-proxy", &staged)
+                .unwrap_err();
+            assert!(err.contains("mismatch"), "{err}");
+            assert!(!staged.exists());
+        }
+        std::fs::write(&staged, bytes).unwrap();
+        // Correct manifest line: staged file is kept and verified.
+        {
+            let client = reqwest::blocking::Client::new();
+            let url = serve_once("200 OK", &format!("{}  rad-proxy\n", hash_hex(bytes)));
+            verify_staged_binary_sha256sums_url(&client, &url, "rad-proxy", &staged).unwrap();
+            assert!(staged.is_file());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
