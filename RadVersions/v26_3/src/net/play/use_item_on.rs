@@ -37,6 +37,23 @@ pub(super) async fn handle_use_item_on(
             .get(&entity_id)
             .map_or((true, cfg.game_mode, 0.0), |p| (p.dead, p.game_mode, p.hp))
     };
+    // Dead/spectator actors must not interact at all (A8; `actor_inactive`
+    // is `dead || mode == 3`, and a missing session above defaults to
+    // dead, hence inactive). The guard is at handler top rather than only
+    // on the redstone-wire branch: every other branch already required
+    // `!dead && mode != 3` (placement also excludes adventure), leaving
+    // only the redstone-wire and button branches unguarded, and every
+    // exit path funnels to the same `AcknowledgeBlockChange` below, so
+    // an ack-only early return preserves ack semantics for all paths
+    // while also skipping any world access by inactive actors.
+    if actor_inactive(dead, mode) {
+        if let Ok(ack_bytes) = encode_to_bytes(&AcknowledgeBlockChange {
+            sequence: use_on.sequence,
+        }) {
+            let _ = tx.try_send(ack_bytes);
+        }
+        return;
+    }
     let cur_dim = state
         .players
         .read()
@@ -44,12 +61,52 @@ pub(super) async fn handle_use_item_on(
         .map_or(crate::world::worldgen::DimensionId::Overworld, |p| {
             p.dimension
         });
+    // Reach BEFORE any world access (A8 DoS): `get_block_in` below can
+    // load/generate chunks under the world write lock, so an attacker
+    // spamming far coordinates must be rejected on pure math first.
     // Mode-based eye-to-AABB reach plus not-behind look check and
-    // eye-to-target line-of-sight (plan 6.2); see `interaction_in_reach`.
+    // world-bounds checks (plan 6.2) need only the packet coords and
+    // the player's current eye/look/game-mode; see
+    // `interaction_in_reach`. Both the clicked target and the derived
+    // place target (a pure face offset of the clicked coords) are
+    // checked here, so a click with neither in reach is ack-only
+    // dropped without touching the world at all — mirroring the
+    // fall-through-to-ack behaviour every branch previously relied on.
     let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
     let look = look_direction(cur_yaw, cur_pitch);
+    let (clicked_min, clicked_max) =
+        block_box_bounds(use_on.location.x, use_on.location.y, use_on.location.z);
+    let clicked_in_reach = interaction_in_reach(eye, look, clicked_min, clicked_max, mode)
+        && use_on.location.x.abs() <= cfg.max_world_size
+        && use_on.location.z.abs() <= cfg.max_world_size;
     let (place_min, place_max) = block_box_bounds(place_pos.x, place_pos.y, place_pos.z);
-    let within_reach = interaction_in_reach(eye, look, place_min, place_max, mode)
+    let place_in_reach = interaction_in_reach(eye, look, place_min, place_max, mode)
+        && place_pos.x.abs() <= cfg.max_world_size
+        && place_pos.z.abs() <= cfg.max_world_size;
+    if !clicked_in_reach && !place_in_reach {
+        if let Ok(ack_bytes) = encode_to_bytes(&AcknowledgeBlockChange {
+            sequence: use_on.sequence,
+        }) {
+            let _ = tx.try_send(ack_bytes);
+        }
+        return;
+    }
+    // Line-of-sight next: `interaction_los_blocked` takes only a world
+    // *read* lock over cached chunks (no generation; see its docs) and
+    // is consulted, via `&&` short-circuit, only for a target that
+    // passed the pure reach check. The resulting booleans keep the
+    // exact previous `within_reach`/`clicked_within_reach` semantics
+    // (same operands, same order of evaluation per target).
+    let clicked_within_reach = clicked_in_reach
+        && !interaction_los_blocked(
+            state,
+            cur_dim,
+            eye,
+            clicked_min,
+            clicked_max,
+            Some((use_on.location.x, use_on.location.y, use_on.location.z)),
+        );
+    let within_reach = place_in_reach
         && !interaction_los_blocked(
             state,
             cur_dim,
@@ -57,12 +114,14 @@ pub(super) async fn handle_use_item_on(
             place_min,
             place_max,
             Some((place_pos.x, place_pos.y, place_pos.z)),
-        )
-        && place_pos.x.abs() <= cfg.max_world_size
-        && place_pos.z.abs() <= cfg.max_world_size;
+        );
     let held = lock_or_recover(inventory).held_item();
     let player_box = Aabb::from_player(cur_x, cur_y, cur_z);
 
+    // Only now — at least one target is in pure reach — touch the
+    // world. (A place-only-in-reach click still reads the clicked
+    // block, which is one face-step from the in-reach place target,
+    // not an attacker-arbitrary far coordinate.)
     let clicked_state = {
         let mut world = state.world.write();
         world.get_block_in(
@@ -72,19 +131,6 @@ pub(super) async fn handle_use_item_on(
             use_on.location.z,
         )
     };
-    let (clicked_min, clicked_max) =
-        block_box_bounds(use_on.location.x, use_on.location.y, use_on.location.z);
-    let clicked_within_reach = interaction_in_reach(eye, look, clicked_min, clicked_max, mode)
-        && !interaction_los_blocked(
-            state,
-            cur_dim,
-            eye,
-            clicked_min,
-            clicked_max,
-            Some((use_on.location.x, use_on.location.y, use_on.location.z)),
-        )
-        && use_on.location.x.abs() <= cfg.max_world_size
-        && use_on.location.z.abs() <= cfg.max_world_size;
 
     let clicked_name = state
         .registries
@@ -130,12 +176,8 @@ pub(super) async fn handle_use_item_on(
         }) {
             let _ = tx.try_send(open_bytes);
         }
-        let craft_pkt = {
-            inventory
-                .lock()
-                .unwrap()
-                .to_crafting_container_set_content(crate::gameplay::inventory::CRAFTING_WINDOW_ID)
-        };
+        let craft_pkt = lock_or_recover(inventory)
+            .to_crafting_container_set_content(crate::gameplay::inventory::CRAFTING_WINDOW_ID);
         if let Ok(content_bytes) = encode_to_bytes(&craft_pkt) {
             let _ = tx.try_send(content_bytes);
         }
@@ -1094,9 +1136,22 @@ fn is_water_source(state: u16, registries: &crate::registries::Version26_3Regist
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockPos, bonemeal_crop_next_state, is_water_source, offset_block_pos};
+    use super::{
+        BlockPos, bonemeal_crop_next_state, handle_use_item_on, is_water_source, offset_block_pos,
+    };
+    use crate::config::{ServerConfig, ServerForwardingMode};
+    use crate::gameplay::inventory::PlayerInventory;
+    use crate::net::{
+        ChunkBatchState, MAX_PLAYER_OUTBOUND_BYTES, PlayerSession, ServerState, outbound_channel,
+    };
     use crate::registries::{Version26_3Registries, synthetic_26_3_test_provider};
+    use crate::world::worldgen::DimensionId;
+    use rad_core::codec::DEFAULT_MAX_PACKET_SIZE;
+    use rad_core::packet::play::{AcknowledgeBlockChange, UseItemOn};
+    use rad_core::types::VarInt;
     use std::sync::Arc;
+    use std::time::Duration;
+    use uuid::Uuid;
 
     #[test]
     fn bonemeal_advances_crop_growth_and_clamps_at_max_stage() {
@@ -1130,5 +1185,207 @@ mod tests {
         assert!(is_water_source(water_min, &regs));
         assert!(!is_water_source(water_min + 1, &regs));
         assert!(!is_water_source(regs.blocks.air.default_state, &regs));
+    }
+
+    /// Builds a fresh empty-world state (no chunks loaded) with one
+    /// session at (0.5, 64, 0.5), runs one top-face UseItemOn click at
+    /// `location` through the real handler, and returns the state plus
+    /// the first outbound frame. Mirrors the `packet_cache_test_state`
+    /// construction in `play_helpers` tests.
+    async fn run_use_item_on_click(
+        dead: bool,
+        game_mode: u8,
+        location: BlockPos,
+    ) -> (Arc<ServerState>, bytes::Bytes) {
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            allow_direct_lan: true,
+            forwarding_mode: ServerForwardingMode::None,
+            forwarding_secret: b"server-test-secret".to_vec(),
+            motd: "RadServer Test".into(),
+            favicon: None,
+            max_players: 50,
+            view_distance: 2,
+            simulation_distance: 2,
+            tps: 20,
+            game_mode: 0,
+            spawn_x: 0.5,
+            spawn_y: 64.0,
+            spawn_z: 0.5,
+            brand: "RadServer".into(),
+            lobby_server: None,
+            max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+            compression_threshold: -1,
+            max_global_outbound_bytes: 256 * 1024 * 1024,
+            max_concurrent_logins: 64,
+            login_timeout_secs: 10,
+            forwarding_timeout_secs: 5,
+            configuration_timeout_secs: 10,
+            play_read_timeout_secs: 35,
+            admins: std::collections::HashSet::new(),
+            max_mobs: 256,
+            autosave_interval_secs: 300,
+            world_type: "flat".into(),
+            world_seed: 0,
+            level_name: "world".into(),
+            difficulty: 1,
+            pvp: true,
+            force_gamemode: false,
+            white_list: None,
+            enforce_whitelist: false,
+            metrics_bind_addr: None,
+            op_permission_level: 4,
+            spawn_protection: 0,
+            enable_status: true,
+            hide_online_players: false,
+            hardcore: false,
+            player_idle_timeout: 0,
+            max_world_size: 29_999_984,
+            tcp_fast_open: false,
+            metrics_token: None,
+        };
+        let pkg = Arc::new(
+            rad_core::version_package::LoadedVersionPackage::minimal_synthetic_for_tests(&[
+                ("minecraft:air", 0),
+                ("minecraft:stone", 1),
+                ("minecraft:diamond", 2),
+                ("minecraft:diamond_sword", 3),
+            ]),
+        );
+        let registries = Arc::new(
+            Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
+                .expect("synthetic 26.3 registries"),
+        );
+        let state = Arc::new(ServerState::new_with_world_dir_and_registries(
+            cfg, None, pkg, registries,
+        ));
+        let (tx, mut rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+        state.players.write().insert(
+            1,
+            PlayerSession {
+                entity_id: 1,
+                uuid: Uuid::from_u128(101),
+                username: "Clicker".into(),
+                properties: Vec::new(),
+                x: 0.5,
+                y: 64.0,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                hp: 20.0,
+                food: 20,
+                saturation: 5.0,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                on_ground: true,
+                fall_start_y: None,
+                dead,
+                game_mode,
+                dimension: DimensionId::Overworld,
+                inventory: Vec::new(),
+                selected_hotbar: 0,
+                open_chest: None,
+                chest_sync_tx: None,
+                pending_teleport_id: None,
+                pending_keep_alive: None,
+                last_activity: std::sync::atomic::AtomicU64::new(crate::net::epoch_secs_now()),
+                tx: tx.clone(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
+            },
+        );
+        let inventory = Arc::new(std::sync::Mutex::new(PlayerInventory::new_with_registries(
+            Arc::clone(&state.registries),
+        )));
+        let mut open_chest_pos = None;
+        let mut open_furnace_pos = None;
+        handle_use_item_on(
+            &state,
+            1,
+            Uuid::from_u128(101),
+            "Clicker",
+            0.5,
+            64.0,
+            0.5,
+            0.0,
+            0.0,
+            &inventory,
+            &tx,
+            &mut open_chest_pos,
+            &mut open_furnace_pos,
+            UseItemOn {
+                hand: VarInt(0),
+                location,
+                face: VarInt(1),
+                cursor_x: 0.5,
+                cursor_y: 1.0,
+                cursor_z: 0.5,
+                inside_block: false,
+                world_border_hit: false,
+                sequence: VarInt(42),
+            },
+        )
+        .await;
+        let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack arrives")
+            .expect("ack frame");
+        (state, frame)
+    }
+
+    fn ack_sequence(frame: &bytes::Bytes) -> i32 {
+        use rad_core::packet::Packet as _;
+        let mut buf = bytes::BytesMut::new();
+        buf.extend_from_slice(frame);
+        let raw = rad_core::codec::decode_frame(&mut buf, DEFAULT_MAX_PACKET_SIZE)
+            .expect("framed ack")
+            .expect("ack packet present");
+        assert_eq!(raw.id, AcknowledgeBlockChange::ID);
+        raw.decode_as::<AcknowledgeBlockChange>()
+            .expect("ack body")
+            .sequence
+            .0
+    }
+
+    #[tokio::test]
+    async fn out_of_reach_click_acks_without_loading_chunk() {
+        // A8 DoS regression: a far-away click must be rejected on pure
+        // reach math (ack only) instead of generating its chunk under
+        // the world write lock via `get_block_in`.
+        let far = BlockPos::new(10_000, 64, 10_000);
+        let (state, frame) = run_use_item_on_click(false, 0, far).await;
+        assert_eq!(ack_sequence(&frame), 42, "rejected click still acks");
+        let world = state.world.read();
+        assert_eq!(
+            world.cached_chunk_count(),
+            0,
+            "far click must not load/generate any chunk"
+        );
+        assert!(
+            world
+                .cached_block_in(DimensionId::Overworld, far.x, far.y, far.z)
+                .is_none(),
+            "far click target chunk must stay absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_and_spectator_clicks_ack_without_touching_world() {
+        // In-reach click target (0, 64, 2) from (0.5, 64, 0.5) yaw 0:
+        // only the top-level `actor_inactive` guard (dead, or spectator
+        // mode 3) keeps the world untouched; without it the handler
+        // would read (and thus load) the clicked chunk.
+        for (dead, mode) in [(true, 0_u8), (false, 3_u8)] {
+            let (state, frame) = run_use_item_on_click(dead, mode, BlockPos::new(0, 64, 2)).await;
+            assert_eq!(
+                ack_sequence(&frame),
+                42,
+                "dead={dead} mode={mode} still acks"
+            );
+            assert_eq!(
+                state.world.read().cached_chunk_count(),
+                0,
+                "dead={dead} mode={mode} must not reach world access"
+            );
+        }
     }
 }
