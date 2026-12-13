@@ -15,7 +15,10 @@ default = []
 [dependencies]
 bytes = { workspace = true }
 flate2 = { workspace = true }
-mimalloc = { workspace = true }
+# `cdylib` is loaded dynamically via `dlopen()` by RadServer; on Linux glibc,
+# mimalloc's default `initial-exec` static TLS model fails with
+# "cannot allocate memory in static TLS block".
+mimalloc = { workspace = true, features = ["local_dynamic_tls"] }
 parking_lot.workspace = true
 rustc-hash.workspace = true
 radon-abi = { path = "../../RadON/abi" }
