@@ -54,6 +54,7 @@ Design and roadmap material; presence here does not mean the described work is i
 - [Version Packages Plan](VERSION_PACKAGES_PLAN.md)
 - [Item Component Port](plans/ITEM_COMPONENT_PORT.md)
 - [Remove Nu Dependency](plans/REMOVE_NU_DEPENDENCY.md)
+- [Security and Performance Plan](plans/SECURITY_AND_PERFORMANCE_PLAN.md)
 
 ## Legal & Provenance
 

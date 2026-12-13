@@ -41,3 +41,18 @@ check_output.txt
 test_output.txt
 RADBYTE_CODE_ANALYSIS.md
 
+# Local secrets and generated operator configs (may contain
+# forwarding secrets / webhook URLs); templates under
+# config/templates/ stay tracked, generated copies must not.
+.env*
+*.pem
+*.key
+*.p12
+*.pfx
+rad.properties
+radproxy.toml
+radserver.toml
+radlimbo.toml
+ops.json
+whitelist.json
+
