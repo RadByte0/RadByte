@@ -648,7 +648,7 @@ async fn handle_proxy_command(
             }
         }
         ProxyCommand::ServerList => {
-            let msg = format_server_list_message(state, current_server, cfg);
+            let msg = format_server_list_message(state, username, current_server, cfg);
             if send_system_chat(client, client_compression, msg)
                 .await
                 .is_err()
@@ -657,7 +657,7 @@ async fn handle_proxy_command(
             }
         }
         ProxyCommand::Glist => {
-            let msg = format_glist_message(state, cfg);
+            let msg = format_glist_message(state, username, cfg);
             if send_system_chat(client, client_compression, msg)
                 .await
                 .is_err()
@@ -1679,11 +1679,19 @@ pub(super) fn format_unknown_server_message(target: &str, cfg: &ProxyConfig) -> 
 
 pub(super) fn format_server_list_message(
     state: &ProxyState,
+    username: &str,
     current_server: Option<&str>,
     cfg: &ProxyConfig,
 ) -> String {
     let counts = state.server_player_counts();
-    let mut names: Vec<&str> = cfg.servers.keys().map(String::as_str).collect();
+    // Only servers this player may access: listing restricted servers
+    // would enumerate backends they cannot join.
+    let mut names: Vec<&str> = cfg
+        .servers
+        .keys()
+        .map(String::as_str)
+        .filter(|name| can_access_server(username, name, cfg))
+        .collect();
     names.sort_unstable();
     let entries: Vec<String> = names
         .into_iter()
@@ -1699,10 +1707,20 @@ pub(super) fn format_server_list_message(
     format!("Servers: {}", entries.join(", "))
 }
 
-pub(super) fn format_glist_message(state: &ProxyState, cfg: &ProxyConfig) -> String {
+pub(super) fn format_glist_message(
+    state: &ProxyState,
+    username: &str,
+    cfg: &ProxyConfig,
+) -> String {
     let total = state.online_players.load(Ordering::Relaxed);
     let counts = state.server_player_counts();
-    let mut names: Vec<&str> = cfg.servers.keys().map(String::as_str).collect();
+    // Only servers this player may access (see format_server_list_message).
+    let mut names: Vec<&str> = cfg
+        .servers
+        .keys()
+        .map(String::as_str)
+        .filter(|name| can_access_server(username, name, cfg))
+        .collect();
     names.sort_unstable();
     let per_server: Vec<String> = names
         .into_iter()

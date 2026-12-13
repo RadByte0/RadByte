@@ -7,6 +7,21 @@ use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
 use serde::Deserialize;
 use uuid::Uuid;
 
+/// Constant-time slice equality for secrets (verify tokens, query tokens):
+/// folds length difference and every byte without early exit, so the
+/// comparison does not leak which byte mismatched. (`subtle` is not a
+/// direct dependency of this crate; this avoids a new one.)
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 /// 1024-bit RSA keypair used for `EncryptionRequest` / `EncryptionResponse`.
 #[derive(Clone)]
 pub struct ProxyKeypair {
@@ -130,7 +145,7 @@ pub async fn verify_mojang_session(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
     }
-    let resp = resp.ok_or_else(|| {
+    let mut resp = resp.ok_or_else(|| {
         Error::Crypto(format!(
             "Mojang session request failed after retries: {}",
             last_error.unwrap_or_else(|| "unknown network error".into())
@@ -143,11 +158,34 @@ pub async fn verify_mojang_session(
         )));
     }
 
-    let body: MojangHasJoinedResponse =
-        tokio::time::timeout(std::time::Duration::from_secs(3), resp.json())
-            .await
-            .map_err(|_| Error::Crypto("Mojang session response timed out".into()))?
-            .map_err(|e| Error::Crypto(format!("invalid Mojang session JSON: {e}")))?;
+    // Read the body through a hard cap instead of `resp.json()` (which
+    // buffers unboundedly): a hostile/compromised endpoint must not be
+    // able to OOM the proxy with an endless JSON body. Accumulation
+    // stops with an error as soon as the cap would be exceeded.
+    const MAX_HAS_JOINED_BODY: usize = 64 * 1024;
+    let mut body_bytes = Vec::new();
+    let read_result =
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                Error::Crypto(format!("failed to read Mojang session response: {e}"))
+            })? {
+                if body_bytes.len() + chunk.len() > MAX_HAS_JOINED_BODY {
+                    return Err(Error::Crypto(
+                        "Mojang session response exceeds size limit".into(),
+                    ));
+                }
+                body_bytes.extend_from_slice(&chunk);
+            }
+            Ok::<(), Error>(())
+        })
+        .await;
+    match read_result {
+        Err(_) => return Err(Error::Crypto("Mojang session response timed out".into())),
+        Ok(Err(error)) => return Err(error),
+        Ok(Ok(())) => {}
+    }
+    let body: MojangHasJoinedResponse = serde_json::from_slice(&body_bytes)
+        .map_err(|e| Error::Crypto(format!("invalid Mojang session JSON: {e}")))?;
 
     let uuid = Uuid::parse_str(&body.id)
         .map_err(|e| Error::Crypto(format!("invalid Mojang UUID: {e}")))?;

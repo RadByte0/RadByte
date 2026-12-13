@@ -931,13 +931,24 @@ impl ProxyConfig {
             raw.forwarding_secret_file.as_deref(),
             &raw.forwarding_secret,
         )?;
-        if raw.haproxy_allow_untrusted
-            && raw.haproxy_trusted_proxies.is_empty()
-            && bind_addr.ip().is_unspecified()
-        {
+        // Fail closed: trusting PROXY headers from any peer on an
+        // unspecified (0.0.0.0/::) bind lets any remote client spoof its
+        // source IP, defeating bans, per-IP limits, and forwarded
+        // identity. Loopback binds (local reverse proxy only) keep
+        // working with a warning.
+        if raw.haproxy_allow_untrusted && bind_addr.ip().is_unspecified() {
+            return Err(Error::InvalidString(format!(
+                "haproxy_allow_untrusted=true on an unspecified bind ({bind_addr}) is unsafe: \
+                 any client could spoof its source IP via a forged PROXY header. \
+                 Bind to loopback, or list the real reverse proxies in \
+                 haproxy_trusted_proxies and disable haproxy_allow_untrusted"
+            )));
+        }
+        if raw.haproxy_allow_untrusted && raw.haproxy_trusted_proxies.is_empty() {
             warn!(
-                "haproxy_allow_untrusted is enabled on a public bind with no trusted proxies: \
-                 any client can spoof its source IP (bans, rate limits, forwarded identity)"
+                "haproxy_allow_untrusted is enabled with no trusted proxies: \
+                 any peer that can reach this bind can spoof its source IP \
+                 (bans, rate limits, forwarded identity)"
             );
         }
         if let Some(metrics_addr) = &metrics_bind_addr
@@ -1581,12 +1592,22 @@ pub fn set_player_ban(config_path: &str, player: &str, ban: bool) -> Result<bool
     })
 }
 
-/// Canonicalizes an IP for ban-list storage/comparison: IPv4-mapped
-/// IPv6 addresses fold to their IPv4 form (peers accepted on a dual-stack
-/// socket surface as mapped v6).
+/// Canonicalizes an IP for ban-list storage/comparison and per-IP rate
+/// limiting: IPv4-mapped IPv6 addresses fold to their IPv4 form (peers
+/// accepted on a dual-stack socket surface as mapped v6), and native
+/// IPv6 addresses fold to their /64 network address so rotation within
+/// one customer /64 shares bans and rate-limit buckets. IPv4 unchanged.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let octets = v6.octets();
+                let mut network = [0u8; 16];
+                network[..8].copy_from_slice(&octets[..8]);
+                IpAddr::V6(std::net::Ipv6Addr::from(network))
+            }
+        },
         v4 => v4,
     }
 }
@@ -2618,6 +2639,69 @@ admins = ["AnarchByte", "lihtaryk"]
             translate_motd_colors("&b&lRadByte &#FF5500Network"),
             "§b§lRadByte §x§f§f§5§5§0§0Network"
         );
+    }
+
+    #[test]
+    fn haproxy_allow_untrusted_on_unspecified_bind_is_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("radproxy-haproxy-untrusted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("proxy.toml");
+
+        let write = |server_ip: &str| {
+            format!(
+                "config_version = 2\n\
+                 [network]\n\
+                 server_ip = \"{server_ip}\"\n\
+                 server_port = 30000\n\
+                 online_mode = true\n\
+                 haproxy_protocol = true\n\
+                 haproxy_allow_untrusted = true\n\
+                 [forwarding]\n\
+                 forwarding_mode = \"none\"\n\
+                 [servers.server]\n\
+                 ip = \"127.0.0.1\"\n\
+                 port = 25566\n"
+            )
+        };
+
+        // Unspecified bind + untrusted PROXY headers: fail closed.
+        for ip in ["0.0.0.0", "::"] {
+            fs::write(&toml_path, write(ip)).unwrap();
+            let err = ProxyConfig::load_or_create(&toml_path)
+                .expect_err("haproxy_allow_untrusted on unspecified bind must be rejected");
+            assert!(
+                format!("{err:?}").contains("haproxy_allow_untrusted"),
+                "rejection must name the flag: {err:?}"
+            );
+        }
+
+        // Loopback bind (local reverse proxy only) still loads.
+        fs::write(&toml_path, write("127.0.0.1")).unwrap();
+        let cfg = ProxyConfig::load_or_create(&toml_path)
+            .expect("haproxy_allow_untrusted on loopback must load");
+        assert!(cfg.haproxy_allow_untrusted);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_ip_folds_ipv6_to_slash64_and_mapped_to_ipv4() {
+        let a: IpAddr = "2001:db8:1234:5678:9abc:def0:1111:2222".parse().unwrap();
+        let b: IpAddr = "2001:db8:1234:5678:ffff:eeee:3333:4444".parse().unwrap();
+        let other64: IpAddr = "2001:db8:1234:5679:9abc:def0:1111:2222".parse().unwrap();
+        assert_eq!(
+            canonical_ip(a),
+            canonical_ip(b),
+            "same /64 must fold together"
+        );
+        assert_ne!(canonical_ip(a), canonical_ip(other64));
+
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        assert_eq!(canonical_ip(v4), v4, "IPv4 unchanged");
+        assert_eq!(canonical_ip(mapped), v4, "IPv4-mapped folds to IPv4");
     }
 
     #[test]

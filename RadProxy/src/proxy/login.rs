@@ -12,6 +12,22 @@ pub(super) fn compression_config(threshold: usize, max_packet_size: usize) -> Co
     }
 }
 
+/// After a `kick_existing` forced disconnect for a username, further
+/// login attempts for that username are rejected for this long instead
+/// of kicking the (possibly legitimate) live session again. Bounds
+/// duplicate-login kick-DoS, especially in offline mode where the
+/// username needs no proof of ownership.
+pub(super) const DUPLICATE_LOGIN_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Single generic disconnect reason for every online-mode verify-token /
+/// shared-secret failure, so the RSA phase cannot be used as an oracle
+/// distinguishing decrypt failure, token mismatch, and bad secret size.
+pub(super) const LOGIN_VERIFY_FAILED_MESSAGE: &str = "Failed to verify login";
+
+fn login_verify_failed() -> TextComponent {
+    TextComponent::text(LOGIN_VERIFY_FAILED_MESSAGE).color("red")
+}
+
 /// Validates handshake and `LoginStart` fields before RSA decryption or Mojang API calls.
 pub(crate) fn validate_login_pre_auth(
     handshake: &Handshake,
@@ -165,9 +181,20 @@ pub(super) async fn handle_login(
         return;
     }
 
+    // Duplicate-login cooldown: a forced `kick_existing` disconnect
+    // rate-limits further logins for this username (see
+    // `DUPLICATE_LOGIN_COOLDOWN`), so repeated logins under a victim's
+    // name cannot keep kicking their session.
+    if state.duplicate_login_cooling_down(&lower_name) {
+        let reason = TextComponent::text("You are already connected to this proxy.").color("red");
+        send_login_disconnect(&mut client, &reason, None).await;
+        return;
+    }
+
     if state.find_player(&identity.username).is_some() {
         if cfg.kick_existing_players {
             state.kick_player(&identity.username, "You logged in from another location.");
+            state.record_duplicate_login_kick(&lower_name);
         } else {
             let reason =
                 TextComponent::text("You are already connected to this proxy.").color("red");
@@ -245,6 +272,11 @@ pub(super) async fn handle_login(
     // deadline (10 s write timeout) or replacement logins at a full
     // server would always lose the race.
     let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    // Poll with a short initial backoff (5 ms, doubling to a 50 ms cap)
+    // instead of a fixed 25 ms: the common case (kicked session frees
+    // the slot almost immediately) claims fast, while a stuck duplicate
+    // does not spin the loop at full rate for the whole 12 s.
+    let mut claim_poll = Duration::from_millis(5);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
@@ -271,11 +303,13 @@ pub(super) async fn handle_login(
             super::RegisterClaim::Duplicate => {
                 if attempt == 1 && cfg.kick_existing_players {
                     state.kick_player(&identity.username, "You logged in from another location.");
+                    state.record_duplicate_login_kick(&lower_name);
                 }
                 if tokio::time::Instant::now() >= claim_deadline {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(claim_poll).await;
+                claim_poll = (claim_poll * 2).min(Duration::from_millis(50));
             }
         }
     }
@@ -1839,17 +1873,18 @@ pub(super) async fn authenticate_online_client(
             )
         })
     };
-    let decrypted_token =
-        token_result.map_err(|_| TextComponent::text("Invalid verify token.").color("red"))?;
-    if decrypted_token.as_slice() != verify_token {
-        return Err(TextComponent::text("Verify token mismatch.").color("red"));
+    // Every decrypt/token failure returns the same generic reason and
+    // the token comparison is constant-time: distinct messages would
+    // let an unauthenticated peer oracle-probe the RSA phase.
+    let decrypted_token = token_result.map_err(|_| login_verify_failed())?;
+    if !constant_time_eq(&decrypted_token, &verify_token) {
+        return Err(login_verify_failed());
     }
 
-    let decrypted_secret =
-        secret_result.map_err(|_| TextComponent::text("Invalid shared secret.").color("red"))?;
+    let decrypted_secret = secret_result.map_err(|_| login_verify_failed())?;
     let secret: [u8; 16] = decrypted_secret
         .try_into()
-        .map_err(|_| TextComponent::text("Shared secret must be 16 bytes.").color("red"))?;
+        .map_err(|_| login_verify_failed())?;
 
     client.enable_encryption(&secret);
 

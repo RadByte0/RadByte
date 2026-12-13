@@ -3467,3 +3467,77 @@ async fn e2e_initial_login_start_carries_verified_identity_uuid() {
         .unwrap();
     assert_eq!(success.uuid, verified_uuid);
 }
+
+#[test]
+fn glist_and_server_list_filter_restricted_servers() {
+    let mut cfg = test_config(None, ForwardingMode::None);
+    cfg.servers
+        .insert("public".into(), "127.0.0.1:25571".parse().unwrap());
+    cfg.servers
+        .insert("vip".into(), "127.0.0.1:25572".parse().unwrap());
+    cfg.restricted_servers
+        .insert("vip".into(), ["vipuser".to_owned()].into_iter().collect());
+    cfg.admins.insert("admin".to_owned());
+
+    let state = ProxyState::new(cfg.clone(), RadonManager::new(), None);
+
+    // Guest: restricted server must not be enumerated.
+    let glist = format_glist_message(&state, "guest", &cfg);
+    assert!(glist.contains("public:"), "guest glist: {glist}");
+    assert!(!glist.contains("vip:"), "guest glist leaks vip: {glist}");
+    let list = format_server_list_message(&state, "guest", Some("public"), &cfg);
+    assert!(list.contains("public*"), "guest list: {list}");
+    assert!(!list.contains("vip"), "guest list leaks vip: {list}");
+
+    // Allowed user and admin see both (admins bypass restricted_servers).
+    for user in ["vipuser", "admin"] {
+        let glist = format_glist_message(&state, user, &cfg);
+        assert!(glist.contains("vip:"), "{user} glist: {glist}");
+        let list = format_server_list_message(&state, user, None, &cfg);
+        assert!(list.contains("vip"), "{user} list: {list}");
+    }
+}
+
+#[test]
+fn duplicate_login_cooldown_blocks_repeat_kicks() {
+    let cfg = test_config(None, ForwardingMode::None);
+    let state = ProxyState::new(cfg, RadonManager::new(), None);
+
+    assert!(!state.duplicate_login_cooling_down("victim"));
+    state.record_duplicate_login_kick("victim");
+    assert!(state.duplicate_login_cooling_down("victim"));
+    assert!(!state.duplicate_login_cooling_down("other"));
+
+    // An expired record no longer cools down (and is dropped on check).
+    {
+        let mut guard = state
+            .duplicate_login_kicks
+            .lock()
+            .expect("duplicate_login_kicks poisoned");
+        guard.insert(
+            "stale".to_owned(),
+            std::time::Instant::now() - DUPLICATE_LOGIN_COOLDOWN - Duration::from_secs(1),
+        );
+    }
+    assert!(!state.duplicate_login_cooling_down("stale"));
+    assert!(
+        state
+            .duplicate_login_kicks
+            .lock()
+            .expect("duplicate_login_kicks poisoned")
+            .get("stale")
+            .is_none()
+    );
+}
+
+#[test]
+fn constant_time_eq_and_generic_login_failure_message() {
+    assert!(constant_time_eq(b"abcd", b"abcd"));
+    assert!(!constant_time_eq(b"abcd", b"abce"));
+    assert!(!constant_time_eq(b"abcd", b"abc"));
+    assert!(!constant_time_eq(b"", b"x"));
+    assert!(constant_time_eq(b"", b""));
+
+    // All RSA decrypt/token failures share this one reason.
+    assert_eq!(LOGIN_VERIFY_FAILED_MESSAGE, "Failed to verify login");
+}

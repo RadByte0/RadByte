@@ -587,7 +587,7 @@ fn read_bounded_snapshot_file(pipe: &str) -> std::io::Result<Vec<u8>> {
 
 /// Verifies a pre-staged launcher update (`<current_exe>.new`) against
 /// its release `.sha256` sidecar, using the tag recorded at staging
-/// time. Missing sidecar (old releases) continues with a warning;
+/// time. Missing/unparsable sidecar fails closed (plan 1.4);
 /// mismatch deletes the staged file and fails closed.
 fn verify_pre_staged_update() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1248,6 +1248,56 @@ fn handle_console_command(cmd: &str, state: &ProxyState) -> bool {
     }
 }
 
+/// Per-peer GameSpy4 challenge tokens: a fresh random token per
+/// challenge request, kept until expiry (the previous deterministic
+/// `secret XOR peer_port` token was predictable for anyone who learned
+/// one token for a port). Bounded: expired entries are evicted on
+/// insert, and the earliest-expiring entry is dropped at the cap.
+struct QueryChallengeStore {
+    entries: std::collections::HashMap<std::net::SocketAddr, (i32, std::time::Instant)>,
+}
+
+const QUERY_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const QUERY_CHALLENGE_MAX_ENTRIES: usize = 1024;
+
+impl QueryChallengeStore {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn issue(&mut self, peer: std::net::SocketAddr, now: std::time::Instant) -> i32 {
+        if self.entries.len() >= QUERY_CHALLENGE_MAX_ENTRIES {
+            self.entries.retain(|_, (_, expiry)| *expiry > now);
+            if self.entries.len() >= QUERY_CHALLENGE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, expiry))| *expiry)
+                    .map(|(peer, _)| *peer)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        let token = rand::random::<i32>();
+        self.entries
+            .insert(peer, (token, now + QUERY_CHALLENGE_TTL));
+        token
+    }
+
+    fn verify(&mut self, peer: std::net::SocketAddr, token: i32, now: std::time::Instant) -> bool {
+        let Some(&(expected, expiry)) = self.entries.get(&peer) else {
+            return false;
+        };
+        if expiry <= now {
+            self.entries.remove(&peer);
+            return false;
+        }
+        crate::proxy::auth::constant_time_eq(&expected.to_be_bytes(), &token.to_be_bytes())
+    }
+}
+
 async fn spawn_query_listener(addr: std::net::SocketAddr, state: Arc<ProxyState>) {
     let Ok(sock) = tokio::net::UdpSocket::bind(addr).await else {
         error!(%addr, "failed to bind GameSpy4 UDP query socket");
@@ -1255,7 +1305,7 @@ async fn spawn_query_listener(addr: std::net::SocketAddr, state: Arc<ProxyState>
     };
     info!(%addr, "GameSpy4 UDP query listener started");
     let mut buf = [0u8; 1024];
-    let challenge_secret = rand::random::<u32>();
+    let mut challenges = QueryChallengeStore::new();
     loop {
         let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
             continue;
@@ -1265,19 +1315,19 @@ async fn spawn_query_listener(addr: std::net::SocketAddr, state: Arc<ProxyState>
         }
         let pkt_type = buf[2];
         let session_id = &buf[3..7];
-        let expected_token = (challenge_secret ^ (peer.port() as u32)) as i32;
         match pkt_type {
             0x09 => {
+                let token = challenges.issue(peer, std::time::Instant::now());
                 let mut out = Vec::with_capacity(20);
                 out.push(0x09);
                 out.extend_from_slice(session_id);
-                out.extend_from_slice(expected_token.to_string().as_bytes());
+                out.extend_from_slice(token.to_string().as_bytes());
                 out.push(0);
                 let _ = sock.send_to(&out, peer).await;
             }
             0x00 if len >= 11 => {
                 let token = i32::from_be_bytes([buf[7], buf[8], buf[9], buf[10]]);
-                if token != expected_token {
+                if !challenges.verify(peer, token, std::time::Instant::now()) {
                     continue;
                 }
                 let cfg = state.current_config();
@@ -1334,6 +1384,59 @@ async fn spawn_query_listener(addr: std::net::SocketAddr, state: Arc<ProxyState>
                 let _ = sock.send_to(&out, peer).await;
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod query_challenge_tests {
+    use super::*;
+
+    fn peer(port: u16) -> std::net::SocketAddr {
+        format!("127.0.0.1:{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn issued_token_verifies_for_issuing_peer_only() {
+        let mut store = QueryChallengeStore::new();
+        let now = std::time::Instant::now();
+        let token = store.issue(peer(40001), now);
+
+        assert!(store.verify(peer(40001), token, now));
+        assert!(!store.verify(peer(40001), token.wrapping_add(1), now));
+        assert!(
+            !store.verify(peer(40002), token, now),
+            "token must not verify from a different peer"
+        );
+    }
+
+    #[test]
+    fn issued_token_expires_after_ttl() {
+        let mut store = QueryChallengeStore::new();
+        let now = std::time::Instant::now();
+        let token = store.issue(peer(40001), now);
+
+        assert!(!store.verify(
+            peer(40001),
+            token,
+            now + QUERY_CHALLENGE_TTL + std::time::Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn store_stays_bounded_and_reissue_replaces() {
+        let mut store = QueryChallengeStore::new();
+        let now = std::time::Instant::now();
+        for i in 0..(QUERY_CHALLENGE_MAX_ENTRIES as u32 + 64) {
+            store.issue(peer(30000 + (i % 4000) as u16), now);
+        }
+        assert!(store.entries.len() <= QUERY_CHALLENGE_MAX_ENTRIES);
+
+        let first = store.issue(peer(40001), now);
+        let second = store.issue(peer(40001), now + std::time::Duration::from_secs(1));
+        assert!(store.verify(peer(40001), second, now));
+        if first != second {
+            assert!(!store.verify(peer(40001), first, now));
         }
     }
 }

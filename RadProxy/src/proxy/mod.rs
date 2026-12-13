@@ -58,7 +58,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use self::auth::{ProxyKeypair, verify_mojang_session};
+use self::auth::{ProxyKeypair, constant_time_eq, verify_mojang_session};
 use self::plugin_msg::{
     BungeeRequest, build_proxy_declare_commands, encode_brand_payload, merge_declare_commands,
     parse_bungee_request, write_bungee_utf,
@@ -181,6 +181,10 @@ pub struct ProxyState {
     status_cache: Mutex<rustc_hash::FxHashMap<i32, Arc<CachedStatus>>>,
     passthrough_cache: Mutex<Option<CachedPassthrough>>,
     backend_probes: login::BackendProbes,
+    /// Lowercased username -> when a `kick_existing` forced disconnect was
+    /// last issued for it. Login attempts inside the cooldown window are
+    /// rejected instead of kicking the live session again (see login.rs).
+    duplicate_login_kicks: Mutex<HashMap<String, Instant>>,
     motd_counter: AtomicU64,
     quiesce_tx: tokio::sync::watch::Sender<bool>,
     upgrade_snapshot_tx:
@@ -225,7 +229,15 @@ impl ProxyState {
             ip_filter,
             radons: ArcSwap::from_pointee(radons),
             keypair,
-            http: reqwest::Client::new(),
+            // Mojang session verification only: never follow redirects
+            // (a compromised/MITM endpoint must not bounce the request
+            // to an internal address) and bound connect + total time.
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("failed to build Mojang session HTTP client"),
             profile_cache: Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
                 cache_dir,
             )),
@@ -239,6 +251,7 @@ impl ProxyState {
             status_cache: Mutex::new(rustc_hash::FxHashMap::default()),
             passthrough_cache: Mutex::new(None),
             backend_probes: login::BackendProbes::default(),
+            duplicate_login_kicks: Mutex::new(HashMap::new()),
             backend_restarting: std::sync::atomic::AtomicBool::new(false),
             motd_counter: AtomicU64::new(0),
             quiesce_tx: tokio::sync::watch::channel(false).0,
@@ -530,6 +543,40 @@ impl ProxyState {
             return true;
         }
         false
+    }
+
+    /// Whether a `kick_existing` forced disconnect was issued for
+    /// `lower_name` within [`DUPLICATE_LOGIN_COOLDOWN`]. Expired entries
+    /// for the queried name are dropped.
+    pub(super) fn duplicate_login_cooling_down(&self, lower_name: &str) -> bool {
+        let mut guard = self
+            .duplicate_login_kicks
+            .lock()
+            .expect("duplicate_login_kicks poisoned");
+        match guard.get(lower_name) {
+            Some(ts) if ts.elapsed() < DUPLICATE_LOGIN_COOLDOWN => true,
+            Some(_) => {
+                guard.remove(lower_name);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Records a `kick_existing` forced disconnect for `lower_name`,
+    /// starting its cooldown window. The map is pruned of expired
+    /// entries once it grows past a bound so a username flood cannot
+    /// grow it without limit.
+    pub(super) fn record_duplicate_login_kick(&self, lower_name: &str) {
+        let now = Instant::now();
+        let mut guard = self
+            .duplicate_login_kicks
+            .lock()
+            .expect("duplicate_login_kicks poisoned");
+        if guard.len() >= 1024 {
+            guard.retain(|_, ts| ts.elapsed() < DUPLICATE_LOGIN_COOLDOWN);
+        }
+        guard.insert(lower_name.to_owned(), now);
     }
 
     /// Kicks all online players (e.g. during graceful proxy shutdown).

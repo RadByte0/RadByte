@@ -63,7 +63,9 @@ impl IpFilter {
     }
 
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnectionGuard> {
-        // Canonicalize so IPv4-mapped IPv6 peers share the IPv4 bucket.
+        // Canonicalize so IPv4-mapped IPv6 peers share the IPv4 bucket
+        // and native IPv6 peers share their /64 bucket (rotation within
+        // one /64 must not reset per-IP limits).
         let ip = crate::config::canonical_ip(ip);
         let max_connections_per_ip = self.max_connections_per_ip.load(Ordering::Relaxed);
         let rate_limit_per_sec = self.rate_limit_per_sec.load(Ordering::Relaxed);
@@ -163,5 +165,41 @@ mod tests {
         // 3rd attempt in same second succeeds, 4th hits rate_limit_per_sec = 3.
         let _g3 = filter.try_acquire(ip).unwrap();
         assert!(filter.try_acquire(ip).is_none());
+    }
+
+    #[test]
+    fn ipv6_addresses_in_same_slash64_share_limits() {
+        // Concurrency cap 1: two different addresses in one /64 share it.
+        let filter = Arc::new(IpFilter::new(1, 0));
+        let a: IpAddr = "2001:db8:1234:5678:9abc:def0:1111:2222".parse().unwrap();
+        let b: IpAddr = "2001:db8:1234:5678:ffff:eeee:3333:4444".parse().unwrap();
+        let _g = filter.try_acquire(a).unwrap();
+        assert!(
+            filter.try_acquire(b).is_none(),
+            "same /64 must share the concurrency bucket"
+        );
+    }
+
+    #[test]
+    fn ipv6_addresses_in_different_slash64_are_independent() {
+        let filter = Arc::new(IpFilter::new(1, 0));
+        let a: IpAddr = "2001:db8:1234:5678:9abc:def0:1111:2222".parse().unwrap();
+        let other: IpAddr = "2001:db8:1234:5679:9abc:def0:1111:2222".parse().unwrap();
+        let _g1 = filter.try_acquire(a).unwrap();
+        let _g2 = filter
+            .try_acquire(other)
+            .expect("different /64 must have its own bucket");
+    }
+
+    #[test]
+    fn ipv4_and_mapped_ipv6_share_bucket() {
+        let filter = Arc::new(IpFilter::new(1, 0));
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+        let _g = filter.try_acquire(v4).unwrap();
+        assert!(filter.try_acquire(mapped).is_none());
+        let _g2 = filter
+            .try_acquire("203.0.113.8".parse().unwrap())
+            .expect("different IPv4 is independent");
     }
 }
