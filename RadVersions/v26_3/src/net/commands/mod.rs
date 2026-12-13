@@ -50,7 +50,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "dimension",
-        min_level: 0,
+        // Plan 6.5: dimension switching without a portal is an operator
+        // action, gated like /tp and /gamemode.
+        min_level: 2,
         description: "Switch dimension (overworld|nether|end)",
     },
     CommandSpec {
@@ -256,14 +258,15 @@ pub(super) fn build_declare_commands_for_level(perm_level: u8) -> DeclareCommand
         nodes[0].children.push(idx);
     }
 
-    push_literal_subcommands(
-        &mut nodes,
-        "dimension",
-        false,
-        &["overworld", "nether", "end"],
-    );
-
     if perm_level >= 2 {
+        // Plan 6.5: /dimension is level-2+ only, like /tp and /gamemode.
+        push_literal_subcommands(
+            &mut nodes,
+            "dimension",
+            false,
+            &["overworld", "nether", "end"],
+        );
+
         push_literal_subcommands(
             &mut nodes,
             "gamemode",
@@ -1029,6 +1032,20 @@ fn try_stage_update(state: &ServerState) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether the unified `/summon` cap is reached (plan 6.7).
+///
+/// Mobs, bosses, and vehicles share the `max_mobs` cap so bosses and
+/// vehicles cannot bypass it. Counts are read sequentially (never
+/// nested) to avoid lock-order issues; the cap is a soft anti-flood
+/// bound, so a concurrent summon may overshoot by a few. Dropped-item
+/// entities are intentionally excluded (separate Phase 8.14 follow-up).
+fn summon_cap_reached(state: &ServerState) -> bool {
+    let mobs = state.entities.read().all_mobs().count();
+    let bosses = state.bosses.read().len();
+    let vehicles = state.vehicles.read().len();
+    mobs + bosses + vehicles >= state.config.max_mobs
+}
+
 async fn handle_server_command_inner(
     state: &ServerState,
     tx: Option<&OutboundSender>,
@@ -1039,9 +1056,10 @@ async fn handle_server_command_inner(
 ) {
     let cmd = raw_cmd.trim();
     if cmd.eq_ignore_ascii_case("help") {
-        let mut cmds = vec!["/help", "/list", "/tps", "/stats", "/dimension", "/lobby"];
+        let mut cmds = vec!["/help", "/list", "/tps", "/stats", "/lobby"];
         if perm_level >= 2 {
             cmds.extend([
+                "/dimension",
                 "/heal",
                 "/summon",
                 "/gamemode",
@@ -1081,23 +1099,21 @@ async fn handle_server_command_inner(
             return;
         }
         if let Some(kind) = MobKind::parse(mob_name) {
-            let spawn_result = {
+            let spawn_result = if summon_cap_reached(state) {
+                None
+            } else {
                 let mut entities = state.entities.write();
-                if entities.all_mobs().count() >= state.config.max_mobs {
-                    None
-                } else {
-                    let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
-                    let pkt = entities
-                        .spawn_mob(
-                            eid,
-                            kind,
-                            state.config.spawn_x + 2.0,
-                            state.config.spawn_y,
-                            state.config.spawn_z + 2.0,
-                        )
-                        .to_spawn_packet_with(&state.registries.entities);
-                    Some((eid, pkt))
-                }
+                let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                let pkt = entities
+                    .spawn_mob(
+                        eid,
+                        kind,
+                        state.config.spawn_x + 2.0,
+                        state.config.spawn_y,
+                        state.config.spawn_z + 2.0,
+                    )
+                    .to_spawn_packet_with(&state.registries.entities);
+                Some((eid, pkt))
             };
             if let Some((eid, spawn_pkt)) = spawn_result {
                 if matches!(kind, MobKind::Villager) {
@@ -1121,45 +1137,59 @@ async fn handle_server_command_inner(
             || mob_name.eq_ignore_ascii_case("ender_dragon")
             || mob_name.eq_ignore_ascii_case("minecraft:ender_dragon")
         {
-            let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
-            let kind = if mob_name.to_ascii_lowercase().contains("dragon") {
-                crate::gameplay::vehicles_bosses::BossKind::EnderDragon
+            if summon_cap_reached(state) {
+                reply_cmd(
+                    tx,
+                    format!("Mob cap reached ({} max mobs).", state.config.max_mobs),
+                );
             } else {
-                crate::gameplay::vehicles_bosses::BossKind::Wither
-            };
-            state.bosses.write().insert(
-                eid,
-                crate::gameplay::vehicles_bosses::BossState::new(
-                    kind,
-                    crate::world::worldgen::DimensionId::Overworld,
-                ),
-            );
-            reply_cmd(tx, format!("Summoned boss {mob_name} (id={eid})."));
+                let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                let kind = if mob_name.to_ascii_lowercase().contains("dragon") {
+                    crate::gameplay::vehicles_bosses::BossKind::EnderDragon
+                } else {
+                    crate::gameplay::vehicles_bosses::BossKind::Wither
+                };
+                state.bosses.write().insert(
+                    eid,
+                    crate::gameplay::vehicles_bosses::BossState::new(
+                        kind,
+                        crate::world::worldgen::DimensionId::Overworld,
+                    ),
+                );
+                reply_cmd(tx, format!("Summoned boss {mob_name} (id={eid})."));
+            }
         } else if mob_name.eq_ignore_ascii_case("boat")
             || mob_name.eq_ignore_ascii_case("oak_boat")
             || mob_name.eq_ignore_ascii_case("minecart")
         {
-            let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
-            let kind = if mob_name.to_ascii_lowercase().contains("minecart") {
-                crate::gameplay::vehicles_bosses::VehicleKind::Minecart
+            if summon_cap_reached(state) {
+                reply_cmd(
+                    tx,
+                    format!("Mob cap reached ({} max mobs).", state.config.max_mobs),
+                );
             } else {
-                crate::gameplay::vehicles_bosses::VehicleKind::Boat
-            };
-            state.vehicles.write().insert(
-                eid,
-                crate::gameplay::vehicles_bosses::VehicleState {
-                    entity_id: eid,
-                    kind,
-                    dimension: crate::world::worldgen::DimensionId::Overworld,
-                    x: state.config.spawn_x + 2.0,
-                    y: state.config.spawn_y,
-                    z: state.config.spawn_z + 2.0,
-                    vx: 0.0,
-                    vz: 0.0,
-                    passenger_id: None,
-                },
-            );
-            reply_cmd(tx, format!("Summoned vehicle {mob_name} (id={eid})."));
+                let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                let kind = if mob_name.to_ascii_lowercase().contains("minecart") {
+                    crate::gameplay::vehicles_bosses::VehicleKind::Minecart
+                } else {
+                    crate::gameplay::vehicles_bosses::VehicleKind::Boat
+                };
+                state.vehicles.write().insert(
+                    eid,
+                    crate::gameplay::vehicles_bosses::VehicleState {
+                        entity_id: eid,
+                        kind,
+                        dimension: crate::world::worldgen::DimensionId::Overworld,
+                        x: state.config.spawn_x + 2.0,
+                        y: state.config.spawn_y,
+                        z: state.config.spawn_z + 2.0,
+                        vx: 0.0,
+                        vz: 0.0,
+                        passenger_id: None,
+                    },
+                );
+                reply_cmd(tx, format!("Summoned vehicle {mob_name} (id={eid})."));
+            }
         } else {
             reply_cmd(
                 tx,
@@ -2033,6 +2063,11 @@ async fn handle_server_command_inner(
     } else if cmd.eq_ignore_ascii_case("dimension")
         || cmd.to_ascii_lowercase().starts_with("dimension ")
     {
+        // Plan 6.5: level-2+ only (same gate as /tp and /gamemode).
+        if perm_level < 2 {
+            reply_cmd(tx, "You do not have permission to use /dimension.".into());
+            return;
+        }
         let Some(sender_tx) = tx else {
             reply_cmd(tx, "Dimension switch is only available to players.".into());
             return;

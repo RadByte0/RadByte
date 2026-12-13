@@ -1641,10 +1641,20 @@ impl ServerState {
 }
 
 /// Handles a single accepted TCP connection to `RadServer`.
-pub async fn handle_connection(
+pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: Arc<ServerState>) {
+    handle_connection_with_login_permit(stream, peer_addr, state, None).await;
+}
+
+/// [`handle_connection`] with an optional login-limiter permit (plan 7.8).
+///
+/// The permit is held only until the play session registers (login
+/// path drops it after registration; status path drops it when the
+/// status exchange finishes) instead of for the whole connection.
+pub async fn handle_connection_with_login_permit(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     state: Arc<ServerState>,
+    login_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let _ = stream.set_nodelay(true);
     let mut read_buf = BytesMut::with_capacity(4096);
@@ -1663,7 +1673,7 @@ pub async fn handle_connection(
     match hs.next_state {
         ConnectionState::Status => handle_status(&mut stream, &mut read_buf, &state).await,
         ConnectionState::Login => {
-            handle_login_and_play(stream, read_buf, peer_addr, &hs, state).await;
+            handle_login_and_play(stream, read_buf, peer_addr, &hs, state, login_permit).await;
         }
         ConnectionState::Handshaking | ConnectionState::Configuration | ConnectionState::Play => {}
     }

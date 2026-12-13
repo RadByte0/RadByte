@@ -2,12 +2,39 @@
 
 use super::*;
 
+/// Generic disconnect reason for pre-auth login failures against
+/// unauthenticated (untrusted) peers (plan 2.9).
+///
+/// Choice: identity from `verify_forwarding` is only *trusted* in
+/// forwarding modes (Legacy/BungeeGuard/Modern). In `None`/offline
+/// direct mode the username is self-asserted, so distinct ban /
+/// whitelist / server-full reasons would be an enumeration oracle for
+/// arbitrary names. Those peers therefore all receive this one reason;
+/// the specific reason is still logged server-side. Trusted
+/// (proxy-verified) identities keep the specific vanilla messages.
+pub(super) const LOGIN_FAILED_REASON: &str = "Login failed.";
+
+/// Constant-time byte-slice equality for secrets (plan 2.8).
+/// Length mismatch returns `false` immediately (token lengths are not
+/// secret); equal-length inputs are compared without early exit.
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 pub(super) async fn handle_login_and_play(
     mut stream: TcpStream,
     mut read_buf: BytesMut,
     peer_addr: SocketAddr,
     hs: &Handshake,
     state: Arc<ServerState>,
+    login_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let cfg = &state.config;
     let login_start = match timeout(
@@ -94,8 +121,15 @@ pub(super) async fn handle_login_and_play(
             };
             (deny_reason, is_op)
         };
-        if let Some(reason) = deny_reason {
-            warn!(%peer_addr, player = %username, %reason, "rejected server login by access control");
+        if let Some(specific_reason) = deny_reason {
+            warn!(%peer_addr, player = %username, reason = %specific_reason, "rejected server login by access control");
+            // Untrusted peers get the generic reason (2.9); trusted
+            // identities keep the specific vanilla message.
+            let reason = if trusted {
+                specific_reason
+            } else {
+                LOGIN_FAILED_REASON
+            };
             let json_reason = TextComponent::text(reason)
                 .to_json()
                 .unwrap_or_else(|_| format!(r#"{{"text":"{reason}"}}"#));
@@ -148,6 +182,7 @@ pub(super) async fn handle_login_and_play(
         properties,
         client_view_distance,
         state,
+        login_permit,
     )
     .await;
 }
@@ -295,7 +330,9 @@ fn parse_legacy_identity(
             serde_json::from_str(props_json).map_err(|_| "Invalid BungeeGuard JSON")?;
         let has_valid_token = props.iter().any(|p| {
             p.get("name").and_then(|v| v.as_str()) == Some("bungeeguard-token")
-                && p.get("value").and_then(|v| v.as_str()) == Some(expected_token)
+                && p.get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| ct_eq(v.as_bytes(), expected_token.as_bytes()))
         });
         if !has_valid_token {
             return Err("Invalid BungeeGuard token");
@@ -495,6 +532,17 @@ mod identity_validation_tests {
         assert!(validate_forwarded_name("player", "Player").is_ok());
         assert!(validate_forwarded_name("Player", "OtherPlayer").is_err());
         assert!(validate_forwarded_name("Player", "Player\n").is_err());
+    }
+
+    #[test]
+    fn ct_eq_matches_only_identical_slices() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"test-key", b"test-key"));
+        assert!(!ct_eq(b"test-key", b"test-keX"));
+        assert!(!ct_eq(b"Xest-key", b"test-key"));
+        assert!(!ct_eq(b"test-key", b"test-ke"));
+        assert!(!ct_eq(b"test-ke", b"test-key"));
+        assert!(!ct_eq(b"", b"x"));
     }
 
     #[test]

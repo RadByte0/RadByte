@@ -983,7 +983,10 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
         let dc = read_typed_packet::<LoginDisconnect>(&mut s, &mut lbuf, 65536)
             .await
             .unwrap();
-        assert!(dc.reason_json.contains("not white-listed"));
+        // Untrusted direct logins get one generic reason (plan 2.9):
+        // the specific cause is logged server-side, not leaked here.
+        assert!(dc.reason_json.contains("Login failed."), "{dc:?}");
+        assert!(!dc.reason_json.contains("not white-listed"));
     }
 
     // 3. Runtime config enforcement: pvp = false, spawn_protection = 5, difficulty = 0 (peaceful)
@@ -1195,19 +1198,21 @@ fn declare_commands_includes_subcommands_suggestions_and_filters_by_permission()
 
     let cmds0 = root_literals(&lvl0);
     assert!(cmds0.contains(&"help".to_owned()));
-    assert!(cmds0.contains(&"dimension".to_owned()));
+    // /dimension requires level >= 2 since plan 6.5 (was level 0).
+    assert!(!cmds0.contains(&"dimension".to_owned()));
     assert!(!cmds0.contains(&"gamemode".to_owned()));
     assert!(!cmds0.contains(&"op".to_owned()));
     assert!(!cmds0.contains(&"stop".to_owned()));
 
-    let dim_children: Vec<String> = lvl0
+    let lvl2_for_dim = commands::build_declare_commands_for_level(2);
+    let dim_children: Vec<String> = lvl2_for_dim
         .nodes
         .iter()
         .find(|n| matches!(&n.kind, CommandNodeKind::Literal { name } if name == "dimension"))
         .unwrap()
         .children
         .iter()
-        .filter_map(|idx| match &lvl0.nodes[idx.0 as usize].kind {
+        .filter_map(|idx| match &lvl2_for_dim.nodes[idx.0 as usize].kind {
             CommandNodeKind::Literal { name } => Some(name.clone()),
             _ => None,
         })
@@ -1216,6 +1221,7 @@ fn declare_commands_includes_subcommands_suggestions_and_filters_by_permission()
 
     let lvl2 = commands::build_declare_commands_for_level(2);
     let cmds2 = root_literals(&lvl2);
+    assert!(cmds2.contains(&"dimension".to_owned()));
     assert!(cmds2.contains(&"gamemode".to_owned()));
     assert!(cmds2.contains(&"give".to_owned()));
     assert!(!cmds2.contains(&"op".to_owned()));
@@ -1258,7 +1264,8 @@ async fn command_suggestions_are_filtered_by_permissions_and_suggest_arguments()
     .await;
     let names0: Vec<&str> = resp0.matches.iter().map(|m| m.text.as_str()).collect();
     assert!(names0.contains(&"help"));
-    assert!(names0.contains(&"dimension"));
+    // /dimension requires level >= 2 since plan 6.5.
+    assert!(!names0.contains(&"dimension"));
     assert!(!names0.contains(&"gamemode"));
     assert!(!names0.contains(&"op"));
     assert!(resp0.matches.iter().all(|m| m.tooltip.is_some()));

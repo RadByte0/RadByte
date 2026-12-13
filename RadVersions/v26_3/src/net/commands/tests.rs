@@ -369,6 +369,88 @@ async fn seed_say_clear_and_kill_commands_enforce_permissions_and_mutate_state()
     );
 }
 
+#[test]
+fn declare_commands_hides_dimension_below_level_two() {
+    // Plan 6.5: /dimension is gated like /tp and /gamemode.
+    let lvl0 = build_declare_commands_for_level(0);
+    assert!(!root_literal_names(&lvl0).contains(&"dimension".to_owned()));
+    let lvl2 = build_declare_commands_for_level(2);
+    assert!(root_literal_names(&lvl2).contains(&"dimension".to_owned()));
+}
+
+#[tokio::test]
+async fn dimension_requires_level_two_and_summon_cap_covers_bosses_and_vehicles() {
+    let mut state = test_server_state();
+    state.config.max_mobs = 1;
+    let (tx, mut rx, _cancel) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
+    let inv = std::sync::Mutex::new(PlayerInventory::new_with_registries(Arc::clone(
+        &state.registries,
+    )));
+    let uuid = Uuid::from_u128(0xD1);
+    {
+        let mut players = state.players.write();
+        players.insert(
+            10,
+            PlayerSession {
+                entity_id: 10,
+                uuid,
+                username: "Tester".into(),
+                properties: Vec::new(),
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                hp: 20.0,
+                food: 20,
+                saturation: 5.0,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                on_ground: true,
+                game_mode: 0,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+                dead: false,
+                fall_start_y: None,
+                pending_teleport_id: None,
+                pending_chunks: std::collections::VecDeque::new(),
+                inventory: Vec::new(),
+                selected_hotbar: 0,
+                open_chest: None,
+                chest_sync_tx: None,
+                pending_keep_alive: None,
+                chunk_batch_state: Default::default(),
+                last_activity: Instant::now(),
+                tx: tx.clone(),
+            },
+        );
+    }
+
+    // Level 0 cannot switch dimension (plan 6.5).
+    handle_server_command(&state, &tx, "Tester", "dimension nether", Some(&inv)).await;
+    assert_eq!(
+        state.players.read()[&10].dimension,
+        crate::world::worldgen::DimensionId::Overworld
+    );
+    assert!(rx.recv().await.is_some());
+
+    // Level 2 can.
+    state.access.write().add_op(None, "Tester".into(), 2);
+    handle_server_command(&state, &tx, "Tester", "dimension nether", Some(&inv)).await;
+    assert_eq!(
+        state.players.read()[&10].dimension,
+        crate::world::worldgen::DimensionId::Nether
+    );
+
+    // Plan 6.7: bosses and vehicles share the max_mobs summon cap.
+    handle_server_command(&state, &tx, "Tester", "summon wither", None).await;
+    assert_eq!(state.bosses.read().len(), 1);
+    handle_server_command(&state, &tx, "Tester", "summon boat", None).await;
+    assert_eq!(state.vehicles.read().len(), 0);
+    handle_server_command(&state, &tx, "Tester", "summon ender_dragon", None).await;
+    assert_eq!(state.bosses.read().len(), 1);
+    handle_server_command(&state, &tx, "Tester", "summon zombie", None).await;
+    assert_eq!(state.entities.read().all_mobs().count(), 0);
+}
+
 #[tokio::test]
 async fn function_command_executes_mcfunction_and_blocks_traversal() {
     let dir = std::env::temp_dir().join(format!(

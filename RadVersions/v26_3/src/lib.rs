@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{SERVER_CONFIG_VERSION, ServerConfig};
 pub use crate::net::tick::{TickHook, TickPhase};
-use crate::net::{ServerState, handle_connection};
+use crate::net::{ServerState, handle_connection_with_login_permit};
 
 async fn shutdown_signal() {
     #[cfg(windows)]
@@ -44,12 +44,15 @@ async fn shutdown_signal() {
 
 /// Bounded limiter for concurrent unfinished connections/logins.
 ///
-/// Each accepted TCP connection must hold a permit for the whole duration of
-/// its [`crate::net::handle_connection`] task (login handshake, status ping,
-/// configuration, and play session). [`LoginLimiter::try_acquire`] never
-/// queues: when no permit is available the accept loop rejects the freshly
-/// accepted stream immediately, bounding slow-loris-style half-open logins
-/// without delaying the accept loop. Permit release is RAII (drop).
+/// Each accepted TCP connection must hold a permit only until its login
+/// finishes: the permit is passed into
+/// [`crate::net::handle_connection_with_login_permit`] and dropped once
+/// the play session registers (status pings drop it when the status
+/// exchange finishes), not held for the whole play session (plan 7.8).
+/// [`LoginLimiter::try_acquire`] never queues: when no permit is
+/// available the accept loop rejects the freshly accepted stream
+/// immediately, bounding slow-loris-style half-open logins without
+/// delaying the accept loop. Permit release is RAII (drop).
 #[derive(Clone, Debug)]
 pub struct LoginLimiter {
     semaphore: Arc<tokio::sync::Semaphore>,
@@ -327,10 +330,16 @@ pub fn run_server_with_tick_hook(
                             };
                             let st = Arc::clone(&state);
                             session_tasks.spawn(async move {
-                                // Held for the whole connection task; RAII
-                                // release admits the next login.
-                                let _login_permit = login_permit;
-                                handle_connection(stream, peer_addr, st).await;
+                                // Held only until login completes (play
+                                // registration drops it; RAII release
+                                // admits the next login).
+                                handle_connection_with_login_permit(
+                                    stream,
+                                    peer_addr,
+                                    st,
+                                    Some(login_permit),
+                                )
+                                .await;
                             });
                         }
                         Err(e) => {
@@ -482,6 +491,22 @@ mod login_limiter_tests {
             .try_acquire()
             .expect("holder admitted after release");
         assert!(limiter.try_acquire().is_none());
+    }
+
+    #[test]
+    fn login_permit_released_at_login_completion_admits_next_holder() {
+        // Plan 7.8: the permit is dropped when login completes (play
+        // registration), so a finished login frees its slot even though
+        // the connection itself stays open for the play session.
+        let limiter = LoginLimiter::new(1);
+        let login_permit = limiter.try_acquire().expect("login admitted");
+        assert!(limiter.try_acquire().is_none());
+
+        drop(login_permit);
+        assert_eq!(limiter.available_permits(), 1);
+        let _next = limiter
+            .try_acquire()
+            .expect("next login admitted after completion release");
     }
 
     #[test]

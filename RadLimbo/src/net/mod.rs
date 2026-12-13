@@ -365,6 +365,20 @@ async fn verify_forwarding(
     }
 }
 
+/// Constant-time byte-slice equality for secrets (plan 2.8).
+/// Length mismatch returns `false` immediately (token lengths are not
+/// secret); equal-length inputs are compared without early exit.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn parse_legacy_handshake(
     server_address: &str,
     required_bungeeguard_token: Option<&str>,
@@ -380,7 +394,9 @@ fn parse_legacy_handshake(
             serde_json::from_str(props_json).map_err(|_| "Invalid BungeeGuard JSON")?;
         let has_valid_token = props.iter().any(|p| {
             p.get("name").and_then(|v| v.as_str()) == Some("bungeeguard-token")
-                && p.get("value").and_then(|v| v.as_str()) == Some(expected_token)
+                && p.get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| ct_eq(v.as_bytes(), expected_token.as_bytes()))
         });
         if !has_valid_token {
             return Err("Invalid BungeeGuard token");
@@ -888,6 +904,17 @@ mod tests;
 mod slot_and_identity_tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn ct_eq_matches_only_identical_slices() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"test-key", b"test-key"));
+        assert!(!ct_eq(b"test-key", b"test-keX"));
+        assert!(!ct_eq(b"Xest-key", b"test-key"));
+        assert!(!ct_eq(b"test-key", b"test-ke"));
+        assert!(!ct_eq(b"test-ke", b"test-key"));
+        assert!(!ct_eq(b"", b"x"));
+    }
 
     #[test]
     fn player_slot_claim_rejects_beyond_max_players() {

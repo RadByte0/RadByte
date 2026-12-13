@@ -188,85 +188,92 @@ async fn step_idle_timeouts_disconnects_only_idle_players() {
     let (tx_idle, mut rx_idle, _cancel_idle) = outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
     let (tx_active, mut rx_active, _cancel_active) =
         outbound_channel(16, MAX_PLAYER_OUTBOUND_BYTES);
-    let mut players = state.players.write();
-    players.insert(
-        1,
-        PlayerSession {
-            entity_id: 1,
-            uuid: Uuid::from_u128(101),
-            username: "IdlePlayer".into(),
-            properties: Vec::new(),
-            x: 0.0,
-            y: 64.0,
-            z: 0.0,
-            yaw: 0.0,
-            pitch: 0.0,
-            hp: 20.0,
-            food: 20,
-            saturation: 5.0,
-            on_ground: true,
-            fall_start_y: None,
-            dead: false,
-            game_mode: 0,
-            dimension: crate::world::worldgen::DimensionId::Overworld,
-            open_chest: None,
-            chest_sync_tx: None,
-            pending_teleport_id: None,
-            pending_keep_alive: None,
-            last_activity: Instant::now() - Duration::from_secs(120),
-            inventory: Vec::new(),
-            selected_hotbar: 0,
-            tx: tx_idle,
-            xp: crate::gameplay::xp::PlayerXpState::default(),
-            chunk_batch_state: ChunkBatchState::default(),
-            pending_chunks: std::collections::VecDeque::new(),
-        },
-    );
-    players.insert(
-        2,
-        PlayerSession {
-            entity_id: 2,
-            uuid: Uuid::from_u128(102),
-            username: "ActivePlayer".into(),
-            properties: Vec::new(),
-            x: 0.0,
-            y: 64.0,
-            z: 0.0,
-            yaw: 0.0,
-            pitch: 0.0,
-            hp: 20.0,
-            food: 20,
-            saturation: 5.0,
-            on_ground: true,
-            fall_start_y: None,
-            dead: false,
-            game_mode: 0,
-            dimension: crate::world::worldgen::DimensionId::Overworld,
-            open_chest: None,
-            chest_sync_tx: None,
-            pending_teleport_id: None,
-            pending_keep_alive: None,
-            last_activity: Instant::now(),
-            inventory: Vec::new(),
-            selected_hotbar: 0,
-            tx: tx_active,
-            xp: crate::gameplay::xp::PlayerXpState::default(),
-            chunk_batch_state: ChunkBatchState::default(),
-            pending_chunks: std::collections::VecDeque::new(),
-        },
-    );
-    drop(players);
+    {
+        let mut players = state.players.write();
+        players.insert(
+            1,
+            PlayerSession {
+                entity_id: 1,
+                uuid: Uuid::from_u128(101),
+                username: "IdlePlayer".into(),
+                properties: Vec::new(),
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                hp: 20.0,
+                food: 20,
+                saturation: 5.0,
+                on_ground: true,
+                fall_start_y: None,
+                dead: false,
+                game_mode: 0,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+                open_chest: None,
+                chest_sync_tx: None,
+                pending_teleport_id: None,
+                pending_keep_alive: None,
+                last_activity: Instant::now() - Duration::from_secs(120),
+                inventory: Vec::new(),
+                selected_hotbar: 0,
+                tx: tx_idle,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
+            },
+        );
+        players.insert(
+            2,
+            PlayerSession {
+                entity_id: 2,
+                uuid: Uuid::from_u128(102),
+                username: "ActivePlayer".into(),
+                properties: Vec::new(),
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                hp: 20.0,
+                food: 20,
+                saturation: 5.0,
+                on_ground: true,
+                fall_start_y: None,
+                dead: false,
+                game_mode: 0,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+                open_chest: None,
+                chest_sync_tx: None,
+                pending_teleport_id: None,
+                pending_keep_alive: None,
+                last_activity: Instant::now(),
+                inventory: Vec::new(),
+                selected_hotbar: 0,
+                tx: tx_active,
+                xp: crate::gameplay::xp::PlayerXpState::default(),
+                chunk_batch_state: ChunkBatchState::default(),
+                pending_chunks: std::collections::VecDeque::new(),
+            },
+        );
+    }
 
     step_idle_timeouts(&state, Duration::from_secs(60)).await;
 
-    let players = state.players.read();
+    // Capture registration state, then drop the read guard before any
+    // further awaits (holding it across them trips clippy and could
+    // contend with the play-loop writers in a real runtime).
+    let (idle_registered, active_registered) = {
+        let players = state.players.read();
+        (players.contains_key(&1), players.contains_key(&2))
+    };
     // Session stays registered (play-loop cleanup removes + saves it);
     // only the transport is dropped here.
     assert!(
-        players.contains_key(&1),
+        idle_registered,
         "idle player stays registered for play-loop cleanup"
     );
-    assert!(players.contains_key(&2), "active player must remain");
+    assert!(active_registered, "active player must remain");
     assert!(
         tokio::time::timeout(Duration::from_secs(2), rx_idle.recv())
             .await

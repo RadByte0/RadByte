@@ -17,6 +17,16 @@ pub(super) async fn handle_container_click(
     open_furnace_pos: &mut Option<(DimensionId, i32, i32, i32)>,
     click: ContainerClick,
 ) {
+    // Dead/spectator actors cannot manipulate containers (plan 6.6,
+    // same predicate as mining/attack guards in play/mod.rs).
+    let actor_inactive = state
+        .players
+        .read()
+        .get(&entity_id)
+        .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
+    if actor_inactive {
+        return;
+    }
     let is_craft3x3 = click.window_id.0 == crate::gameplay::inventory::CRAFTING_WINDOW_ID;
     let is_furnace = click.window_id.0 == crate::gameplay::inventory::FURNACE_WINDOW_ID;
     let cur_dim = state

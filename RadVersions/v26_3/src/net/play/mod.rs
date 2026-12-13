@@ -11,6 +11,51 @@ use super::play_helpers::{
 };
 use super::*;
 
+/// Dead or spectator actors must not attack, feed, drop, or swap offhand
+/// (plan 6.6). Same predicate mining uses (`dead || mode == 3`, where
+/// mode 3 is spectator); a missing session is treated as inactive,
+/// matching mining's `(true, ...)` default.
+fn actor_inactive(dead: bool, game_mode: u8) -> bool {
+    dead || game_mode == 3
+}
+
+/// Re-verifies ban/whitelist at play registration (plan 2.13), mirroring
+/// the login-time checks in `net/login.rs`. Returns `(is_op, deny_reason)`.
+/// Untrusted identities get the generic reason (plan 2.9); trusted ones
+/// keep the specific vanilla message. The caller must hold the access
+/// read guard across the players-lock insert so a ban applied during
+/// Configuration cannot slip between this check and registration.
+fn registration_access_recheck(
+    access: &AccessControl,
+    username: &str,
+    player_uuid: Uuid,
+    trusted: bool,
+    is_config_admin: bool,
+) -> (bool, Option<&'static str>) {
+    let perm_level = if is_config_admin {
+        4
+    } else {
+        access.op_level_for_identity(username, Some(player_uuid), trusted)
+    };
+    let is_op = perm_level > 0;
+    let specific_reason = if access.is_banned(username) {
+        Some("You are banned from this server.")
+    } else if !access.is_allowed_by_whitelist_identity(username, Some(player_uuid), is_op, trusted)
+    {
+        Some("You are not white-listed on this server!")
+    } else {
+        None
+    };
+    let deny_reason = specific_reason.map(|reason| {
+        if trusted {
+            reason
+        } else {
+            super::LOGIN_FAILED_REASON
+        }
+    });
+    (is_op, deny_reason)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_play(
     stream: TcpStream,
@@ -21,6 +66,7 @@ pub(super) async fn run_play(
     properties: Vec<GameProfileProperty>,
     client_view_distance: Option<i32>,
     state: Arc<ServerState>,
+    login_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let cfg = &state.config;
     let mut effective_view_distance = client_view_distance
@@ -435,14 +481,33 @@ pub(super) async fn run_play(
     // Atomic registration claim computed under the players write lock
     // below: login-time checks alone are TOCTOU (concurrent logins can
     // both pass during the configuration phase).
-    let is_op = state.permission_level(&username, Some(player_uuid)).await > 0;
+    //
+    // Plan 2.13: re-verify ban/whitelist here too — a ban applied during
+    // Configuration must block registration. The access read guard is
+    // held across the players insert (lock order access -> players,
+    // matching `enforce_whitelist_online`), so a concurrent ban writer
+    // cannot slip between the recheck and the insert.
     let max_players = usize::try_from(cfg.max_players).unwrap_or(usize::MAX);
     let mut registration_reject: Option<&'static str> = None;
     {
+        // Scoped so the non-Send access guard is dropped at the end of
+        // this block (which contains no awaits) before any later await.
+        let trusted = state.trusts_forwarded_identity();
+        let is_config_admin = state.config.admins.contains(&username.to_ascii_lowercase());
+        let access_guard = state.access.read();
+        let (is_op, access_reject) = registration_access_recheck(
+            &access_guard,
+            &username,
+            player_uuid,
+            trusted,
+            is_config_admin,
+        );
         let mut players = state.players.write();
         // Decide the claim BEFORE any tab-list/spawn broadcasts, so a
         // rejected login never ghosts itself to existing clients.
-        if players.values().any(|p| p.uuid == player_uuid) {
+        if let Some(reason) = access_reject {
+            registration_reject = Some(reason);
+        } else if players.values().any(|p| p.uuid == player_uuid) {
             registration_reject = Some("A connection with this account is already on the server.");
         } else if players.len() >= max_players && !is_op {
             registration_reject = Some("The server is full!");
@@ -551,6 +616,11 @@ pub(super) async fn run_play(
         writer_task.abort();
         return;
     }
+
+    // Plan 7.8: the login limiter permit bounded only the unfinished
+    // login; registration is complete, so release it now instead of
+    // holding it for the whole play session.
+    drop(login_permit);
 
     // Dispatch join hook after player registration with loaded stats so teleport/kick actions apply.
     {
@@ -850,13 +920,14 @@ pub(super) async fn run_play(
             }
         } else if frame.id == rad_core::packet::play::Interact::ID {
             if let Ok(interact) = frame.decode_as::<rad_core::packet::play::Interact>() {
-                let (cur_dim, game_mode) = {
+                let (cur_dim, game_mode, actor_dead) = {
                     let players = state.players.read();
                     players
                         .get(&entity_id)
-                        .map_or((crate::world::worldgen::DimensionId::Overworld, 0), |p| {
-                            (p.dimension, p.game_mode)
-                        })
+                        .map_or(
+                            (crate::world::worldgen::DimensionId::Overworld, 0, true),
+                            |p| (p.dimension, p.game_mode, p.dead),
+                        )
                 };
                 let slot_idx = if interact.hand.0 == 1 {
                     45usize
@@ -865,6 +936,7 @@ pub(super) async fn run_play(
                 };
                 let held_id = inventory.lock().unwrap().slots[slot_idx].item_id;
                 if held_id > 0
+                    && !actor_inactive(actor_dead, game_mode)
                     && let Some(item_name) = state.registries.item_name_by_id(held_id)
                 {
                     let fed = {
@@ -909,8 +981,17 @@ pub(super) async fn run_play(
                 }
             }
         } else if frame.id == Attack::ID {
+            // Dead/spectator actors cannot attack (plan 6.6); covers both
+            // the mob and PvP branches below.
+            let attacker_inactive = state
+                .players
+                .read()
+                .get(&entity_id)
+                .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
             let target_id = frame.decode_as::<Attack>().ok().map(|a| a.entity_id.0);
-            if let Some(target_id) = target_id {
+            if !attacker_inactive
+                && let Some(target_id) = target_id
+            {
                 let cur_dim = state
                     .players
                     .read()
@@ -1201,10 +1282,18 @@ pub(super) async fn run_play(
             }
         } else if frame.id == PlayerAction::ID {
             if let Ok(action) = frame.decode_as::<PlayerAction>() {
-                if action.status.0 == 6 {
+                // Dead/spectator actors cannot drop items or swap offhand
+                // (plan 6.6). Mining statuses (0..=2) keep their existing
+                // handling below, which already checks `dead`/mode.
+                let actor_now_inactive = state
+                    .players
+                    .read()
+                    .get(&entity_id)
+                    .is_none_or(|p| actor_inactive(p.dead, p.game_mode));
+                if action.status.0 == 6 && !actor_now_inactive {
                     inventory.lock().unwrap().swap_offhand();
                     sync_player_inventory(&state, entity_id, &inventory, &tx).await;
-                } else if action.status.0 == 3 || action.status.0 == 4 {
+                } else if (action.status.0 == 3 || action.status.0 == 4) && !actor_now_inactive {
                     let full_stack = action.status.0 == 3;
                     let maybe_drop = inventory
                         .lock()
@@ -2226,6 +2315,60 @@ fn random_block_drop_spawn(pos: BlockPos, tick_count: u64, entity_id: i32) -> ([
 #[cfg(test)]
 mod block_drop_tests {
     use super::*;
+
+    #[test]
+    fn dead_or_spectator_actor_cannot_interact() {
+        // Plan 6.6 predicate shared by attack/feed/drop/offhand guards.
+        assert!(actor_inactive(true, 0));
+        assert!(actor_inactive(true, 1));
+        assert!(actor_inactive(false, 3));
+        assert!(actor_inactive(true, 3));
+        assert!(!actor_inactive(false, 0));
+        assert!(!actor_inactive(false, 1));
+    }
+
+    #[test]
+    fn registration_recheck_blocks_ban_and_whitelist_changes() {
+        // Plan 2.13: a ban/whitelist change applied after the login-time
+        // check (e.g. during Configuration) must block registration.
+        let uuid = Uuid::from_u128(7);
+
+        let mut banned = AccessControl::default();
+        banned.banned.insert("eve".to_owned());
+        let (is_op, reason) = registration_access_recheck(&banned, "Eve", uuid, true, false);
+        assert!(!is_op);
+        assert_eq!(reason, Some("You are banned from this server."));
+        // Untrusted identity collapses to the generic reason (plan 2.9).
+        let (_, reason) = registration_access_recheck(&banned, "Eve", uuid, false, false);
+        assert_eq!(reason, Some("Login failed."));
+
+        let mut whitelist_only = AccessControl {
+            whitelist_enabled: true,
+            ..Default::default()
+        };
+        let (_, reason) = registration_access_recheck(&whitelist_only, "Eve", uuid, true, false);
+        assert_eq!(reason, Some("You are not white-listed on this server!"));
+
+        whitelist_only.add_whitelist(None, "Eve".to_owned());
+        let (_, reason) = registration_access_recheck(&whitelist_only, "Eve", uuid, true, false);
+        assert_eq!(reason, None);
+
+        // Operators bypass the whitelist recheck.
+        let mut op_access = AccessControl {
+            whitelist_enabled: true,
+            ..Default::default()
+        };
+        op_access.add_op(None, "Eve".to_owned(), 2);
+        let (is_op, reason) = registration_access_recheck(&op_access, "Eve", uuid, true, false);
+        assert!(is_op);
+        assert_eq!(reason, None);
+
+        // Config admins count as ops even without an op entry.
+        let open = AccessControl::default();
+        let (is_op, reason) = registration_access_recheck(&open, "Eve", uuid, false, true);
+        assert!(is_op);
+        assert_eq!(reason, None);
+    }
 
     #[test]
     fn block_drop_spawn_stays_within_vanilla_scatter_bounds() {
