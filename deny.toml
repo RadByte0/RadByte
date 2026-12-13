@@ -1,6 +1,5 @@
-# cargo-deny configuration.
-# NOTE: unvalidated at commit time (no cargo-deny binary available in the
-# authoring environment) - run `cargo deny check` before relying on it in CI.
+# cargo-deny configuration. Validated locally with
+# `cargo deny check` (cargo-deny 0.22.3, 2026-12-13).
 # License allowlist derived from `cargo metadata` output for the locked
 # dependency graph: the sole-license cases that must be allowed are
 # webpki-roots (CDLA-Permissive-2.0) and subtle (BSD-3-Clause); all other
@@ -8,9 +7,16 @@
 
 [advisories]
 yanked = "deny"
+# url 2.5.9 (fix for RUSTSEC-2026-0592) requires a newer rustc than
+# the pinned 1.100.1 toolchain, so it cannot be selected yet. Our
+# code never calls Url::origin() (or quirks::origin) on untrusted
+# input - reqwest URLs are hardcoded GitHub/Mojang endpoints.
+# Revisit when the toolchain pin moves past 1.100.1.
+ignore = [
+    { id = "RUSTSEC-2026-0592", reason = "url 2.5.9 needs newer rustc than pinned 1.100.1; Url::origin() is never called on untrusted input (hardcoded reqwest endpoints only); revisit on toolchain bump" },
+]
 
 [licenses]
-unlicensed = "deny"
 allow = [
     "MIT",
     "Apache-2.0",
@@ -24,8 +30,6 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
 ]
-copyleft = "warn"
-
 [bans]
 multiple-versions = "warn"
-highlight = "recent"
+highlight = "all"

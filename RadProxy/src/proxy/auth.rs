@@ -3,7 +3,7 @@
 use rad_core::error::{Error, Result};
 use rad_core::packet::login::GameProfileProperty;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -37,7 +37,10 @@ pub struct ProxyKeypair {
 impl ProxyKeypair {
     /// Generates a fresh 1024-bit RSA keypair (standard size for Minecraft protocol).
     pub fn generate() -> Result<Self> {
-        let mut rng = rand::thread_rng();
+        // rsa 0.10 requires a rand_core 0.10 TryCryptoRng; the
+        // workspace rand 0.8 ThreadRng no longer implements it, and
+        // rand_core 0.10 ships no OsRng — getrandom's SysRng does.
+        let mut rng = getrandom::SysRng;
         let private_key = RsaPrivateKey::new(&mut rng, 1024)
             .map_err(|e| Error::Crypto(format!("RSA keygen failed: {e}")))?;
         let public_key_der = private_key
