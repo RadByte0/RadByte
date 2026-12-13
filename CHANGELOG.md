@@ -9,13 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [0.17.1] — 2026-12-13
+
+### Added
+
 - `rad-tools radon keygen|pack|sign|verify` for generating Ed25519 signer keys, packing `.radon` packages, signing them (v1 -> v2 upgrade), and verifying signatures/content digests against trusted signer keys.
+- `radon-compat-horizon` crate: an optional, clean-room source-level shim for porting Horizon server mods to RadON WASM guests (see the crate docs).
 
 ### Changed
 
 - Release integrity now ships a single `SHA256SUMS` manifest instead of per-asset `.sha256` sidecars. Auto-update and the Pterodactyl eggs verify the exact asset entry and fail closed on a missing manifest/entry or digest mismatch; tags `<= 0.17.0` keep the legacy sidecar fallback and `>= 0.17.1` require the manifest. An optional `SHA256SUMS.sig` (Ed25519 over the manifest) is published when a release signing key is configured.
+- **Worldgen: ~44× faster seeded generation** (`seeded_vanilla_overworld` 98.6 ms → ~2.23 ms per chunk). Y-independent 2D noise (continentalness/erosion/weirdness splines) is computed once per column instead of 384 times; the 3D blended offset samples a 5×49×5 lattice with trilinear interpolation (bit-identical at grid points); density caches (`FlatCache`/`Cache2D`/`CacheOnce`) are lock-free per-thread/per-chunk instead of process-wide `RwLock`s; the 4×4×96 biome grid is built once per chunk; surface rules pre-resolve noise/factories and `BiomeIs` sets; `Aquifer` borrows via `Cow` with no per-chunk deep clones. Determinism/oracle tests unchanged.
+- **Chunk streaming and joining are asynchronous.** Join waves and dimension switches generate via `generate_wave_async` off the world lock and encode through `ChunkPacketCache`; player movement validates read-only first and only escalates to a world write on a cache miss (the world guard always drops before `players.write`). Default chunk cache raised 256 → 1024 (a vd=10 player alone needs 441 chunks).
+- **`RadProxy` hot path**: one `FramePeeker` per direction (reusable `flate2::Decompress`, ID-first 5-byte inflate, zero-copy when no prefix is needed), lazy `EncryptedStream` pending hash (computed only when a drain stays pending), no empty writes, read-buffer reserve, batch-level rate refill, timer-free fast write path, cache-line padded hot metrics, `InstancePre` + one shared radon `Engine`, `Arc<str>` radon config.
+- **AES-CFB8 encryption** uses a runtime-detected AES-NI path (x86_64) with a `u128`-IV portable fallback: ~10.6 µs vs ~19.1 µs per KiB. The cipher state's `Debug` is redacted and key/IV are volatile-zeroed on drop.
+- **NBT decoding** charges a 16 MiB per-document allocation budget; **frame decoding** preallocates at most 16 KiB regardless of the claimed data length.
 
 ### Fixed
+
+- **Chunk packet order**: `ChunkBatchStart` is now emitted before `LevelChunkWithLight` packets and `ChunkBatchFinished { batch_size }` after them (join, background streamer, dimension switch); the empty 0-byte `post_batch` is gone.
+- **Security: `.radon` package id path traversal** (`id = "../server"` could read `server.toml` secrets via `radonfigs/<name>.toml`). Package ids are now validated as 1..=64 ASCII `[A-Za-z0-9_-]` on decode and encode, re-checked by the loader, and radonfig reads are size-capped.
+- **Security: `NativeServerRadon` data race** between concurrent players sharing per-call state (`entity_id`, actions, broadcast count). Call context is now thread-local with an RAII guard; native handles reject null pointers; shadow libraries live in a private `0o700` directory next to `radons/` (no shared `/tmp` TOCTOU); wasm files are read with `File::take`.
+- **Hot-upgrade**: the upgrade token is 128 random bits from `getrandom` instead of time-derived splitmix; adopted sessions are re-checked against live bans/maintenance/whitelist (with handshake timeout) before registration and are distributed round-robin across worker threads on Unix.
+- **Auto-update**: magic is validated on the temp file before renaming over the previous valid binary; refused (downgrade/missing) staged updates are deleted; the manual version-library staging path is anti-downgrade gated and verified against the new release sidecar.
+- **`compat-horizon`**: now compiles and passes tests against the real `radbyte` WASM import module/signatures, with corrected `flow_to_action` mapping.
 
 ## [0.17.0] — 2026-12-13
 

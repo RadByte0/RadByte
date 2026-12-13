@@ -124,7 +124,7 @@ and off) needs a lib target extracted from the binary crate — tracked as a
 Phase 8 follow-up (plan item 0.2). The existing
 `examples/status_load_bench.rs` load example is unchanged.
 
-## Local smoke results (2026-12-13, not a formal baseline)
+## Local smoke results (2026-12-13, `v0.17.1`, not a formal baseline)
 
 Machine: AMD Ryzen 9 9900X3D (Windows, `x86_64`), rustc 1.100.1.
 Commands: the smoke commands above (`--sample-size 10 --measurement-time 2
@@ -132,22 +132,27 @@ Commands: the smoke commands above (`--sample-size 10 --measurement-time 2
 magnitude sanity values from a shared dev machine; use the CI artifacts
 for regression comparisons.
 
-| Bench | Median |
-| --- | --- |
-| `generate_chunk/flat_column` | ~113 ns |
-| `generate_chunk/seeded_vanilla_overworld` | ~141 ms |
-| `generate_chunk/seeded_worldgen_overworld` | ~795 µs |
-| `to_packet/clean_flat_column` | ~179 µs |
-| `to_packet/dirty_flat_column` | ~216 µs |
-| `to_packet/seeded_column` | ~478 µs |
-| `to_packet/wire_encode_seeded_packet` | ~4.1 µs |
-| `tick/worldsim_step_in_area_idle` | ~12 ns |
-| `tick/entities_tick_in_area_100_zombies` | ~78 µs |
-| `peek_raw_frame/id_uncompressed` | ~6 ns |
-| `peek_raw_frame/id_compressed_1kb` | ~1.2 µs |
-| `peek_raw_frame/prefix512_compressed_1kb` | ~1.6 µs |
+| Bench | Median (`v0.17.1`) | Previous (`v0.17.0`) |
+| --- | --- | --- |
+| `generate_chunk/flat_column` | ~49 ns | ~113 ns |
+| `generate_chunk/seeded_vanilla_overworld` | **~2.23 ms** | ~98.6 ms |
+| `generate_chunk/seeded_worldgen_overworld` | ~516 µs | ~515 µs |
+| `to_packet/clean_flat_column` | ~86 µs | ~88 µs |
+| `to_packet/dirty_flat_column` | ~134 µs | ~136 µs |
+| `to_packet/seeded_column` | ~304 µs | ~305 µs |
+| `to_packet/wire_encode_seeded_packet` | ~1.9 µs | ~3.7 µs |
+| `tick/worldsim_step_in_area_idle` | ~9.8 ns | ~12 ns |
+| `tick/entities_tick_in_area_100_zombies` | **~30.2 µs** | ~65.6 µs |
+| `peek_raw_frame/id_uncompressed` | ~4.6 ns | ~6.8 ns |
+| `peek_raw_frame/id_compressed_1kb` | **~377 ns** | ~864 ns |
+| `peek_raw_frame/prefix512_compressed_1kb` | ~850 ns | ~1.72 µs |
+| `crypto/aes_cfb8_encrypt_1kb` | **~10.6 µs** | ~19.1 µs |
+| `crypto/aes_cfb8_decrypt_1kb` | ~4.8 µs | ~7.8 µs |
 
-The seeded vanilla generator at ~141 ms/chunk stands out against the
-~0.8 ms fallback generator; that gap is a known starting point for the
-worldgen performance work (Phase 8), now measurable per-change via the
-`generate_chunk` group.
+The seeded vanilla generator dropped from ~98.6 ms to ~2.23 ms per chunk
+(~44×) in `v0.17.1` after hoisting the Y-independent 2D noise out of the
+per-block loop, lattice-interpolating the 3D blended offset, moving the
+density caches to lock-free per-thread storage, and pre-resolving surface
+rules. `seeded_worldgen_overworld` (the hand-written fallback generator) is
+unchanged by design. Chunk packet field order and the worldgen output values
+are byte-identical to `v0.17.0` (determinism/oracle tests unchanged).
