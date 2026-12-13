@@ -18,7 +18,7 @@ radon-abi = { path = "../RadON/abi" }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
 rand.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
-rustc-hash = "2"
+rustc-hash.workspace = true
 rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,4 +34,11 @@ wasmi.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "proxy_hot_path"
+harness = false

@@ -28,7 +28,7 @@ tracing = { workspace = true, optional = true }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 cfb8.workspace = true

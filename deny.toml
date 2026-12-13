@@ -1,0 +1,31 @@
+# cargo-deny configuration.
+# NOTE: unvalidated at commit time (no cargo-deny binary available in the
+# authoring environment) - run `cargo deny check` before relying on it in CI.
+# License allowlist derived from `cargo metadata` output for the locked
+# dependency graph: the sole-license cases that must be allowed are
+# webpki-roots (CDLA-Permissive-2.0) and subtle (BSD-3-Clause); all other
+# non-MIT/Apache-2.0 crates reach an allowed license through an OR branch.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+unlicensed = "deny"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unlicense",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+copyleft = "warn"
+
+[bans]
+multiple-versions = "warn"
+highlight = "recent"

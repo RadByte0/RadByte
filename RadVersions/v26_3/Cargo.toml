@@ -15,8 +15,8 @@ default = []
 [dependencies]
 bytes = { workspace = true }
 flate2 = { workspace = true }
-parking_lot = "0.5"
-rustc-hash = "2"
+parking_lot.workspace = true
+rustc-hash.workspace = true
 rad-api = { path = "../../RadAPI", features = ["v1"] }
 rad-core = { path = "../../RadCore", default-features = false, features = ["updater"] }
 rad-version = { path = "../common", default-features = false }
@@ -32,3 +32,10 @@ uuid = { workspace = true }
 wasmi = { workspace = true }
 sha2 = { workspace = true }
 reqwest = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "chunk_bench"
+harness = false
