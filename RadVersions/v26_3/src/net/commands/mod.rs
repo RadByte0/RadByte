@@ -1982,7 +1982,12 @@ async fn handle_server_command_inner(
         }
         let reloaded = crate::radon::ServerRadonManager::load_dir(std::path::Path::new("radons"));
         let radon_count = reloaded.list().len();
+        // Keep the world's worldgen guests in sync with the reloaded
+        // radon set (freshly generated chunks pick the new registry up
+        // via `prepare_generation`).
+        let reloaded_worldgen = reloaded.worldgen_registry();
         *state.radons.write() = reloaded;
+        state.world.write().set_worldgen_guests(reloaded_worldgen);
         let loaded_recipes = {
             let world = state.world.read();
             world

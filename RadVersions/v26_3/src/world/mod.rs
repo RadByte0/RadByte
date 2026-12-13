@@ -397,6 +397,10 @@ pub struct WorldState {
     /// workers share one instance instead of rebuilding noise/density state
     /// per chunk. Guarded by a short-lived mutex; never held during generation.
     generator_cache: Mutex<GeneratorCache>,
+    /// Registered WASM worldgen guests (Stage 2b-2), shared with
+    /// generation handles. `None` (the default, and whenever the
+    /// registry is empty) keeps generation byte-identical to vanilla.
+    worldgen_guests: Option<Arc<crate::radon::WorldgenGuestRegistry>>,
     /// Framed chunk packets shared across players (plan 8.10), handed to
     /// streamers via [`Self::packet_cache_arc`]. Interior-locked so packet
     /// encoding never holds the world lock; cleared wholesale when columns
@@ -551,6 +555,7 @@ impl WorldState {
             generator: worldgen::WorldGenerator::Flat,
             datapack_path: default_datapack_path(),
             generator_cache: Mutex::new(GeneratorCache::default()),
+            worldgen_guests: None,
             packet_cache: Arc::new(anvil::ChunkPacketCache::new()),
         }
     }
@@ -599,6 +604,26 @@ impl WorldState {
         }
         self.packet_cache.clear();
         self
+    }
+
+    /// Registers WASM worldgen guests whose buffers may overwrite
+    /// freshly generated (never disk-loaded) chunk columns after
+    /// vanilla generation. An empty registry is stored as `None`, so
+    /// the default no-guest path stays byte-identical. Also used by
+    /// the radon reload path to swap in freshly detected guests.
+    #[must_use]
+    pub fn with_worldgen_guests(
+        mut self,
+        registry: Arc<crate::radon::WorldgenGuestRegistry>,
+    ) -> Self {
+        self.set_worldgen_guests(registry);
+        self
+    }
+
+    /// Replaces the registered WASM worldgen guests (see
+    /// [`Self::with_worldgen_guests`]).
+    pub fn set_worldgen_guests(&mut self, registry: Arc<crate::radon::WorldgenGuestRegistry>) {
+        self.worldgen_guests = (!registry.is_empty()).then_some(registry);
     }
 
     /// Generates or loads a chunk packet for the requested dimension.
@@ -1081,7 +1106,9 @@ impl WorldState {
             generator: self.generator,
             palette: self.worldgen_palette,
             provider: self.registries.provider().clone(),
+            registries: Arc::clone(&self.registries),
             vanilla,
+            worldgen: self.worldgen_guests.clone(),
         }
     }
 
@@ -1636,7 +1663,15 @@ pub struct GenerationHandles {
     generator: worldgen::WorldGenerator,
     palette: Option<worldgen::WorldgenPalette>,
     provider: Arc<dyn rad_core::registry_provider::RegistryProvider>,
+    /// Full registries for validating worldgen-guest block states via
+    /// `block_by_state_ref` (the provider alone would lose the
+    /// memoized-cache fast path).
+    registries: Arc<Version26_3Registries>,
     vanilla: Option<CachedVanillaGenerator>,
+    /// WASM worldgen guests applied to freshly generated columns
+    /// (never to disk-loaded ones); `None` keeps vanilla output
+    /// byte-identical.
+    worldgen: Option<Arc<crate::radon::WorldgenGuestRegistry>>,
 }
 
 impl GenerationHandles {
@@ -1648,7 +1683,7 @@ impl GenerationHandles {
     #[must_use]
     pub fn load_or_generate(&self, cx: i32, cz: i32) -> (ChunkColumn, bool) {
         let Some(base_dir) = self.world_dir.as_deref() else {
-            return (self.default_chunk(cx, cz), false);
+            return (self.generate_fresh_chunk(cx, cz), false);
         };
         let dir = dimension_dir_for(base_dir, self.dim);
         let provider_ref = self.provider.as_ref();
@@ -1665,7 +1700,7 @@ impl GenerationHandles {
                     }
                 }
             }
-            Ok(None) => (self.default_chunk(cx, cz), false),
+            Ok(None) => (self.generate_fresh_chunk(cx, cz), false),
             Err(_) => {
                 warn!(
                     dim = ?self.dim,
@@ -1732,6 +1767,96 @@ impl GenerationHandles {
             return cached.generate(cx, cz);
         }
         default_chunk_uncached(self.generator, self.palette, self.dim, cx, cz)
+    }
+
+    /// Generates a brand-new column: vanilla first, then the optional
+    /// WASM worldgen guest overwrite. Disk-loaded and protected
+    /// placeholder columns never pass through here.
+    fn generate_fresh_chunk(&self, cx: i32, cz: i32) -> ChunkColumn {
+        self.apply_worldgen_guest(self.default_chunk(cx, cz), cx, cz)
+    }
+
+    /// Lets a registered WASM worldgen guest overwrite the block
+    /// states of a freshly vanilla-generated column (Stage 2b-2 MVP
+    /// semantics: biomes, structures, and other vanilla inputs stand;
+    /// only block states are replaced).
+    ///
+    /// The guest buffer is section-major — index
+    /// `((y-min_y) << 8) | ((z&15) << 4) | (x&15)` over
+    /// `min_y..min_y+height` — matching `ChunkSection`'s
+    /// `(y << 8) | (z << 4) | x` indexing within each 16x16x16 section
+    /// (see `anvil/mod.rs`), so each guest section copies verbatim into
+    /// the column's section window for this dimension. Sections
+    /// outside the window are untouched. Every distinct state in the
+    /// buffer is validated via `block_by_state_ref`; any invalid
+    /// state declines the whole chunk. Decline, trap, timeout, and
+    /// invalid buffers all keep the vanilla column unchanged — guest
+    /// failures can never fail generation.
+    fn apply_worldgen_guest(&self, mut col: ChunkColumn, cx: i32, cz: i32) -> ChunkColumn {
+        let Some(registry) = &self.worldgen else {
+            return col;
+        };
+        if registry.is_empty() {
+            return col;
+        }
+        let seed = match self.generator {
+            worldgen::WorldGenerator::Seeded(seed) => seed,
+            worldgen::WorldGenerator::Flat => 0,
+        };
+        let min_y = self.dim.min_y();
+        let height = self.dim.height();
+        let Some(blocks) = registry.generate_chunk_blocks(
+            Arc::clone(&self.provider),
+            cx,
+            cz,
+            seed,
+            self.dim.type_id(),
+            min_y,
+            height,
+        ) else {
+            return col;
+        };
+        let expected = (16usize * 16) * usize::try_from(height).unwrap_or(0);
+        if blocks.len() != expected {
+            return col;
+        }
+        // Validate every distinct state once (chunk buffers typically
+        // hold a handful of distinct states, so this stays cheap).
+        let mut seen: FxHashSet<u16> = FxHashSet::default();
+        for &state in &blocks {
+            if seen.insert(state) && self.registries.block_by_state_ref(state).is_none() {
+                registry.note_invalid_blocks(cx, cz, state);
+                return col;
+            }
+        }
+        // Bulk-write the guest sections directly (no per-block
+        // revision churn), collapsing uniform sections.
+        let window = ChunkColumn::section_range_for(min_y, height);
+        let section_count = (height / 16) as usize;
+        for offset in 0..section_count {
+            let Some(sec_idx) = window.start.checked_add(offset) else {
+                break;
+            };
+            let guest = &blocks[offset * 4096..(offset + 1) * 4096];
+            let Some(sec) = col.sections.get_mut(sec_idx) else {
+                break;
+            };
+            *sec = if guest.iter().all(|&state| state == guest[0]) {
+                anvil::ChunkSection::Uniform(guest[0])
+            } else {
+                match guest.try_into() {
+                    Ok(arr) => anvil::ChunkSection::Blocks(Box::new(arr)),
+                    Err(_) => break,
+                }
+            };
+        }
+        // Replicate `set_block`'s invalidation exactly once for the
+        // whole overwrite: preserved vanilla light no longer describes
+        // these blocks.
+        col.vanilla_light = None;
+        col.dirty = true;
+        col.revision = col.revision.wrapping_add(1);
+        col
     }
 }
 
@@ -2634,6 +2759,157 @@ mod tests {
         println!(
             "GENERATOR_CACHE_BENCH: construct_25x={construct_elapsed:?} palette_25x={palette_elapsed:?} cached_2x25_chunks={cached_total:?} uncached_2x25_chunks={uncached_total:?} speedup={:.2}x",
             uncached_total.as_secs_f64() / cached_total.as_secs_f64()
+        );
+    }
+
+    /// World (flat generator, synthetic registries) with one hand-built
+    /// WASM worldgen guest registered.
+    fn world_with_worldgen_guest(
+        kind: crate::radon::WorldgenTestGuest,
+        limits: rad_core::wasm_host::WasmLimits,
+    ) -> (WorldState, Arc<Version26_3Registries>) {
+        let regs = test_registries();
+        let registry = crate::radon::WorldgenGuestRegistry::from_wasm_bytes_with_limits(
+            "wg-test",
+            &crate::radon::worldgen_test_guest_wasm(kind),
+            limits,
+        )
+        .expect("hand-built worldgen guest must register");
+        let world =
+            WorldState::new_with_registries(None, Arc::clone(&regs)).with_worldgen_guests(registry);
+        (world, regs)
+    }
+
+    fn vanilla_checkpoint(dim: worldgen::DimensionId, cx: i32, cz: i32) -> Vec<u8> {
+        let world = WorldState::new_with_registries(None, test_registries());
+        let (col, _) = world.prepare_generation(dim).load_or_generate(cx, cz);
+        let mut bytes = Vec::new();
+        col.encode_raw_checkpoint(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn empty_worldgen_registry_keeps_generation_handles_guest_free() {
+        let world = WorldState::new_with_registries(None, test_registries())
+            .with_worldgen_guests(Arc::new(crate::radon::WorldgenGuestRegistry::new()));
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+        assert!(
+            handles.worldgen.is_none(),
+            "an empty registry must not engage the guest path at all"
+        );
+    }
+
+    #[test]
+    fn worldgen_guest_overwrites_fresh_chunk_blocks() {
+        let (world, regs) = world_with_worldgen_guest(
+            crate::radon::WorldgenTestGuest::FillFloor,
+            rad_core::wasm_host::WasmLimits::worldgen(),
+        );
+        let bedrock = regs.blocks.bedrock.default_state;
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+        assert!(handles.worldgen.is_some());
+
+        // Single-chunk path (load_or_generate).
+        let (col, protected) = handles.load_or_generate(0, 0);
+        assert!(!protected);
+        assert_eq!(col.get_block(0, -64, 0), bedrock, "guest floor at min_y");
+        assert_eq!(col.get_block(15, -64, 15), bedrock);
+        // Vanilla flat terrain has solid state 1 in section 1 (y=-48);
+        // the guest buffer overwrites it with air.
+        assert_eq!(col.get_block(0, -48, 0), 0, "guest air above the floor");
+        assert!(col.dirty, "bulk overwrite marks the column dirty once");
+        assert_eq!(
+            col.revision, 1,
+            "bulk overwrite bumps revision exactly once"
+        );
+        assert!(col.vanilla_light.is_none());
+
+        // Rayon batch path goes through the same hook.
+        let generated = handles.generate(vec![(1, 0)]);
+        assert_eq!(generated.len(), 1);
+        let (cx, cz, batch_col, protected) = &generated[0];
+        assert_eq!((*cx, *cz), (1, 0));
+        assert!(!*protected);
+        assert_eq!(batch_col.get_block(0, -64, 0), bedrock);
+        assert_eq!(batch_col.get_block(0, -48, 0), 0);
+    }
+
+    #[test]
+    fn worldgen_guest_decline_keeps_vanilla_chunk() {
+        let (world, _) = world_with_worldgen_guest(
+            crate::radon::WorldgenTestGuest::FillFloor,
+            rad_core::wasm_host::WasmLimits::worldgen(),
+        );
+        // The guest declines every dimension except the Overworld.
+        let handles = world.prepare_generation(worldgen::DimensionId::Nether);
+        let (col, protected) = handles.load_or_generate(0, 0);
+        assert!(!protected);
+        assert_eq!(col.revision, 0, "decline must not touch the column");
+        assert!(!col.dirty);
+        let mut bytes = Vec::new();
+        col.encode_raw_checkpoint(&mut bytes);
+        assert_eq!(
+            bytes,
+            vanilla_checkpoint(worldgen::DimensionId::Nether, 0, 0),
+            "declined chunk must be byte-identical to vanilla"
+        );
+    }
+
+    #[test]
+    fn worldgen_guest_invalid_state_declines_whole_chunk() {
+        let (world, _) = world_with_worldgen_guest(
+            crate::radon::WorldgenTestGuest::FillInvalid,
+            rad_core::wasm_host::WasmLimits::worldgen(),
+        );
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+        let (col, _) = handles.load_or_generate(0, 0);
+        assert_eq!(col.revision, 0);
+        let mut bytes = Vec::new();
+        col.encode_raw_checkpoint(&mut bytes);
+        assert_eq!(
+            bytes,
+            vanilla_checkpoint(worldgen::DimensionId::Overworld, 0, 0),
+            "a buffer with an invalid state must keep the vanilla chunk"
+        );
+    }
+
+    #[test]
+    fn trapping_worldgen_guest_falls_back_and_next_chunk_still_generates() {
+        // Short per-chunk budget so the infinite-loop guest traps fast.
+        let limits = rad_core::wasm_host::WasmLimits::new(
+            rad_core::wasm_host::WORLDGEN_FUEL_PER_CHUNK,
+            rad_core::wasm_host::WasmLimits::DEFAULT_MAX_MEMORY_BYTES,
+            std::time::Duration::from_millis(150),
+        );
+        let (world, _) = world_with_worldgen_guest(crate::radon::WorldgenTestGuest::Trap, limits);
+        let handles = world.prepare_generation(worldgen::DimensionId::Overworld);
+
+        let started = std::time::Instant::now();
+        let (col, _) = handles.load_or_generate(0, 0);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "trapping guest must be cut off promptly, took {elapsed:?}"
+        );
+        assert_eq!(col.revision, 0, "trapped chunk keeps vanilla untouched");
+        let mut bytes = Vec::new();
+        col.encode_raw_checkpoint(&mut bytes);
+        assert_eq!(
+            bytes,
+            vanilla_checkpoint(worldgen::DimensionId::Overworld, 0, 0)
+        );
+
+        // The trapped instance was discarded from the pool; the next
+        // chunk rebuilds (and traps again, promptly) instead of
+        // serving a poisoned instance.
+        let started = std::time::Instant::now();
+        let (next, _) = handles.load_or_generate(1, 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let mut bytes = Vec::new();
+        next.encode_raw_checkpoint(&mut bytes);
+        assert_eq!(
+            bytes,
+            vanilla_checkpoint(worldgen::DimensionId::Overworld, 1, 0)
         );
     }
 }

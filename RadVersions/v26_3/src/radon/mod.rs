@@ -155,8 +155,10 @@ pub trait ServerRadon: Send + Sync {
     /// Called once per server tick (`20 TPS`).
     fn on_server_tick(&self, _tick: u64, _actions: &mut Vec<ServerCommandAction>) {}
 }
+use rad_core::registry_provider::RegistryProvider;
 use rad_core::wasm_host::{
-    WasmLimits, WasmResourceLimiter, prepare_hook_store, read_guest_str, write_guest_str,
+    WasmLimits, WasmResourceLimiter, WorldgenHostState, build_worldgen_linker, call_worldgen_chunk,
+    prepare_hook_store, probe_worldgen_module, read_guest_str, write_guest_str,
 };
 use tracing::{info, warn};
 use wasmtime::{Caller, Engine, Linker, Module, Store};
@@ -445,7 +447,10 @@ pub struct WasmServerRadon {
     /// the host boundary (see [`Self::with_registries`]).
     registries: Option<Arc<Version26_3Registries>>,
     engine: Engine,
-    module: Module,
+    /// `Arc`-shared so the same module can also register as a worldgen
+    /// guest (the worldgen pool keys instances by `Arc::as_ptr` and the
+    /// registry keeps the `Arc` alive for the manager's lifetime).
+    module: Arc<Module>,
     /// Host-function linker built once at load (plan item 8.18);
     /// `instantiate` takes `&self`, so per-hook rebuilds (6 func_wrap
     /// registrations) were pure waste. Mirrors the proxy host.
@@ -485,7 +490,7 @@ impl WasmServerRadon {
             capabilities,
             registries: None,
             engine,
-            module,
+            module: Arc::new(module),
             linker,
         })
     }
@@ -882,10 +887,217 @@ impl ServerRadon for WasmServerRadon {
     }
 }
 
+/// One registered WASM worldgen guest: its compiled module plus the
+/// minimal worldgen linker (only `rad_resolve_block`) and per-chunk
+/// budgets. Instances themselves live in the thread-local pool in
+/// `rad_core::wasm_host`, keyed by `Arc::as_ptr(module)`.
+pub struct WorldgenGuestEntry {
+    name: String,
+    module: Arc<Module>,
+    engine: Engine,
+    linker: Linker<WorldgenHostState>,
+    limits: WasmLimits,
+    /// Rate-limited failure logging: only the first trap/fuel/epoch
+    /// failure per guest is warned (generation is parallel across many
+    /// chunks, so per-chunk warns would flood the log).
+    failure_warned: std::sync::atomic::AtomicBool,
+}
+
+/// Registry of WASM worldgen guests detected at load time.
+///
+/// A `.wasm` radon registers here when probing a throwaway instance
+/// against the minimal worldgen linker shows the
+/// `radon_worldgen_chunk` export (see
+/// [`rad_core::wasm_host::probe_worldgen_module`]); the same file still
+/// loads as a hook radon through the normal path. Generation tries
+/// guests in registration order — the first filled buffer wins;
+/// declines and failures fall through to the next guest, then to
+/// vanilla.
+#[derive(Default)]
+pub struct WorldgenGuestRegistry {
+    entries: std::sync::RwLock<Vec<Arc<WorldgenGuestEntry>>>,
+    /// Warn-once latch for invalid block states in guest buffers
+    /// (reported by the worldgen hook in `world/mod.rs`).
+    invalid_warned: std::sync::atomic::AtomicBool,
+}
+
+impl WorldgenGuestRegistry {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether no worldgen guest is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of registered worldgen guests.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Probes `module` as a worldgen guest with the default worldgen
+    /// budgets ([`WasmLimits::worldgen`]) and registers it on success.
+    /// Returns whether the module registered. Modules without the
+    /// chunk export are ordinary hook radons (`false`, no log);
+    /// modules that export it but cannot instantiate against the
+    /// minimal linker log a warning and stay hook-only.
+    pub fn register_module(
+        &self,
+        name: impl Into<String>,
+        module: Arc<Module>,
+        engine: Engine,
+    ) -> bool {
+        self.register_module_with_limits(name, module, engine, WasmLimits::worldgen())
+    }
+
+    /// Like [`Self::register_module`] with explicit per-chunk budgets
+    /// (used by tests to keep trapping guests prompt).
+    pub fn register_module_with_limits(
+        &self,
+        name: impl Into<String>,
+        module: Arc<Module>,
+        engine: Engine,
+        limits: WasmLimits,
+    ) -> bool {
+        let name = name.into();
+        let linker = build_worldgen_linker(&engine);
+        match probe_worldgen_module(&module, &engine, &linker, &limits) {
+            Ok(true) => {
+                self.entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::new(WorldgenGuestEntry {
+                        name,
+                        module,
+                        engine,
+                        linker,
+                        limits,
+                        failure_warned: std::sync::atomic::AtomicBool::new(false),
+                    }));
+                true
+            }
+            Ok(false) => false,
+            Err(reason) => {
+                warn!(
+                    radon = %name,
+                    %reason,
+                    "module exports radon_worldgen_chunk but is not registered as a worldgen guest"
+                );
+                false
+            }
+        }
+    }
+
+    /// Compiles `wasm_bytes` and registers the module as a worldgen
+    /// guest with default budgets. Returns the one-guest registry on
+    /// success, `None` when the module is not a usable worldgen guest
+    /// (tests and embedding hosts).
+    #[must_use]
+    pub fn from_wasm_bytes(name: impl Into<String>, wasm_bytes: &[u8]) -> Option<Arc<Self>> {
+        Self::from_wasm_bytes_with_limits(name, wasm_bytes, WasmLimits::worldgen())
+    }
+
+    /// Like [`Self::from_wasm_bytes`] with explicit per-chunk budgets.
+    #[must_use]
+    pub(crate) fn from_wasm_bytes_with_limits(
+        name: impl Into<String>,
+        wasm_bytes: &[u8],
+        limits: WasmLimits,
+    ) -> Option<Arc<Self>> {
+        let engine = limits.engine().ok()?;
+        let module = Arc::new(Module::new(&engine, wasm_bytes).ok()?);
+        let registry = Arc::new(Self::new());
+        registry
+            .register_module_with_limits(name, module, engine, limits)
+            .then_some(registry)
+    }
+
+    /// Asks each registered guest for one chunk column, in
+    /// registration order. Returns the first filled buffer; `None`
+    /// when every guest declines or fails (the caller keeps vanilla).
+    /// Failures warn once per guest (see [`WorldgenGuestEntry`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chunk_blocks(
+        &self,
+        provider: Arc<dyn RegistryProvider>,
+        cx: i32,
+        cz: i32,
+        seed: i64,
+        dimension: i32,
+        min_y: i32,
+        height: i32,
+    ) -> Option<Vec<u16>> {
+        let entries: Vec<Arc<WorldgenGuestEntry>> = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for entry in &entries {
+            match call_worldgen_chunk(
+                &entry.module,
+                &entry.engine,
+                &entry.linker,
+                provider.clone(),
+                &entry.limits,
+                cx,
+                cz,
+                seed,
+                dimension,
+                min_y,
+                height,
+            ) {
+                Ok(Some(blocks)) => return Some(blocks),
+                Ok(None) => {}
+                Err(reason) => {
+                    if !entry
+                        .failure_warned
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        warn!(
+                            radon = %entry.name,
+                            cx, cz, dimension,
+                            %reason,
+                            "worldgen guest failed; keeping vanilla chunk (further failures for this guest are not logged)"
+                        );
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Warns once per registry that a guest buffer contained a block
+    /// state unknown to the registries (the whole chunk is declined).
+    pub(crate) fn note_invalid_blocks(&self, cx: i32, cz: i32, state: u16) {
+        if !self
+            .invalid_warned
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            warn!(
+                cx,
+                cz,
+                state,
+                "worldgen guest buffer contains an invalid block state; declining the whole chunk (further invalid buffers are not logged)"
+            );
+        }
+    }
+}
+
 /// Manages all registered native and `.wasm` [`ServerRadon`] plugins.
 #[derive(Default)]
 pub struct ServerRadonManager {
     radons: Vec<Arc<dyn ServerRadon>>,
+    /// Worldgen guests detected among the loaded `.wasm` radons
+    /// (shared with `WorldState` at `ServerState` construction).
+    worldgen: Arc<WorldgenGuestRegistry>,
 }
 
 impl ServerRadonManager {
@@ -924,6 +1136,17 @@ impl ServerRadonManager {
                 let config_str = fs::read_to_string(config).unwrap_or_default();
                 match WasmServerRadon::from_bytes_with_config(name, &bytes, config_str) {
                     Ok(radon) => {
+                        // Worldgen detection: probe a throwaway instance
+                        // against the minimal worldgen linker. A hit
+                        // registers the same module as a worldgen guest;
+                        // hook loading below is unaffected either way.
+                        if mgr.worldgen.register_module(
+                            name,
+                            Arc::clone(&radon.module),
+                            radon.engine.clone(),
+                        ) {
+                            info!(radon = name, "registered WASM radon as worldgen guest");
+                        }
                         info!(radon = name, "loaded WASM server radon");
                         mgr.register(Arc::new(radon));
                     }
@@ -937,8 +1160,21 @@ impl ServerRadonManager {
     }
 
     /// Registers a native or WASM [`ServerRadon`].
+    ///
+    /// Note: worldgen detection runs in [`Self::load_dir`] where the
+    /// concrete `WasmServerRadon` is still available before boxing;
+    /// radons registered pre-boxed through this method are hook-only
+    /// unless their caller also registers the module with
+    /// [`WorldgenGuestRegistry::register_module`].
     pub fn register(&mut self, radon: Arc<dyn ServerRadon>) {
         self.radons.push(radon);
+    }
+
+    /// Shared worldgen-guest registry detected during [`Self::load_dir`]
+    /// (handed to `WorldState` by `ServerState` construction).
+    #[must_use]
+    pub fn worldgen_registry(&self) -> Arc<WorldgenGuestRegistry> {
+        Arc::clone(&self.worldgen)
     }
 
     /// Returns the names of all loaded server Radons.
@@ -1048,6 +1284,166 @@ impl ServerRadonManager {
     fn _allow_const_check() -> i32 {
         ACTION_ALLOW
     }
+}
+
+/// Which hand-built worldgen guest [`worldgen_test_guest_wasm`] builds.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorldgenTestGuest {
+    /// Declines non-Overworld dimensions; otherwise fills the floor
+    /// section with `minecraft:bedrock` resolved via `rad_resolve_block`
+    /// and air above.
+    FillFloor,
+    /// Like [`WorldgenTestGuest::FillFloor`] but writes state `-1`
+    /// (0xFFFF) instead of the resolved bedrock, so the host must
+    /// decline the whole chunk as invalid.
+    FillInvalid,
+    /// `radon_worldgen_chunk` loops forever calling `rad_resolve_block`.
+    Trap,
+}
+
+/// Hand-built `wasm32` worldgen guest binary for tests (no `wat`
+/// feature needed): imports only `radbyte.rad_resolve_block`, exports
+/// the three worldgen functions plus memory (4 pages, buffer at 1024),
+/// and resolves `"minecraft:bedrock"` via a data segment at offset 0.
+#[cfg(test)]
+pub(crate) fn worldgen_test_guest_wasm(kind: WorldgenTestGuest) -> Vec<u8> {
+    fn leb128(mut value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn sleb128(mut value: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            let sign_bit_set = byte & 0x40 != 0;
+            if (value == 0 && !sign_bit_set) || (value == -1 && sign_bit_set) {
+                out.push(byte);
+                return out;
+            }
+            byte |= 0x80;
+            out.push(byte);
+        }
+    }
+
+    fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+        out.push(id);
+        out.extend_from_slice(&leb128(body.len() as u32));
+        out.extend_from_slice(body);
+    }
+
+    fn chunk_body(kind: WorldgenTestGuest) -> Vec<u8> {
+        let mut body = Vec::new();
+        if kind == WorldgenTestGuest::Trap {
+            body.push(0x00); // locals: none
+            body.extend_from_slice(&[
+                0x03, 0x40, // loop
+                0x41, 0x00, 0x41, 17, 0x10, 0x00, // resolve(0, 17)
+                0x1A, // drop
+                0x0C, 0x00, // br loop
+                0x0B, // end loop
+                0x41, 1, 0x0B,
+            ]);
+            return body;
+        }
+        body.extend_from_slice(&[0x01, 0x03, 0x7F]); // 3 i32 locals (idx 6,7,8)
+        // if dimension(3) != 0 { return 0 }
+        body.extend_from_slice(&[
+            0x20, 3, 0x41, 0x00, 0x47, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B,
+        ]);
+        // bedrock(8) = rad_resolve_block(0, 17)
+        body.extend_from_slice(&[0x41, 0x00, 0x41, 17, 0x10, 0x00, 0x21, 8]);
+        // if bedrock < 0 { return 0 }
+        body.extend_from_slice(&[
+            0x20, 8, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B,
+        ]);
+        if kind == WorldgenTestGuest::FillInvalid {
+            // bedrock = -1 (writes 0xFFFF via i32.store16)
+            body.extend_from_slice(&[0x41, 0x7F, 0x21, 8]);
+        }
+        // global height = param 5; total(6) = height << 8; i(7) = 0
+        body.extend_from_slice(&[0x20, 5, 0x24, 0x00]);
+        body.extend_from_slice(&[0x20, 5, 0x41, 8, 0x74, 0x21, 6]);
+        body.extend_from_slice(&[0x41, 0x00, 0x21, 7]);
+        // block { loop { if i >=u total break; ...; i++; br loop } }
+        body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        body.extend_from_slice(&[0x20, 7, 0x20, 6, 0x4F, 0x0D, 0x01]);
+        // addr = 1024 + i*2
+        body.push(0x41);
+        body.extend_from_slice(&sleb128(1024));
+        body.extend_from_slice(&[0x20, 7, 0x41, 2, 0x6C, 0x6A]);
+        // value = i <u 256 ? bedrock : 0
+        body.extend_from_slice(&[0x20, 7]);
+        body.push(0x41);
+        body.extend_from_slice(&sleb128(256));
+        body.extend_from_slice(&[0x49, 0x04, 0x7F, 0x20, 8, 0x05, 0x41, 0x00, 0x0B]);
+        // i32.store16(align=1, offset=0); i++; br loop
+        body.extend_from_slice(&[0x3B, 0x01, 0x00]);
+        body.extend_from_slice(&[0x20, 7, 0x41, 1, 0x6A, 0x21, 7, 0x0C, 0x00]);
+        body.extend_from_slice(&[0x0B, 0x0B]); // end loop, end block
+        body.extend_from_slice(&[0x41, 1, 0x0B]);
+        body
+    }
+
+    let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    push_section(
+        &mut out,
+        1,
+        &[
+            3, 0x60, 2, 0x7F, 0x7F, 1, 0x7F, 0x60, 6, 0x7F, 0x7F, 0x7E, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+            0x60, 0, 1, 0x7F,
+        ],
+    );
+    let mut imp = vec![1, 7];
+    imp.extend_from_slice(b"radbyte");
+    imp.push(17);
+    imp.extend_from_slice(b"rad_resolve_block");
+    imp.extend_from_slice(&[0x00, 0x00]);
+    push_section(&mut out, 2, &imp);
+    push_section(&mut out, 3, &[3, 1, 2, 2]);
+    push_section(&mut out, 5, &[1, 0, 4]);
+    push_section(&mut out, 6, &[1, 0x7F, 0x01, 0x41, 0x00, 0x0B]);
+    let mut exp = vec![4];
+    exp.push(6);
+    exp.extend_from_slice(b"memory");
+    exp.extend_from_slice(&[0x02, 0x00]);
+    exp.push(20);
+    exp.extend_from_slice(b"radon_worldgen_chunk");
+    exp.extend_from_slice(&[0x00, 0x01]);
+    exp.push(21);
+    exp.extend_from_slice(b"radon_worldgen_blocks");
+    exp.extend_from_slice(&[0x00, 0x02]);
+    exp.push(25);
+    exp.extend_from_slice(b"radon_worldgen_blocks_len");
+    exp.extend_from_slice(&[0x00, 0x03]);
+    push_section(&mut out, 7, &exp);
+    let blocks_body = [0x00, 0x41, 0x80, 0x08, 0x0B]; // i32.const 1024 (sleb)
+    let len_body = [0x00, 0x23, 0x00, 0x41, 8, 0x74, 0x0B]; // global.get 0 << 8
+    let chunk = chunk_body(kind);
+    let mut code = vec![3];
+    code.extend_from_slice(&leb128(chunk.len() as u32));
+    code.extend_from_slice(&chunk);
+    code.extend_from_slice(&leb128(blocks_body.len() as u32));
+    code.extend_from_slice(&blocks_body);
+    code.extend_from_slice(&leb128(len_body.len() as u32));
+    code.extend_from_slice(&len_body);
+    push_section(&mut out, 10, &code);
+    let mut data = vec![1, 0x00, 0x41, 0x00, 0x0B, 17];
+    data.extend_from_slice(b"minecraft:bedrock");
+    push_section(&mut out, 11, &data);
+    out
 }
 
 /// Reads a `.wasm` radon file, rejecting files over [`WASM_MAX_FILE_BYTES`]
@@ -1816,5 +2212,53 @@ mod tests {
                 state_id: u16::try_from(valid_state).unwrap(),
             }]
         );
+    }
+
+    #[test]
+    fn worldgen_registry_probes_and_registers_guests() {
+        // A module exporting radon_worldgen_chunk (and importing only
+        // rad_resolve_block) registers as a worldgen guest.
+        let registry = WorldgenGuestRegistry::from_wasm_bytes(
+            "wg-fill",
+            &worldgen_test_guest_wasm(WorldgenTestGuest::FillFloor),
+        )
+        .expect("fill guest must register");
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_empty());
+
+        // A plain hook radon (no worldgen export) does not register,
+        // and neither does a guest importing hook-only host functions
+        // even if it exported the chunk function (probe instantiate
+        // fails against the minimal linker).
+        assert!(WorldgenGuestRegistry::from_wasm_bytes("wg-hook", &minimal_test_wasm()).is_none());
+        assert!(WorldgenGuestRegistry::new().is_empty());
+    }
+
+    #[test]
+    fn load_dir_detects_worldgen_guests_without_breaking_hooks() {
+        let dir = std::env::temp_dir().join(format!(
+            "radbyte_server_worldgen_load_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("wg-guest.wasm"),
+            worldgen_test_guest_wasm(WorldgenTestGuest::FillFloor),
+        )
+        .unwrap();
+        fs::write(dir.join("hook-only.wasm"), minimal_test_wasm()).unwrap();
+
+        let mgr = ServerRadonManager::load_dir(&dir);
+        let mut names = mgr.list();
+        names.sort_unstable();
+        assert_eq!(names, vec!["hook-only", "wg-guest"]);
+        assert_eq!(
+            mgr.worldgen_registry().len(),
+            1,
+            "only the module exporting radon_worldgen_chunk registers as worldgen"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

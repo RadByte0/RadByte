@@ -51,8 +51,8 @@
 //! declaring an over-cap initial memory fails instantiation, as before.
 //!
 //! ## Instance pooling decision (plan item 8.18)
-//! Stores/instances are deliberately **not** pooled. Both hosts cache the
-//! compiled `wasmtime::Module`, the `wasmtime::Engine`, and the
+//! Hook stores/instances are deliberately **not** pooled. Both hosts cache
+//! the compiled `wasmtime::Module`, the `wasmtime::Engine`, and the
 //! `wasmtime::Linker` once at load (the expensive compile/link steps), and
 //! create a fresh `Store` + `Instance` per hook call. Pooling a store across
 //! calls would leak guest globals/memory between hooks — the current
@@ -60,14 +60,28 @@
 //! `start` section runs per hook as guests expect (wasmtime's
 //! `Linker::instantiate` executes the start section like wasmi's former
 //! `InstancePre::start`). `Store::new` is cheap relative to instantiation;
-//! the linker/module caching above is the accepted reuse win. `TypedFunc`
-//! values cannot be cached across calls because they borrow the per-call
-//! `Store`.
+//! the linker/module caching above is the accepted reuse win.
+//!
+//! The one exception is **worldgen guests** (Stage 2b-2): filling a chunk
+//! touches ~98k blocks per call, so a purpose-built thread-local instance
+//! pool ([`call_worldgen_chunk`]) keeps one `Store` + `Instance` (and its
+//! cached `TypedFunc`s) per worker thread per worldgen module. Worldgen
+//! exports are pure functions of their arguments plus the guest's own
+//! buffer, so cross-call state leakage is a documented part of the ABI
+//! (guests cache `rad_resolve_block` results in statics); a trap, fuel or
+//! epoch failure discards the pooled instance instead of reusing it.
 
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use wasmtime::{Caller, Config, Engine, EngineWeak, Extern, ResourceLimiter, Store};
+use wasmtime::{
+    Caller, Config, Engine, EngineWeak, Extern, Instance, Linker, Memory, Module, ResourceLimiter,
+    Store, TypedFunc,
+};
+
+use crate::registry_provider::RegistryProvider;
 
 /// Maximum `.wasm` file size accepted by the loaders (`32 MiB`).
 pub const MAX_WASM_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -91,6 +105,32 @@ pub const MAX_TABLES: usize = 4;
 /// Maximum guest linear memories per store (historical value; multi-memory
 /// modules are rejected at compile time by [`WasmLimits::engine_config`]).
 pub const MAX_MEMORIES: usize = 2;
+
+/// Fuel budget for one worldgen chunk call. Filling the largest chunk
+/// (`16 * 384 * 16 = 98,304` blocks) with simple guest loops costs a few
+/// million instructions; `200M` leaves generous headroom (roughly
+/// 2,000 fuel per block) for noise/density-style guests while staying a
+/// finite deterministic bound. The wall-clock epoch deadline
+/// ([`WORLDGEN_WALL_CLOCK`]) is the primary bound in practice.
+pub const WORLDGEN_FUEL_PER_CHUNK: u64 = 200_000_000;
+/// Wall-clock budget for one worldgen chunk call, enforced as an epoch
+/// deadline. Chunk generation runs on background rayon workers outside
+/// the tick loop, so `2s` per chunk is affordable where the `50ms` hook
+/// budget would starve real generators.
+pub const WORLDGEN_WALL_CLOCK: Duration = Duration::from_secs(2);
+
+/// Guest export: `radon_worldgen_chunk(cx, cz, seed, dimension, min_y,
+/// height) -> i32` (`1` = buffer filled, `0` = decline).
+pub const WORLDGEN_CHUNK_EXPORT: &str = "radon_worldgen_chunk";
+/// Guest export: `radon_worldgen_blocks() -> i32` (pointer to the guest's
+/// flat `u16` buffer, element `((y-min_y) << 8) | ((z&15) << 4) | (x&15)`).
+pub const WORLDGEN_BLOCKS_EXPORT: &str = "radon_worldgen_blocks";
+/// Guest export: `radon_worldgen_blocks_len() -> i32` (element count; must
+/// equal `16 * height * 16`).
+pub const WORLDGEN_BLOCKS_LEN_EXPORT: &str = "radon_worldgen_blocks_len";
+/// Host import (module `"radbyte"`): `rad_resolve_block(name_ptr, name_len)
+/// -> i32` resolving a block name to its default state ID, or `-1`.
+pub const WORLDGEN_RESOLVE_BLOCK_IMPORT: &str = "rad_resolve_block";
 
 /// Sandbox limits for WASM radon guests: fuel per hook, memory cap, and the
 /// wall-clock (epoch deadline) budget.
@@ -138,6 +178,18 @@ impl WasmLimits {
             Self::DEFAULT_FUEL_PER_HOOK,
             Self::DEFAULT_MAX_MEMORY_BYTES,
             SERVER_HOOK_WALL_CLOCK,
+        )
+    }
+
+    /// Limits for one worldgen chunk call: [`WORLDGEN_FUEL_PER_CHUNK`]
+    /// fuel and a [`WORLDGEN_WALL_CLOCK`] epoch deadline (see the
+    /// constants for the budget rationale).
+    #[must_use]
+    pub const fn worldgen() -> Self {
+        Self::new(
+            WORLDGEN_FUEL_PER_CHUNK,
+            Self::DEFAULT_MAX_MEMORY_BYTES,
+            WORLDGEN_WALL_CLOCK,
         )
     }
 
@@ -335,6 +387,310 @@ where
     store.epoch_deadline_trap();
     store.set_epoch_deadline(epoch_ticks_for(limits.wall_clock));
     Ok(())
+}
+
+/// Per-call host state for a pooled worldgen guest instance.
+///
+/// `provider` answers the one worldgen host function
+/// (`rad_resolve_block`); it is refreshed on every pooled call so a
+/// re-registered registry provider takes effect without rebuilding the
+/// instance. `None` (the throwaway registration probe) resolves every
+/// name to `-1`.
+pub struct WorldgenHostState {
+    /// Registry provider behind `rad_resolve_block`, when threaded in.
+    pub provider: Option<Arc<dyn RegistryProvider>>,
+    /// Wasmtime resource limiter for this guest's store.
+    pub resource_limiter: WasmResourceLimiter,
+}
+
+impl WorldgenHostState {
+    /// Builds host state around `provider` with default resource caps.
+    #[must_use]
+    pub fn new(provider: Option<Arc<dyn RegistryProvider>>, limits: &WasmLimits) -> Self {
+        Self {
+            provider,
+            resource_limiter: limits.resource_limiter(),
+        }
+    }
+}
+
+/// Builds the minimal linker for worldgen guest instances: only
+/// `radbyte.rad_resolve_block(name_ptr: i32, name_len: i32) -> i32` is
+/// registered (resolving via the host state's registry provider
+/// `block_by_name` -> `default_state`, or `-1` when unknown / no provider
+/// is threaded in). Worldgen guests importing any other host function
+/// fail instantiation against this linker, which the registration probe
+/// treats as "not a worldgen guest" (their hook exports, if any, still
+/// load through the version host's full hook linker).
+#[must_use]
+pub fn build_worldgen_linker(engine: &Engine) -> Linker<WorldgenHostState> {
+    let mut linker = Linker::<WorldgenHostState>::new(engine);
+    let _ = linker.func_wrap(
+        "radbyte",
+        WORLDGEN_RESOLVE_BLOCK_IMPORT,
+        |mut caller: Caller<'_, WorldgenHostState>, ptr: i32, len: i32| -> i32 {
+            let Some(name) = read_guest_str(&mut caller, ptr, len) else {
+                return -1;
+            };
+            let Some(provider) = caller.data().provider.clone() else {
+                return -1;
+            };
+            provider
+                .block_by_name(&name)
+                .map_or(-1, |entry| i32::from(entry.default_state))
+        },
+    );
+    linker
+}
+
+/// A pooled worldgen instance: one guest `Store`/`Instance` per worker
+/// thread, with its typed exports cached. The `Arc<Module>` is kept
+/// alive for as long as the entry sits in the pool, which pins the pool
+/// key (`Arc::as_ptr`) against reuse-by-a-different-module.
+struct PooledWorldgenInstance {
+    _module: Arc<Module>,
+    store: Store<WorldgenHostState>,
+    _instance: Instance,
+    chunk: TypedFunc<(i32, i32, i64, i32, i32, i32), i32>,
+    blocks: TypedFunc<(), i32>,
+    blocks_len: TypedFunc<(), i32>,
+    memory: Memory,
+}
+
+thread_local! {
+    /// One pooled instance per (worker thread, worldgen module). Entries
+    /// are checked out for the duration of a call (take-out / put-back),
+    /// so a `Store` is never borrowed across the guest call boundary and
+    /// re-entrant calls for the same module simply build a second
+    /// instance for their duration.
+    static WORLDGEN_INSTANCE_POOL: RefCell<HashMap<usize, PooledWorldgenInstance>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Number of pooled worldgen instances on the current thread (tests).
+#[cfg(test)]
+fn pooled_worldgen_instance_count() -> usize {
+    WORLDGEN_INSTANCE_POOL.with(|pool| pool.borrow().len())
+}
+
+/// Whether the pool on the current thread holds an instance for `module`
+/// (tests).
+#[cfg(test)]
+fn pool_contains(module: &Arc<Module>) -> bool {
+    let key = Arc::as_ptr(module) as usize;
+    WORLDGEN_INSTANCE_POOL.with(|pool| pool.borrow().contains_key(&key))
+}
+
+/// Arms a worldgen store for one chunk call: fresh fuel plus an epoch
+/// deadline from `limits`, both set *before* the guest runs.
+fn arm_worldgen_store(
+    store: &mut Store<WorldgenHostState>,
+    limits: &WasmLimits,
+) -> Result<(), wasmtime::Error> {
+    store.set_fuel(limits.fuel_per_hook)?;
+    store.epoch_deadline_trap();
+    store.set_epoch_deadline(epoch_ticks_for(limits.wall_clock));
+    Ok(())
+}
+
+/// Instantiates a fresh worldgen guest (pool miss path), returning the
+/// pooled entry. Fails when the guest imports anything beyond
+/// `rad_resolve_block`, lacks the worldgen exports/memory, or exports
+/// them with the wrong signatures.
+fn instantiate_worldgen_instance(
+    module: &Arc<Module>,
+    engine: &Engine,
+    linker: &Linker<WorldgenHostState>,
+    provider: &Arc<dyn RegistryProvider>,
+    limits: &WasmLimits,
+) -> Result<PooledWorldgenInstance, String> {
+    let mut store = Store::new(
+        engine,
+        WorldgenHostState::new(Some(provider.clone()), limits),
+    );
+    store.limiter(|state| &mut state.resource_limiter);
+    arm_worldgen_store(&mut store, limits).map_err(|e| e.to_string())?;
+    let instance = linker
+        .instantiate(&mut store, module)
+        .map_err(|e| format!("worldgen instantiate failed: {e:?}"))?;
+    let chunk = instance
+        .get_typed_func(&mut store, WORLDGEN_CHUNK_EXPORT)
+        .map_err(|e| format!("worldgen chunk export: {e:?}"))?;
+    let blocks = instance
+        .get_typed_func(&mut store, WORLDGEN_BLOCKS_EXPORT)
+        .map_err(|e| format!("worldgen blocks export: {e:?}"))?;
+    let blocks_len = instance
+        .get_typed_func(&mut store, WORLDGEN_BLOCKS_LEN_EXPORT)
+        .map_err(|e| format!("worldgen blocks-len export: {e:?}"))?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .ok_or_else(|| "worldgen guest exports no \"memory\"".to_owned())?;
+    Ok(PooledWorldgenInstance {
+        _module: Arc::clone(module),
+        store,
+        _instance: instance,
+        chunk,
+        blocks,
+        blocks_len,
+        memory,
+    })
+}
+
+/// Probes whether `module` is a usable worldgen guest by instantiating
+/// it once on a throwaway store with the minimal worldgen linker.
+///
+/// Returns `Ok(true)` when instantiation succeeds and all three
+/// worldgen exports + `"memory"` are present with the expected
+/// signatures; `Ok(false)` when the module simply does not export
+/// [`WORLDGEN_CHUNK_EXPORT`] (an ordinary hook radon); and `Err(reason)`
+/// when the guest claims the export but cannot run as a worldgen guest
+/// (unsatisfiable imports, missing companion exports, wrong
+/// signatures). The probe instance is discarded — the start section
+/// runs (bounded by `limits`) but guest state never reaches the pool.
+pub fn probe_worldgen_module(
+    module: &Module,
+    engine: &Engine,
+    linker: &Linker<WorldgenHostState>,
+    limits: &WasmLimits,
+) -> Result<bool, String> {
+    if !module
+        .exports()
+        .any(|export| export.name() == WORLDGEN_CHUNK_EXPORT)
+    {
+        return Ok(false);
+    }
+    let mut store = Store::new(engine, WorldgenHostState::new(None, limits));
+    store.limiter(|state| &mut state.resource_limiter);
+    arm_worldgen_store(&mut store, limits).map_err(|e| e.to_string())?;
+    let instance = linker
+        .instantiate(&mut store, module)
+        .map_err(|e| format!("worldgen instantiate failed: {e:?}"))?;
+    for name in [WORLDGEN_BLOCKS_EXPORT, WORLDGEN_BLOCKS_LEN_EXPORT] {
+        if instance.get_func(&mut store, name).is_none() {
+            return Err(format!("worldgen guest is missing export {name}"));
+        }
+    }
+    instance
+        .get_typed_func::<(i32, i32, i64, i32, i32, i32), i32>(&mut store, WORLDGEN_CHUNK_EXPORT)
+        .map_err(|e| format!("worldgen chunk export signature: {e:?}"))?;
+    instance
+        .get_typed_func::<(), i32>(&mut store, WORLDGEN_BLOCKS_EXPORT)
+        .map_err(|e| format!("worldgen blocks export signature: {e:?}"))?;
+    instance
+        .get_typed_func::<(), i32>(&mut store, WORLDGEN_BLOCKS_LEN_EXPORT)
+        .map_err(|e| format!("worldgen blocks-len export signature: {e:?}"))?;
+    if instance.get_memory(&mut store, "memory").is_none() {
+        return Err("worldgen guest exports no \"memory\"".to_owned());
+    }
+    Ok(true)
+}
+
+/// Runs one worldgen chunk call against the thread-local instance pool.
+///
+/// Takes the pooled instance for `module` out of the pool (building and
+/// instantiating one on a miss), refreshes the host-state provider,
+/// arms fuel + epoch deadline from `limits`, and calls
+/// `radon_worldgen_chunk(cx, cz, seed, dimension, min_y, height)`:
+///
+/// - returns `1`: reads `radon_worldgen_blocks()` /
+///   `radon_worldgen_blocks_len()` (which must equal
+///   `16 * height * 16`), decodes the flat `u16` buffer (little-endian,
+///   index `((y-min_y) << 8) | ((z&15) << 4) | (x&15)`) and yields
+///   `Ok(Some(blocks))`, returning the instance to the pool;
+/// - returns `0`: the guest declines this chunk — `Ok(None)`, instance
+///   kept in the pool;
+/// - any other return, a trap (guest `unreachable`, fuel exhaustion,
+///   epoch expiry, host error), or a malformed buffer pointer/length:
+///   the pooled instance is **discarded** (dropped, never returned) and
+///   `Err(reason)` is yielded so the caller falls back to vanilla
+///   generation; the next call rebuilds a fresh instance.
+#[allow(clippy::too_many_arguments)]
+pub fn call_worldgen_chunk(
+    module: &Arc<Module>,
+    engine: &Engine,
+    linker: &Linker<WorldgenHostState>,
+    provider: Arc<dyn RegistryProvider>,
+    limits: &WasmLimits,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    dimension: i32,
+    min_y: i32,
+    height: i32,
+) -> Result<Option<Vec<u16>>, String> {
+    let key = Arc::as_ptr(module) as usize;
+    let mut pooled = match WORLDGEN_INSTANCE_POOL.with(|pool| pool.borrow_mut().remove(&key)) {
+        Some(pooled) => pooled,
+        None => instantiate_worldgen_instance(module, engine, linker, &provider, limits)?,
+    };
+    pooled.store.data_mut().provider = Some(provider);
+    if let Err(e) = arm_worldgen_store(&mut pooled.store, limits) {
+        return Err(format!("worldgen store arm failed: {e:?}"));
+    }
+    let outcome = pooled
+        .chunk
+        .call(&mut pooled.store, (cx, cz, seed, dimension, min_y, height));
+    let outcome = match outcome {
+        Ok(0) => {
+            WORLDGEN_INSTANCE_POOL.with(|pool| {
+                pool.borrow_mut().insert(key, pooled);
+            });
+            return Ok(None);
+        }
+        Ok(1) => Ok(()),
+        Ok(other) => Err(format!(
+            "radon_worldgen_chunk returned {other}, expected 0 (decline) or 1 (filled)"
+        )),
+        Err(e) => Err(format!("radon_worldgen_chunk trapped: {e:?}")),
+    };
+    // On error the pooled instance is discarded: `pooled` (and its
+    // trapped store) drops here instead of returning to the pool.
+    outcome?;
+    let read_back = (|| -> Result<Vec<u16>, String> {
+        let ptr = pooled
+            .blocks
+            .call(&mut pooled.store, ())
+            .map_err(|e| format!("radon_worldgen_blocks trapped: {e:?}"))?;
+        let len = pooled
+            .blocks_len
+            .call(&mut pooled.store, ())
+            .map_err(|e| format!("radon_worldgen_blocks_len trapped: {e:?}"))?;
+        let expected = i64::from(height)
+            .checked_mul(16 * 16)
+            .ok_or_else(|| "worldgen height overflow".to_owned())?;
+        if i64::from(len) != expected {
+            return Err(format!(
+                "radon_worldgen_blocks_len returned {len}, expected {expected} (16*height*16)"
+            ));
+        }
+        let offset = usize::try_from(ptr)
+            .map_err(|_| format!("radon_worldgen_blocks returned negative pointer {ptr}"))?;
+        let byte_len = usize::try_from(len)
+            .ok()
+            .and_then(|count| count.checked_mul(2))
+            .ok_or_else(|| "worldgen buffer length overflow".to_owned())?;
+        let mut raw = vec![0u8; byte_len];
+        pooled
+            .memory
+            .read(&pooled.store, offset, &mut raw)
+            .map_err(|e| format!("worldgen buffer read failed: {e:?}"))?;
+        Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect())
+    })();
+    match read_back {
+        Ok(blocks) => {
+            WORLDGEN_INSTANCE_POOL.with(|pool| {
+                pool.borrow_mut().insert(key, pooled);
+            });
+            Ok(Some(blocks))
+        }
+        // Malformed buffer: discard the instance like a trap.
+        Err(reason) => Err(reason),
+    }
 }
 
 /// Whether a cooperative wall-clock deadline has passed. Retained for
@@ -670,6 +1026,381 @@ mod tests {
         let mut buf = [0u8; 7];
         mem.read(&store, 32, &mut buf).unwrap();
         assert_eq!(&buf, b"radbyte");
+    }
+
+    /// Unsigned LEB128 encoding for section/body lengths in hand-built
+    /// test modules.
+    fn leb128(mut value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+
+    /// Signed LEB128 encoding for `i32.const` operands (values like 256
+    /// and 1024 need two bytes).
+    fn sleb128(mut value: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            let sign_bit_set = byte & 0x40 != 0;
+            if (value == 0 && !sign_bit_set) || (value == -1 && sign_bit_set) {
+                out.push(byte);
+                return out;
+            }
+            byte |= 0x80;
+            out.push(byte);
+        }
+    }
+
+    fn push_section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+        out.push(id);
+        out.extend_from_slice(&leb128(body.len() as u32));
+        out.extend_from_slice(body);
+    }
+
+    /// Hand-built worldgen guest (`rad_resolve_block` import, mutable
+    /// height global, 4 memory pages):
+    ///
+    /// - `radon_worldgen_chunk`: declines (0) unless `dimension == 0`;
+    ///   resolves `"minecraft:bedrock"` (declines on `-1`), then fills
+    ///   the whole `16*height*16` buffer at offset 1024 with the bedrock
+    ///   state for the first section (256 entries) and air above;
+    /// - `radon_worldgen_blocks()` -> 1024, `..._len()` -> `height << 8`.
+    ///
+    /// With `trap = true` the chunk export instead loops forever
+    /// calling `rad_resolve_block` (a host call Cranelift cannot
+    /// optimise away), so only the epoch deadline/fuel can stop it.
+    fn worldgen_guest_wasm(trap: bool) -> Vec<u8> {
+        fn chunk_body(trap: bool) -> Vec<u8> {
+            let mut body = Vec::new();
+            if trap {
+                body.push(0x00); // locals: none
+                body.extend_from_slice(&[
+                    0x03, 0x40, // loop
+                    0x41, 0x00, 0x41, 17, 0x10, 0x00, // resolve(0, 17)
+                    0x1A, // drop
+                    0x0C, 0x00, // br loop
+                    0x0B, // end loop
+                    0x41, 1, 0x0B,
+                ]);
+                return body;
+            }
+            body.extend_from_slice(&[0x01, 0x03, 0x7F]); // 3 i32 locals (idx 6,7,8)
+            // if dimension(3) != 0 { return 0 }
+            body.extend_from_slice(&[
+                0x20, 3, 0x41, 0x00, 0x47, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B,
+            ]);
+            // bedrock(8) = rad_resolve_block(0, 17)
+            body.extend_from_slice(&[0x41, 0x00, 0x41, 17, 0x10, 0x00, 0x21, 8]);
+            // if bedrock < 0 { return 0 }
+            body.extend_from_slice(&[
+                0x20, 8, 0x41, 0x00, 0x48, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B,
+            ]);
+            // global height = param 5; total(6) = height << 8; i(7) = 0
+            body.extend_from_slice(&[0x20, 5, 0x24, 0x00]);
+            body.extend_from_slice(&[0x20, 5, 0x41, 8, 0x74, 0x21, 6]);
+            body.extend_from_slice(&[0x41, 0x00, 0x21, 7]);
+            // block { loop { if i >=u total break; ...; i++; br loop } }
+            body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+            body.extend_from_slice(&[0x20, 7, 0x20, 6, 0x4F, 0x0D, 0x01]);
+            // addr = 1024 + i*2
+            body.push(0x41);
+            body.extend_from_slice(&sleb128(1024));
+            body.extend_from_slice(&[0x20, 7, 0x41, 2, 0x6C, 0x6A]);
+            // value = i <u 256 ? bedrock : 0
+            body.extend_from_slice(&[0x20, 7]);
+            body.push(0x41);
+            body.extend_from_slice(&sleb128(256));
+            body.extend_from_slice(&[0x49, 0x04, 0x7F, 0x20, 8, 0x05, 0x41, 0x00, 0x0B]);
+            // i32.store16(align=1, offset=0); i++; br loop
+            body.extend_from_slice(&[0x3B, 0x01, 0x00]);
+            body.extend_from_slice(&[0x20, 7, 0x41, 1, 0x6A, 0x21, 7, 0x0C, 0x00]);
+            body.extend_from_slice(&[0x0B, 0x0B]); // end loop, end block
+            body.extend_from_slice(&[0x41, 1, 0x0B]);
+            body
+        }
+
+        let mut out = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        // Types: 0: (i32,i32)->i32, 1: (i32,i32,i64,i32,i32,i32)->i32, 2: ()->i32
+        push_section(
+            &mut out,
+            1,
+            &[
+                3, 0x60, 2, 0x7F, 0x7F, 1, 0x7F, 0x60, 6, 0x7F, 0x7F, 0x7E, 0x7F, 0x7F, 0x7F, 1,
+                0x7F, 0x60, 0, 1, 0x7F,
+            ],
+        );
+        // Import radbyte.rad_resolve_block : type 0
+        let mut imp = vec![1, 7];
+        imp.extend_from_slice(b"radbyte");
+        imp.push(17);
+        imp.extend_from_slice(b"rad_resolve_block");
+        imp.extend_from_slice(&[0x00, 0x00]);
+        push_section(&mut out, 2, &imp);
+        // Functions: chunk->1, blocks->2, len->2
+        push_section(&mut out, 3, &[3, 1, 2, 2]);
+        // Memory: min 4 pages (buffer at 1024 needs 1024 + 196608 bytes)
+        push_section(&mut out, 5, &[1, 0, 4]);
+        // Global: mutable i32 height, init 0
+        push_section(&mut out, 6, &[1, 0x7F, 0x01, 0x41, 0x00, 0x0B]);
+        // Exports
+        let mut exp = vec![4];
+        exp.push(6);
+        exp.extend_from_slice(b"memory");
+        exp.extend_from_slice(&[0x02, 0x00]);
+        exp.push(20);
+        exp.extend_from_slice(b"radon_worldgen_chunk");
+        exp.extend_from_slice(&[0x00, 0x01]);
+        exp.push(21);
+        exp.extend_from_slice(b"radon_worldgen_blocks");
+        exp.extend_from_slice(&[0x00, 0x02]);
+        exp.push(25);
+        exp.extend_from_slice(b"radon_worldgen_blocks_len");
+        exp.extend_from_slice(&[0x00, 0x03]);
+        push_section(&mut out, 7, &exp);
+        // Code
+        let blocks_body = [0x00, 0x41, 0x80, 0x08, 0x0B]; // i32.const 1024 (sleb)
+        let len_body = [0x00, 0x23, 0x00, 0x41, 8, 0x74, 0x0B]; // global.get 0 << 8
+        let chunk = chunk_body(trap);
+        let mut code = vec![3];
+        code.extend_from_slice(&leb128(chunk.len() as u32));
+        code.extend_from_slice(&chunk);
+        code.extend_from_slice(&leb128(blocks_body.len() as u32));
+        code.extend_from_slice(&blocks_body);
+        code.extend_from_slice(&leb128(len_body.len() as u32));
+        code.extend_from_slice(&len_body);
+        push_section(&mut out, 10, &code);
+        // Data: "minecraft:bedrock" at offset 0
+        let mut data = vec![1, 0x00, 0x41, 0x00, 0x0B, 17];
+        data.extend_from_slice(b"minecraft:bedrock");
+        push_section(&mut out, 11, &data);
+        out
+    }
+
+    /// Registry provider knowing only `"minecraft:bedrock"` (state 42).
+    struct BedrockOnlyProvider;
+
+    impl RegistryProvider for BedrockOnlyProvider {
+        fn metadata(&self) -> crate::registry_provider::VersionMetadata {
+            crate::registry_provider::VersionMetadata {
+                game_version: "test".into(),
+                protocol_version: 777,
+                world_data_version: 0,
+                source: "wasm-host-test".into(),
+                is_synthetic_fixture: true,
+            }
+        }
+
+        fn block_by_name(
+            &self,
+            name: &str,
+        ) -> Option<crate::registry_provider::BlockRegistryEntry> {
+            (name == "minecraft:bedrock").then(|| crate::registry_provider::BlockRegistryEntry {
+                block_id: 1,
+                name: name.to_owned(),
+                default_state: 42,
+                min_state: 42,
+                max_state: 42,
+            })
+        }
+
+        fn block_by_state(
+            &self,
+            state: u16,
+        ) -> Option<crate::registry_provider::BlockRegistryEntry> {
+            (state == 42).then(|| crate::registry_provider::BlockRegistryEntry {
+                block_id: 1,
+                name: "minecraft:bedrock".into(),
+                default_state: 42,
+                min_state: 42,
+                max_state: 42,
+            })
+        }
+
+        fn item_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn item_name_by_id(&self, _id: i32) -> Option<&str> {
+            None
+        }
+
+        fn entity_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn menu_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+
+        fn block_tags(
+            &self,
+        ) -> Result<
+            Vec<crate::registry_provider::TagDefinition>,
+            crate::registry_provider::RegistryProviderError,
+        > {
+            Ok(Vec::new())
+        }
+
+        fn item_tags(
+            &self,
+        ) -> Result<
+            Vec<crate::registry_provider::TagDefinition>,
+            crate::registry_provider::RegistryProviderError,
+        > {
+            Ok(Vec::new())
+        }
+
+        fn core_registry_tags(
+            &self,
+        ) -> Result<
+            Vec<crate::registry_provider::RegistryTagSet>,
+            crate::registry_provider::RegistryProviderError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn worldgen_limits_preset_and_probe() {
+        let limits = WasmLimits::worldgen();
+        assert_eq!(limits.fuel_per_hook, 200_000_000);
+        assert_eq!(limits.wall_clock, Duration::from_secs(2));
+        assert_eq!(epoch_ticks_for(limits.wall_clock), 200);
+
+        let engine = limits.engine().unwrap();
+        let linker = build_worldgen_linker(&engine);
+        let fill = Arc::new(Module::new(&engine, worldgen_guest_wasm(false)).unwrap());
+        assert!(
+            probe_worldgen_module(&fill, &engine, &linker, &limits).unwrap(),
+            "hand-built worldgen guest must probe as worldgen"
+        );
+        // The echo module has no radon_worldgen_chunk export: not worldgen.
+        let echo = Module::new(&engine, echo_test_wasm()).unwrap();
+        assert!(!probe_worldgen_module(&echo, &engine, &linker, &limits).unwrap());
+    }
+
+    #[test]
+    fn worldgen_pool_fills_declines_and_reuses() {
+        let limits = WasmLimits::worldgen();
+        let engine = limits.engine().unwrap();
+        let linker = build_worldgen_linker(&engine);
+        let module = Arc::new(Module::new(&engine, worldgen_guest_wasm(false)).unwrap());
+        let provider: Arc<dyn RegistryProvider> = Arc::new(BedrockOnlyProvider);
+
+        // Dimension 0: filled buffer, bedrock floor section + air above.
+        let blocks = call_worldgen_chunk(
+            &module,
+            &engine,
+            &linker,
+            provider.clone(),
+            &limits,
+            0,
+            0,
+            123,
+            0,
+            -64,
+            384,
+        )
+        .unwrap()
+        .expect("dimension 0 fills");
+        assert_eq!(blocks.len(), 16 * 384 * 16);
+        assert!(
+            blocks[..256].iter().all(|&state| state == 42),
+            "floor section"
+        );
+        assert!(
+            blocks[256..].iter().all(|&state| state == 0),
+            "air above floor"
+        );
+        assert!(
+            pool_contains(&module),
+            "filled call returns instance to pool"
+        );
+
+        // Dimension 1: guest declines; the pooled instance is kept.
+        let declined = call_worldgen_chunk(
+            &module,
+            &engine,
+            &linker,
+            provider.clone(),
+            &limits,
+            0,
+            0,
+            123,
+            1,
+            0,
+            256,
+        )
+        .unwrap();
+        assert_eq!(declined, None);
+        assert!(pool_contains(&module), "decline keeps the pooled instance");
+
+        // A second fill at a different height reuses the pooled instance
+        // and fully rewrites the (shorter) buffer.
+        let shorter = call_worldgen_chunk(
+            &module, &engine, &linker, provider, &limits, 3, -2, 999, 0, 0, 256,
+        )
+        .unwrap()
+        .expect("second fill");
+        assert_eq!(shorter.len(), 16 * 256 * 16);
+        assert!(shorter[..256].iter().all(|&state| state == 42));
+        assert!(shorter[256..].iter().all(|&state| state == 0));
+        assert_eq!(pooled_worldgen_instance_count(), 1);
+    }
+
+    #[test]
+    fn worldgen_pool_discards_trapping_instance() {
+        // Short budget so the infinite-loop guest traps quickly.
+        let limits = WasmLimits::new(
+            WORLDGEN_FUEL_PER_CHUNK,
+            WasmLimits::DEFAULT_MAX_MEMORY_BYTES,
+            Duration::from_millis(150),
+        );
+        let engine = limits.engine().unwrap();
+        let linker = build_worldgen_linker(&engine);
+        let module = Arc::new(Module::new(&engine, worldgen_guest_wasm(true)).unwrap());
+        let provider: Arc<dyn RegistryProvider> = Arc::new(BedrockOnlyProvider);
+
+        for attempt in 1..=2 {
+            let started = Instant::now();
+            let result = call_worldgen_chunk(
+                &module,
+                &engine,
+                &linker,
+                provider.clone(),
+                &limits,
+                0,
+                0,
+                1,
+                0,
+                -64,
+                384,
+            );
+            assert!(
+                result.is_err(),
+                "attempt {attempt}: infinite loop must trap, got {result:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "attempt {attempt}: trap must be prompt, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                !pool_contains(&module),
+                "attempt {attempt}: trapped instance must be discarded from the pool"
+            );
+        }
     }
 
     /// Module importing `radbyte.tick() -> ()` and exporting

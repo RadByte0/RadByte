@@ -749,6 +749,11 @@ impl ServerState {
             crate::world::worldgen::WorldGenerator::Flat
         };
         let initial_difficulty = config.difficulty;
+        // Load radons first so any worldgen guests detected during the
+        // scan can be handed to the world (generation reads them via
+        // `WorldState::prepare_generation`).
+        let radon_manager = ServerRadonManager::load_dir(std::path::Path::new("radons"));
+        let worldgen_guests = radon_manager.worldgen_registry();
         let (play_dispatch, play_inputs) = tokio::sync::mpsc::channel(1024);
         Self {
             play_dispatch,
@@ -771,7 +776,8 @@ impl ServerState {
             live_inventories: RwLock::new(FxHashMap::default()),
             world: RwLock::new(
                 WorldState::new_with_registries(world_dir, Arc::clone(&registries))
-                    .with_generator(generator),
+                    .with_generator(generator)
+                    .with_worldgen_guests(worldgen_guests),
             ),
             containers: RwLock::new(containers),
             access: RwLock::new(access),
@@ -792,7 +798,7 @@ impl ServerState {
             villagers: RwLock::new(FxHashMap::default()),
             vehicles: RwLock::new(FxHashMap::default()),
             bosses: RwLock::new(FxHashMap::default()),
-            radons: RwLock::new(ServerRadonManager::load_dir(std::path::Path::new("radons"))),
+            radons: RwLock::new(radon_manager),
             recipes: RwLock::new(Arc::new(recipes)),
             total_connections: std::sync::atomic::AtomicU64::new(0),
             difficulty: std::sync::atomic::AtomicU8::new(initial_difficulty),

@@ -1,4 +1,38 @@
 //! Safe Rust developer SDK for `RadON` plugins (native + `wasm32`).
+//!
+//! ## WASM worldgen guest ABI (Stage 2b-2)
+//!
+//! A `wasm32` radon may additionally act as a worldgen guest by
+//! exporting the three functions named by the [`WORLDGEN_*_EXPORT`]
+//! constants:
+//!
+//! - `radon_worldgen_chunk(cx: i32, cz: i32, seed: i64, dimension: i32,
+//!   min_y: i32, height: i32) -> i32` — generate one chunk column;
+//!   return `1` when the block buffer is filled, `0` to decline (the
+//!   host keeps its vanilla-generated column).
+//! - `radon_worldgen_blocks() -> i32` — pointer into guest-owned memory
+//!   holding a flat `u16` block-state buffer.
+//! - `radon_worldgen_blocks_len() -> i32` — buffer element count; must
+//!   equal `16 * height * 16` for the height of the last chunk call.
+//!
+//! Buffer order is section-major: element
+//! `((y - min_y) << 8) | ((z & 15) << 4) | (x & 15)`, i.e. the
+//! concatenation of the column's 16x16x16 sections from `min_y` upward.
+//! Write the *whole* buffer on every call (pooled instances keep guest
+//! memory between chunks). Block states are the host version's global
+//! state IDs; resolve names once through the host import
+//! `radbyte.rad_resolve_block(name_ptr: i32, name_len: i32) -> i32`
+//! (default state for the name, or `-1`) and cache the result —
+//! instances are pooled per worker thread, so statics survive.
+//!
+//! Host semantics: vanilla generation runs first, then a guest buffer
+//! overwrites block states (biomes/structures from vanilla stand).
+//! Decline, trap, timeout, or any invalid block state in the buffer
+//! keeps the vanilla column — worldgen guests can never fail chunk
+//! generation. Detection is by export presence at load (the guest must
+//! import nothing beyond `rad_resolve_block` to register as worldgen).
+//! Native in-process guests use the [`WorldGenProvider`] trait instead;
+//! that trait is unchanged by this ABI.
 
 #![warn(missing_docs)]
 
@@ -22,7 +56,33 @@ pub struct ItemId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityTypeId(pub u32);
 
+/// Guest export the host calls to generate (or decline) one chunk
+/// column: `(cx: i32, cz: i32, seed: i64, dimension: i32, min_y: i32,
+/// height: i32) -> i32`, `1` = buffer filled, `0` = decline.
+pub const WORLDGEN_CHUNK_EXPORT: &str = "radon_worldgen_chunk";
+/// Guest export returning the pointer to the guest-owned flat `u16`
+/// block buffer (index `((y-min_y) << 8) | ((z&15) << 4) | (x&15)`).
+pub const WORLDGEN_BLOCKS_EXPORT: &str = "radon_worldgen_blocks";
+/// Guest export returning the block buffer element count (must equal
+/// `16 * height * 16`).
+pub const WORLDGEN_BLOCKS_LEN_EXPORT: &str = "radon_worldgen_blocks_len";
+/// Host import (module `"radbyte"`): `rad_resolve_block(name_ptr: i32,
+/// name_len: i32) -> i32` -> default block state ID for the name, or
+/// `-1` when unknown. The only host function worldgen guests may import.
+pub const WORLDGEN_RESOLVE_BLOCK_IMPORT: &str = "rad_resolve_block";
+/// `dimension` argument for the Overworld in `radon_worldgen_chunk`.
+pub const WORLDGEN_DIM_OVERWORLD: i32 = 0;
+/// `dimension` argument for the Nether in `radon_worldgen_chunk`.
+pub const WORLDGEN_DIM_NETHER: i32 = 1;
+/// `dimension` argument for the End in `radon_worldgen_chunk`.
+pub const WORLDGEN_DIM_END: i32 = 2;
+
 /// Subsystem override provider for custom chunk world generation.
+///
+/// This is the in-process **native** guest trait (Stage 2c territory);
+/// `wasm32` guests implement the worldgen ABI documented at the crate
+/// root instead (see the [`WORLDGEN_*_EXPORT`] constants), and the host
+/// adapts both behind the same vanilla-first overwrite semantics.
 pub trait WorldGenProvider: Send + Sync {
     /// Generates or mutates chunk block states for `(chunk_x, chunk_z)`.
     /// Returning [`Flow::Stop`] or [`Flow::Edit`] overrides default generation.
@@ -81,7 +141,9 @@ pub mod prelude {
         BlockId, EntityTypeId, Flow, Handle, HookMask, ItemId, RAD_API_VERSION, RADON_ABI_VERSION,
         RADON_HOST_API_VERSION, Radon, RadonHost, RadonHostHandle, RadonHostVTable,
         RadonLifecycleVTable, RadonPlugin, RadonPluginDescriptor, RadonStrView, TickHook,
-        WorldGenProvider, capabilities, run_isolated, targets, wasm,
+        WORLDGEN_BLOCKS_EXPORT, WORLDGEN_BLOCKS_LEN_EXPORT, WORLDGEN_CHUNK_EXPORT,
+        WORLDGEN_DIM_END, WORLDGEN_DIM_NETHER, WORLDGEN_DIM_OVERWORLD,
+        WORLDGEN_RESOLVE_BLOCK_IMPORT, WorldGenProvider, capabilities, run_isolated, targets, wasm,
     };
 }
 
@@ -124,6 +186,15 @@ mod tests {
         let _vtable: Option<RadonHostVTable> = None;
         assert_eq!(wasm::ACTION_ALLOW, 0);
         assert!(wasm::username().is_empty());
+        // Worldgen guest ABI constants (Stage 2b-2): export names and the
+        // dimension mapping the host passes to `radon_worldgen_chunk`.
+        assert_eq!(WORLDGEN_CHUNK_EXPORT, "radon_worldgen_chunk");
+        assert_eq!(WORLDGEN_BLOCKS_EXPORT, "radon_worldgen_blocks");
+        assert_eq!(WORLDGEN_BLOCKS_LEN_EXPORT, "radon_worldgen_blocks_len");
+        assert_eq!(WORLDGEN_RESOLVE_BLOCK_IMPORT, "rad_resolve_block");
+        assert_eq!(WORLDGEN_DIM_OVERWORLD, 0);
+        assert_eq!(WORLDGEN_DIM_NETHER, 1);
+        assert_eq!(WORLDGEN_DIM_END, 2);
     }
 
     #[test]
