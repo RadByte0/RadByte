@@ -342,7 +342,7 @@ impl BiomeIndex {
 
 /// Vanilla Overworld `ParameterList` built from `OverworldBiomeBuilder`.
 ///
-/// [`Self::lookup_name`] is accelerated by an adaptive 6D grid ([`BiomeIndex`])
+/// [`Self::lookup_name`] is accelerated by an adaptive 6D grid (`BiomeIndex`)
 /// over the parameter boxes. The index is exact: it returns the same biome as
 /// a linear fitness scan, including insertion-order tie-breaking, for every
 /// query point.

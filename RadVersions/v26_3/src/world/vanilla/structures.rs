@@ -1289,13 +1289,13 @@ fn build_stronghold_portal_room(
 /// Places structures in chunk `(cx, cz)`, using datapack templates and
 /// procedural builders.
 ///
-/// Each entry of [`PLACEMENT_SETS`] is evaluated on its own vanilla
+/// Each entry of `PLACEMENT_SETS` is evaluated on its own vanilla
 /// random-spread grid (`spacing`/`separation`/`salt`): the candidate chunk
 /// for every neighbouring region is computed, and a structure is placed only
 /// when the candidate lies in or next to this chunk, the biome at the origin
 /// passes the kind's gate, and a matching template exists. Kinds without a
 /// whole-structure template place nothing — there is no placeholder
-/// geometry. [`PROCEDURAL_SETS`] (desert/jungle pyramids, swamp huts) are
+/// geometry. `PROCEDURAL_SETS` (desert/jungle pyramids, swamp huts) are
 /// built block by block instead, buried treasures use their spacing-1
 /// frequency set, mineshafts a per-chunk roll, and strongholds get a
 /// procedural portal room at each of the 128 ring-start chunks. Origin biome and

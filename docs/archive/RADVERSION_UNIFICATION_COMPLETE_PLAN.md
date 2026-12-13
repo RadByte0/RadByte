@@ -1,7 +1,7 @@
 # Complete Plan for RadVersion Unification and World Protection
 
 > [!NOTE]
-> Historical plan. The current structure of `RadVersions/common/` and `RadVersions/v26_3/` is described in [VERSION_ARCHITECTURE.md](VERSION_ARCHITECTURE.md).
+> Historical plan. The current structure of `RadVersions/common/` and `RadVersions/v26_3/` is described in [VERSION_ARCHITECTURE.md](../VERSION_ARCHITECTURE.md).
 
 ## Goal and Scope
 

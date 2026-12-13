@@ -26,7 +26,7 @@ Headless test results do not replace verification with a real client.
 - In `versions/26.3/`, a native version library is used. Confirm
   consistency across the binary, DLL, and package data in the current build.
 - The existing plans `RADBYTE_MASTER_EXECUTION_PLAN.md`,
-  `VANILLA_CONFIG_COMPLETION_PLAN.md`, and `VERSION_PACKAGES_PLAN.md` supplement
+  `docs/archive/VANILLA_CONFIG_COMPLETION_PLAN.md`, and `docs/archive/VERSION_PACKAGES_PLAN.md` supplement
   this document; in case of conflicts, verify the current code and behavior.
 
 ## Working Rules

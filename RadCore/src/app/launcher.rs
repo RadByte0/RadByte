@@ -126,7 +126,7 @@ pub struct LauncherCliArgs {
     pub local_dir: Option<PathBuf>,
 }
 
-/// Parses standardized CLI flags from an iterator of OS arguments (excluding argv[0]).
+/// Parses standardized CLI flags from an iterator of OS arguments (excluding `argv[0]`).
 pub fn parse_launcher_cli_args<I, S>(args: I) -> LauncherCliArgs
 where
     I: IntoIterator<Item = S>,

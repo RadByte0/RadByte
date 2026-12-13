@@ -1089,7 +1089,7 @@ impl WorldState {
     ///
     /// Applies the same bookkeeping as the original in-lock generation path:
     /// columns are visited in input order, a coordinate that is not cached yet
-    /// triggers [`Self::evict_if_full`] first, protected columns are recorded,
+    /// triggers `evict_if_full` first, protected columns are recorded,
     /// and every insert advances the access counter. Coordinates that are
     /// already cached are left untouched (never overwritten by generated
     /// content); `results` returns the actual in-world column for each input.
@@ -1233,7 +1233,7 @@ impl WorldState {
     /// its column (plan 8.5).
     ///
     /// Read/encode paths should use this: cloning the `Arc` is O(1) and,
-    /// unlike [`Self::get_or_load_mut`], never triggers a copy-on-write
+    /// unlike `get_or_load_mut`, never triggers a copy-on-write
     /// clone. The returned snapshot is isolated from later world mutations
     /// (they detach via `Arc::make_mut`).
     #[must_use]

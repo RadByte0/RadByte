@@ -528,7 +528,7 @@ fn read_zip_bytes_with_limits(
 /// Reads entries matching `prefix` from a ZIP/JAR file using pure Rust (stored + Deflate).
 ///
 /// The compressed file is size-checked via metadata (and again while
-/// reading) against [`MAX_COMPRESSED_ARCHIVE_BYTES`] before it is loaded
+/// reading) against `MAX_COMPRESSED_ARCHIVE_BYTES` before it is loaded
 /// into memory; an oversized archive is an error.
 pub fn read_jar_entries(
     jar_path: &Path,

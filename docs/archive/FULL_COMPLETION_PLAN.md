@@ -25,7 +25,7 @@ Complete and verify the agreed scope of every RadByte project:
 - [x] Inventory every workspace crate, binary, module, configuration file, test suite, script, CI workflow, deployment file and public document. *(Documented in `docs/AUDIT_MATRIX.md`)*
 - [~] Review all source files in manageable groups and record findings.
 - [~] Trace public features from configuration and entry point through runtime, persistence, networking, error handling and tests.
-- [x] Reconcile the existing readiness matrix and old plans with current code. *(Reconciled in `docs/AUDIT_MATRIX.md` & `docs/PRODUCTION_READINESS_PLAN.md`)*
+- [x] Reconcile the existing readiness matrix and old plans with current code. *(Reconciled in `docs/AUDIT_MATRIX.md` & `docs/archive/PRODUCTION_READINESS_PLAN.md`)*
 - [~] Identify dead paths, duplicate implementations, stale documentation, hardcoded data, unsupported cases and incomplete migrations. *(Removed duplicate `upsert_rad_properties` in `RadServer/src/version_selection.rs`; ongoing per-crate review in Phases 2–9)*
 - [x] Inventory known behavior by Minecraft version (`RadVersions/common`, `RadVersions/v26_3`, `RadProxy`, `RadLimbo`, version packages).
 - [x] Define exact supported operating systems, architectures and deployment modes. *(Documented in `docs/AUDIT_MATRIX.md` §1)*

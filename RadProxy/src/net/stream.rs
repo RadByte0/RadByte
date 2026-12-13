@@ -83,7 +83,7 @@ impl<S> EncryptedStream<S> {
         self.cipher.as_ref().map(MinecraftCipher::snapshot)
     }
 
-    /// Restores an [`EncryptedStream`] over `inner` and optional [`MinecraftCipherState`].
+    /// Restores an [`EncryptedStream`] over `inner` and optional [`rad_core::security::crypto::MinecraftCipherState`].
     #[allow(dead_code)]
     #[must_use]
     pub fn from_cipher_state(

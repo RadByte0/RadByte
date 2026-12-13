@@ -1,7 +1,7 @@
 # RadVersion Plan and Foundations for Future RadByte Client
 
 > [!NOTE]
-> Historical plan. The current structure of `RadVersions/common/` and `RadVersions/v26_3/` is described in [VERSION_ARCHITECTURE.md](VERSION_ARCHITECTURE.md).
+> Historical plan. The current structure of `RadVersions/common/` and `RadVersions/v26_3/` is described in [VERSION_ARCHITECTURE.md](../VERSION_ARCHITECTURE.md).
 
 ## 1. Goal and Scope
 

@@ -268,7 +268,7 @@ impl WasmServerState {
 /// Action host functions are gated by the per-radon `capabilities` list in
 /// its radonfig (`["chat", "broadcast", "teleport", "world_write"]`); a
 /// radon declaring no `capabilities` key keeps legacy full access. See
-/// [`CapabilitySet`]. Read-only getters are not gated. Action host
+/// `CapabilitySet`. Read-only getters are not gated. Action host
 /// functions trap the guest (`Err` return) once the wall-clock deadline
 /// expires; getters merely return `-1`. `rad_set_block` drops invalid
 /// state IDs instead of coercing them to air (see

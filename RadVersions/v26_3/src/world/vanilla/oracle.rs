@@ -90,7 +90,7 @@ pub struct ChunkDiffReport {
     pub height_bias_median: i32,
     /// Maximum absolute difference in top non-air Y height across compared columns.
     pub height_max_diff: i32,
-    /// Number of voxels with matching [`VoxelClass`] (`Air`, `Fluid`, `Solid`).
+    /// Number of voxels with matching `VoxelClass` (`Air`, `Fluid`, `Solid`).
     pub solid_voxels_matched: usize,
     /// Number of voxels with identical numeric block state IDs.
     pub exact_blocks_matched: usize,

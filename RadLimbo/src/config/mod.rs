@@ -176,6 +176,33 @@ fn is_loopback_bind(addr: SocketAddr) -> bool {
     }
 }
 
+/// Config keys that are still parsed for compatibility but never used at
+/// runtime (`title`, `subtitle`, `actionbar`, `bossbar_text`,
+/// `chat_messages`, `schematic_path`). Returns the names of those set to a
+/// non-default/non-empty value in `file`.
+fn limbo_dead_config_warnings(file: &LimboConfigFile) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if !file.title.is_empty() {
+        warnings.push("title");
+    }
+    if !file.subtitle.is_empty() {
+        warnings.push("subtitle");
+    }
+    if !file.actionbar.is_empty() {
+        warnings.push("actionbar");
+    }
+    if !file.bossbar_text.is_empty() {
+        warnings.push("bossbar_text");
+    }
+    if !file.chat_messages.is_empty() {
+        warnings.push("chat_messages");
+    }
+    if !file.schematic_path.is_empty() {
+        warnings.push("schematic_path");
+    }
+    warnings
+}
+
 /// True when direct logins are unverified (`forwarding_mode = none`) yet
 /// reachable from non-local peers, so any username can be impersonated.
 fn should_warn_direct_login(bind_addr: SocketAddr, mode: LimboForwardingMode) -> bool {
@@ -290,6 +317,13 @@ impl LimboConfig {
             tracing::warn!(
                 %bind_addr,
                 "forwarding_mode=none on a non-loopback bind: anyone who can reach this port can log in directly with any username (the offline UUID is derived from the name), impersonating any player. Keep RadLimbo behind RadProxy/a private network or set a forwarding mode; backend ports must never be public."
+            );
+        }
+        let dead_keys = limbo_dead_config_warnings(&file);
+        if !dead_keys.is_empty() {
+            tracing::warn!(
+                "limbo config keys are parsed for compatibility but not used at runtime and will be ignored: {}",
+                dead_keys.join(", ")
             );
         }
         let metrics_bind_addr = match file
@@ -788,6 +822,23 @@ mod tests {
             "0.0.0.0:25566".parse().unwrap(),
             LimboForwardingMode::Modern
         ));
+    }
+
+    #[test]
+    fn dead_config_warnings_list_only_set_keys() {
+        let mut file = LimboConfigFile::default();
+        assert!(limbo_dead_config_warnings(&file).is_empty());
+
+        file.title = "Hello".into();
+        file.chat_messages = vec!["hi".into()];
+        file.schematic_path = "x.schem".into();
+        assert_eq!(
+            limbo_dead_config_warnings(&file),
+            vec!["title", "chat_messages", "schematic_path"]
+        );
+
+        // Parsing is kept for compatibility: setting dead keys only warns.
+        assert!(LimboConfig::from_file_struct(file).is_ok());
     }
 
     #[test]

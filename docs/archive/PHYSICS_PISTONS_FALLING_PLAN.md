@@ -6,7 +6,7 @@ Implement and verify player and entity movement, block physics, sand,
 gravel, pistons, and redstone interaction for Java 26.3 / protocol 777.
 Complete vanilla physics is a large scope of work; do not declare it complete
 merely on the basis of a few tests or block-state IDs.
-`docs/BLOCK_MECHANICS_REDSTONE_PLAN.md` describes the broader mechanism plan
+`docs/archive/BLOCK_MECHANICS_REDSTONE_PLAN.md` describes the broader mechanism plan
 and complements this document.
 
 The current implementation of `WorldSim` processes gravity via scheduled block

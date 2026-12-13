@@ -36,22 +36,22 @@ Documents describing the current implementation, configuration, and operations.
 
 Design and roadmap material; presence here does not mean the described work is implemented.
 
-- [Blocks Items Drops Plan](BLOCKS_ITEMS_DROPS_PLAN.md)
-- [Block Hitbox Interaction Plan](BLOCK_HITBOX_INTERACTION_PLAN.md)
-- [Block Mechanics Redstone Plan](BLOCK_MECHANICS_REDSTONE_PLAN.md)
+- [Blocks Items Drops Plan](archive/BLOCKS_ITEMS_DROPS_PLAN.md)
+- [Block Hitbox Interaction Plan](archive/BLOCK_HITBOX_INTERACTION_PLAN.md)
+- [Block Mechanics Redstone Plan](archive/BLOCK_MECHANICS_REDSTONE_PLAN.md)
 - [Client Survival Long Plan](CLIENT_SURVIVAL_LONG_PLAN.md)
-- [Finalization Plan](FINALIZATION_PLAN.md)
-- [Full Completion Plan](FULL_COMPLETION_PLAN.md)
-- [Independent Implementation Plan](INDEPENDENT_IMPLEMENTATION_PLAN.md)
-- [Next Plan](NEXT_PLAN.md)
-- [Physics Pistons Falling Plan](PHYSICS_PISTONS_FALLING_PLAN.md)
-- [Production Readiness Plan](PRODUCTION_READINESS_PLAN.md)
-- [Radversion Client Ready Plan](RADVERSION_CLIENT_READY_PLAN.md)
-- [Radversion Unification Complete Plan](RADVERSION_UNIFICATION_COMPLETE_PLAN.md)
-- [Redstone 26 3 Complete Plan](REDSTONE_26_3_COMPLETE_PLAN.md)
-- [Vanilla Config Completion Plan](VANILLA_CONFIG_COMPLETION_PLAN.md)
-- [Vanilla Neighbor Updates Plan](VANILLA_NEIGHBOR_UPDATES_PLAN.md)
-- [Version Packages Plan](VERSION_PACKAGES_PLAN.md)
+- [Finalization Plan](archive/FINALIZATION_PLAN.md)
+- [Full Completion Plan](archive/FULL_COMPLETION_PLAN.md)
+- [Independent Implementation Plan](archive/INDEPENDENT_IMPLEMENTATION_PLAN.md)
+- [Next Plan](archive/NEXT_PLAN.md)
+- [Physics Pistons Falling Plan](archive/PHYSICS_PISTONS_FALLING_PLAN.md)
+- [Production Readiness Plan](archive/PRODUCTION_READINESS_PLAN.md)
+- [Radversion Client Ready Plan](archive/RADVERSION_CLIENT_READY_PLAN.md)
+- [Radversion Unification Complete Plan](archive/RADVERSION_UNIFICATION_COMPLETE_PLAN.md)
+- [Redstone 26 3 Complete Plan](archive/REDSTONE_26_3_COMPLETE_PLAN.md)
+- [Vanilla Config Completion Plan](archive/VANILLA_CONFIG_COMPLETION_PLAN.md)
+- [Vanilla Neighbor Updates Plan](archive/VANILLA_NEIGHBOR_UPDATES_PLAN.md)
+- [Version Packages Plan](archive/VERSION_PACKAGES_PLAN.md)
 - [Item Component Port](plans/ITEM_COMPONENT_PORT.md)
 - [Remove Nu Dependency](plans/REMOVE_NU_DEPENDENCY.md)
 - [Security and Performance Plan](plans/SECURITY_AND_PERFORMANCE_PLAN.md)
@@ -75,7 +75,7 @@ Clean-room process, licensing status, and audit evidence. Historical observation
 
 ## Archive
 
-- (empty)
+- Archived completed plans (`archive/*_PLAN.md`) are linked under Plans above.
 
 Legacy automated inventories, progress logs, prompts, and duplicated general plans have been removed. Files in NU/ remain segregated; relocating documentation does not alter the code provenance status.
 

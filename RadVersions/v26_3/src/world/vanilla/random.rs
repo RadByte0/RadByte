@@ -87,7 +87,7 @@ pub struct Xoroshiro128PlusPlus {
 }
 
 impl Xoroshiro128PlusPlus {
-    /// Seeds from a 64-bit world seed using Mojang's Stafford Mix13 expansion.    #[must_use]
+    /// Seeds from a 64-bit world seed using Mojang's Stafford Mix13 expansion.
     pub fn from_seed(seed: i64) -> Self {
         let s0 = (seed as u64) ^ 0x6A09_E667_F3BC_C909;
         let s1 = s0.wrapping_add(GOLDEN_GAMMA);

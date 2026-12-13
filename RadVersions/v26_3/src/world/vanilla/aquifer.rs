@@ -33,10 +33,10 @@
 //!   Z, own chunk included once), a superset of the described samples.
 //! * The pressure profile. The wiki only describes its qualitative shape
 //!   (positive between the levels, fast decay above the higher one, slow decay
-//!   below the lower one); see [`Aquifer::pressure`].
+//!   below the lower one); see `Aquifer::pressure`.
 //! * The spread noise: the wiki says "in the range -10 to 10 in steps of 3",
 //!   but the reference Overworld chunk data contains fluid tops at every Y in
-//!   `43..59`, so the noise is used continuously (see [`spread_offset`]).
+//!   `43..59`, so the noise is used continuously (see `spread_offset`).
 //! * The sampling position inside the coarsely cached `16 x 40 x 16` /
 //!   `64 x 40 x 64` regions, the in-chunk position of the surface samples, and
 //!   the RNG fork used for the cell centers. All are documented at their

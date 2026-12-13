@@ -1,5 +1,5 @@
 # RadByte Phase 0 Repository Audit & Completion Matrix
-Baseline: `v0.6.2` (`de17561`) | Reference Plan: [FULL_COMPLETION_PLAN.md](file:///c:/Users/maksi/Documents/Projects/radbyte/docs/FULL_COMPLETION_PLAN.md)
+Baseline: `v0.6.2` (`de17561`) | Reference Plan: [FULL_COMPLETION_PLAN.md](file:///c:/Users/maksi/Documents/Projects/radbyte/docs/archive/FULL_COMPLETION_PLAN.md)
 
 ## 1. Supported Platforms & Deployment Modes
 

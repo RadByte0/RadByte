@@ -11,8 +11,8 @@
 //! functions resolve to a cheap [`DensityFunction::Shared`] pointer instead
 //! of a cloned subtree, every node instance actually created (plus every
 //! subtree node cloned by `lerp`/`interval_select`) is charged against
-//! [`MAX_RESOLVED_NODES`], and nested resolution deeper than
-//! [`MAX_RESOLUTION_DEPTH`] is rejected.
+//! `MAX_RESOLVED_NODES`, and nested resolution deeper than
+//! `MAX_RESOLUTION_DEPTH` is rejected.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -92,9 +92,9 @@ impl<'a> DensityResolver<'a> {
 
     /// Resolves a JSON density-function node.
     ///
-    /// Nested resolution deeper than [`MAX_RESOLUTION_DEPTH`] fails instead
+    /// Nested resolution deeper than `MAX_RESOLUTION_DEPTH` fails instead
     /// of recursing unboundedly, and creating more than
-    /// [`MAX_RESOLVED_NODES`] node instances over the resolver's lifetime
+    /// `MAX_RESOLVED_NODES` node instances over the resolver's lifetime
     /// fails instead of expanding a hostile datapack without bound. A
     /// failed resolve charges nothing, so sibling fields resolved through
     /// the same resolver (via `.ok()` fallbacks) are unaffected.

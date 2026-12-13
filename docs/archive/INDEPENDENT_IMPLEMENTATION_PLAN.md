@@ -5,7 +5,7 @@ Date: November 15, 2026. Goal — prepare an independent Minecraft-compatible im
 ## Mandatory Rules
 
 - Preserve the working RadByte, worlds, configs, backups, and third-party installations. Do not delete original files for the sake of cleanup.
-- Before starting, read the applicable AGENTS.md, [PROVENANCE_CLEAN_ROOM.md](PROVENANCE_CLEAN_ROOM.md), and LEGAL_REUSE_RELEASE_PLAN.md.
+- Before starting, read the applicable AGENTS.md, [PROVENANCE_CLEAN_ROOM.md](../PROVENANCE_CLEAN_ROOM.md), and LEGAL_REUSE_RELEASE_PLAN.md.
 - Determine permitted sources and methods of acquisition/use/distribution with legal counsel. A public webpage, repository, or locally obtained data does not by itself prove copying rights.
 - Do not transfer decompiled code, data, or tables with unknown rights, or protected assets into the release candidate based on assumptions.
 - A true clean-room process requires controlled separation of access and roles: a person or agent who has seen a potentially impermissible source does not become an independent developer merely through a new prompt or session. Record the absence of proper isolation as a limitation.
@@ -49,7 +49,7 @@ Determine sequence according to dependency graph and utility; do not replace wor
 - [ ] World and persistence: block states, chunks, world/playerdata, safe backup, and unsupported migrations.
 - [ ] Physics and interaction shapes: placement, break, neighbor updates, falling blocks.
 - [ ] Inventory, drops, crafting, menus, component persistence.
-- [ ] Redstone, ticks, mechanics, pistons, followed later by entities, AI, worldgen, commands, and other items from [RADBYTE_FEATURE_CHECKLIST_26_3.md](RADBYTE_FEATURE_CHECKLIST_26_3.md).
+- [ ] Redstone, ticks, mechanics, pistons, followed later by entities, AI, worldgen, commands, and other items from [RADBYTE_FEATURE_CHECKLIST_26_3.md](../RADBYTE_FEATURE_CHECKLIST_26_3.md).
 - [ ] For each replacement: specification and permissible sources → isolated implementation → independent test scenarios → cross-chunk/multiplayer/restart as needed → provenance entry → re-verification.
 - [ ] Use third-party libraries only after auditing specific version, notices, data, transitive dependencies, and technical compatibility.
 
