@@ -1,4 +1,5 @@
 use super::*;
+use rad_core::registry_provider::RegistryProvider as _;
 
 #[test]
 fn anvil_mca_and_chunk_mutation_roundtrip() {
@@ -17,13 +18,14 @@ fn anvil_mca_and_chunk_mutation_roundtrip() {
     assert_eq!(chunk.get_block(3, 64, 4), 1);
     assert!(chunk.dirty);
 
-    let pkt = chunk.to_packet(0, 0);
+    let provider = crate::registries::synthetic_26_3_test_provider();
+    let pkt = chunk.to_packet_with(0, 0, &provider);
     assert!(!pkt.data.is_empty());
 
     let encoded = chunk.encode_storage_bytes().unwrap();
     AnvilRegion::write_chunk_payload(&dir, 0, 0, &encoded).unwrap();
     let read_back = AnvilRegion::read_chunk_payload(&dir, 0, 0).unwrap();
-    let decoded = ChunkColumn::decode_storage_bytes(&read_back).unwrap();
+    let decoded = ChunkColumn::decode_storage_bytes_checked_with(&read_back, &provider).unwrap();
     assert_eq!(decoded.get_block(3, 64, 4), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -40,8 +42,9 @@ fn direct_palette_encoding_handles_over_256_distinct_states() {
         assert!(chunk.set_block(x, y, z, i + 1));
     }
     // Verify storage roundtrip preserves all 300 states
+    let provider = crate::registries::synthetic_26_3_test_provider();
     let encoded = chunk.encode_storage_bytes().unwrap();
-    let decoded = ChunkColumn::decode_storage_bytes(&encoded).unwrap();
+    let decoded = ChunkColumn::decode_storage_bytes_checked_with(&encoded, &provider).unwrap();
     for i in 0..300u16 {
         let x = (i % 16) as usize;
         let z = ((i / 16) % 16) as usize;
@@ -49,7 +52,7 @@ fn direct_palette_encoding_handles_over_256_distinct_states() {
         assert_eq!(decoded.get_block(x, y, z), i + 1);
     }
     // Packet generation must succeed cleanly without truncation/panic
-    let pkt = chunk.to_packet(0, 0);
+    let pkt = chunk.to_packet_with(0, 0, &provider);
     assert!(!pkt.data.is_empty());
 }
 
@@ -60,15 +63,12 @@ fn vanilla_mca_nbt_chunk_imports_sections_and_palette() {
 
     let mut air = BTreeMap::new();
     air.insert("Name".into(), NbtTag::String("minecraft:air".into()));
-    let mut stone = BTreeMap::new();
-    stone.insert("Name".into(), NbtTag::String("minecraft:stone".into()));
-    let mut grass = BTreeMap::new();
-    grass.insert(
-        "Name".into(),
-        NbtTag::String("minecraft:grass_block".into()),
-    );
+    let stone = BTreeMap::from([("Name".into(), NbtTag::String("minecraft:bedrock".into()))]);
+    let grass = BTreeMap::from([("Name".into(), NbtTag::String("minecraft:chest".into()))]);
 
-    // Pack section Y = 4 (y = 64..79): index 0 = grass (pal 2), index 1 = stone (pal 1), rest air (pal 0)
+    // Pack section Y = 4 (y = 64..79): index 0 = chest (pal 2), index 1 = bedrock (pal 1), rest air (pal 0).
+    // (Palette names are synthetic-provider blocks: the removed
+    // mc777 tables are gone, the synthetic provider has no stone/grass.)
     // 4 bits per entry -> 16 entries per i64 -> 256 i64s
     let mut longs = vec![0i64; 256];
     longs[0] = (2i64) | (1i64 << 4);
@@ -111,10 +111,23 @@ fn vanilla_mca_nbt_chunk_imports_sections_and_palette() {
     let _ = std::fs::remove_dir_all(&dir);
     AnvilRegion::write_chunk_payload(&dir, 0, 0, &compressed).unwrap();
 
+    let provider = crate::registries::synthetic_26_3_test_provider();
     let payload = AnvilRegion::read_chunk_payload(&dir, 0, 0).unwrap();
-    let decoded = ChunkColumn::decode_storage_bytes(&payload).unwrap();
-    assert_eq!(decoded.get_block(0, 64, 0), 9); // grass_block
-    assert_eq!(decoded.get_block(1, 64, 0), 1); // stone
+    let decoded = ChunkColumn::decode_storage_bytes_checked_with(&payload, &provider).unwrap();
+    assert_eq!(
+        decoded.get_block(0, 64, 0),
+        provider
+            .block_by_name("minecraft:chest")
+            .unwrap()
+            .default_state
+    );
+    assert_eq!(
+        decoded.get_block(1, 64, 0),
+        provider
+            .block_by_name("minecraft:bedrock")
+            .unwrap()
+            .default_state
+    );
     assert_eq!(decoded.get_block(2, 64, 0), 0); // air
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -153,8 +166,9 @@ fn vanilla_nbt_chunk_rejects_unknown_block_name_instead_of_stone() {
     enc.write_all(&nbt_buf).unwrap();
     let compressed = enc.finish().unwrap();
 
+    let provider = crate::registries::synthetic_26_3_test_provider();
     assert!(
-        ChunkColumn::decode_storage_bytes(&compressed).is_none(),
+        ChunkColumn::decode_storage_bytes_checked_with(&compressed, &provider).is_err(),
         "unknown vanilla block name must be rejected rather than silently mapped to stone"
     );
 }
@@ -210,26 +224,39 @@ fn vanilla_import_preserves_properties_metadata_biomes_and_separates_rad1() {
     assert_eq!(detect_storage_format(&nbt_buf), StorageFormat::VanillaAnvil);
     assert_eq!(detect_storage_format(b"RAD1\x00"), StorageFormat::Rad1);
 
-    let imported = ChunkColumn::decode_vanilla_nbt_chunk_with_metadata(&nbt_buf).unwrap();
+    let provider = crate::registries::synthetic_26_3_test_provider();
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&nbt_buf, &provider)
+            .unwrap();
     assert_eq!(imported.data_version, Some(5023));
     assert_eq!(imported.block_entities.len(), 1);
     assert_eq!(
         imported.section_biomes,
         vec![(4, vec!["minecraft:plains".to_owned()])]
     );
+    // The synthetic provider maps the wheat `age=7` property onto
+    // the block's state range (min + 7), preserving the property
+    // through import the way the old mc777 tables did.
     assert_eq!(
         imported.column.get_block(0, 64, 0),
-        rad_core::mc777_data::blocks::WHEAT_RANGE.1
+        provider.block_by_name("minecraft:wheat").unwrap().min_state + 7
     );
 }
 
 #[test]
 fn dynamic_block_and_sky_lighting_propagate_from_torch() {
-    use rad_core::mc777_data::blocks;
+    // The synthetic provider has no torch block; fire emits 15 and is
+    // transparent, so it stands in as the light source (levels shift
+    // by +1 vs a 14-emission torch: 15/14/13).
+    let provider = crate::registries::synthetic_26_3_test_provider();
+    let fire = provider
+        .block_by_name("minecraft:fire")
+        .unwrap()
+        .default_state;
     let mut col = ChunkColumn::flat();
-    // Place a torch in air at (4, 64, 4) -> section 8 (y=64..79), light section 9.
-    assert!(col.set_block(4, 64, 4, blocks::TORCH));
-    let pkt = col.to_packet(0, 0);
+    // Place the light source in air at (4, 64, 4) -> section 8 (y=64..79), light section 9.
+    assert!(col.set_block(4, 64, 4, fire));
+    let pkt = col.to_packet_with(0, 0, &provider);
 
     let block_mask = u32::from_le_bytes(pkt.block_light_mask.clone().try_into().unwrap());
     assert_ne!(
@@ -239,9 +266,9 @@ fn dynamic_block_and_sky_lighting_propagate_from_torch() {
     );
     let block_arr_idx = (block_mask & ((1u32 << 9) - 1)).count_ones() as usize;
     let sec9_block = &pkt.block_lights[block_arr_idx];
-    assert_eq!(get_nibble(sec9_block, 4, 0, 4), 14);
-    assert_eq!(get_nibble(sec9_block, 5, 0, 4), 13);
-    assert_eq!(get_nibble(sec9_block, 6, 0, 4), 12);
+    assert_eq!(get_nibble(sec9_block, 4, 0, 4), 15);
+    assert_eq!(get_nibble(sec9_block, 5, 0, 4), 14);
+    assert_eq!(get_nibble(sec9_block, 6, 0, 4), 13);
 
     // Skylight above grass (y=64) should be 15, while below stone (y=60) should be 0.
     let sky_mask = u32::from_le_bytes(pkt.sky_light_mask.clone().try_into().unwrap());
@@ -255,7 +282,22 @@ fn dynamic_block_and_sky_lighting_propagate_from_torch() {
 
 #[test]
 fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
-    use rad_core::mc777_data::blocks as mc_blocks;
+    // Synthetic-provider blocks stand in for the removed mc777
+    // tables: bedrock (palette), wheat, redstone_wire, chest, lever.
+    let provider = crate::registries::synthetic_26_3_test_provider();
+    let bedrock_state = provider
+        .block_by_name("minecraft:bedrock")
+        .unwrap()
+        .default_state;
+    let chest_state = provider
+        .block_by_name("minecraft:chest")
+        .unwrap()
+        .default_state;
+    let lever_state = provider
+        .block_by_name("minecraft:lever")
+        .unwrap()
+        .default_state
+        + 1;
     use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
     use std::collections::BTreeMap;
 
@@ -273,7 +315,7 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
 
     // Build a realistic vanilla Anvil NBT chunk with unknown root and section fields.
     let mut p_stone = BTreeMap::new();
-    p_stone.insert("Name".into(), NbtTag::String("minecraft:stone".into()));
+    p_stone.insert("Name".into(), NbtTag::String("minecraft:bedrock".into()));
     let mut bs4 = BTreeMap::new();
     bs4.insert(
         "palette".into(),
@@ -350,18 +392,20 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     let mut dec = ZlibDecoder::new(&src_payload[..]);
     let mut src_raw_nbt = Vec::new();
     dec.read_to_end(&mut src_raw_nbt).unwrap();
-    let imported = ChunkColumn::decode_vanilla_nbt_chunk_with_metadata(&src_raw_nbt).unwrap();
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&src_raw_nbt, &provider)
+            .unwrap();
     let mut col = imported.column;
-    assert_eq!(col.get_block(0, 64, 0), mc_blocks::STONE);
+    assert_eq!(col.get_block(0, 64, 0), bedrock_state);
 
-    let wheat_def = mc_blocks::by_name("wheat").unwrap();
+    let wheat_def = provider.block_by_name("minecraft:wheat").unwrap();
     let wheat_age5 = wheat_def.min_state + 5;
-    let oak_log_def = mc_blocks::by_name("oak_log").unwrap();
-    let oak_log_z = oak_log_def.max_state;
+    let wire_def = provider.block_by_name("minecraft:redstone_wire").unwrap();
+    let wire_max = wire_def.max_state;
     assert!(col.set_block(1, 65, 1, wheat_age5));
-    assert!(col.set_block(2, 66, 2, mc_blocks::CHEST));
-    assert!(col.set_block(3, 64, 3, oak_log_z));
-    assert!(col.set_block(4, 64, 4, mc_blocks::LEVER + 1));
+    assert!(col.set_block(2, 66, 2, chest_state));
+    assert!(col.set_block(3, 64, 3, wire_max));
+    assert!(col.set_block(4, 64, 4, lever_state));
 
     // Roundtrip through RAD1 sidecar storage.
     let rad1_zlib = col.encode_storage_bytes().unwrap();
@@ -374,11 +418,12 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
         .read_to_end(&mut rad1_raw)
         .unwrap();
     assert_eq!(detect_storage_format(&rad1_raw), StorageFormat::Rad1);
-    let rad1_col = ChunkColumn::decode_storage_bytes_checked(&rad1_loaded_payload).unwrap();
+    let rad1_col =
+        ChunkColumn::decode_storage_bytes_checked_with(&rad1_loaded_payload, &provider).unwrap();
 
     // Export modified RAD1 chunk back into standard vanilla Anvil .mca using original NBT template.
     let exported_zlib = rad1_col
-        .export_to_vanilla_storage_bytes(Some(&src_raw_nbt), 1, -1)
+        .export_to_vanilla_storage_bytes_with(Some(&src_raw_nbt), 1, -1, &provider)
         .unwrap();
     AnvilRegion::write_chunk_payload(&dst_world, 1, -1, &exported_zlib).unwrap();
 
@@ -445,13 +490,15 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     );
 
     // Re-import exported vanilla NBT and verify all mutated & untouched blocks.
-    let reimported = ChunkColumn::decode_vanilla_nbt_chunk_with_metadata(&dst_raw_nbt).unwrap();
+    let reimported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&dst_raw_nbt, &provider)
+            .unwrap();
     assert_eq!(reimported.data_version, Some(5023));
-    assert_eq!(reimported.column.get_block(0, 64, 0), mc_blocks::STONE);
+    assert_eq!(reimported.column.get_block(0, 64, 0), bedrock_state);
     assert_eq!(reimported.column.get_block(1, 65, 1), wheat_age5);
-    assert_eq!(reimported.column.get_block(2, 66, 2), mc_blocks::CHEST);
-    assert_eq!(reimported.column.get_block(3, 64, 3), oak_log_z);
-    assert_eq!(reimported.column.get_block(4, 64, 4), mc_blocks::LEVER + 1);
+    assert_eq!(reimported.column.get_block(2, 66, 2), chest_state);
+    assert_eq!(reimported.column.get_block(3, 64, 3), wire_max);
+    assert_eq!(reimported.column.get_block(4, 64, 4), lever_state);
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }

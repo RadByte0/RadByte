@@ -1132,4 +1132,136 @@ mod tests {
             .unwrap();
         assert_eq!(raw.decode_as::<ChunkyBodyPacket>().unwrap().data, pkt.data);
     }
+
+    // --- Plan 11.1 deterministic fuzz regression (hand-rolled, no deps) ---
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    fn fuzz_bytes(rng: &mut FuzzRng, len: usize) -> Vec<u8> {
+        (0..len).map(|_| rng.byte()).collect()
+    }
+
+    fn fuzz_mutate(rng: &mut FuzzRng, base: &[u8]) -> Vec<u8> {
+        let mut data = base.to_vec();
+        if data.is_empty() {
+            let len = rng.below(8);
+            return fuzz_bytes(rng, len);
+        }
+        for _ in 0..1 + rng.below(4) {
+            let pos = rng.below(data.len());
+            data[pos] ^= rng.byte() | 1;
+        }
+        if rng.below(4) == 0 {
+            data.truncate(rng.below(data.len() + 1));
+        }
+        data
+    }
+
+    #[test]
+    fn fuzz_regression_frame_decoders_random_bytes_no_panic() {
+        let comp = CompressionConfig {
+            threshold: 16,
+            max_uncompressed_size: 1024,
+        };
+        let variants = [None, Some(comp), Some(CompressionConfig::new(256))];
+        let mut rng = FuzzRng(0xC0DE_C001);
+        let mut scratch = Vec::new();
+        for i in 0..2000 {
+            let len = rng.below(65);
+            let data = fuzz_bytes(&mut rng, len);
+            let compression = variants[i % variants.len()];
+            let mut buf = BytesMut::from(&data[..]);
+            let _ = decode_frame(&mut buf, 4096);
+            let mut buf = BytesMut::from(&data[..]);
+            let _ = decode_frame_with_compression(&mut buf, 4096, compression);
+            let _ = decode_raw_frame_slice(&data, 4096, compression);
+            let _ = peek_raw_frame_prefix_into(&data, compression, 16, &mut scratch);
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_frame_decoders_mutated_valid_frames_no_panic() {
+        let comp = CompressionConfig {
+            threshold: 4,
+            max_uncompressed_size: 8192,
+        };
+        let mut plain = BytesMut::new();
+        encode_frame(0x2A, b"hello movement payload", &mut plain).unwrap();
+        let mut compressed_frame = BytesMut::new();
+        encode_frame_with_compression_level(
+            0x2B,
+            &vec![7u8; 512],
+            &mut compressed_frame,
+            Some(4),
+            None,
+        )
+        .unwrap();
+        let mut rng = FuzzRng(0xC0DE_C002);
+        let mut scratch = Vec::new();
+        for i in 0..2000 {
+            let (base, compression) = if i % 2 == 0 {
+                (&plain[..], None)
+            } else {
+                (&compressed_frame[..], Some(comp))
+            };
+            let data = fuzz_mutate(&mut rng, base);
+            let mut buf = BytesMut::from(&data[..]);
+            let _ = decode_frame_with_compression(&mut buf, 8192, compression);
+            let _ = decode_raw_frame_slice(&data, 8192, compression);
+            let _ = peek_raw_frame_prefix_into(&data, compression, 16, &mut scratch);
+        }
+    }
+
+    #[test]
+    fn compressed_frame_decompressing_past_declared_len_is_rejected() {
+        use std::io::Write as _;
+        // Zip-bomb guard: valid zlib stream inflating past declared Data Length.
+        let comp = CompressionConfig {
+            threshold: 16,
+            max_uncompressed_size: 1024,
+        };
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[9u8; 100]).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut body = BytesMut::new();
+        VarInt(32).encode(&mut body).unwrap();
+        body.extend_from_slice(&compressed);
+        let mut frame = BytesMut::new();
+        VarInt(i32::try_from(body.len()).unwrap())
+            .encode(&mut frame)
+            .unwrap();
+        frame.extend_from_slice(&body);
+        assert!(matches!(
+            decode_raw_frame_slice(&frame, 8192, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+        let mut buf = frame.clone();
+        assert!(matches!(
+            decode_frame_with_compression(&mut buf, 8192, Some(comp)),
+            Err(Error::Compression(_))
+        ));
+        // Truncated raw slice surfaces UnexpectedEof, never a panic/short read.
+        assert!(matches!(
+            decode_raw_frame_slice(&[5, 1, 2], 4096, None),
+            Err(Error::UnexpectedEof { needed: 3 })
+        ));
+    }
 }

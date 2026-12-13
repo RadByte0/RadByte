@@ -12,6 +12,27 @@ pub mod radon;
 pub mod registries;
 pub mod world;
 
+// Plan 9.8: miMalloc as this cdylib's global allocator (same pattern as
+// the RadServer/RadProxy host binaries). FFI-safety audit of `abi.rs`:
+// every `#[no_mangle]` export either returns a scalar (`i32`/`u32`), or
+// copies into caller-provided storage — `rad_version_info` and
+// `rad_logic_get_vtable` write a caller-owned struct, and the string
+// getters (`rad_version_item_name`, `rad_version_block_name_by_state`,
+// `rad_version_format_status_json`) copy via `write_out_str` into the
+// caller's `out_ptr`/`out_cap` buffer. No export returns a Rust-allocated
+// buffer (`Box::into_raw`/`CString`/leaked `Vec`): ownership of allocated
+// memory never crosses the boundary in either direction (the cdylib only
+// borrows host slices and copies into host buffers; `LogicVTable`
+// callbacks likewise receive borrowed `ByteView`s and fill caller
+// buffers). Allocations therefore stay within the allocator that created
+// them, so a non-miMalloc host embedding this cdylib cannot be handed a
+// pointer it would free with the wrong allocator. If a future export
+// transfers ownership of an allocated buffer, it must ship a matching
+// free function (or switch to a caller-buffer/`write_out_str` shape)
+// before this allocator assumption can hold.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

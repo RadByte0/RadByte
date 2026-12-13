@@ -663,4 +663,109 @@ mod tests {
         );
         assert!(!BungeeRequest::GetServers.is_privileged_for("Alice"));
     }
+
+    // --- Plan 11.1 deterministic fuzz regression (hand-rolled, no deps) ---
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_parse_bungee_request_random_bytes_no_panic() {
+        let mut rng = FuzzRng(0xB0BA_7101);
+        for _ in 0..1000 {
+            let len = rng.below(65);
+            let data: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let parsed = parse_bungee_request(&data);
+            if let Some(req) = &parsed {
+                let _ = req.name();
+                let _ = req.is_privileged();
+                let _ = req.is_privileged_for("Alice");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_parse_bungee_request_mutated_valid_no_panic() {
+        let mut valids: Vec<Vec<u8>> = Vec::new();
+        for (sub, fields) in [
+            ("Connect", vec!["survival"]),
+            ("ConnectOther", vec!["Alex", "lobby"]),
+            ("PlayerCount", vec!["ALL"]),
+            ("PlayerList", vec!["ALL"]),
+            ("Message", vec!["ALL", "hello"]),
+            ("KickPlayer", vec!["Alex", "bye"]),
+            ("UUIDOther", vec!["Alex"]),
+            ("ServerIP", vec!["lobby"]),
+            ("Forward", vec!["ALL", "MyPlugin"]),
+        ] {
+            let mut buf = BytesMut::new();
+            write_bungee_utf(&mut buf, sub);
+            for field in &fields {
+                write_bungee_utf(&mut buf, field);
+            }
+            if sub == "Forward" {
+                write_bungee_bytes(&mut buf, b"hello-payload");
+            }
+            valids.push(buf.to_vec());
+        }
+        let mut rng = FuzzRng(0xB0BA_7102);
+        for i in 0..2000 {
+            let mut data = valids[i % valids.len()].clone();
+            for _ in 0..1 + rng.below(4) {
+                let pos = rng.below(data.len());
+                data[pos] ^= rng.byte() | 1;
+            }
+            if rng.below(4) == 0 {
+                data.truncate(rng.below(data.len() + 1));
+            }
+            let parsed = parse_bungee_request(&data);
+            if let Some(req) = &parsed {
+                let _ = req.name();
+                let _ = req.is_privileged_for("Alice");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_and_invalid_utf8_bungee_requests() {
+        // Length prefix with no/short body.
+        assert_eq!(parse_bungee_request(&[0x00]), None);
+        assert_eq!(parse_bungee_request(&[0, 5, b'a']), None);
+        // Invalid UTF-8 in subchannel.
+        assert_eq!(parse_bungee_request(&[0, 1, 0xFF]), None);
+        // Unknown subchannel.
+        let mut buf = BytesMut::new();
+        write_bungee_utf(&mut buf, "NoSuchSubchannel");
+        write_bungee_utf(&mut buf, "x");
+        assert_eq!(parse_bungee_request(&buf), None);
+        // Known subchannel, truncated second field.
+        let mut buf = BytesMut::new();
+        write_bungee_utf(&mut buf, "Connect");
+        buf.put_u16(100);
+        buf.put_slice(b"ab");
+        assert_eq!(parse_bungee_request(&buf), None);
+        // Invalid UTF-8 in a string field.
+        let mut buf = BytesMut::new();
+        write_bungee_utf(&mut buf, "Connect");
+        buf.put_u16(1);
+        buf.put_u8(0xFF);
+        assert_eq!(parse_bungee_request(&buf), None);
+    }
 }

@@ -15,6 +15,7 @@ default = []
 [dependencies]
 bytes = { workspace = true }
 flate2 = { workspace = true }
+mimalloc = { workspace = true }
 parking_lot.workspace = true
 rustc-hash.workspace = true
 rad-api = { path = "../../RadAPI", features = ["v1"] }

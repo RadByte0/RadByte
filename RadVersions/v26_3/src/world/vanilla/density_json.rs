@@ -875,4 +875,82 @@ mod tests {
             .expect("memoized sibling still resolves after a failed attempt");
         assert_eq!(again.compute(0, 0, 0), 1.0);
     }
+
+    // --- Plan 11.1 deterministic fuzz regression (hand-rolled, no deps) ---
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_resolve_mutated_json_no_panic() {
+        // Fresh resolver per iteration: `resolve` charges a lifetime node
+        // budget, so reuse would silently degrade later cases to budget
+        // errors instead of exercising resolution.
+        let mut named = BTreeMap::new();
+        named.insert("minecraft:base".to_owned(), json!(2.0));
+        named.insert(
+            "minecraft:derived".to_owned(),
+            json!({
+                "type": "minecraft:add",
+                "left": "minecraft:base",
+                "right": 1.5,
+            }),
+        );
+        let noises = BTreeMap::new();
+        let valid = br#"{"type":"minecraft:add","left":{"type":"minecraft:mul","left":"minecraft:derived","right":3.0},"right":{"type":"minecraft:spline","spline":{"coordinate":0.0,"points":[{"location":0.0,"value":1.0},{"location":10.0,"value":2.0}]}}}"#;
+        // JSON-ish alphabet keeps many mutations parseable, so resolution
+        // (not just the JSON parser) is exercised.
+        const ALPHABET: &[u8] = b"{}[]\",:0123456789.truefalsn.typeaddminecraft:-";
+        let mut rng = FuzzRng(0xDE57_7101);
+        for _ in 0..600 {
+            let mut data = valid.to_vec();
+            for _ in 0..1 + rng.below(5) {
+                let pos = rng.below(data.len());
+                data[pos] = ALPHABET[rng.below(ALPHABET.len())];
+            }
+            if rng.below(4) == 0 {
+                data.truncate(rng.below(data.len() + 1));
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+                let mut resolver = resolver(&noises, &named);
+                let _ = resolver.resolve(&value);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_density_shapes_without_panic() {
+        // Plan 11.2 security sweep: unsupported shapes/types reject with
+        // Err (the resolver already converts a caught panic to Err too).
+        let noises = BTreeMap::new();
+        let named = BTreeMap::new();
+        for value in [
+            json!(null),
+            json!(true),
+            json!([1, 2, 3]),
+            json!({"no_type": 1}),
+            json!({"type": 123}),
+            json!({"type": "minecraft:nonexistent_xyz"}),
+            json!("minecraft:missing_xyz"),
+            json!({"type": "minecraft:add", "left": 1.0}), // missing right
+            json!({"type": "minecraft:constant", "argument": "nope"}),
+        ] {
+            let mut resolver = resolver(&noises, &named);
+            assert!(resolver.resolve(&value).is_err(), "must reject: {value}");
+        }
+    }
 }

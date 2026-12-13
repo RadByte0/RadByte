@@ -251,6 +251,13 @@ pub struct VanillaChunkLight {
 }
 
 /// Full 16x384x16 chunk column.
+///
+/// The world store keeps columns as `Arc<ChunkColumn>` (plan 8.5) so chunk
+/// streamers and dirty-save snapshots can share a column without a deep
+/// clone. The `&mut self` setters on this type must therefore only be
+/// called on a freshly built column or on the `Arc::make_mut` copy inside
+/// the world store — mutating a shared allocation in place would break
+/// snapshot isolation for every other `Arc` holder.
 #[derive(Debug, Clone)]
 pub struct ChunkColumn {
     /// 24 sections from `Y = -64` to `Y = 320`.
@@ -2317,3 +2324,152 @@ mod packet_cache_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use super::*;
+
+    // Plan 11.1 deterministic fuzz regression (hand-rolled, no deps).
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    fn fuzz_flip(rng: &mut FuzzRng, data: &mut [u8], flips: usize) {
+        if data.is_empty() {
+            return;
+        }
+        for _ in 0..flips {
+            let pos = rng.below(data.len());
+            data[pos] ^= rng.byte() | 1;
+        }
+    }
+
+    fn fuzz_zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn fuzz_inflate(data: &[u8]) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut dec = ZlibDecoder::new(data);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn fuzz_regression_decode_storage_bytes_checked_with_no_panic() {
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        let mut column = ChunkColumn::flat();
+        assert!(column.set_block(3, 64, 4, 1));
+        let valid_compressed = column.encode_storage_bytes().unwrap();
+        let valid_raw = fuzz_inflate(&valid_compressed);
+        let mut rng = FuzzRng(0xA17F_7101);
+
+        // Phase 1: purely random bytes (mostly zlib rejects).
+        for _ in 0..800 {
+            let len = rng.below(129);
+            let data: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let _ = ChunkColumn::decode_storage_bytes_checked_with(&data, &provider);
+        }
+        // Phase 2: mutations of a valid zlib stream.
+        for _ in 0..600 {
+            let mut data = valid_compressed.clone();
+            let flips = 1 + rng.below(4);
+            fuzz_flip(&mut rng, &mut data, flips);
+            if rng.below(4) == 0 {
+                data.truncate(rng.below(data.len() + 1));
+            }
+            let _ = ChunkColumn::decode_storage_bytes_checked_with(&data, &provider);
+        }
+        // Phase 3: mutations of the decompressed RAD1 payload, re-wrapped
+        // in valid zlib so the RAD1 parser itself (not just inflate) runs.
+        for _ in 0..700 {
+            let mut raw = valid_raw.clone();
+            let flips = 1 + rng.below(4);
+            fuzz_flip(&mut rng, &mut raw, flips);
+            if rng.below(8) == 0 && !raw.is_empty() {
+                raw[0] = 0x0A; // occasionally steer into the vanilla-NBT branch
+            }
+            if rng.below(4) == 0 {
+                raw.truncate(rng.below(raw.len() + 1));
+            }
+            let data = fuzz_zlib(&raw);
+            let _ = ChunkColumn::decode_storage_bytes_checked_with(&data, &provider);
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_read_chunk_payload_checked_corrupt_region_no_panic() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rad_anvil_fuzz_{}_{uniq}", std::process::id()));
+        let region_dir = dir.join("region");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        let path = region_dir.join("r.0.0.mca");
+
+        let payload = ChunkColumn::flat().encode_storage_bytes().unwrap();
+        let mut base = vec![0u8; HEADER_BYTES + 2 * SECTOR_BYTES];
+        // Chunk (0,0) header entry: offset sector 2, count 2 sectors.
+        base[2] = 2;
+        base[3] = 2;
+        base[HEADER_BYTES..HEADER_BYTES + 4]
+            .copy_from_slice(&u32::try_from(payload.len() + 1).unwrap().to_be_bytes());
+        base[HEADER_BYTES + 4] = 2; // zlib
+        base[HEADER_BYTES + 5..HEADER_BYTES + 5 + payload.len()].copy_from_slice(&payload);
+
+        let mut rng = FuzzRng(0xA17F_7102);
+        for i in 0..300 {
+            let mut data = base.clone();
+            let flips = 1 + rng.below(6);
+            for _ in 0..flips {
+                let pos = match rng.below(3) {
+                    0 => rng.below(8),                 // header entries
+                    1 => HEADER_BYTES + rng.below(16), // len/type prefix
+                    _ => rng.below(data.len()),        // anywhere
+                };
+                data[pos] ^= rng.byte() | 1;
+            }
+            if rng.below(5) == 0 {
+                data.truncate(rng.below(data.len() + 1));
+            }
+            std::fs::write(&path, &data).unwrap();
+            let (cx, cz) = match i % 5 {
+                0..=2 => (0, 0),
+                3 => (1, 0),
+                _ => (0, 1),
+            };
+            let _ = AnvilRegion::read_chunk_payload_checked(&dir, cx, cz);
+            let _ = AnvilRegion::read_all_payloads_from_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Orphaned for a long time (never declared, so these ~450 lines of
+// anvil tests never compiled or ran). Wired in during wave-5
+// integration; keep it compiling as APIs evolve.
+#[cfg(test)]
+mod tests;

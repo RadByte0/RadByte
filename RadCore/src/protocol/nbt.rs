@@ -500,4 +500,98 @@ mod tests {
         }
         assert!(matches!(decode_network_nbt(&mut deep), Err(Error::Nbt(_))));
     }
+
+    // --- Plan 11.1 deterministic fuzz regression (hand-rolled, no deps) ---
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u64() % n as u64) as usize
+            }
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_decode_network_nbt_random_bytes_no_panic() {
+        let mut rng = FuzzRng(0x4E42_7101);
+        for _ in 0..2000 {
+            let len = rng.below(81);
+            let data: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let mut cursor = &data[..];
+            let _ = decode_network_nbt(&mut cursor);
+            let mut cursor = &data[..];
+            let _ = decode_named_nbt(&mut cursor);
+        }
+    }
+
+    #[test]
+    fn fuzz_regression_decode_network_nbt_mutated_valid_no_panic() {
+        let mut root = BTreeMap::new();
+        root.insert("name".into(), NbtTag::String("RadByte".into()));
+        root.insert("protocol".into(), NbtTag::Int(777));
+        root.insert(
+            "arrays".into(),
+            NbtTag::Compound(BTreeMap::from([
+                ("bytes".into(), NbtTag::ByteArray(vec![1, -2, 3])),
+                ("ints".into(), NbtTag::IntArray(vec![-1, 0, 1])),
+                ("longs".into(), NbtTag::LongArray(vec![1 << 40])),
+                (
+                    "list".into(),
+                    NbtTag::List(vec![NbtTag::String("fast".into())]),
+                ),
+            ])),
+        );
+        let mut valid = BytesMut::new();
+        encode_network_nbt(&NbtTag::Compound(root), &mut valid).unwrap();
+        let mut rng = FuzzRng(0x4E42_7102);
+        for _ in 0..2000 {
+            let mut data = valid.to_vec();
+            for _ in 0..1 + rng.below(4) {
+                let pos = rng.below(data.len());
+                data[pos] ^= rng.byte() | 1;
+            }
+            if rng.below(4) == 0 {
+                data.truncate(rng.below(data.len() + 1));
+            }
+            let mut cursor = &data[..];
+            let _ = decode_network_nbt(&mut cursor);
+            let mut cursor = &data[..];
+            let _ = decode_named_nbt(&mut cursor);
+        }
+    }
+
+    #[test]
+    fn rejects_negative_array_lengths_and_oversized_strings() {
+        // Plan 11.2 security sweep: declared lengths must be rejected
+        // before any allocation/read sized by them.
+        let cases: Vec<Vec<u8>> = vec![
+            vec![7, 0xFF, 0xFF, 0xFF, 0xFF],    // TAG_Byte_Array len -1
+            vec![9, 1, 0xFF, 0xFF, 0xFF, 0xFF], // TAG_List len -1
+            vec![11, 0xFF, 0xFF, 0xFF, 0xFF],   // TAG_Int_Array len -1
+            vec![12, 0xFF, 0xFF, 0xFF, 0xFF],   // TAG_Long_Array len -1
+            vec![9, 0, 0, 0, 0, 3],             // TAG_List elem TAG_End, len 3
+            vec![8, 0, 100, b'a', b'b'],        // TAG_String claims 100, has 2
+            vec![7, 0x7F, 0xFF, 0xFF, 0xFF],    // TAG_Byte_Array len i32::MAX
+            vec![11, 0x7F, 0xFF, 0xFF, 0xFF],   // TAG_Int_Array len i32::MAX
+        ];
+        for data in cases {
+            let mut cursor = &data[..];
+            assert!(
+                decode_network_nbt(&mut cursor).is_err(),
+                "must reject: {data:02x?}"
+            );
+        }
+    }
 }
