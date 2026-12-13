@@ -47,6 +47,20 @@
   Залишки хвилі 2: metrics без auth у Limbo/Server (лише попередження — фаза 2.11
   частково); `RadCore/src/logic_reload.rs` виклики без catch_unwind на боці хоста
   (3.7 покриває експорти модуля); allowlist радонів (4.4 remainder); підпис релізів (4.1).
+- **2026-12-13 — Хвиля 3 виконана:** пункти 5.1 (density Arc+бюджети; datapack
+  із реальним ванільним JAR не вимірювався — ліміти підібрано за масштабом),
+  5.3 (Anvil append-before-header), 5.4 (autosave encode у spawn_blocking;
+  eviction-індекс O(log N), encode-out-of-lock — deferred-eviction follow-up),
+  6.1 (movement token-bucket + vertical survival bucket; відомі компроміси:
+  bubble-columns/elytra-ascent у survival тепер rubber-band'ятимуться),
+  6.2 (mode reach eye→AABB + look + LOS-семплювання; свідомо НЕ строгий
+  crosshair-raycast — задокументовано в коді), 2.4/6.4 (rate buckets),
+  6.3 (fair floor + droppable; мігровано лише tick pending-chunk шлях,
+  стрімерні send_wait — follow-up із retain-on-drop).
+  Інтеграційно виправлено fall-damage e2e стейджинг (teleport-stage +
+  20 Hz спуск 10 бл/с) — старий стейджинг сланями +5/450 мс несумісний із 6.1.
+  Верифікація хвилі: `rad-version-26-3 --lib` 445 passed, `rad-proxy` 96,
+  `rad-version` (common) ok, clippy `--workspace --all-targets` чистий.
 
 **Легенда зусиль:** S — години, M — дні, L — тижні/багато зміни.
 **Верифікація скорочено:** `cargo test -p <crate>`, `cargo clippy --workspace --all-targets`,
