@@ -193,7 +193,11 @@ pub(super) async fn handle_login(
 
     if state.find_player(&identity.username).is_some() {
         if cfg.kick_existing_players {
-            state.kick_player(&identity.username, "You logged in from another location.");
+            // Force path: a full control channel must not silently
+            // lose the duplicate-login kick (bounded async retry).
+            state
+                .kick_player_force_async(&identity.username, "You logged in from another location.")
+                .await;
             state.record_duplicate_login_kick(&lower_name);
         } else {
             let reason =
@@ -299,7 +303,12 @@ pub(super) async fn handle_login(
             }
             super::RegisterClaim::Duplicate => {
                 if attempt == 1 && cfg.kick_existing_players {
-                    state.kick_player(&identity.username, "You logged in from another location.");
+                    state
+                        .kick_player_force_async(
+                            &identity.username,
+                            "You logged in from another location.",
+                        )
+                        .await;
                     state.record_duplicate_login_kick(&lower_name);
                 }
                 if tokio::time::Instant::now() >= claim_deadline {
@@ -395,9 +404,11 @@ pub(super) async fn handle_login(
                         {
                             return_target = Some((prev_name, backend_addr));
                         }
-                        // A backend (intended or limbo) answered:
-                        // the restart MOTD no longer applies (10.1).
-                        state.set_backend_restarting(false);
+                        // Only the backend that actually answered
+                        // clears its restarting mark (10.1): a limbo
+                        // connect must leave the original backend's
+                        // mark (and restart MOTD) in place.
+                        state.clear_backend_restarting(addr);
                         requeue_hold_controls(&control_tx, queued_controls);
                         current_server = name;
                         backend_addr = addr;
@@ -405,7 +416,12 @@ pub(super) async fn handle_login(
                         continue;
                     }
                     JoinHoldResult::ClientClosed => break,
-                    JoinHoldResult::Timeout => {}
+                    // The hold loop already sent the final disconnect
+                    // packet with its reason before returning Timeout.
+                    JoinHoldResult::Timeout => {
+                        warn!(%peer_addr, %backend_addr, "join hold timed out; player disconnected with reason");
+                        break;
+                    }
                 }
             }
             warn!(%peer_addr, %backend_addr, "failed to connect to backend and all fallback servers");
@@ -573,6 +589,10 @@ pub(super) async fn handle_login(
                 let Some(backend_down) = backend_down else {
                     break;
                 };
+                // Set when the restart hold times out: used for the
+                // final disconnect packet if no fallback switch and
+                // no backend kick reason follow (see below).
+                let mut hold_timeout_reason: Option<&'static str> = None;
                 if backend_down {
                     info!(
                         %peer_addr,
@@ -614,9 +634,11 @@ pub(super) async fn handle_login(
                             if name.is_some() {
                                 current_server = name;
                             }
+                            // Only the connected addr clears its
+                            // restarting mark (10.1): limbo leaves the
+                            // original backend's mark in place.
+                            state.clear_backend_restarting(addr);
                             backend_addr = addr;
-                            // Backend answered again (10.1 MOTD flag).
-                            state.set_backend_restarting(false);
                             requeue_hold_controls(&control_tx, queued);
                             preconnected_backend = Some(stream);
                             client_state = WireState::Configuration;
@@ -627,8 +649,17 @@ pub(super) async fn handle_login(
                             continue;
                         }
                         HoldResult::ClientClosed => break,
-                        HoldResult::Timeout => {
+                        HoldResult::Timeout { limbo_failed } => {
                             warn!(%peer_addr, username = %identity.username, %backend_addr, "seamless restart timed out");
+                            // Not final yet: a fallback switch below
+                            // may still save the session. The reason
+                            // is only sent if the session actually
+                            // ends here (final disconnect below).
+                            hold_timeout_reason = Some(if limbo_failed {
+                                "Backend unreachable, please rejoin later."
+                            } else {
+                                "Backend restarting, please rejoin."
+                            });
                         }
                     }
                 }
@@ -688,6 +719,12 @@ pub(super) async fn handle_login(
                         reason,
                     )
                     .await;
+                } else if let Some(reason) = hold_timeout_reason {
+                    // Final exit after a restart-hold timeout: send a
+                    // clear disconnect instead of dropping the socket
+                    // silently.
+                    send_hold_disconnect(&mut client, client_state, client_compression, reason)
+                        .await;
                 }
                 break;
             }
@@ -821,7 +858,13 @@ enum HoldResult {
         stream: TcpStream,
         queued: std::collections::VecDeque<PlayerControl>,
     },
-    Timeout,
+    /// Hold budget expired. `limbo_failed` records that a limbo
+    /// escalation connect was attempted and failed, so the caller's
+    /// final disconnect can say the backend is unreachable rather
+    /// than merely restarting.
+    Timeout {
+        limbo_failed: bool,
+    },
     ClientClosed,
 }
 
@@ -842,15 +885,27 @@ impl Drop for HeldSessionGuard<'_> {
     }
 }
 
+/// Which question a coalesced probe answers. The two kinds ask
+/// opposite questions about the same backend (`probe_ready`: does it
+/// answer a status ping? `stopped_accepting`: after a grace sleep,
+/// does it *not*?), so they must never share an in-flight probe —
+/// coalescing is keyed by `(SocketAddr, ProbeKind)`, not address alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ProbeKind {
+    Ready,
+    StoppedAccepting,
+}
+
+type ProbeReceiver = tokio::sync::watch::Receiver<Option<bool>>;
+type PendingProbes = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<(SocketAddr, ProbeKind), ProbeReceiver>>,
+>;
+
 /// Share only in-flight checks, so a mass disconnect doesn't open one probe per player.
 /// Completed results are not cached: the backend can stop or return at any time.
 #[derive(Default)]
 pub(super) struct BackendProbes {
-    pending: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<SocketAddr, tokio::sync::watch::Receiver<Option<bool>>>,
-        >,
-    >,
+    pending: PendingProbes,
     restarting:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<SocketAddr, std::time::Instant>>>,
 }
@@ -954,7 +1009,8 @@ impl BackendProbes {
     /// never connect on unverified infrastructure failure.
     pub(super) async fn probe_ready(&self, addr: SocketAddr) -> bool {
         matches!(
-            self.check_with(addr, probe_status_ping(addr)).await,
+            self.check_with(addr, ProbeKind::Ready, probe_status_ping(addr))
+                .await,
             ProbeOutcome::Ready
         )
     }
@@ -967,7 +1023,7 @@ impl BackendProbes {
         // `Unknown` (plan 10.3) must not claim the backend stopped:
         // only a completed `Ready` outcome does.
         matches!(
-            self.check_with(addr, async move {
+            self.check_with(addr, ProbeKind::StoppedAccepting, async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 !probe_status_ping(addr).await
             })
@@ -976,31 +1032,34 @@ impl BackendProbes {
         )
     }
 
-    async fn check_with<F>(&self, addr: SocketAddr, probe: F) -> ProbeOutcome
+    async fn check_with<F>(&self, addr: SocketAddr, kind: ProbeKind, probe: F) -> ProbeOutcome
     where
         F: std::future::Future<Output = bool> + Send + 'static,
     {
+        let key = (addr, kind);
         let mut rx = {
             let mut pending = super::lock_recover(&self.pending, "backend probes");
-            if let Some(rx) = pending.get(&addr) {
+            if let Some(rx) = pending.get(&key) {
                 rx.clone()
             } else {
                 let (tx, rx) = tokio::sync::watch::channel(None);
-                pending.insert(addr, rx.clone());
+                pending.insert(key, rx.clone());
                 let pending = std::sync::Arc::clone(&self.pending);
                 tokio::spawn(async move {
                     let result = probe.await;
                     // Send BEFORE removing the pending entry (plan
                     // 10.3): while the entry is still registered, a
-                    // new caller coalesces onto this receiver and
-                    // observes the just-delivered result instead of
-                    // spawning a duplicate probe in the window
-                    // between removal and delivery. `watch::send` is
-                    // non-blocking and the pending lock is not held
-                    // across it, so the swap cannot deadlock.
+                    // new caller of the same kind coalesces onto this
+                    // receiver and observes the just-delivered result
+                    // instead of spawning a duplicate probe in the
+                    // window between removal and delivery.
+                    // `watch::send` is non-blocking and the pending
+                    // lock is not held across it, so the swap cannot
+                    // deadlock. Removal is scoped to this probe's
+                    // own `(addr, kind)` key.
                     let _ = tx.send(Some(result));
                     let mut pending = super::lock_recover(&pending, "backend probes");
-                    pending.remove(&addr);
+                    pending.remove(&key);
                 });
                 rx
             }
@@ -1015,17 +1074,39 @@ impl BackendProbes {
             }
             if rx.changed().await.is_err() {
                 // Sender dropped without delivering: probe task died.
-                // Evict the dead pending entry (best-effort: a racing
-                // caller may already have replaced it, and removing
-                // that newer entry only costs one extra probe) so the
-                // next caller spawns a fresh probe instead of being
-                // stuck on this corpse forever.
+                // Evict the dead pending entry for this kind only
+                // (best-effort: a racing caller may already have
+                // replaced it, and removing that newer entry only
+                // costs one extra probe) so the next caller spawns a
+                // fresh probe instead of being stuck on this corpse
+                // forever.
                 let mut pending = super::lock_recover(&self.pending, "backend probes");
-                pending.remove(&addr);
+                pending.remove(&key);
                 return ProbeOutcome::Unknown;
             }
         }
     }
+}
+
+/// Sends the final disconnect packet when a hold ends for good
+/// (timeout, or a `Kick` control received mid-hold): the packet form
+/// follows the client's current wire state (`LoginDisconnect` in
+/// Login, `ConfigurationDisconnect` in Configuration, `PlayDisconnect`
+/// in Play) via [`send_disconnect_for_state`], bounded to 2 s so a
+/// non-reading client cannot park the session teardown. Only used on
+/// FINAL hold exits — never per retry — and errors are ignored
+/// because the socket is being closed either way.
+async fn send_hold_disconnect(
+    client: &mut EncryptedStream,
+    state: WireState,
+    compression: Option<CompressionConfig>,
+    reason: &str,
+) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_disconnect_for_state(client, state, compression, reason),
+    )
+    .await;
 }
 
 async fn send_hold_chat(
@@ -1219,17 +1300,35 @@ async fn hold_joining_player_until_backend_ready(
     let mut queued_controls = std::collections::VecDeque::new();
     let mut dropped_controls = 0usize;
     let mut next_limbo_attempt = now;
+    let mut limbo_failed = false;
 
     loop {
         if tokio::time::Instant::now() >= deadline {
             warn_hold_control_dropped(dropped_controls);
+            // Final failure: tell the client why instead of dropping
+            // the socket silently. Form follows the tracked phase
+            // (LoginDisconnect in Login, ConfigurationDisconnect in
+            // Configuration) via send_hold_disconnect.
+            send_hold_disconnect(
+                client,
+                client_state,
+                client_compression,
+                if limbo_failed {
+                    "Backend unreachable, please rejoin later."
+                } else {
+                    "Backend restarting, please rejoin."
+                },
+            )
+            .await;
             return JoinHoldResult::Timeout;
         }
         tokio::select! {
             ctrl = control_rx.recv() => {
                 match ctrl {
-                    Some(PlayerControl::Kick(_)) => {
+                    Some(PlayerControl::Kick(reason)) => {
                         warn_hold_control_dropped(dropped_controls);
+                        send_hold_disconnect(client, client_state, client_compression, &reason)
+                            .await;
                         return JoinHoldResult::ClientClosed;
                     }
                     Some(msg) => queue_hold_control(&mut queued_controls, &mut dropped_controls, msg),
@@ -1285,16 +1384,12 @@ async fn hold_joining_player_until_backend_ready(
                 {
                     next_limbo_attempt = tokio::time::Instant::now() + LIMBO_CONNECT_BACKOFF;
                     info!(%limbo_name, elapsed_secs = elapsed.as_secs(), "join-hold escalating player to limbo server");
-                    if let Some((name, addr, stream)) = connect_with_fallback(
-                        username,
-                        Some(limbo_name),
-                        limbo_addr,
-                        cfg,
-                    )
-                    .await
-                    {
-                        warn_hold_control_dropped(dropped_controls);
-                        return JoinHoldResult::Connected(name, addr, stream, queued_controls);
+                    match connect_with_fallback(username, Some(limbo_name), limbo_addr, cfg).await {
+                        Some((name, addr, stream)) => {
+                            warn_hold_control_dropped(dropped_controls);
+                            return JoinHoldResult::Connected(name, addr, stream, queued_controls);
+                        }
+                        None => limbo_failed = true,
                     }
                 }
             }
@@ -1433,6 +1528,7 @@ async fn hold_player_during_restart(
     let mut queued_controls = std::collections::VecDeque::new();
     let mut dropped_controls = 0usize;
     let mut next_limbo_attempt = now;
+    let mut limbo_failed = false;
 
     loop {
         let now = tokio::time::Instant::now();
@@ -1441,13 +1537,21 @@ async fn hold_player_during_restart(
                 remove_hold_bossbar(client, client_compression, bossbar_id).await;
             }
             warn_hold_control_dropped(dropped_controls);
-            return HoldResult::Timeout;
+            // Timeout is not necessarily final: the caller may still
+            // move the player to a fallback server, so the disconnect
+            // packet is sent by the caller only if the session truly
+            // ends there (limbo_failed picks the reason wording).
+            return HoldResult::Timeout { limbo_failed };
         }
         tokio::select! {
             ctrl = control_rx.recv() => {
                 match ctrl {
-                    Some(PlayerControl::Kick(_)) => {
+                    Some(PlayerControl::Kick(reason)) => {
                         warn_hold_control_dropped(dropped_controls);
+                        // Final exit (kicked mid-hold): deliver the
+                        // kick reason (Play state in this loop).
+                        send_hold_disconnect(client, WireState::Play, client_compression, &reason)
+                            .await;
                         return HoldResult::ClientClosed;
                     }
                     Some(msg) => queue_hold_control(&mut queued_controls, &mut dropped_controls, msg),
@@ -1480,23 +1584,32 @@ async fn hold_player_during_restart(
                     {
                         next_limbo_attempt = tokio::time::Instant::now() + LIMBO_CONNECT_BACKOFF;
                         info!(%limbo_name, elapsed_secs = elapsed.as_secs(), "restart-hold escalating player to limbo server");
-                        if let Ok(Ok(stream)) = tokio::time::timeout(
+                        match tokio::time::timeout(
                             Duration::from_millis(400),
                             TcpStream::connect(limbo_addr),
-                        ).await {
-                            if cfg.seamless_restart_bossbar {
-                                remove_hold_bossbar(client, client_compression, bossbar_id).await;
+                        )
+                        .await
+                        {
+                            Ok(Ok(stream)) => {
+                                if cfg.seamless_restart_bossbar {
+                                    remove_hold_bossbar(client, client_compression, bossbar_id)
+                                        .await;
+                                }
+                                if begin_server_switch(client, read_buf, client_compression, cfg)
+                                    .await
+                                    .is_ok()
+                                {
+                                    warn_hold_control_dropped(dropped_controls);
+                                    return HoldResult::Reconnected {
+                                        name: Some(limbo_name.to_owned()),
+                                        addr: limbo_addr,
+                                        stream,
+                                        queued: queued_controls,
+                                    };
+                                }
+                                return HoldResult::ClientClosed;
                             }
-                            if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
-                                warn_hold_control_dropped(dropped_controls);
-                                return HoldResult::Reconnected {
-                                    name: Some(limbo_name.to_owned()),
-                                    addr: limbo_addr,
-                                    stream,
-                                    queued: queued_controls,
-                                };
-                            }
-                            return HoldResult::ClientClosed;
+                            _ => limbo_failed = true,
                         }
                     }
                     continue;
@@ -1871,7 +1984,9 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                         current_server = reconnected_name;
                                         backend_addr = Some(reconnected_addr);
                                     }
-                                    state.set_backend_restarting(false);
+                                    // Only the connected addr clears
+                                    // its restarting mark (10.1).
+                                    state.clear_backend_restarting(reconnected_addr);
                                     requeue_hold_controls(&control_tx, queued);
                                     let hs = Handshake {
                                         protocol_version: VarInt(sess.protocol_version),
@@ -1879,12 +1994,28 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                         server_port: reconnected_addr.port(),
                                         next_state: ConnectionState::Login,
                                     };
+                                    // Mirror the normal initial-login
+                                    // path: the backend replay must use
+                                    // the forwarding-mode handshake
+                                    // (Legacy/BungeeGuard embed the
+                                    // real IP/UUID in server_address).
+                                    let identity = PlayerIdentity {
+                                        uuid,
+                                        username: sess.username.clone(),
+                                        properties: sess.properties.clone(),
+                                    };
+                                    let forwarded = format_forwarded_handshake(
+                                        &hs,
+                                        sess.peer_addr,
+                                        &identity,
+                                        &live_cfg,
+                                    );
                                     let ls = LoginStart {
                                         username: sess.username.clone(),
                                         player_uuid: uuid,
                                     };
                                     let mut init_out = BytesMut::new();
-                                    if encode_packet(&hs, &mut init_out).is_err()
+                                    if encode_packet(&forwarded, &mut init_out).is_err()
                                         || encode_packet(&ls, &mut init_out).is_err()
                                         || super::write_all_deadline(&mut new_stream, &init_out)
                                             .await
@@ -1996,7 +2127,24 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                     }
                                     continue;
                                 }
-                                HoldResult::ClientClosed | HoldResult::Timeout => break,
+                                HoldResult::ClientClosed => break,
+                                HoldResult::Timeout { limbo_failed } => {
+                                    // Final exit in the resumed path:
+                                    // tell the client why instead of
+                                    // dropping the socket silently.
+                                    send_hold_disconnect(
+                                        &mut client,
+                                        client_state,
+                                        client_compression,
+                                        if limbo_failed {
+                                            "Backend unreachable, please rejoin later."
+                                        } else {
+                                            "Backend restarting, please rejoin."
+                                        },
+                                    )
+                                    .await;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2707,7 +2855,7 @@ mod disconnect_component_tests {
             let release = release.clone();
             tasks.spawn(async move {
                 probes
-                    .check_with(addr, async move {
+                    .check_with(addr, ProbeKind::Ready, async move {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         release.notified().await;
                         true
@@ -2722,9 +2870,70 @@ mod disconnect_component_tests {
             assert_eq!(result.unwrap(), ProbeOutcome::Ready);
         }
         assert_eq!(
-            probes.check_with(addr, async { false }).await,
+            probes
+                .check_with(addr, ProbeKind::Ready, async { false })
+                .await,
             ProbeOutcome::NotReady
         );
+    }
+
+    #[tokio::test]
+    async fn different_probe_kinds_for_same_addr_run_independently() {
+        // `Ready` and `StoppedAccepting` ask opposite questions, so
+        // concurrent checks for the same address must NOT coalesce
+        // onto each other: both probe futures run (one execution
+        // each) and each caller gets its own probe's answer.
+        let probes = std::sync::Arc::new(BackendProbes::default());
+        let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Watch (value retained) rather than Notify: no lost wakeup
+        // if a probe has not started waiting when we release it.
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let addr: SocketAddr = "127.0.0.1:12347".parse().unwrap();
+
+        let ready_task = {
+            let probes = probes.clone();
+            let ready_count = ready_count.clone();
+            let mut release_rx = release_rx.clone();
+            tokio::spawn(async move {
+                probes
+                    .check_with(addr, ProbeKind::Ready, async move {
+                        ready_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = release_rx.wait_for(|released| *released).await;
+                        true
+                    })
+                    .await
+            })
+        };
+        let stopped_task = {
+            let probes = probes.clone();
+            let stopped_count = stopped_count.clone();
+            tokio::spawn(async move {
+                probes
+                    .check_with(addr, ProbeKind::StoppedAccepting, async move {
+                        stopped_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut release_rx = release_rx.clone();
+                        let _ = release_rx.wait_for(|released| *released).await;
+                        false
+                    })
+                    .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            ready_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Ready probe future must run"
+        );
+        assert_eq!(
+            stopped_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "StoppedAccepting probe future must run independently"
+        );
+        let _ = release_tx.send(true);
+        assert_eq!(ready_task.await.unwrap(), ProbeOutcome::Ready);
+        assert_eq!(stopped_task.await.unwrap(), ProbeOutcome::NotReady);
     }
 
     #[tokio::test]
@@ -2738,19 +2947,21 @@ mod disconnect_component_tests {
         // Seed a dead pending entry (sender dropped, nothing ever
         // sent). check_with evicts it on Unknown (self-heal), so
         // re-seed before each assertion.
-        let seed_dead = |probes: &BackendProbes| {
+        let seed_dead = |probes: &BackendProbes, kind: ProbeKind| {
             let (tx, rx) = tokio::sync::watch::channel(None);
-            super::super::lock_recover(&probes.pending, "backend probes").insert(addr, rx);
+            super::super::lock_recover(&probes.pending, "backend probes").insert((addr, kind), rx);
             drop(tx);
         };
-        seed_dead(&probes);
+        seed_dead(&probes, ProbeKind::Ready);
         assert_eq!(
-            probes.check_with(addr, async { true }).await,
+            probes
+                .check_with(addr, ProbeKind::Ready, async { true })
+                .await,
             ProbeOutcome::Unknown
         );
-        seed_dead(&probes);
+        seed_dead(&probes, ProbeKind::Ready);
         assert!(!probes.probe_ready(addr).await, "Unknown must fail closed");
-        seed_dead(&probes);
+        seed_dead(&probes, ProbeKind::StoppedAccepting);
         assert!(
             !probes.stopped_accepting(addr).await,
             "Unknown must not claim stopped"
