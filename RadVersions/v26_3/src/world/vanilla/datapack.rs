@@ -8,6 +8,40 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use rad_core::protocol::nbt::{NbtTag, decode_named_nbt};
 use serde::Deserialize;
 
+/// Maximum decompressed size of a single datapack entry (plan 1.9, interim
+/// shield until the density-graph refactor in 5.1).
+///
+/// Vanilla datapack JSON/NBT entries are far smaller than 16 MiB; anything
+/// larger is treated as a zip bomb and skipped rather than expanded.
+const MAX_ZIP_ENTRY_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum sum of decompressed sizes of all entries kept from one archive.
+const MAX_ZIP_TOTAL_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of entries kept from one archive.
+const MAX_ZIP_ENTRIES: usize = 4096;
+
+/// Maximum compressed size of an archive read whole into memory.
+///
+/// Real `server-*.jar` files (including Mojang bundler JARs wrapping the
+/// inner server JAR) are well under this; larger files are rejected before
+/// reading instead of being loaded unbounded.
+const MAX_COMPRESSED_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum size of one uncompressed file in an extracted datapack directory.
+const MAX_PACK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum decompressed size of a gzipped structure template.
+const MAX_STRUCTURE_NBT_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Upper bound on noise octaves allocated from a `worldgen/noise/*.json`.
+///
+/// Vanilla noises use well under 32 octaves, so clamping (instead of
+/// erroring) keeps real datapacks compatible while a hostile
+/// `octave_count` cannot force a huge allocation. The cap is applied in
+/// [`NoiseDef::amplitudes`] to both the legacy list and the generated one.
+const MAX_OCTAVE_COUNT: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct BlockStateRef {
     pub name: String,
@@ -81,15 +115,19 @@ impl NoiseDef {
     #[must_use]
     pub fn amplitudes(&self) -> Vec<f64> {
         if let Some(amplitudes) = &self.amplitudes {
-            return amplitudes.clone();
+            // Clamp, don't error, so datapacks stay compatible (see
+            // `MAX_OCTAVE_COUNT`).
+            return amplitudes.iter().copied().take(MAX_OCTAVE_COUNT).collect();
         }
         let base = self.base_amplitude.unwrap_or(1.0);
         let modifiers = self.amplitude_modifiers.as_deref();
         // Without an explicit count vanilla treats the noise as a single octave;
-        // absent modifiers leave the base amplitude unchanged.
+        // absent modifiers leave the base amplitude unchanged. The count is
+        // clamped to `MAX_OCTAVE_COUNT` either way.
         let count = self
             .octave_count
-            .unwrap_or_else(|| modifiers.map_or(1, <[f64]>::len));
+            .unwrap_or_else(|| modifiers.map_or(1, <[f64]>::len))
+            .min(MAX_OCTAVE_COUNT);
         (0..count)
             .map(|index| {
                 base * modifiers
@@ -211,9 +249,8 @@ impl StructureTemplate {
     /// Parses a gzipped vanilla `structure/*.nbt` template.
     #[must_use]
     pub fn from_gzipped_nbt(bytes: &[u8]) -> Option<Self> {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw).ok()?;
+        let raw =
+            read_capped_to_end(GzDecoder::new(bytes), MAX_STRUCTURE_NBT_DECOMPRESSED_BYTES).ok()?;
         let mut slice = raw.as_slice();
         let (_name, root) = decode_named_nbt(&mut slice).ok()?;
         let NbtTag::Compound(map) = root else {
@@ -280,25 +317,57 @@ impl StructureTemplate {
     }
 }
 
+/// Reads `reader` to the end, but never more than `limit + 1` bytes, and
+/// errors when the data exceeds `limit` instead of expanding unboundedly.
+fn read_capped_to_end<R: Read>(reader: R, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decompressed data exceeds {limit}-byte cap"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Decodes one zip entry into `out`, charging `remaining_total` (the archive
+/// total-decompressed budget) and refusing entries over `per_entry_limit`.
+/// Oversized or corrupt entries are skipped, matching the previous
+/// skip-on-error behaviour of this loader.
 fn decode_zip_payload(
     out: &mut BTreeMap<String, Vec<u8>>,
     name: &str,
     method: u16,
     payload: &[u8],
+    per_entry_limit: u64,
+    remaining_total: &mut u64,
 ) {
+    let limit = (*remaining_total).min(per_entry_limit);
     if method == 0 {
-        out.insert(name.to_owned(), payload.to_vec());
-    } else if method == 8 {
-        let mut dec = DeflateDecoder::new(payload);
-        let mut decompressed = Vec::new();
-        if dec.read_to_end(&mut decompressed).is_ok() {
-            out.insert(name.to_owned(), decompressed);
+        if payload.len() as u64 > limit {
+            return;
         }
+        *remaining_total -= payload.len() as u64;
+        out.insert(name.to_owned(), payload.to_vec());
+    } else if method == 8
+        && let Ok(decompressed) = read_capped_to_end(DeflateDecoder::new(payload), limit)
+    {
+        *remaining_total -= decompressed.len() as u64;
+        out.insert(name.to_owned(), decompressed);
     }
 }
 
-fn read_zip_local_headers(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
+fn read_zip_local_headers(
+    data: &[u8],
+    prefix: &str,
+    per_entry_limit: u64,
+    total_limit: u64,
+    max_entries: usize,
+) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
+    let mut remaining_total = total_limit;
+    let mut seen_entries = 0_usize;
     let mut off = 0_usize;
     while off + 30 <= data.len() {
         if data[off..off + 4] != [0x50, 0x4B, 0x03, 0x04] {
@@ -324,28 +393,63 @@ fn read_zip_local_headers(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>
         if let Ok(name) = std::str::from_utf8(&data[name_start..name_start + name_len])
             && name.starts_with(prefix)
         {
-            decode_zip_payload(&mut out, name, method, &data[data_start..data_end]);
+            seen_entries += 1;
+            if seen_entries > max_entries {
+                break;
+            }
+            decode_zip_payload(
+                &mut out,
+                name,
+                method,
+                &data[data_start..data_end],
+                per_entry_limit,
+                &mut remaining_total,
+            );
         }
         off = data_end;
     }
     out
 }
 
+/// Reads entries matching `prefix` from a ZIP/JAR byte slice under the
+/// default datapack caps ([`MAX_ZIP_ENTRY_DECOMPRESSED_BYTES`],
+/// [`MAX_ZIP_TOTAL_DECOMPRESSED_BYTES`], [`MAX_ZIP_ENTRIES`]).
+fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
+    read_zip_bytes_with_limits(
+        data,
+        prefix,
+        MAX_ZIP_ENTRY_DECOMPRESSED_BYTES,
+        MAX_ZIP_TOTAL_DECOMPRESSED_BYTES,
+        MAX_ZIP_ENTRIES,
+    )
+}
+
 /// Reads entries matching `prefix` from a ZIP/JAR byte slice using the ZIP Central Directory
 /// (supporting entries with data descriptors where local-header sizes are zero), falling back
 /// to local-header scanning for minimal synthetic ZIPs without an EOCD record.
-fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
+///
+/// Entries expanding beyond `per_entry_limit`, beyond the running
+/// `total_limit` budget, or past `max_entries` matching entries are skipped.
+fn read_zip_bytes_with_limits(
+    data: &[u8],
+    prefix: &str,
+    per_entry_limit: u64,
+    total_limit: u64,
+    max_entries: usize,
+) -> BTreeMap<String, Vec<u8>> {
     if data.len() < 22 {
-        return read_zip_local_headers(data, prefix);
+        return read_zip_local_headers(data, prefix, per_entry_limit, total_limit, max_entries);
     }
     let min_eocd = data.len().saturating_sub(65_557);
     let Some(eocd_off) = (min_eocd..=data.len() - 22)
         .rev()
         .find(|&i| data[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
     else {
-        return read_zip_local_headers(data, prefix);
+        return read_zip_local_headers(data, prefix, per_entry_limit, total_limit, max_entries);
     };
     let mut out = BTreeMap::new();
+    let mut remaining_total = total_limit;
+    let mut seen_entries = 0_usize;
     let cd_size = u32::from_le_bytes([
         data[eocd_off + 12],
         data[eocd_off + 13],
@@ -402,7 +506,18 @@ fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
                 .saturating_add(local_extra_len);
             let data_end = data_start.saturating_add(comp_size);
             if data_end <= data.len() {
-                decode_zip_payload(&mut out, name, method, &data[data_start..data_end]);
+                seen_entries += 1;
+                if seen_entries > max_entries {
+                    break;
+                }
+                decode_zip_payload(
+                    &mut out,
+                    name,
+                    method,
+                    &data[data_start..data_end],
+                    per_entry_limit,
+                    &mut remaining_total,
+                );
             }
         }
         off = next_off;
@@ -411,17 +526,28 @@ fn read_zip_bytes(data: &[u8], prefix: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// Reads entries matching `prefix` from a ZIP/JAR file using pure Rust (stored + Deflate).
+///
+/// The compressed file is size-checked via metadata (and again while
+/// reading) against [`MAX_COMPRESSED_ARCHIVE_BYTES`] before it is loaded
+/// into memory; an oversized archive is an error.
 pub fn read_jar_entries(
     jar_path: &Path,
     prefix: &str,
 ) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    let data = std::fs::read(jar_path)?;
+    if std::fs::metadata(jar_path)?.len() > MAX_COMPRESSED_ARCHIVE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("archive exceeds {MAX_COMPRESSED_ARCHIVE_BYTES}-byte cap"),
+        ));
+    }
+    let data = read_capped_to_end(std::fs::File::open(jar_path)?, MAX_COMPRESSED_ARCHIVE_BYTES)?;
     Ok(read_zip_bytes(&data, prefix))
 }
 
 fn read_pack_entries(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
     if path.is_dir() {
         let mut out = BTreeMap::new();
+        let mut total_bytes = 0_u64;
         let mut stack = vec![path.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).ok()? {
@@ -431,23 +557,65 @@ fn read_pack_entries(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
                     stack.push(entry_path);
                     continue;
                 }
+                // Skip (rather than load) files over the per-file cap, and
+                // stop once the entry/total caps for the pack are reached.
+                if out.len() >= MAX_ZIP_ENTRIES {
+                    return Some(out);
+                }
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
+                if metadata.len() > MAX_PACK_FILE_BYTES
+                    || total_bytes.saturating_add(metadata.len()) > MAX_ZIP_TOTAL_DECOMPRESSED_BYTES
+                {
+                    continue;
+                }
                 let name = entry_path
                     .strip_prefix(path)
                     .ok()?
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.insert(name, std::fs::read(&entry_path).ok()?);
+                let bytes = match read_capped_to_end(
+                    std::fs::File::open(&entry_path).ok()?,
+                    MAX_PACK_FILE_BYTES,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                };
+                if total_bytes.saturating_add(bytes.len() as u64) > MAX_ZIP_TOTAL_DECOMPRESSED_BYTES
+                {
+                    continue;
+                }
+                total_bytes += bytes.len() as u64;
+                out.insert(name, bytes);
             }
         }
         Some(out)
     } else if path.is_file() {
-        let data = std::fs::read(path).ok()?;
+        if std::fs::metadata(path).ok()?.len() > MAX_COMPRESSED_ARCHIVE_BYTES {
+            return None;
+        }
+        let data = read_capped_to_end(
+            std::fs::File::open(path).ok()?,
+            MAX_COMPRESSED_ARCHIVE_BYTES,
+        )
+        .ok()?;
         let direct = read_zip_bytes(&data, "data/minecraft/");
         if !direct.is_empty() {
             return Some(direct);
         }
         // Mojang bundler JARs store the actual server JAR under META-INF/versions/.
-        let nested = read_zip_bytes(&data, "META-INF/versions/");
+        // That inner JAR is a whole archive, so it is exempt from the
+        // per-entry datapack cap but still bounded by the archive cap;
+        // its own `data/minecraft/` entries use the normal caps below.
+        let nested = read_zip_bytes_with_limits(
+            &data,
+            "META-INF/versions/",
+            MAX_COMPRESSED_ARCHIVE_BYTES,
+            MAX_COMPRESSED_ARCHIVE_BYTES,
+            MAX_ZIP_ENTRIES,
+        );
         let (_, inner_bytes) = nested
             .into_iter()
             .find(|(name, _)| name.ends_with(".jar"))?;
@@ -667,7 +835,7 @@ impl VanillaDatapack {
 mod tests {
     use super::*;
     use flate2::Compression;
-    use flate2::write::GzEncoder;
+    use flate2::write::{DeflateEncoder, GzEncoder};
     use rad_core::protocol::nbt::encode_named_nbt;
     use std::io::Write;
 
@@ -685,6 +853,25 @@ mod tests {
         buf.extend_from_slice(&0_u16.to_le_bytes());
         buf.extend_from_slice(name.as_bytes());
         buf.extend_from_slice(payload);
+    }
+
+    fn write_deflated_zip_entry(buf: &mut Vec<u8>, name: &str, payload: &[u8]) {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        buf.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        buf.extend_from_slice(&20_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&8_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&compressed);
     }
 
     #[test]
@@ -990,6 +1177,101 @@ mod tests {
             pack.configured_carvers
                 .contains_key("minecraft:overworld/cave_extra_underground")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_reader_errors_beyond_limit_instead_of_expanding() {
+        // Gzipped zeros expand a lot from a tiny payload; the capped reader
+        // (also used for structure NBT) must error past the limit.
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![0_u8; 4096]).unwrap();
+        let gzipped = encoder.finish().unwrap();
+        assert!(read_capped_to_end(GzDecoder::new(&gzipped[..]), 1024).is_err());
+        assert_eq!(read_capped_to_end(&b"abc"[..], 3).unwrap(), b"abc".to_vec());
+        assert!(read_capped_to_end(&b"abcd"[..], 3).is_err());
+    }
+
+    #[test]
+    fn zip_caps_skip_entries_over_per_entry_total_and_count_limits() {
+        let mut zip = Vec::new();
+        // Tiny compressed, but expands to 4096 bytes.
+        write_deflated_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/biome/bomb.json",
+            &vec![0_u8; 4096],
+        );
+        for name in ["a", "b", "c"] {
+            write_stored_zip_entry(
+                &mut zip,
+                &format!("data/minecraft/worldgen/biome/{name}.json"),
+                &vec![b'x'; 800],
+            );
+        }
+
+        // Per-entry cap: the deflated bomb is skipped, small entries stay.
+        let out = read_zip_bytes_with_limits(&zip, "data/minecraft/", 1024, 64 * 1024, 4096);
+        assert!(!out.contains_key("data/minecraft/worldgen/biome/bomb.json"));
+        assert!(out.contains_key("data/minecraft/worldgen/biome/a.json"));
+
+        // Total cap: only entries fitting the remaining budget are kept.
+        let out = read_zip_bytes_with_limits(&zip, "data/minecraft/", 8192, 1600, 4096);
+        assert!(!out.contains_key("data/minecraft/worldgen/biome/bomb.json"));
+        assert!(out.contains_key("data/minecraft/worldgen/biome/a.json"));
+        assert!(out.contains_key("data/minecraft/worldgen/biome/b.json"));
+        assert!(!out.contains_key("data/minecraft/worldgen/biome/c.json"));
+
+        // Entry-count cap: at most `max_entries` matching entries are read.
+        let out = read_zip_bytes_with_limits(&zip, "data/minecraft/", 8192, 64 * 1024, 2);
+        assert!(out.contains_key("data/minecraft/worldgen/biome/a.json"));
+        assert!(!out.contains_key("data/minecraft/worldgen/biome/b.json"));
+    }
+
+    #[test]
+    fn octave_count_is_clamped_to_max() {
+        let def = NoiseDef {
+            octave_count: Some(1_000_000),
+            ..NoiseDef::default()
+        };
+        assert_eq!(def.amplitudes().len(), MAX_OCTAVE_COUNT);
+
+        let def = NoiseDef {
+            amplitudes: Some(vec![1.0; 100]),
+            ..NoiseDef::default()
+        };
+        assert_eq!(def.amplitudes().len(), MAX_OCTAVE_COUNT);
+
+        // Ordinary counts are unaffected.
+        let def = NoiseDef {
+            octave_count: Some(3),
+            base_amplitude: Some(2.0),
+            amplitude_modifiers: Some(vec![0.5, 0.25]),
+            ..NoiseDef::default()
+        };
+        assert_eq!(def.amplitudes(), vec![1.0, 0.5, 2.0]);
+    }
+
+    #[test]
+    fn datapack_directory_skips_oversize_files() {
+        let dir =
+            std::env::temp_dir().join(format!("rad-datapack-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let biome_dir = dir.join("data/minecraft/worldgen/biome");
+        std::fs::create_dir_all(&biome_dir).unwrap();
+        std::fs::write(
+            biome_dir.join("plains.json"),
+            br#"{"temperature": 0.8, "downfall": 0.4}"#,
+        )
+        .unwrap();
+        // Sparse oversize file: over the per-file cap by metadata alone.
+        std::fs::File::create(biome_dir.join("huge.json"))
+            .unwrap()
+            .set_len(MAX_PACK_FILE_BYTES + 1)
+            .unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&dir));
+        assert!(pack.biomes.contains_key("plains"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

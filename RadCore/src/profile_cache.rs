@@ -15,6 +15,13 @@ use crate::packet::login::GameProfileProperty;
 
 const CACHE_SCHEMA: u32 = 1;
 
+/// Maximum size of `profile_cache.json` read on load (plan 5.2).
+///
+/// A legitimate cache (one small signed-textures entry per known profile)
+/// is orders of magnitude smaller; anything larger is treated like a
+/// missing/malformed cache (empty) instead of being read unbounded.
+const MAX_PROFILE_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Suffix source for temporary files; keeps concurrent writers in one process apart.
 static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -87,8 +94,10 @@ impl ProfileCache {
     #[must_use]
     pub fn load_from_dir(directory: &Path) -> Self {
         let path = directory.join("profile_cache.json");
-        let profiles = std::fs::read(&path)
+        let profiles = std::fs::metadata(&path)
             .ok()
+            .filter(|metadata| metadata.len() <= MAX_PROFILE_CACHE_FILE_BYTES)
+            .and_then(|_| std::fs::read(&path).ok())
             .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
             .filter(|cache| cache.schema == CACHE_SCHEMA)
             .map(|cache| {
@@ -534,6 +543,39 @@ mod tests {
             cache.flush().is_err(),
             "the write failure must surface on flush"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversize_cache_file_is_treated_as_empty() {
+        let dir = temp_dir("oversize");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let uuid = Uuid::from_u128(0xabc);
+        let texture = signed_texture("oversize-value");
+        // Write a valid cache, then stretch it past the cap (sparse), so the
+        // size check — not JSON parsing — is what rejects it.
+        let cache = ProfileCache::load_from_dir(&dir);
+        cache
+            .resolve_verified(uuid, "BigPlayer", vec![texture])
+            .1
+            .expect("queue profile");
+        cache.flush().expect("flush profile");
+        drop(cache);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("profile_cache.json"))
+            .expect("open cache file")
+            .set_len(MAX_PROFILE_CACHE_FILE_BYTES + 1)
+            .expect("stretch cache file");
+
+        let reloaded = ProfileCache::load_from_dir(&dir);
+        let (recovered, result) = reloaded.resolve_verified(uuid, "BigPlayer", Vec::new());
+        assert!(result.is_ok());
+        assert!(
+            recovered.is_empty(),
+            "oversize cache files must be ignored like corrupt ones"
+        );
+        drop(reloaded);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
