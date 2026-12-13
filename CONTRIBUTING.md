@@ -7,6 +7,10 @@ The full normative policy (allowed sources, clean-room workflow, AI policy,
 licensing, gates, review, security) lives in
 [docs/PROJECT_RULES.md](docs/PROJECT_RULES.md). This file is the quick version.
 
+By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
+Security vulnerabilities are reported privately — see [SECURITY.md](SECURITY.md),
+never in a public issue. User-visible changes go in [CHANGELOG.md](CHANGELOG.md).
+
 ## Ground rules
 
 1. **No decompiled or leaked Minecraft code, assets or data.** Work from the
@@ -22,6 +26,26 @@ licensing, gates, review, security) lives in
    (`git commit -s`) to certify you wrote the change or have the right to
    submit it. The sign-off is a statement of provenance, not a copyright
    transfer.
+
+## Commits and pull requests
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+`<type>: <summary>` (scope optional, e.g. `fix(proxy): ...`). Allowed types:
+
+`feat`, `fix`, `security`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `release`
+
+- **Atomic commits:** one logical change per commit. Do not mix refactoring
+  with behaviour changes, or unrelated fixes, in a single commit — the
+  project's history is built from small, separately reviewable steps.
+- **Atomic pull requests:** one topic per PR; keep the diff reviewable and
+  the description filled in (the PR template has the required sections).
+- **Sign off every commit** with `git commit -s` (DCO, ground rule 4 above).
+- Summaries use the imperative mood and stay on one line; put the *why* in
+  the commit body when it is not obvious from the diff.
+
+Further reading: [docs/PROJECT_RULES.md](docs/PROJECT_RULES.md) (normative
+policy), [SECURITY.md](SECURITY.md) (vulnerability reporting),
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (community standards).
 
 ## Provenance disclosure for contributions
 
@@ -40,6 +64,7 @@ This keeps the audit trail in `docs/PROVENANCE_CLEAN_ROOM.md` and
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `cargo test --workspace --locked`
+- `cargo deny check` (advisories, licenses, bans, sources)
 
 By submitting a contribution you confirm you have the right to license it under
 the terms above.

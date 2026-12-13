@@ -1,0 +1,50 @@
+name: Feature request
+description: Suggest an improvement or missing capability
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of RadByte would this affect?
+      options:
+        - RadProxy
+        - RadServer (host launcher)
+        - RadVersions/v26_3 (gameplay / worldgen / protocol)
+        - RadLimbo
+        - RadON (WASM radons / plugins API)
+        - RadBridge
+        - RadTools / packaging / deploy
+        - Documentation / CI / build
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem are you trying to solve? What can you not do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behaviour you would like, as concretely as possible (commands, config keys, packet/gameplay semantics).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, other designs, or related projects — and why they are not enough.
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional context
+      description: Links, references, vanilla behaviour notes (Wiki links welcome), or anything else.
+    validations:
+      required: false

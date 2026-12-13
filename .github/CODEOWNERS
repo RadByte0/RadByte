@@ -1,0 +1,13 @@
+# Critical paths — maintainer review required before merge.
+# See CONTRIBUTING.md and docs/PROJECT_RULES.md.
+
+.github/            @RadByte0
+.github/workflows/  @RadByte0
+deny.toml           @RadByte0
+Cargo.toml          @RadByte0
+Cargo.lock          @RadByte0
+deploy/             @RadByte0
+RadCore/src/security/ @RadByte0
+RadON/abi/          @RadByte0
+SECURITY.md         @RadByte0
+docs/PROJECT_RULES.md @RadByte0

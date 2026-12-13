@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a reproducible problem in RadByte
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do **not** report security vulnerabilities
+        here — use a private GitHub Security Advisory instead (see `SECURITY.md`).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of RadByte is affected?
+      options:
+        - RadProxy
+        - RadServer (host launcher)
+        - RadVersions/v26_3 (game server)
+        - RadLimbo
+        - RadON (WASM radons / plugins)
+        - RadBridge
+        - RadTools / packaging / deploy
+        - CI / build / documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: RadByte version
+      description: Tag or commit you tested (e.g. `v0.17.0`). Find it in the release name or with `rad-* --version`.
+      placeholder: "v0.17.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system / architecture
+      description: OS, version, CPU architecture, and (if relevant) container/panel (Pterodactyl/Pelican/Docker).
+      placeholder: "Windows 11 x86_64 / Ubuntu 24.04 arm64 / Debian Docker"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, including config/inputs. A small reproducible case helps most.
+      placeholder: |
+        1. Start ... with config ...
+        2. Connect / run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened. Include the exact error/disconnect reason if any.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and configuration
+      description: |
+        Relevant log excerpts (scrub secrets, tokens, IPs you do not want public)
+        and the relevant config sections. Full repro configs `<details>` are welcome.
+      render: text
+    validations:
+      required: false

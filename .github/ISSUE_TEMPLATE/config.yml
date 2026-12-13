@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private vulnerability report
+    url: https://github.com/RadByte0/RadByte/security/advisories/new
+    about: Report a security vulnerability privately via GitHub Security Advisories (see SECURITY.md) — do not open a public issue for security problems.
+  - name: Documentation
+    url: https://github.com/RadByte0/RadByte/blob/main/docs/DOCS_INDEX.md
+    about: Browse the documentation index before filing an issue.
