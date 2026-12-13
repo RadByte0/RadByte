@@ -769,7 +769,7 @@ impl ProxyConfig {
                     let parsed = read_proxy_properties(&content).map_err(|e| {
                         Error::InvalidString(format!("invalid {}: {e}", path.display()))
                     })?;
-                    fs::write(path, write_proxy_toml(&parsed))?;
+                    write_file_atomic(path, &write_proxy_toml(&parsed))?;
                     info!(path = %path.display(), "converted initial setup to proxy.toml");
                     parsed
                 } else {
@@ -785,7 +785,7 @@ impl ProxyConfig {
                     let expanded = write_proxy_properties(&parsed).map_err(|e| {
                         Error::InvalidString(format!("invalid proxy defaults: {e}"))
                     })?;
-                    fs::write(path, expanded)?;
+                    write_file_atomic(path, &expanded)?;
                     info!(path = %path.display(), "expanded minimal proxy.properties with full settings");
                 }
                 parsed
@@ -800,7 +800,7 @@ impl ProxyConfig {
             } else {
                 ProxyConfigFile::default()
             };
-            fs::write(path, write_proxy_toml(&cfg_file))?;
+            write_file_atomic(path, &write_proxy_toml(&cfg_file))?;
             info!(path = %path.display(), "created proxy.toml");
             cfg_file
         } else {
@@ -815,7 +815,7 @@ impl ProxyConfig {
             };
             let props = write_proxy_properties(&default_cfg)
                 .map_err(|e| Error::InvalidString(format!("invalid proxy defaults: {e}")))?;
-            fs::write(path, props)?;
+            write_file_atomic(path, &props)?;
             info!(path = %path.display(), "created default rad.properties");
             default_cfg
         };
@@ -839,11 +839,14 @@ impl ProxyConfig {
         {
             let bak_path = path.with_extension("toml.bak");
             if let Ok(existing) = fs::read_to_string(path) {
-                let _ = fs::write(&bak_path, existing);
+                // Backup/migration writes go through the same
+                // owner-only (0600 on unix) atomic writer as every
+                // other config write: the file may contain secrets.
+                let _ = write_file_atomic(&bak_path, &existing);
             }
             raw.config_version = CONFIG_VERSION;
             let migrated = write_proxy_toml(&raw);
-            let _ = fs::write(path, migrated);
+            let _ = write_file_atomic(path, &migrated);
             info!(path = %path.display(), backup = %bak_path.display(), "migrated proxy config to v{}", CONFIG_VERSION);
         }
 
@@ -950,14 +953,14 @@ impl ProxyConfig {
             raw.forwarding_secret_file.as_deref(),
             &raw.forwarding_secret,
         )?;
-        // Fail closed: trusting PROXY headers from any peer on an
-        // unspecified (0.0.0.0/::) bind lets any remote client spoof its
-        // source IP, defeating bans, per-IP limits, and forwarded
-        // identity. Loopback binds (local reverse proxy only) keep
-        // working with a warning.
-        if raw.haproxy_allow_untrusted && bind_addr.ip().is_unspecified() {
+        // Fail closed: trusting PROXY headers from any peer on a
+        // non-loopback bind lets any remote client spoof its source
+        // IP, defeating bans, per-IP limits, and forwarded identity.
+        // Loopback binds (local reverse proxy only) keep working
+        // with a warning below.
+        if raw.haproxy_allow_untrusted && !bind_addr.ip().is_loopback() {
             return Err(Error::InvalidString(format!(
-                "haproxy_allow_untrusted=true on an unspecified bind ({bind_addr}) is unsafe: \
+                "haproxy_allow_untrusted=true on a non-loopback bind ({bind_addr}) is unsafe: \
                  any client could spoof its source IP via a forged PROXY header. \
                  Bind to loopback, or list the real reverse proxies in \
                  haproxy_trusted_proxies and disable haproxy_allow_untrusted"
@@ -2718,7 +2721,7 @@ admins = ["AnarchByte", "lihtaryk"]
     }
 
     #[test]
-    fn haproxy_allow_untrusted_on_unspecified_bind_is_rejected() {
+    fn haproxy_allow_untrusted_on_non_loopback_bind_is_rejected() {
         let dir =
             std::env::temp_dir().join(format!("radproxy-haproxy-untrusted-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2742,11 +2745,12 @@ admins = ["AnarchByte", "lihtaryk"]
             )
         };
 
-        // Unspecified bind + untrusted PROXY headers: fail closed.
-        for ip in ["0.0.0.0", "::"] {
+        // Any non-loopback bind (unspecified or a concrete public IP)
+        // + untrusted PROXY headers: fail closed.
+        for ip in ["0.0.0.0", "::", "192.0.2.1"] {
             fs::write(&toml_path, write(ip)).unwrap();
             let err = ProxyConfig::load_or_create(&toml_path)
-                .expect_err("haproxy_allow_untrusted on unspecified bind must be rejected");
+                .expect_err("haproxy_allow_untrusted on non-loopback bind must be rejected");
             assert!(
                 format!("{err:?}").contains("haproxy_allow_untrusted"),
                 "rejection must name the flag: {err:?}"

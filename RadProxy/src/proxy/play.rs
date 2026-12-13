@@ -852,7 +852,7 @@ async fn handle_proxy_command(
             let msg = if state.resolve_named_target(&target_owned, cfg).is_some() {
                 translate(lang, ClientMsg::NoServerPermission(&target_owned))
             } else {
-                format_unknown_server_message(&target_owned, cfg)
+                format_unknown_server_message(&target_owned, username, cfg)
             };
             if send_system_chat(client, client_compression, msg)
                 .await
@@ -928,7 +928,7 @@ async fn handle_proxy_command(
                     translate(lang, ClientMsg::PlayerNotOnline(&target_owned))
                 }
             } else {
-                format_unknown_server_message(&server_owned, cfg)
+                format_unknown_server_message(&server_owned, username, cfg)
             };
             if send_system_chat(client, client_compression, msg)
                 .await
@@ -956,7 +956,7 @@ async fn handle_proxy_command(
         ProxyCommand::Kick { target, reason } => {
             let msg = if !is_admin {
                 translate(lang, ClientMsg::NoPermission("/kick"))
-            } else if state.kick_player(target, reason) {
+            } else if state.kick_player_force_async(target, reason).await {
                 translate(
                     lang,
                     ClientMsg::KickedPlayer {
@@ -981,7 +981,9 @@ async fn handle_proxy_command(
                 match crate::config::set_player_ban(state.config_path(), target, true) {
                     Ok(changed) => {
                         let _ = state.reload_current_async().await;
-                        state.kick_player(target, "You are banned from this proxy.");
+                        state
+                            .kick_player_force_async(target, "You are banned from this proxy.")
+                            .await;
                         if changed {
                             format!("Banned player {target}.")
                         } else {
@@ -1519,12 +1521,13 @@ async fn process_backend_buf(
             if plugin_channel == Some("rp:r") {
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);
+                    // Plan 10.1: the backend just signalled its restart
+                    // on rp:r — this is the production path that drives
+                    // the restart MOTD, keyed by this backend's addr.
+                    // Cleared again only when a held or joining player
+                    // actually (re)connects to that same addr (login.rs).
+                    state.set_backend_restarting_for(addr, true);
                 }
-                // Plan 10.1: the backend just signalled its restart
-                // on rp:r — this is the production path that drives
-                // the restart MOTD. Cleared again when a held or
-                // joining player successfully (re)connects (login.rs).
-                state.set_backend_restarting(true);
                 let flushed_bytes = if dirty {
                     out.len() as u64
                 } else {
@@ -1818,6 +1821,18 @@ pub(super) async fn dispatch_bungee_request(
         warn!(%username, kind = req.name(), "blocked backend BungeeCord action requiring backend_privileged_actions (backend_privileged_actions = false)");
         return None;
     }
+    // Unprivileged backends may list only their OWN session server's
+    // players: a specific-server PlayerList for any other server is
+    // silently unanswered (same no-reply style as the privileged
+    // block above; "ALL" is already blocked by is_privileged_for).
+    if !cfg.backend_privileged_actions
+        && let BungeeRequest::PlayerList { server } = &req
+        && !server.eq_ignore_ascii_case("ALL")
+        && !current_server.is_some_and(|cur| cur.eq_ignore_ascii_case(server))
+    {
+        warn!(%username, server = %server, "blocked unprivileged backend PlayerList for other server");
+        return None;
+    }
     match req {
         BungeeRequest::Connect { server } => {
             if let Some((name, addr)) = state.resolve_named_target_for_user(username, &server, cfg)
@@ -1893,7 +1908,7 @@ pub(super) async fn dispatch_bungee_request(
             }
         }
         BungeeRequest::KickPlayer { player, reason } => {
-            state.kick_player(&player, &reason);
+            state.kick_player_force_async(&player, &reason).await;
         }
         BungeeRequest::Uuid => {
             if let Some(uuid) = state.player_uuid(username) {
@@ -1940,7 +1955,6 @@ pub(super) async fn dispatch_bungee_request(
             let _ = state.forward_to_player(&player, &fwd_channel, &data);
         }
     }
-    let _ = current_server;
     None
 }
 
@@ -2020,8 +2034,19 @@ pub(super) async fn send_system_chat(
     Ok(())
 }
 
-pub(super) fn format_unknown_server_message(target: &str, cfg: &ProxyConfig) -> String {
-    let mut names: Vec<&str> = cfg.servers.keys().map(String::as_str).collect();
+pub(super) fn format_unknown_server_message(
+    target: &str,
+    username: &str,
+    cfg: &ProxyConfig,
+) -> String {
+    // Only servers this player may access (see format_glist_message):
+    // enumerating restricted backends here would leak them the same way.
+    let mut names: Vec<&str> = cfg
+        .servers
+        .keys()
+        .map(String::as_str)
+        .filter(|name| can_access_server(username, name, cfg))
+        .collect();
     names.sort_unstable();
     format!("Unknown server '{target}'. Available: {}", names.join(", "))
 }

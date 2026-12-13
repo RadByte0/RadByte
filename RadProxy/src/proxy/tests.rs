@@ -3141,11 +3141,28 @@ fn restart_motd_overrides_normal_motd_when_backend_restarting() {
     let state = ProxyState::new(cfg.clone(), RadonManager::new(), None);
     assert_eq!(state.pick_motd(&cfg), TextComponent::text("Normal MOTD"));
 
-    state.set_backend_restarting(true);
+    let backend: SocketAddr = "127.0.0.1:25566".parse().unwrap();
+    let limbo: SocketAddr = "127.0.0.1:25567".parse().unwrap();
+    state.set_backend_restarting_for(backend, true);
+    assert!(state.is_backend_restarting_for(backend));
     assert_eq!(
         state.pick_motd(&cfg),
         TextComponent::text("Restarting MOTD")
     );
+
+    // Clearing a DIFFERENT addr (e.g. a limbo connect) must not clear
+    // the original backend's restarting mark.
+    state.clear_backend_restarting(limbo);
+    assert!(state.is_backend_restarting_for(backend));
+    assert_eq!(
+        state.pick_motd(&cfg),
+        TextComponent::text("Restarting MOTD")
+    );
+
+    // Clearing the actually-connected addr restores the normal MOTD.
+    state.clear_backend_restarting(backend);
+    assert!(!state.is_backend_restarting_for(backend));
+    assert_eq!(state.pick_motd(&cfg), TextComponent::text("Normal MOTD"));
 }
 
 #[test]
@@ -3198,6 +3215,25 @@ fn bounded_control_channel_drops_with_false_when_full() {
     assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "one"));
     assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "two"));
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn force_control_send_retries_until_channel_drains() {
+    // A Kick that finds the channel full is retried (bounded) and
+    // lands once the session drains a slot, instead of being lost.
+    let (tx, mut rx) = mpsc::channel(1);
+    assert!(try_send_control(&tx, PlayerControl::Kick("first".into())));
+    let sender = tokio::spawn({
+        let tx = tx.clone();
+        async move { send_control_force(&tx, PlayerControl::Kick("second".into())).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "first"));
+    assert!(sender.await.unwrap(), "forced kick must land after drain");
+    assert!(matches!(rx.try_recv(), Ok(PlayerControl::Kick(ref r)) if r == "second"));
+    // Closed channel: force send reports false promptly.
+    drop(rx);
+    assert!(!send_control_force(&tx, PlayerControl::Kick("third".into())).await);
 }
 
 #[test]
@@ -3260,7 +3296,7 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
 
     let (_client_peer, client_side) = bungee_test_tcp_pair().await;
     let mut client_enc = EncryptedStream::new(client_side);
-    let (_backend_peer, mut backend_sock) = bungee_test_tcp_pair().await;
+    let (mut _backend_peer, mut backend_sock) = bungee_test_tcp_pair().await;
 
     let kick = || BungeeRequest::KickPlayer {
         player: "Alice".into(),
@@ -3287,6 +3323,41 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
     assert!(matches!(
         alice_rx.try_recv().expect("kick must be delivered while privileged"),
         PlayerControl::Kick(ref reason) if reason == "bye"
+    ));
+
+    // Privileged backend: PlayerList for a specific OTHER server is
+    // still answered (restriction applies only when unprivileged).
+    let exit = super::play::dispatch_bungee_request(
+        BungeeRequest::PlayerList {
+            server: "survival".into(),
+        },
+        "bungeecord:main",
+        &mut client_enc,
+        &mut backend_sock,
+        &mut BytesMut::new(),
+        &mut BytesMut::new(),
+        None,
+        None,
+        &state,
+        peer,
+        "Alice",
+        Some("lobby"),
+    )
+    .await;
+    assert!(exit.is_none());
+    let mut backend_buf = BytesMut::new();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_next_frame(&mut _backend_peer, &mut backend_buf, 65536),
+    )
+    .await
+    .expect("privileged PlayerList reply must arrive")
+    .unwrap()
+    .expect("privileged PlayerList reply frame");
+    let reply: PlayServerboundPluginMessage = frame.decode_as().unwrap();
+    assert!(matches!(
+        super::plugin_msg::parse_bungee_request(&reply.data),
+        Some(BungeeRequest::PlayerList { .. })
     ));
 
     // Operator revokes privileged actions mid-session (what a config
@@ -3443,6 +3514,24 @@ async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
         Some(BungeeRequest::PlayerList { .. })
     ));
 
+    // Specific-server PlayerList for a server OTHER than the
+    // session's own ("lobby"): unprivileged backend gets no reply.
+    assert!(
+        dispatch!(BungeeRequest::PlayerList {
+            server: "survival".into()
+        })
+        .is_none()
+    );
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(150),
+        read_next_frame(&mut backend_peer, &mut backend_buf, 65536),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "unprivileged PlayerList for another server must not produce a reply"
+    );
+
     assert!(
         dispatch!(BungeeRequest::UuidOther {
             player: "Alice".into()
@@ -3577,6 +3666,22 @@ fn glist_and_server_list_filter_restricted_servers() {
         let list = format_server_list_message(&state, user, None, &cfg);
         assert!(list.contains("vip"), "{user} list: {list}");
     }
+
+    // Unknown-server hints filter the same way (no restricted leak).
+    let unknown_guest = format_unknown_server_message("nope", "guest", &cfg);
+    assert!(
+        unknown_guest.contains("public"),
+        "guest known list: {unknown_guest}"
+    );
+    assert!(
+        !unknown_guest.contains("vip"),
+        "guest unknown-server hint leaks vip: {unknown_guest}"
+    );
+    let unknown_vip = format_unknown_server_message("nope", "vipuser", &cfg);
+    assert!(
+        unknown_vip.contains("vip"),
+        "vipuser known list: {unknown_vip}"
+    );
 }
 
 #[test]

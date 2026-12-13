@@ -256,6 +256,59 @@ pub(super) fn try_send_control(tx: &PlayerControlSender, msg: PlayerControl) -> 
     }
 }
 
+/// Bounded-retry send for control messages that must not be lost on a
+/// full channel (`Kick` from duplicate-login, reload ban enforcement,
+/// `kick_player`): on `Full`, retries every 10 ms for up to ~200 ms
+/// while the session's play/hold loop drains the channel (it consumes
+/// controls continuously unless parked in a bounded write). There is
+/// no per-player stream/shutdown handle in [`ActivePlayer`] to
+/// force-close with, so this retry — plus continuing duplicate-login
+/// claim retries — is the delivery mechanism; a still-full channel
+/// after the budget warns loudly and reports `false`. The `Full(_)`
+/// arm returns the message, so no clone is needed between attempts.
+///
+/// Sync variant: for blocking contexts only (reload runs on
+/// `spawn_blocking`; `kick_player`'s sync callers are console/main
+/// threads). Async callers must use [`send_control_force`] instead of
+/// sleeping a worker thread.
+pub(super) fn try_send_control_force(tx: &PlayerControlSender, mut msg: PlayerControl) -> bool {
+    for attempt in 0..20 {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                msg = returned;
+                if attempt == 19 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    warn!(kind = ?std::mem::discriminant(&msg), "player control channel still full after bounded retry; dropping control message");
+    false
+}
+
+/// Async variant of [`try_send_control_force`] (same ~200 ms budget,
+/// `tokio::time::sleep` instead of a blocking sleep).
+pub(super) async fn send_control_force(tx: &PlayerControlSender, mut msg: PlayerControl) -> bool {
+    for attempt in 0..20 {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                msg = returned;
+                if attempt == 19 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    warn!(kind = ?std::mem::discriminant(&msg), "player control channel still full after bounded retry; dropping control message");
+    false
+}
+
 /// Control message sent to an active player session (`/send`, `/alert`, `/kick`, shutdown).
 #[derive(Debug, Clone)]
 pub enum PlayerControl {
@@ -352,8 +405,10 @@ pub struct ProxyState {
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<upgrade::SessionSnapshot>>>,
     upgrade_listeners: Mutex<Vec<Arc<tokio::net::TcpListener>>>,
     latest_available_update: Mutex<Option<String>>,
-    /// Whether the default backend is currently in a restart/hold cycle.
-    pub backend_restarting: std::sync::atomic::AtomicBool,
+    /// Backend addrs currently in a restart/hold cycle (plan 10.1),
+    /// keyed by addr so connecting to a *different* backend (limbo
+    /// escalation) never clears another backend's restarting mark.
+    restarting_backends: Mutex<std::collections::HashSet<SocketAddr>>,
 }
 
 impl ProxyState {
@@ -417,7 +472,7 @@ impl ProxyState {
             passthrough_cache: PassthroughCache::default(),
             backend_probes: login::BackendProbes::default(),
             duplicate_login_kicks: Mutex::new(HashMap::new()),
-            backend_restarting: std::sync::atomic::AtomicBool::new(false),
+            restarting_backends: Mutex::new(std::collections::HashSet::new()),
             motd_counter: AtomicU64::new(0),
             quiesce_tx: tokio::sync::watch::channel(false).0,
             upgrade_snapshot_tx: Mutex::new(None),
@@ -711,17 +766,34 @@ impl ProxyState {
     }
 
     /// Kicks a specific online player with `reason`. Returns `true` iff
-    /// the kick was queued. A full channel drops the kick with a warn
-    /// ([`try_send_control`]) and reports `false` rather than claiming
-    /// a kick that never landed; callers that must enforce removal
-    /// (duplicate-login claim, reload bans) re-issue/re-check on their
-    /// own retry paths.
+    /// the kick was queued (after the bounded force-retry in
+    /// [`try_send_control_force`]). A channel still full after the
+    /// retry budget drops the kick with a warn and reports `false`
+    /// rather than claiming a kick that never landed; callers that
+    /// must enforce removal (duplicate-login claim, reload bans) use
+    /// the force paths and their own retry loops on top.
     pub fn kick_player(&self, username: &str, reason: &str) -> bool {
         let guard = lock_recover(&self.active_players, "active_players");
         if let Some(player) = guard.get(&username.to_ascii_lowercase()) {
-            return try_send_control(&player.tx, PlayerControl::Kick(reason.to_owned()));
+            return try_send_control_force(&player.tx, PlayerControl::Kick(reason.to_owned()));
         }
         false
+    }
+
+    /// Async [`Self::kick_player`]: same queued-or-`false` semantics,
+    /// but the bounded retry awaits instead of blocking a worker
+    /// thread (duplicate-login and in-game command paths).
+    pub async fn kick_player_force_async(&self, username: &str, reason: &str) -> bool {
+        let tx = {
+            let guard = lock_recover(&self.active_players, "active_players");
+            guard
+                .get(&username.to_ascii_lowercase())
+                .map(|player| player.tx.clone())
+        };
+        match tx {
+            Some(tx) => send_control_force(&tx, PlayerControl::Kick(reason.to_owned())).await,
+            None => false,
+        }
     }
 
     /// Whether a `kick_existing` forced disconnect was issued for
@@ -1093,7 +1165,11 @@ impl ProxyState {
             kicks
         };
         for (tx, reason) in kicks {
-            let _ = try_send_control(&tx, PlayerControl::Kick(reason));
+            // Reload ban/maintenance/whitelist enforcement must not
+            // lose a kick on a full channel. `reload` runs on the
+            // blocking pool (see reload_current_async), so the sync
+            // bounded retry is the right context here.
+            let _ = try_send_control_force(&tx, PlayerControl::Kick(reason));
         }
         info!(
             radons = count,
@@ -1103,19 +1179,40 @@ impl ProxyState {
         Ok(count)
     }
 
-    /// Marks whether the default backend is currently in a restart/hold cycle.
+    /// Marks whether `addr` is currently in a restart/hold cycle.
     /// Set when a backend signals restart via the `rp:r` plugin channel
-    /// (play.rs) and cleared when a held/joining player successfully
-    /// (re)connects (login.rs); drives the restart MOTD in
+    /// (play.rs) and cleared — by that same addr only — when a held or
+    /// joining player actually (re)connects to it (login.rs), so a
+    /// limbo escalation (connecting to a *different* addr) never clears
+    /// the original backend's mark. Drives the restart MOTD in
     /// [`Self::pick_motd`] (plan 10.1).
-    pub fn set_backend_restarting(&self, restarting: bool) {
-        self.backend_restarting.store(restarting, Ordering::Relaxed);
+    pub fn set_backend_restarting_for(&self, addr: SocketAddr, restarting: bool) {
+        let mut guard = lock_recover(&self.restarting_backends, "restarting_backends");
+        if restarting {
+            guard.insert(addr);
+        } else {
+            guard.remove(&addr);
+        }
     }
 
-    /// Returns `true` if the default backend is currently restarting.
+    /// Clears the restarting mark for exactly `addr` (see
+    /// [`Self::set_backend_restarting_for`]).
+    pub fn clear_backend_restarting(&self, addr: SocketAddr) {
+        self.set_backend_restarting_for(addr, false);
+    }
+
+    /// Returns `true` if `addr` is currently marked restarting.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn is_backend_restarting_for(&self, addr: SocketAddr) -> bool {
+        lock_recover(&self.restarting_backends, "restarting_backends").contains(&addr)
+    }
+
+    /// Returns `true` if any backend is currently marked restarting
+    /// (unchanged display semantics for the restart MOTD).
     #[must_use]
     pub fn is_backend_restarting(&self) -> bool {
-        self.backend_restarting.load(Ordering::Relaxed)
+        !lock_recover(&self.restarting_backends, "restarting_backends").is_empty()
     }
 
     pub(crate) fn pick_motd(&self, cfg: &ProxyConfig) -> TextComponent {

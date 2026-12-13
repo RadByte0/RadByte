@@ -43,35 +43,37 @@ pub fn spawn_metrics_server(bind_addr: SocketAddr, state: Arc<ProxyState>) {
                         Ok(Ok(path)) => path,
                         _ => return,
                     };
+                // Always drain the header block (bounded) before
+                // responding: replying with unread request bytes
+                // queued makes the close a RST on some stacks
+                // (notably Windows), which can discard the response.
                 // Plan 2.11-metrics-proxy: when `metrics_token` is
                 // configured, /metrics requires
                 // `Authorization: Bearer <token>` (constant-time
                 // compared). The token is read from the live config
                 // per request, so hot reloads rotate it without a
                 // restart. /health stays unauthenticated (liveness
-                // only, no data). Headers are only read when a token
-                // is expected, so tokenless deployments keep the
-                // request-line-only fast path.
+                // only, no data).
+                let presented = timeout(
+                    Duration::from_secs(5),
+                    read_authorization_token(&mut stream),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
                 if path == "/metrics"
                     && let Some(expected) = state.current_config().metrics_token.clone()
+                    && !metrics_authorized(presented.as_deref(), &expected)
                 {
-                    let presented = timeout(
-                        Duration::from_secs(5),
-                        read_authorization_token(&mut stream),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                    if !metrics_authorized(presented.flatten().as_deref(), &expected) {
-                        let body = "unauthorized\n";
-                        let resp = format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = timeout(Duration::from_secs(5), stream.write_all(resp.as_bytes()))
-                            .await;
-                        return;
-                    }
+                    let body = "unauthorized\n";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ =
+                        timeout(Duration::from_secs(5), stream.write_all(resp.as_bytes())).await;
+                    return;
                 }
                 let (status, content_type, body) = match path.as_str() {
                     "/health" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
@@ -97,15 +99,19 @@ pub fn spawn_metrics_server(bind_addr: SocketAddr, state: Arc<ProxyState>) {
 }
 
 /// Extracts the bearer token from one `Authorization:` header line.
-/// Scheme and header name are case-insensitive per HTTP semantics.
+/// Header name and scheme are ASCII case-insensitive per HTTP
+/// semantics (any casing of `Authorization` / `Bearer` is accepted).
 fn bearer_token_from_header(line: &str) -> Option<&str> {
-    let rest = line
-        .strip_prefix("Authorization:")
-        .or_else(|| line.strip_prefix("authorization:"))?;
-    let rest = rest.trim();
-    let token = rest
-        .strip_prefix("Bearer ")
-        .or_else(|| rest.strip_prefix("bearer "))?;
+    let (name, value) = line.split_once(':')?;
+    if !name.trim().eq_ignore_ascii_case("Authorization") {
+        return None;
+    }
+    let value = value.trim();
+    let sep = value.find([' ', '\t'])?;
+    let (scheme, token) = value.split_at(sep);
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
     let token = token.trim();
     (!token.is_empty()).then_some(token)
 }
@@ -117,35 +123,59 @@ fn metrics_authorized(presented: Option<&str>, expected: &str) -> bool {
 
 /// Reads header lines (after the already-consumed request line) until
 /// the empty line, returning the `Authorization: Bearer` token if
-/// present. Bounded: 32 lines / 512 bytes per line; EOF or a malformed
-/// line yields `None` (unauthorized when a token is configured).
-/// Reading is byte-at-a-time like [`read_request_path`] so nothing
-/// past the header block is over-read.
+/// present. Bounded: 32 lines / 8 KiB total. Only the first 512 bytes
+/// of each line are retained for parsing — a longer line (typically
+/// some unrelated header) is consumed but truncated/skipped instead
+/// of failing the whole request; an over-long `Authorization` line
+/// yields a truncated token that simply will not match. The block
+/// is always drained to the empty line (or the total bound) before
+/// returning, even after the token is found, so no unread request
+/// bytes remain queued when the response is written. Reading is
+/// byte-at-a-time like [`read_request_path`] so nothing past the
+/// header block is over-read.
 async fn read_authorization_token(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Option<String>> {
+    const MAX_HEADER_BLOCK_BYTES: usize = 8 * 1024;
+    const MAX_RETAINED_LINE_BYTES: usize = 512;
+    let mut found: Option<String> = None;
+    let mut total = 0usize;
     for _ in 0..32 {
-        let mut line = Vec::new();
+        let mut line: Vec<u8> = Vec::new();
         loop {
             let byte = stream.read_u8().await?;
-            line.push(byte);
-            if line.len() > 512 {
-                return Ok(None);
+            total += 1;
+            if total > MAX_HEADER_BLOCK_BYTES {
+                return Ok(found);
             }
-            if line.ends_with(b"\r\n") {
+            if line.len() < MAX_RETAINED_LINE_BYTES {
+                line.push(byte);
+            }
+            if byte == b'\n' {
                 break;
             }
         }
-        let text = std::str::from_utf8(&line[..line.len().saturating_sub(2)])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP header line"))?;
-        if text.is_empty() {
-            return Ok(None);
+        // Strip the line terminator (`\r\n`, tolerating a bare `\n`).
+        if line.last() == Some(&b'\n') {
+            line.pop();
         }
-        if let Some(token) = bearer_token_from_header(text) {
-            return Ok(Some(token.to_owned()));
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        let text = String::from_utf8_lossy(&line);
+        if text.is_empty() {
+            return Ok(found);
+        }
+        // Keep draining after capturing the token: responding with
+        // unread header bytes still queued risks a RST discarding
+        // the response on some stacks.
+        if found.is_none()
+            && let Some(token) = bearer_token_from_header(&text)
+        {
+            found = Some(token.to_owned());
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 async fn read_request_path(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<String> {
@@ -267,6 +297,19 @@ mod tests {
             bearer_token_from_header("authorization: bearer s3cret"),
             Some("s3cret")
         );
+        // Header name and scheme are ASCII case-insensitive in any mix.
+        assert_eq!(
+            bearer_token_from_header("AUTHORIZATION: BEARER s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("AuThOrIzAtIoN:\tBeArEr s3cret"),
+            Some("s3cret")
+        );
+        assert_eq!(
+            bearer_token_from_header("Authorization:Bearer s3cret"),
+            Some("s3cret")
+        );
         assert_eq!(bearer_token_from_header("Authorization: Basic abc"), None);
         assert_eq!(bearer_token_from_header("X-Other: Bearer s3cret"), None);
         assert_eq!(bearer_token_from_header("Authorization: Bearer "), None);
@@ -288,6 +331,29 @@ mod tests {
         );
         let mut no_auth: &[u8] = b"Host: x\r\n\r\n";
         assert_eq!(read_authorization_token(&mut no_auth).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn lowercase_authorization_with_oversized_other_header_is_accepted() {
+        // A >512-byte non-Authorization header must not reject the
+        // request: the line is skipped/truncated and parsing
+        // continues to the (lowercase) Authorization line.
+        let mut request = Vec::new();
+        request.extend_from_slice(b"X-Custom: ");
+        request.extend(std::iter::repeat_n(b'x', 600));
+        request.extend_from_slice(b"\r\nauthorization: bearer tok123\r\n\r\n");
+        let mut input: &[u8] = &request;
+        let presented = read_authorization_token(&mut input).await.unwrap();
+        assert_eq!(presented.as_deref(), Some("tok123"));
+        assert!(metrics_authorized(presented.as_deref(), "tok123"));
+    }
+
+    #[tokio::test]
+    async fn wrong_token_is_presented_but_not_authorized() {
+        let mut input: &[u8] = b"Authorization: Bearer wrong-token\r\n\r\n";
+        let presented = read_authorization_token(&mut input).await.unwrap();
+        assert_eq!(presented.as_deref(), Some("wrong-token"));
+        assert!(!metrics_authorized(presented.as_deref(), "tok123"));
     }
 
     #[tokio::test]
