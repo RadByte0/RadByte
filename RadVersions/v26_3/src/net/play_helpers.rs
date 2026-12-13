@@ -39,18 +39,63 @@ pub(super) async fn sync_player_inventory(
     }
 }
 
+/// World guard held by [`WorldMoveLookup`]: a read lock while every queried
+/// chunk is cached, replaced by the write lock on the first cached miss
+/// (loading/generation mutates the chunk store).
+enum WorldMoveGuard<'a> {
+    Read(parking_lot::RwLockReadGuard<'a, crate::world::WorldState>),
+    Write(parking_lot::RwLockWriteGuard<'a, crate::world::WorldState>),
+}
+
 /// [`rad_version::physics::BlockCollisionLookup`] over the live world in one
 /// dimension, for the budget-aware common movement validator. (The
 /// `crate::world::physics` adapter only exposes the stateless validator,
 /// which cannot accumulate credit across packets.)
+///
+/// Queries start under a world *read* lock and are answered from cached
+/// chunks only. The first cached-chunk miss drops the read guard (the lock is
+/// not reentrant) and continues under `world.write()`, which may load or
+/// generate the chunk. The guard never outlives the validator call, so
+/// callers can take player locks immediately afterwards.
 struct WorldMoveLookup<'a> {
-    world: &'a mut crate::world::WorldState,
+    lock: &'a RwLock<crate::world::WorldState>,
     dim: crate::world::worldgen::DimensionId,
+    guard: Option<WorldMoveGuard<'a>>,
+}
+
+impl<'a> WorldMoveLookup<'a> {
+    fn new(
+        lock: &'a RwLock<crate::world::WorldState>,
+        dim: crate::world::worldgen::DimensionId,
+    ) -> Self {
+        Self {
+            lock,
+            dim,
+            guard: Some(WorldMoveGuard::Read(lock.read())),
+        }
+    }
 }
 
 impl rad_version::physics::BlockCollisionLookup for WorldMoveLookup<'_> {
     fn get_block_state(&mut self, x: i32, y: i32, z: i32) -> u16 {
-        self.world.get_block_in(self.dim, x, y, z)
+        if let Some(WorldMoveGuard::Write(world)) = self.guard.as_mut() {
+            return world.get_block_in(self.dim, x, y, z);
+        }
+        if let Some(WorldMoveGuard::Read(world)) = self.guard.as_ref()
+            && let Some(block) = world.cached_block_in(self.dim, x, y, z)
+        {
+            return block;
+        }
+        // Cached-chunk miss: drop the read guard before taking the write
+        // lock, then stay on the write path for the rest of the validation.
+        if matches!(self.guard, Some(WorldMoveGuard::Read(_))) {
+            self.guard = None;
+            self.guard = Some(WorldMoveGuard::Write(self.lock.write()));
+        }
+        match self.guard.as_mut() {
+            Some(WorldMoveGuard::Write(world)) => world.get_block_in(self.dim, x, y, z),
+            _ => 0,
+        }
     }
 }
 
@@ -89,53 +134,54 @@ pub(super) async fn handle_player_move(
         |p| (p.game_mode, p.dimension),
     );
 
-    // Plan 8.4: validation, the on-ground probe, and the fall-negating
-    // check all run under this single `world.write()` acquisition.
+    // Plan 8.4: collision validation first runs read-only against cached
+    // chunks (falling back to the world write lock only on a cached miss),
+    // then the on-ground probe and fall-negating check run under one short
+    // `world.write()` acquisition. No world guard is held while a players
+    // lock is taken.
+    if new_pos.is_some() {
+        let max_world = f64::from(state.config.max_world_size);
+        let within_world = nx.abs() <= max_world && nz.abs() <= max_world;
+        let allow_flight = player_mode == 1 || player_mode == 3;
+        let noclip = player_mode == 3;
+        let validation = {
+            let mut lookup = WorldMoveLookup::new(&state.world, cur_dim);
+            rad_version::physics::validate_player_move_with_pose_lookup_with_budget(
+                &mut lookup,
+                crate::world::anvil::MIN_WORLD_Y,
+                (*cur_x, *cur_y, *cur_z),
+                (nx, ny, nz),
+                elapsed_secs,
+                allow_flight,
+                noclip,
+                1.8,
+                state.registries.provider().as_ref(),
+                budget,
+            )
+        };
+        if !within_world || validation != MoveValidation::Accepted {
+            if let Some(p) = state.players.write().get_mut(&entity_id) {
+                p.pending_teleport_id = Some(99);
+            }
+            if let Ok(bytes) = encode_to_bytes(&SynchronizePlayerPosition {
+                teleport_id: VarInt(99),
+                x: *cur_x,
+                y: *cur_y,
+                z: *cur_z,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                yaw: *cur_yaw,
+                pitch: *cur_pitch,
+                flags: 0,
+            }) {
+                let _ = tx.try_send(bytes);
+            }
+            return;
+        }
+    }
     let (on_ground, resets_fall) = {
         let mut world = state.world.write();
-        if new_pos.is_some() {
-            let max_world = f64::from(state.config.max_world_size);
-            let within_world = nx.abs() <= max_world && nz.abs() <= max_world;
-            let allow_flight = player_mode == 1 || player_mode == 3;
-            let noclip = player_mode == 3;
-            let mut lookup = WorldMoveLookup {
-                world: &mut world,
-                dim: cur_dim,
-            };
-            let validation =
-                rad_version::physics::validate_player_move_with_pose_lookup_with_budget(
-                    &mut lookup,
-                    crate::world::anvil::MIN_WORLD_Y,
-                    (*cur_x, *cur_y, *cur_z),
-                    (nx, ny, nz),
-                    elapsed_secs,
-                    allow_flight,
-                    noclip,
-                    1.8,
-                    state.registries.provider().as_ref(),
-                    budget,
-                );
-            if !within_world || validation != MoveValidation::Accepted {
-                if let Some(p) = state.players.write().get_mut(&entity_id) {
-                    p.pending_teleport_id = Some(99);
-                }
-                if let Ok(bytes) = encode_to_bytes(&SynchronizePlayerPosition {
-                    teleport_id: VarInt(99),
-                    x: *cur_x,
-                    y: *cur_y,
-                    z: *cur_z,
-                    vx: 0.0,
-                    vy: 0.0,
-                    vz: 0.0,
-                    yaw: *cur_yaw,
-                    pitch: *cur_pitch,
-                    flags: 0,
-                }) {
-                    let _ = tx.try_send(bytes);
-                }
-                return;
-            }
-        }
         let on_ground = crate::world::physics::is_player_on_ground_in_with(
             &mut world,
             cur_dim,
@@ -431,19 +477,9 @@ impl ChunkStream {
     /// Generates one `wave` (rayon, no world lock held) and inserts the
     /// resulting columns under a short write lock.
     ///
-    /// Synchronous: only for the join path's `step` (see `play/mod.rs`),
-    /// which cannot await. Async callers must use
-    /// [`Self::generate_wave_async`] so rayon generation never parks a
-    /// tokio worker (plan 8.15).
-    pub(super) fn generate_wave(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
-        let generated = self.generation.generate(wave.to_vec());
-        self.insert_generated(state, generated);
-    }
-
-    /// Async variant of [`Self::generate_wave`]: the rayon/`spawn_blocking`
-    /// batch runs off the tokio runtime (see
-    /// [`crate::world::GenerationHandles::generate_wave_async`]), then the
-    /// columns are inserted under a short write lock exactly as above.
+    /// The rayon/`spawn_blocking` batch runs off the tokio runtime (see
+    /// [`crate::world::GenerationHandles::generate_wave_async`]) so
+    /// generation never parks a tokio worker (plan 8.15).
     pub(super) async fn generate_wave_async(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
         let generated = self.generation.generate_wave_async(wave.to_vec()).await;
         self.insert_generated(state, generated);
@@ -463,21 +499,6 @@ impl ChunkStream {
         }
         self.columns
             .extend(inserted.into_iter().map(|(cx, cz, col)| ((cx, cz), col)));
-    }
-
-    /// Generates one `wave` and appends every ready chunk packet to `packets`.
-    ///
-    /// Generation runs on rayon with no world lock held; the generated columns
-    /// are inserted under a short write lock, and each packet is built under a
-    /// short read lock. Returns how many packets were encoded.
-    pub(super) fn step(
-        &mut self,
-        state: &ServerState,
-        wave: &[(i32, i32)],
-        packets: &mut BytesMut,
-    ) -> usize {
-        self.generate_wave(state, wave);
-        self.encode_ready(state, packets)
     }
 
     /// Encodes up to `limit` ready chunk packets into `packets` and returns
@@ -567,7 +588,7 @@ impl ChunkStream {
         encoded
     }
 
-    fn encode_ready(&mut self, state: &ServerState, packets: &mut BytesMut) -> usize {
+    pub(super) fn encode_ready(&mut self, state: &ServerState, packets: &mut BytesMut) -> usize {
         self.encode_ready_limited(state, packets, usize::MAX).len()
     }
 
@@ -852,9 +873,22 @@ async fn run_chunk_sync_once(
             if encoded.is_empty() {
                 break;
             }
-            if !packet_batch.is_empty() && !tx.send_wait(packet_batch.freeze()).await {
-                shared.close();
-                return false;
+            if !packet_batch.is_empty() {
+                // Group chunks as one ChunkBatch so the client applies them
+                // together and acknowledges the group as a unit.
+                let mut framed_batch = BytesMut::with_capacity(packet_batch.len() + 16);
+                let _ = encode_packet(&rad_core::packet::play::ChunkBatchStart, &mut framed_batch);
+                framed_batch.extend_from_slice(&packet_batch);
+                let _ = encode_packet(
+                    &rad_core::packet::play::ChunkBatchFinished {
+                        batch_size: VarInt(encoded.len() as i32),
+                    },
+                    &mut framed_batch,
+                );
+                if !tx.send_wait(framed_batch.freeze()).await {
+                    shared.close();
+                    return false;
+                }
             }
             {
                 let mut inner = shared.lock_inner();
@@ -1632,6 +1666,82 @@ mod streamer_tests {
             10,
             "only the mutated centre chunk adds an entry"
         );
+    }
+
+    #[tokio::test]
+    async fn streamer_frames_chunk_groups_as_chunk_batches_with_matching_size() {
+        use rad_core::codec::decode_frame;
+        use rad_core::packet::play::{ChunkBatchFinished, ChunkBatchStart, LevelChunkWithLight};
+
+        let state = packet_cache_test_state();
+        let (tx, mut rx, _cancel) = outbound_channel(64, MAX_PLAYER_OUTBOUND_BYTES);
+        let shared = StreamerShared::new(HashSet::new());
+        let req = ChunkSyncRequest {
+            dim: crate::world::worldgen::DimensionId::Overworld,
+            cx: 0,
+            cz: 0,
+            view_distance: 1,
+            force: false,
+        };
+        assert!(run_chunk_sync_once(&state, &tx, &shared, req).await);
+        drop(tx);
+
+        let mut saw_center = false;
+        let mut batches = 0usize;
+        let mut total_chunks = 0usize;
+        while let Some(bytes) = rx.recv().await {
+            let mut buf = BytesMut::from(&bytes[..]);
+            let mut ids = Vec::new();
+            let mut finished = None;
+            while let Some(frame) =
+                decode_frame(&mut buf, DEFAULT_MAX_PACKET_SIZE).expect("framed packets")
+            {
+                ids.push(frame.id);
+                if frame.id == ChunkBatchFinished::ID {
+                    finished = Some(
+                        frame
+                            .decode_as::<ChunkBatchFinished>()
+                            .expect("batch finished body")
+                            .batch_size
+                            .0,
+                    );
+                }
+            }
+            if ids.as_slice() == [SetChunkCacheCenter::ID] {
+                saw_center = true;
+                continue;
+            }
+            assert_eq!(
+                ids.first(),
+                Some(&ChunkBatchStart::ID),
+                "every chunk group starts with ChunkBatchStart: {ids:?}"
+            );
+            assert_eq!(
+                ids.last(),
+                Some(&ChunkBatchFinished::ID),
+                "every chunk group ends with ChunkBatchFinished: {ids:?}"
+            );
+            let chunks = ids
+                .iter()
+                .filter(|&&id| id == LevelChunkWithLight::ID)
+                .count();
+            assert!(chunks > 0);
+            assert_eq!(
+                ids.len(),
+                chunks + 2,
+                "only chunk packets sit between the batch markers: {ids:?}"
+            );
+            assert_eq!(
+                finished,
+                Some(chunks as i32),
+                "batch_size must equal the number of chunks in the batch"
+            );
+            batches += 1;
+            total_chunks += chunks;
+        }
+        assert!(saw_center, "the sync starts with a cache-centre update");
+        assert!(batches > 0, "chunks must be framed as ChunkBatch groups");
+        assert_eq!(total_chunks, 9, "all chunks of the 3x3 sync are sent");
     }
 
     #[tokio::test]

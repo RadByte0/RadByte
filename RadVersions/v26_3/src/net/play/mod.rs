@@ -507,12 +507,15 @@ pub(super) async fn run_play(
         // only encoded once their planned neighbours exist.
         let mut stream = ChunkStream::new(&state, init_dim, &immediate_coords);
         for wave in initial_chunk_waves(&immediate_coords) {
-            let mut chunk_batch = BytesMut::with_capacity(wave.len() * 4096);
-            let encoded = stream.step(&state, wave, &mut chunk_batch);
+            stream.generate_wave_async(&state, wave).await;
+            let mut chunks_buf = BytesMut::with_capacity(wave.len() * 4096);
+            let encoded = stream.encode_ready(&state, &mut chunks_buf);
             if encoded > 0 {
                 // ChunkBatch framing: wrap chunks with start/finish markers for client flow control.
                 // The client can now batch-apply chunks for instant join experience.
+                let mut chunk_batch = BytesMut::with_capacity(chunks_buf.len() + 16);
                 let _ = encode_packet(&rad_core::packet::play::ChunkBatchStart, &mut chunk_batch);
+                chunk_batch.extend_from_slice(&chunks_buf);
                 let _ = encode_packet(
                     &rad_core::packet::play::ChunkBatchFinished {
                         batch_size: VarInt(encoded as i32),
@@ -533,18 +536,6 @@ pub(super) async fn run_play(
             tokio::task::yield_now().await;
         }
         loaded_chunks.extend(stream.sent_chunks());
-    }
-
-    let post_batch = BytesMut::with_capacity(512);
-    if !tx.send_wait(post_batch.freeze()).await {
-        info!(
-            %peer_addr,
-            %username,
-            reason = "outbound_closed_before_spawn",
-            "player disconnected before completing join"
-        );
-        writer_task.abort();
-        return;
     }
 
     // 2. Register player & sync tab-list / existing players before join hook

@@ -1243,13 +1243,23 @@ impl ServerState {
         );
         let radius = self.config.view_distance.clamp(1, 3);
         let coords = crate::world::chunks_in_radius(center_cx, center_cz, radius);
-        {
-            let mut world = self.world.write();
-            for (cx, cz) in coords {
-                let pkt = world.chunk_packet_in(target_dim, cx, cz);
-                let _ = encode_packet(&pkt, &mut batch);
-            }
+        // Stream the target dimension through the same machinery as
+        // joins/movement: generation runs off the world lock and packets are
+        // encoded from the stream's own column snapshots (sharing the
+        // ChunkPacketCache), instead of holding `world.write()` across the
+        // whole chunk burst.
+        let mut stream = play_helpers::ChunkStream::new(self, target_dim, &coords);
+        for wave in crate::world::async_chunks::chunk_waves(
+            &coords,
+            crate::world::async_chunks::CHUNK_STREAM_WAVE_SIZE,
+        ) {
+            stream.generate_wave_async(self, wave).await;
         }
+        // Encode after every wave landed: all planned neighbours exist, so the
+        // packets come out in `coords` order exactly like the former
+        // chunk_packet_in loop, while encoding still goes through the shared
+        // ChunkPacketCache with no world lock held.
+        let _ = stream.encode_ready(self, &mut batch);
         let _ = encode_packet(
             &SynchronizePlayerPosition {
                 teleport_id: VarInt(99),

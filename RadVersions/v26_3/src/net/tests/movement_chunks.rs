@@ -167,6 +167,73 @@ async fn large_view_distance_completes_initial_join() {
 }
 
 #[tokio::test]
+async fn join_chunk_waves_are_framed_as_chunk_batches() {
+    use rad_core::packet::play::{ChunkBatchFinished, ChunkBatchStart, LevelChunkWithLight};
+
+    let cfg = test_server_config(ServerForwardingMode::Modern);
+    let state = Arc::new(test_state(cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(&state);
+    let accept = tokio::spawn(async move {
+        let (sock, peer) = listener.accept().await.unwrap();
+        handle_connection(sock, peer, st).await;
+    });
+
+    let (mut client, mut buf) = connect_test_player(addr, "BatchJoin").await;
+
+    // Each initial chunk wave must be framed strictly as
+    // ChunkBatchStart, N x LevelChunkWithLight, ChunkBatchFinished(N).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut batches = 0usize;
+    while batches == 0 && tokio::time::Instant::now() < deadline {
+        let Some(frame) = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_raw_frame(&mut client, &mut buf, 1024 * 1024),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            continue;
+        };
+        if frame.id != ChunkBatchStart::ID {
+            continue;
+        }
+        let mut chunks = 0usize;
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_raw_frame(&mut client, &mut buf, 1024 * 1024),
+            )
+            .await
+            .expect("batch packet arrives")
+            .expect("connection stays open inside a batch");
+            if frame.id == LevelChunkWithLight::ID {
+                chunks += 1;
+            } else if frame.id == ChunkBatchFinished::ID {
+                let finished = frame.decode_as::<ChunkBatchFinished>().unwrap();
+                assert!(chunks > 0, "a chunk batch carries at least one chunk");
+                assert_eq!(
+                    finished.batch_size.0 as usize, chunks,
+                    "ChunkBatchFinished must report the chunks sent between the markers"
+                );
+                batches += 1;
+                break;
+            } else {
+                panic!("unexpected packet {} inside a chunk batch", frame.id);
+            }
+        }
+    }
+    assert!(
+        batches > 0,
+        "join must send at least one framed chunk batch"
+    );
+    drop(client);
+    accept.abort();
+}
+
+#[tokio::test]
 async fn independent_simulation_distance_wire_lifecycle_and_restart() {
     let dir = std::env::temp_dir().join(format!("rad_sim_dist_net_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

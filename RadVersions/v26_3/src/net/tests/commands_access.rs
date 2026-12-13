@@ -850,7 +850,11 @@ async fn vanilla_26_3_settings_uuid_whitelist_ops_and_status_behavior() {
         assert_eq!(v["players"]["online"].as_i64(), Some(0));
     }
 
-    // 1d. Whitelisted non-op Bob rejected when max_players (1) is reached
+    // 1d. Whitelisted non-op Bob rejected when max_players (1) is reached.
+    // Async join streaming yields between SynchronizePlayerPosition and the
+    // session registration, so wait until Alice actually holds the only slot
+    // before asserting Bob is rejected as "server is full".
+    wait_for_player(&state, "AliceNew").await;
     state
         .access
         .write()
