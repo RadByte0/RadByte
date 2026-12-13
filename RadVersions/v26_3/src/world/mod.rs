@@ -38,8 +38,13 @@ use crate::registries::Version26_3Registries;
 
 /// Number of 16x16x16 sections in standard Overworld (`Y = -64..320`).
 pub const OVERWORLD_SECTIONS: usize = 24;
-/// Default maximum number of chunk columns held in memory before LRU eviction (~45 MiB cap).
-pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 256;
+/// Default maximum number of chunk columns held in memory before LRU eviction (~180 MiB cap).
+///
+/// A view-distance-10 player alone needs a 21x21 = 441 chunk column
+/// neighborhood, so the historical 256 cap forced synchronous
+/// `evict_if_full` work (with 2-3 fsyncs) during join. 1024 leaves room for
+/// several players without forcing eviction on the join path.
+pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 1024;
 
 /// Snapshot of a dirty chunk `(chunk_x, chunk_z, revision, zlib_payload)` ready for async disk write.
 /// `(dimension, chunk_x, chunk_z, revision, encoded_storage_bytes)` snapshot for async disk saving.
@@ -182,16 +187,29 @@ impl LevelMetadata {
     /// Like [`Self::load_from_dir`] but surfaces parse/read failures of an
     /// existing `level.dat` as errors (missing file yields defaults).
     pub fn try_load_from_dir(world_dir: &Path) -> std::io::Result<Self> {
+        /// Hard cap on the on-disk (compressed) `level.dat` size, matching
+        /// the decompressed NBT cap below; larger files are rejected
+        /// before they are read into memory.
+        const LEVEL_DAT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
         let invalid =
             |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_owned());
         let path = world_dir.join("level.dat");
-        let compressed = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(err) => return Err(err),
         };
+        // Read at most cap + 1 bytes: one extra byte is enough to detect an
+        // oversized file without trusting (possibly stale) metadata.
+        let mut compressed = Vec::new();
+        let mut reader = file.take(LEVEL_DAT_MAX_BYTES + 1);
+        reader.read_to_end(&mut compressed)?;
+        if compressed.len() as u64 > LEVEL_DAT_MAX_BYTES {
+            return Err(invalid("level.dat exceeds the 4 MiB size cap"));
+        }
         let mut dec = GzDecoder::new(compressed.as_slice()).take(4 * 1024 * 1024);
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw)
@@ -623,6 +641,9 @@ impl WorldState {
     /// Replaces the registered WASM worldgen guests (see
     /// [`Self::with_worldgen_guests`]).
     pub fn set_worldgen_guests(&mut self, registry: Arc<crate::radon::WorldgenGuestRegistry>) {
+        // Even an empty replacement registry must retire pooled instances
+        // (they pin the old modules in thread-local storage).
+        rad_core::wasm_host::bump_worldgen_pool_epoch();
         self.worldgen_guests = (!registry.is_empty()).then_some(registry);
     }
 
@@ -2302,6 +2323,35 @@ mod tests {
         assert_eq!(loaded, meta);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_level_dat_is_rejected_by_capped_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad_level_dat_cap_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("level.dat");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(4 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+
+        let err = LevelMetadata::try_load_from_dir(&dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("4 MiB"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        // A missing level.dat still falls back to defaults.
+        assert_eq!(
+            LevelMetadata::try_load_from_dir(std::path::Path::new("missing-world-dir")).unwrap(),
+            LevelMetadata::default()
+        );
     }
 
     #[test]

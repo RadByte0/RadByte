@@ -516,6 +516,12 @@ unsafe fn v26_3_on_play_frame_inner(
     if host.is_null() || frame.ptr.is_null() {
         return RAD_VERSION_ERR_INVALID_ARG;
     }
+    // Validate the claimed length before forming a slice (and before
+    // decoding a VarInt from it): an empty frame is meaningless and an
+    // oversized one must never be dereferenced.
+    if frame.len == 0 || frame.len > crate::config::HARD_MAX_PACKET_SIZE_BYTES {
+        return RAD_VERSION_ERR_INVALID_ARG;
+    }
     let host = unsafe { &*host };
     let mut slice = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
     let Ok(id) = rad_core::types::VarInt::decode(&mut slice) else {
@@ -765,6 +771,56 @@ mod boundary_tests {
             assert_eq!(
                 v26_3_save_state(std::ptr::null()),
                 RAD_VERSION_ERR_INVALID_ARG
+            );
+        }
+    }
+
+    #[test]
+    fn play_frame_length_bounds_are_rejected_before_slicing() {
+        unsafe extern "C" fn unreachable_emit(
+            _: *mut std::ffi::c_void,
+            _: u64,
+            _: *const u8,
+            _: usize,
+        ) -> bool {
+            unreachable!("emit_packet must not be reached")
+        }
+        unsafe extern "C" fn unreachable_disconnect(_: *mut std::ffi::c_void, _: u64) -> bool {
+            unreachable!("disconnect_session must not be reached")
+        }
+        unsafe extern "C" fn unreachable_get(
+            _: *mut std::ffi::c_void,
+            _: ByteView,
+            _: *mut u8,
+            _: usize,
+        ) -> usize {
+            unreachable!("get_state_blob must not be reached")
+        }
+        unsafe extern "C" fn unreachable_set(
+            _: *mut std::ffi::c_void,
+            _: ByteView,
+            _: ByteView,
+        ) -> bool {
+            unreachable!("set_state_blob must not be reached")
+        }
+        let host = HostContext {
+            ctx: std::ptr::null_mut(),
+            emit_packet: unreachable_emit,
+            disconnect_session: unreachable_disconnect,
+            get_state_blob: unreachable_get,
+            set_state_blob: unreachable_set,
+        };
+        let byte = 0u8;
+        // Both bounds must be rejected from the length alone: the pointer is
+        // valid but the claimed length is either zero or far past the real
+        // allocation, so forming the slice would be pointless (and, for the
+        // oversized case, UB).
+        for len in [0, crate::config::HARD_MAX_PACKET_SIZE_BYTES + 1] {
+            let frame = ByteView { ptr: &byte, len };
+            assert_eq!(
+                unsafe { v26_3_on_play_frame_inner(std::ptr::null_mut(), &host, 1, 1, frame) },
+                RAD_VERSION_ERR_INVALID_ARG,
+                "len {len}"
             );
         }
     }

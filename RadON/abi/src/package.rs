@@ -112,6 +112,9 @@ pub const RADON_PACKAGE_CURRENT_FORMAT_VERSION: u16 = RADON_PACKAGE_FORMAT_VERSI
 /// Maximum `signer_key_id` length in bytes (a 64-char hex key fingerprint fits).
 pub const MAX_SIGNER_KEY_ID_BYTES: usize = 64;
 
+/// Maximum package `id` length in bytes.
+pub const MAX_PACKAGE_ID_BYTES: usize = 64;
+
 /// Length in bytes of an Ed25519 signature stored in a v2 package.
 pub const RADON_PACKAGE_SIGNATURE_LEN: usize = 64;
 
@@ -165,7 +168,9 @@ pub struct RadonPackage {
     pub capabilities: u32,
     /// Embedded payload kind.
     pub payload_kind: PayloadKind,
-    /// Plugin identifier.
+    /// Plugin identifier. Bounds: 1..=64 bytes, ASCII alphanumerics plus
+    /// `-`, `_` (see [`validate_package_id`]); validated on decode and on
+    /// v2 encode/builder.
     pub id: String,
     /// Plugin version string.
     pub version: String,
@@ -235,6 +240,23 @@ pub fn validate_signer_key_id(signer_key_id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validates a package `id`: 1..=64 bytes of ASCII alphanumerics plus
+/// `-` and `_`. This is the same alphabet the `materialize_payload` file
+/// name uses, so path separators (and therefore `..` traversal), dots,
+/// whitespace, control characters, and non-ASCII ids are all rejected.
+pub fn validate_package_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() || id.len() > MAX_PACKAGE_ID_BYTES {
+        return Err("invalid .radon package id length");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("invalid .radon package id characters");
+    }
+    Ok(())
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &b in bytes {
@@ -264,10 +286,11 @@ fn read_str<'a>(slice: &mut &'a [u8]) -> Result<&'a str, &'static str> {
     Ok(s)
 }
 
-/// Shared validation for the v2 encoder and builder: every string must fit
-/// the u16 length prefix, the signer id must be valid when present, and a
-/// signature requires a signer id.
+/// Shared validation for the v2 encoder and builder: the package id must be
+/// safe, every string must fit the u16 length prefix, the signer id must be
+/// valid when present, and a signature requires a signer id.
 fn validate_v2_fields(pkg: &RadonPackage) -> Result<(), &'static str> {
+    validate_package_id(&pkg.id)?;
     for s in [&pkg.id, &pkg.version, &pkg.target_os, &pkg.target_arch] {
         if s.len() > usize::from(u16::MAX) {
             return Err("string too long for .radon v2 package");
@@ -425,7 +448,9 @@ impl RadonPackage {
     /// trailing FNV-1a checksum. Byte-identical to the historical encoder:
     /// the v2 fields (`content_sha256`, `signature`, `signer_key_id`) are
     /// dropped. Prefer [`RadonPackage::try_encode_v2`] for new packages;
-    /// keep using this only for v1 compatibility.
+    /// keep using this only for v1 compatibility. Unlike `decode`, this
+    /// infallible legacy encoder does not validate the package id; v2
+    /// encoding ([`RadonPackage::try_encode_v2`]) and every decoder do.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.payload.len());
@@ -460,7 +485,8 @@ impl RadonPackage {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if any string exceeds the u16 length prefix, the
+    /// Returns `Err` if the package id is unsafe (see
+    /// [`validate_package_id`]), any string exceeds the u16 length prefix, the
     /// `signer_key_id` is invalid (see [`validate_signer_key_id`]), a
     /// signature is present without a `signer_key_id`, or the payload
     /// exceeds the u32 length prefix.
@@ -543,6 +569,7 @@ impl RadonPackage {
         let payload_kind = PayloadKind::from_byte(body[18]).ok_or("unknown .radon payload kind")?;
         let mut rest = &body[19..];
         let id = read_str(&mut rest)?.to_owned();
+        validate_package_id(&id)?;
         let version = read_str(&mut rest)?.to_owned();
         let target_os = read_str(&mut rest)?.to_owned();
         let target_arch = read_str(&mut rest)?.to_owned();
@@ -578,6 +605,7 @@ impl RadonPackage {
         let payload_kind = PayloadKind::from_byte(body[18]).ok_or("unknown .radon payload kind")?;
         let mut rest = &body[19..];
         let id = read_str(&mut rest)?.to_owned();
+        validate_package_id(&id)?;
         let version = read_str(&mut rest)?.to_owned();
         let target_os = read_str(&mut rest)?.to_owned();
         let target_arch = read_str(&mut rest)?.to_owned();
@@ -809,6 +837,18 @@ mod tests {
         signature: &[u8],
         payload: &[u8],
     ) -> Vec<u8> {
+        raw_v2_bytes_with_id("raw", signer_key_id, signature_len, signature, payload)
+    }
+
+    /// [`raw_v2_bytes`] with an explicit package id (for id validation
+    /// tests the encoder would reject).
+    fn raw_v2_bytes_with_id(
+        id: &str,
+        signer_key_id: &str,
+        signature_len: u16,
+        signature: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&RADON_PACKAGE_MAGIC);
         out.extend_from_slice(&RADON_PACKAGE_FORMAT_VERSION_V2.to_le_bytes());
@@ -816,7 +856,7 @@ mod tests {
         out.extend_from_slice(&targets::SERVER.to_le_bytes());
         out.extend_from_slice(&targets::SERVER.to_le_bytes());
         out.push(PayloadKind::Wasm as u8);
-        push_str(&mut out, "raw");
+        push_str(&mut out, id);
         push_str(&mut out, "0.1.0");
         push_str(&mut out, "");
         push_str(&mut out, "");
@@ -829,6 +869,83 @@ mod tests {
         let checksum = fnv1a_64(&out);
         out.extend_from_slice(&checksum.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn package_id_bounds_and_alphabet_are_enforced() {
+        // Exactly 64 bytes is accepted; 65 is not.
+        let ok_id = "a".repeat(MAX_PACKAGE_ID_BYTES);
+        assert!(validate_package_id(&ok_id).is_ok());
+        assert!(
+            RadonPackage::builder(ok_id, "1.0.0")
+                .payload(vec![1])
+                .build()
+                .is_ok()
+        );
+        let long_id = "a".repeat(MAX_PACKAGE_ID_BYTES + 1);
+        assert!(validate_package_id(&long_id).is_err());
+        assert!(
+            RadonPackage::builder(long_id, "1.0.0")
+                .payload(vec![1])
+                .build()
+                .is_err()
+        );
+        // Empty, traversal, path separators, dots, whitespace and non-ASCII
+        // are all rejected.
+        for bad in [
+            "",
+            "../server",
+            "..",
+            "a/b",
+            "a\\b",
+            "a.b",
+            "has space",
+            "ключ",
+            "tab\tid",
+        ] {
+            assert!(validate_package_id(bad).is_err(), "{bad:?}");
+            assert!(
+                RadonPackage::builder(bad, "1.0.0")
+                    .payload(vec![1])
+                    .build()
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        // Plain alphanumerics, '-' and '_' are the whole allowed alphabet.
+        for good in ["a", "custom-worldgen", "Radon_1", "A0-_z"] {
+            assert!(validate_package_id(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn unsafe_package_id_is_rejected_on_decode_and_encode() {
+        // v1 decode: the infallible legacy encoder can write an unsafe id,
+        // but the decoder rejects it.
+        let mut v1 = v1_pkg(PayloadKind::Wasm);
+        v1.id = "../server".into();
+        assert_eq!(
+            RadonPackage::decode(&v1.encode()),
+            Err("invalid .radon package id characters")
+        );
+
+        // v2 decode: raw wire bytes with a traversal id and correct FNV.
+        let raw = raw_v2_bytes_with_id("../server", "signer-1", 0, &[], b"payload");
+        assert!(RadonPackage::decode(&raw).is_err());
+        // ...while the same bytes with a safe id decode.
+        let raw = raw_v2_bytes_with_id("server", "signer-1", 0, &[], b"payload");
+        assert_eq!(
+            RadonPackage::decode(&raw).expect("safe id decodes").id,
+            "server"
+        );
+
+        // v2 encode: both the builder and try_encode_v2 reject it.
+        let mut pkg = v1_pkg(PayloadKind::Wasm);
+        pkg.format_version = RADON_PACKAGE_FORMAT_VERSION_V2;
+        pkg.id = "../server".into();
+        assert!(pkg.try_encode_v2().is_err());
+        pkg.id = "server".into();
+        assert!(pkg.try_encode_v2().is_ok());
     }
 
     #[test]
