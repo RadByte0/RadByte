@@ -104,6 +104,23 @@
   join/respawn packet-кеш (8.10), 8.15 join-path spawn_blocking (2 рядки
   у play/mod.rs), 10.4 дедуп hot-upgrade експорту, eggs digest-пін образу.
 
+- **2026-12-13 — Хвиля 6 (pre-push bugfix + hardening) виконана:** A1 per-region
+  lock + header-cache інвалідація; A2 DimensionId у packet-cache ключі +
+  інвалідація при eviction; A3 UB у CompressionWriter (advance_mut slice-first,
+  remaining_mut=MAX, put_bytes>512 тест), clamp у peek, vtable raw-pointer reads;
+  A4 FlatCache div_euclid ключ (без зміни паритетності); A5 eggs sha256-фікс
+  (mv після перевірки) + блок `..`; A6 \0asm magic, 4-байтове читання, sidecar
+  кап 4096, anti-downgrade у manual stage, is_newer у verify_pre_staged;
+  A7 ProbeKind ключ; A8 reach-before-world у UseItemOn; B9 proxy хвости
+  (glist/PlayerList фільтри, Kick force-retry, hold Disconnect причини,
+  per-addr restarting, HAProxy loopback-чек, 0600 конфіги, resume handshake,
+  metrics header drain + case-insensitive auth); B10 wasmi proposals off,
+  deadline trap, state_id reject, SetBlock loaded-only, metrics_token
+  у v26_3/Limbo + Limbo status кеш, bench.yml SHA-пін, self-loop шаблону,
+  deny чистка. Інтеграційно: оживлено anvil/tests.rs, rsa 0.10,
+  cargo deny доведено до зеленого й додано в CI.
+  Верифікація хвилі — фінальні прогони нижче у звіті (fmt/clippy -D/test/deny/bench).
+
 **Легенда зусиль:** S — години, M — дні, L — тижні/багато зміни.
 **Верифікація скорочено:** `cargo test -p <crate>`, `cargo clippy --workspace --all-targets`,
 повний прогін — тими ж командами, що в CI.
