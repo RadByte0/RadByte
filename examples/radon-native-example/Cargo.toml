@@ -1,0 +1,23 @@
+[package]
+name = "radon-native-example"
+version = "0.1.0"
+edition = "2024"
+description = "Example native Radon guest for RadServer (native payload kind)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+radon-abi = { path = "../../RadON/abi" }
+
+[profile.release]
+# Native guests must catch panics guest-side: on Windows/MSVC an unwinding
+# extern "C" aborts the host process before any host-side catch_unwind
+# can observe it. Use panic=unwind so our catch_unwind wrappers actually
+# catch, then we convert panics into i32::MIN.
+panic = "unwind"
+
+[profile.release.opt]
+opt-level = 2
+
+[workspace]

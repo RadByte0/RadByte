@@ -1,0 +1,17 @@
+[package]
+name = "radon-worldgen-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone crate: build with
+#   cargo build --manifest-path examples/radon-worldgen-example/Cargo.toml \
+#       --target wasm32-unknown-unknown --release
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# No runtime deps: radon_worldgen_block_* and rad_resolve_block are imported
+# directly from the radbyte WASM host.

@@ -18,9 +18,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
-use radon_abi::package::{
-    PayloadKind, RadonPackage, validate_signer_key_id,
-};
+use radon_abi::package::{PayloadKind, RadonPackage, validate_signer_key_id};
 
 /// Maximum payload size accepted by `pack` (mirrors the hosts' 32 MiB
 /// `.wasm` file cap).
@@ -50,9 +48,9 @@ fn parse_hex32(text: &str, what: &str) -> Result<[u8; 32], String> {
     }
     let mut key = [0u8; 32];
     for (i, pair) in text.as_bytes().chunks(2).enumerate() {
-        let hi = (pair[0] as char).to_digit(16).ok_or_else(|| {
-            format!("{what} contains a non-hex character at position {}", i * 2)
-        })?;
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("{what} contains a non-hex character at position {}", i * 2))?;
         let lo = (pair[1] as char).to_digit(16).ok_or_else(|| {
             format!(
                 "{what} contains a non-hex character at position {}",
@@ -68,12 +66,10 @@ fn parse_hex32(text: &str, what: &str) -> Result<[u8; 32], String> {
 /// (split at the last `:`, like the server config parser, because signer
 /// ids may themselves contain `:`).
 fn parse_trusted_entry(entry: &str) -> Result<(String, [u8; 32]), String> {
-    let (id, hex) = entry
-        .trim()
-        .rsplit_once(':')
-        .ok_or_else(|| format!("invalid --trusted-key '{entry}': expected \"<signer-id>:<64 hex chars>\""))?;
-    validate_signer_key_id(id)
-        .map_err(|e| format!("invalid --trusted-key '{entry}': {e}"))?;
+    let (id, hex) = entry.trim().rsplit_once(':').ok_or_else(|| {
+        format!("invalid --trusted-key '{entry}': expected \"<signer-id>:<64 hex chars>\"")
+    })?;
+    validate_signer_key_id(id).map_err(|e| format!("invalid --trusted-key '{entry}': {e}"))?;
     let key = parse_hex32(hex, &format!("--trusted-key '{entry}' public key"))?;
     Ok((id.to_owned(), key))
 }
@@ -83,10 +79,7 @@ fn parse_trusted_entry(entry: &str) -> Result<(String, [u8; 32]), String> {
 /// `(public_key_hex, private_key_hex)` where the private key is the seed
 /// itself in hex (the form `pack`/`sign` accept via `--key-hex` /
 /// `--key-file`).
-pub fn keypair_from_seed(
-    signer_id: &str,
-    seed: [u8; 32],
-) -> Result<(String, String), String> {
+pub fn keypair_from_seed(signer_id: &str, seed: [u8; 32]) -> Result<(String, String), String> {
     validate_signer_key_id(signer_id)
         .map_err(|e| format!("invalid signer id '{signer_id}': {e}"))?;
     let signing_key = SigningKey::from_bytes(&seed);
@@ -108,9 +101,7 @@ fn resolve_signing_key(
     key_file: Option<&str>,
 ) -> Result<Option<SigningKey>, String> {
     match (key_hex, key_file) {
-        (Some(_), Some(_)) => {
-            Err("specify only one of --key-hex and --key-file".to_owned())
-        }
+        (Some(_), Some(_)) => Err("specify only one of --key-hex and --key-file".to_owned()),
         (Some(hex), None) => Ok(Some(signing_key_from_hex(hex)?)),
         (None, Some(path)) => {
             eprintln!(
@@ -221,8 +212,7 @@ fn read_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > max_bytes {
         return Err(format!(
             "{} grew past the {max_bytes}-byte limit while reading",
@@ -234,8 +224,7 @@ fn read_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
 
 fn read_package(path: &Path) -> Result<RadonPackage, String> {
     let bytes = read_capped(path, MAX_PACKAGE_BYTES)?;
-    RadonPackage::decode(&bytes)
-        .map_err(|e| format!("cannot decode {}: {e}", path.display()))
+    RadonPackage::decode(&bytes).map_err(|e| format!("cannot decode {}: {e}", path.display()))
 }
 
 /// Generates a fresh Ed25519 signing keypair for `signer_id` from OS
@@ -258,9 +247,7 @@ pub fn keygen(args: &[OsString]) -> Result<(), String> {
     println!("PUBLIC KEY (hex, safe to share and commit):");
     println!("{public_hex}");
     println!();
-    println!(
-        "Add this public key to the server config as a trusted radon key:"
-    );
+    println!("Add this public key to the server config as a trusted radon key:");
     println!("  trusted_radon_keys = [\"{signer_id}:{public_hex}\"]");
     println!();
     println!("PRIVATE KEY (hex seed, SECRET — treat like a password):");
@@ -292,18 +279,18 @@ pub fn pack(args: &[OsString]) -> Result<(), String> {
     ];
     let parsed = parse_args(args, FLAGS)?;
     let payload_path = PathBuf::from(parsed.require_positional("payload-file")?);
-    let id = parsed
-        .single("--id")?
-        .ok_or("--id is required")?
-        .to_owned();
+    let id = parsed.single("--id")?.ok_or("--id is required")?.to_owned();
     let version = parsed
         .single("--version")?
         .ok_or("--version is required")?
         .to_owned();
-    let out = PathBuf::from(
-        parsed.single("--out")?.ok_or("--out is required")?,
-    );
-    let kind = match parsed.single("--kind")?.unwrap_or("wasm").to_ascii_lowercase().as_str() {
+    let out = PathBuf::from(parsed.single("--out")?.ok_or("--out is required")?);
+    let kind = match parsed
+        .single("--kind")?
+        .unwrap_or("wasm")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "wasm" => PayloadKind::Wasm,
         "native" => PayloadKind::Native,
         other => return Err(format!("invalid --kind '{other}': expected wasm or native")),
@@ -317,11 +304,11 @@ pub fn pack(args: &[OsString]) -> Result<(), String> {
         validate_signer_key_id(signer)
             .map_err(|e| format!("invalid --signer-key-id '{signer}': {e}"))?;
     }
-    let signing_key = resolve_signing_key(parsed.single("--key-hex")?, parsed.single("--key-file")?)?;
+    let signing_key =
+        resolve_signing_key(parsed.single("--key-hex")?, parsed.single("--key-file")?)?;
     if signing_key.is_some() && signer_key_id.is_none() {
         return Err(
-            "signing requires --signer-key-id (the signature covers the signer id)"
-                .to_owned(),
+            "signing requires --signer-key-id (the signature covers the signer id)".to_owned(),
         );
     }
 
@@ -357,8 +344,7 @@ pub fn pack(args: &[OsString]) -> Result<(), String> {
     let encoded = pkg
         .try_encode_v2()
         .map_err(|e| format!("cannot encode .radon package: {e}"))?;
-    std::fs::write(&out, &encoded)
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    std::fs::write(&out, &encoded).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!(
         "Wrote {} ({} bytes, kind {}, {})",
         out.display(),
@@ -368,7 +354,10 @@ pub fn pack(args: &[OsString]) -> Result<(), String> {
             PayloadKind::Native => "native",
         },
         if pkg.signature.is_some() {
-            format!("signed by '{}'", signer_key_id.as_deref().unwrap_or_default())
+            format!(
+                "signed by '{}'",
+                signer_key_id.as_deref().unwrap_or_default()
+            )
         } else {
             "unsigned".to_owned()
         }
@@ -387,8 +376,10 @@ pub fn sign(args: &[OsString]) -> Result<(), String> {
         .to_owned();
     validate_signer_key_id(&signer_key_id)
         .map_err(|e| format!("invalid --signer-key-id '{signer_key_id}': {e}"))?;
-    let signing_key = resolve_signing_key(parsed.single("--key-hex")?, parsed.single("--key-file")?)
-        .and_then(|key| key.ok_or_else(|| "signing requires --key-hex or --key-file".to_owned()))?;
+    let signing_key =
+        resolve_signing_key(parsed.single("--key-hex")?, parsed.single("--key-file")?).and_then(
+            |key| key.ok_or_else(|| "signing requires --key-hex or --key-file".to_owned()),
+        )?;
 
     let mut pkg = read_package(&path)?;
     let was_v1 = pkg.format_version == radon_abi::package::RADON_PACKAGE_FORMAT_VERSION_V1;
@@ -465,10 +456,7 @@ pub struct PackageInspection {
 /// Inspects a decoded package and, when `trusted` is non-empty, verifies
 /// it with [`rad_core::wasm_host::verify_radon_package`].
 #[must_use]
-pub fn inspect_package(
-    pkg: &RadonPackage,
-    trusted: &[(String, [u8; 32])],
-) -> PackageInspection {
+pub fn inspect_package(pkg: &RadonPackage, trusted: &[(String, [u8; 32])]) -> PackageInspection {
     let trusted_verdict = if trusted.is_empty() {
         None
     } else {
@@ -504,7 +492,11 @@ pub fn format_inspection(inspection: &PackageInspection) -> Vec<String> {
         format!("Version: {}", inspection.version),
         format!(
             "Target OS: {}",
-            if inspection.target_os.is_empty() { "(any)" } else { &inspection.target_os }
+            if inspection.target_os.is_empty() {
+                "(any)"
+            } else {
+                &inspection.target_os
+            }
         ),
         format!(
             "Target arch: {}",
@@ -542,14 +534,16 @@ pub fn format_inspection(inspection: &PackageInspection) -> Vec<String> {
     match &inspection.trusted_verdict {
         None => lines.push(format!(
             "Signature: {} — UNVERIFIED (no --trusted-key supplied; presence alone proves nothing)",
-            if inspection.signature_present { "present" } else { "absent" }
+            if inspection.signature_present {
+                "present"
+            } else {
+                "absent"
+            }
         )),
         Some(Ok(signer)) => lines.push(format!(
             "Signature: present — VALID (verified for signer '{signer}')"
         )),
-        Some(Err(reason)) => lines.push(format!(
-            "Signature: INVALID ({reason})"
-        )),
+        Some(Err(reason)) => lines.push(format!("Signature: INVALID ({reason})")),
     }
     lines
 }
@@ -650,10 +644,7 @@ mod tests {
         // The public key is exactly dalek's derivation from the seed,
         // and a signature made with the private hex verifies under it.
         let signing_key = signing_key_from_hex(&private_hex).unwrap();
-        assert_eq!(
-            public_hex,
-            to_hex(&signing_key.verifying_key().to_bytes())
-        );
+        assert_eq!(public_hex, to_hex(&signing_key.verifying_key().to_bytes()));
         let public = parse_hex32(&public_hex, "public key").unwrap();
         let verifying = ed25519_dalek::VerifyingKey::from_bytes(&public).unwrap();
         let signature = signing_key.sign(b"roundtrip");
@@ -699,10 +690,7 @@ mod tests {
         let inspection = inspect_package(&pkg, &[trusted_for(TEST_SEED)]);
         assert!(inspection.signature_present);
         assert!(inspection.content_sha256_matches);
-        assert_eq!(
-            inspection.trusted_verdict,
-            Some(Ok(TEST_SIGNER.to_owned()))
-        );
+        assert_eq!(inspection.trusted_verdict, Some(Ok(TEST_SIGNER.to_owned())));
         let lines = format_inspection(&inspection).join("\n");
         assert!(lines.contains("VALID"), "{lines}");
         verify(&os_args(&[

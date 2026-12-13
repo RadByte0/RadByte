@@ -1693,13 +1693,12 @@ fn hex32_to_string(bytes: &[u8; 32]) -> String {
 /// hex, duplicate filenames, filenames containing `/`, `\` or `..`,
 /// comment lines, blank lines, and an empty manifest are all `Err`.
 /// Our generated manifest contains no comments, so none are accepted.
-pub fn parse_sha256sums(
-    text: &str,
-) -> Result<std::collections::HashMap<String, [u8; 32]>, String> {
+pub fn parse_sha256sums(text: &str) -> Result<std::collections::HashMap<String, [u8; 32]>, String> {
     use std::collections::HashMap;
     let mut map: HashMap<String, [u8; 32]> = HashMap::new();
     for (idx, line) in text.lines().enumerate() {
-        let malformed = |why: &str| format!("malformed SHA256SUMS line {}: {why}: {line:?}", idx + 1);
+        let malformed =
+            |why: &str| format!("malformed SHA256SUMS line {}: {why}: {line:?}", idx + 1);
         if line.is_empty() {
             return Err(malformed("empty line"));
         }
@@ -2856,8 +2855,10 @@ mod tests {
         let h = "a".repeat(64);
         let h2 = "b".repeat(64);
         // Valid text/binary markers and multiple entries.
-        let parsed = parse_sha256sums(&format!("{h}  rad-proxy-x86_64-pc-windows-msvc.exe\n{h2} *rad-server\n"))
-            .unwrap();
+        let parsed = parse_sha256sums(&format!(
+            "{h}  rad-proxy-x86_64-pc-windows-msvc.exe\n{h2} *rad-server\n"
+        ))
+        .unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(
             hex32_to_string(&parsed["rad-proxy-x86_64-pc-windows-msvc.exe"]),

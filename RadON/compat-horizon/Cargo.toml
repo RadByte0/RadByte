@@ -1,0 +1,26 @@
+[package]
+name = "radon-compat-horizon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Optional clean-room, source-level shim for porting Horizon server mods to RadON WASM guests."
+
+# Standalone crate, like examples/*: intentionally NOT a workspace member.
+[workspace]
+
+[lib]
+name = "radon_compat_horizon"
+path = "src/lib.rs"
+
+[features]
+default = ["wasm-shim"]
+# Guest-side `radon_on_*` export generator + `rad_*` host-import bindings.
+wasm-shim = []
+# Native-only helpers over `radon_abi::RadonHost` (no Horizon client APIs).
+native-shim = []
+# `ChunkGenerator`/`ChunkAccess` shim + `radon_worldgen_*` export generator.
+worldgen = []
+
+[dependencies]
+radon-abi = { path = "../abi" }
