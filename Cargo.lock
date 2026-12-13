@@ -1701,7 +1701,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
  "tracing",
  "uuid",
@@ -1772,7 +1772,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tokio",
  "toml",
  "tracing",
@@ -1790,7 +1790,7 @@ dependencies = [
  "radon-abi",
  "regex",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "toml",
 ]
 
@@ -1824,7 +1824,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "socket2",
  "tokio",
  "toml",
@@ -1845,7 +1845,7 @@ dependencies = [
 name = "radon-abi"
 version = "0.17.1"
 dependencies = [
- "sha2 0.10.9",
+ "sha2 0.11.3",
 ]
 
 [[package]]
