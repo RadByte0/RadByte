@@ -358,10 +358,16 @@ impl DensityFunction {
                 }
             }
             Self::FlatCache { inner, cache } => {
-                // Cell indices at 4-block resolution
-                let cell_x = (x / 4).max(-1); // -1 for bounds checking
-                let cell_y = (y / 8).max(-8); // 8-block resolution in Y
-                let cell_z = (z / 4).max(-1);
+                // Floor cell indices at 4x8x4 resolution. The key cells and
+                // the snapped origin below must use the same `div_euclid`
+                // floor semantics: truncating division clamped with
+                // `.max(-1)` / `.max(-8)` collapses every negative X/Z cell
+                // (and Y cells below -8) onto one key while their snapped
+                // origins still differ, so a caller in one floor cell could
+                // be served a value computed for another.
+                let cell_x = x.div_euclid(4);
+                let cell_y = y.div_euclid(8);
+                let cell_z = z.div_euclid(4);
 
                 let key = (x >> 4, z >> 4, cell_x, cell_y, cell_z); // chunk-relative
                 if let Ok(cache_guard) = cache.read() {
@@ -372,18 +378,9 @@ impl DensityFunction {
                 // Compute off-lock (8.13) at the cell origin so every caller
                 // in the same cell computes the identical value and race
                 // losers can safely discard theirs (first-wins insert below).
-                // The origin is `div_euclid` floor-snapped rather than the
-                // clamped `cell_x * 4` above: the key's `.max(-1)` /
-                // `.max(-8)` clamping (and truncating division) would snap
-                // grid-aligned negative points such as x = -16 to -4,
-                // changing values for on-grid callers. Floor snapping equals
-                // `cell_x * 4` / `cell_y * 8` / `cell_z * 4` for all
-                // non-negative coordinates and for every grid-aligned point
-                // (multiples of 4 / 8 / 4, as `NoiseChunk` evaluates), so
-                // grid-populated cells keep their previous values exactly.
-                let snapped_x = x.div_euclid(4) * 4;
-                let snapped_y = y.div_euclid(8) * 8;
-                let snapped_z = z.div_euclid(4) * 4;
+                let snapped_x = cell_x * 4;
+                let snapped_y = cell_y * 8;
+                let snapped_z = cell_z * 4;
                 let v = inner.compute(snapped_x, snapped_y, snapped_z);
                 if let Ok(mut cache_guard) = cache.write() {
                     if let Some(&stored) = cache_guard.get(&key) {
@@ -620,7 +617,7 @@ mod tests {
     fn flat_cache_snap_preserves_grid_aligned_negative_points() {
         let cache = flat_cache();
         // Grid-aligned negative points snap to themselves (floor origin),
-        // not to the clamped key cell (-1 * 4 = -4).
+        // not to -4 (the old clamped key cell).
         assert_eq!(
             cache.compute(-16, -64, -16),
             (256.0 + 4096.0 + 256.0_f64).sqrt()
@@ -631,6 +628,82 @@ mod tests {
         let expected = 192.0_f64.sqrt();
         assert_eq!(negative.compute(-6, 9, -6), expected);
         assert_eq!(negative.compute(-5, 15, -7), expected);
+    }
+
+    #[test]
+    fn flat_cache_negative_cells_are_keyed_by_floor_cell() {
+        let cache = flat_cache();
+        let inner = distance_function();
+        // (query, snapped floor origin) pairs, populated in an order that
+        // exposes the old collapsed key: under `(x / 4).max(-1)` every
+        // negative X/Z cell below shared key cell -1 (chunk -1, Y cell -8),
+        // so the first value computed at (-16, -64, -16) would have been
+        // served for all of them despite their different snapped origins.
+        // Same floor cell => same value; distinct floor cells => the value
+        // at their own origin, exactly as `inner.compute(snapped)` gives.
+        let cases: [((i32, i32, i32), (i32, i32, i32)); 12] = [
+            ((-16, -64, -16), (-16, -64, -16)),
+            ((-9, -64, -16), (-12, -64, -16)),
+            ((-5, -64, -16), (-8, -64, -16)),
+            ((-8, -57, -16), (-8, -64, -16)), // same cell as (-5, -64, -16)
+            ((-4, -64, -16), (-4, -64, -16)),
+            ((-1, -63, -13), (-4, -64, -16)), // same cell as (-4, -64, -16)
+            ((-1, -1, -1), (-4, -8, -4)),
+            ((-4, -8, -4), (-4, -8, -4)), // same cell as (-1, -1, -1)
+            ((-4, -9, -4), (-4, -16, -4)),
+            ((-1, -16, -1), (-4, -16, -4)), // same cell as (-4, -9, -4)
+            ((-4, -17, -4), (-4, -24, -4)),
+            ((-16, -64, -16), (-16, -64, -16)),
+        ];
+        for ((x, y, z), (sx, sy, sz)) in cases {
+            assert_eq!(
+                cache.compute(x, y, z),
+                inner.compute(sx, sy, sz),
+                "point ({x}, {y}, {z}) must resolve to snapped origin ({sx}, {sy}, {sz})"
+            );
+        }
+    }
+
+    #[test]
+    fn flat_cache_concurrent_compute_is_deterministic_per_negative_cell() {
+        let cache = Arc::new(flat_cache());
+        // Three distinct negative floor cells in the same chunk (-1, -1),
+        // so only the cell part of the key separates them: A snaps to
+        // (-4, -8, -4), B to (-8, -16, -8), C to (-16, -64, -16).
+        let expected_a = 96.0_f64.sqrt();
+        let expected_b = 384.0_f64.sqrt();
+        let expected_c = 4608.0_f64.sqrt();
+        let points: [((i32, i32, i32), f64); 9] = [
+            ((-1, -1, -1), expected_a),
+            ((-4, -8, -4), expected_a),
+            ((-2, -5, -3), expected_a),
+            ((-5, -9, -5), expected_b),
+            ((-8, -16, -8), expected_b),
+            ((-6, -12, -7), expected_b),
+            ((-16, -64, -16), expected_c),
+            ((-13, -57, -13), expected_c),
+            ((-16, -60, -14), expected_c),
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|thread| {
+                    let cache = Arc::clone(&cache);
+                    scope.spawn(move || {
+                        let mut mismatches = 0;
+                        for iteration in 0..200 {
+                            let ((x, y, z), expected) = points[(thread + iteration) % points.len()];
+                            if cache.compute(x, y, z) != expected {
+                                mismatches += 1;
+                            }
+                        }
+                        mismatches
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().expect("worker panicked"), 0);
+            }
+        });
     }
 
     #[test]
