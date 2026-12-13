@@ -36,18 +36,7 @@ pub fn validate_magic_header(bytes: &[u8]) -> bool {
             return true;
         }
     }
-    // For cross-platform validation, also accept if it matches any known format
-    cfg!(windows) && bytes[0] == b'M' && bytes[1] == b'Z'
-        || cfg!(target_os = "linux") && bytes[0] == 0x7f && &bytes[1..4] == b"ELF"
-        || {
-            cfg!(target_os = "macos") && {
-                let magic = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                matches!(
-                    magic,
-                    0xFEEDFACE | 0xCEFAEDFE | 0xFEEDFACF | 0xCFFAEDFE | 0xCAFEBABE | 0xBEBAFECA
-                )
-            }
-        }
+    false
 }
 
 /// Validates only the first 4 bytes of the file at `path` against
@@ -860,17 +849,17 @@ pub fn stream_reader_to_file<R: std::io::Read>(
     #[cfg(not(unix))]
     let _ = executable;
 
+    // Validate the magic header on the temporary file *before* renaming it
+    // over `dest`: a corrupt download must never replace the existing
+    // (possibly valid) staged file. `<4`-byte payloads are a clean error.
+    if let Err(e) = validate_file_magic_header(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     if let Err(e) = std::fs::rename(&tmp_path, dest) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Failed to finalize staged update: {e}"));
-    }
-
-    // Validate magic header after write, reading only the first 4
-    // bytes (never the whole staged file); `<4`-byte payloads are a
-    // clean error here.
-    if let Err(e) = validate_file_magic_header(dest) {
-        let _ = std::fs::remove_file(dest);
-        return Err(e);
     }
 
     let sha256 = hasher
@@ -1017,17 +1006,25 @@ pub fn verify_pre_staged_update(
     if promoted_in_process() {
         return Ok(());
     }
-    let (_, staged_path, _) = staged_update_paths()?;
+    let (_, staged_path, tag_path) = staged_update_paths()?;
     if !staged_path.is_file() {
         return Err("No staged update binary found".into());
     }
     let Some(tag) = staged_binary_update_tag() else {
+        // Without a recorded tag the staged binary can never be verified:
+        // discard it (and any empty tag file) instead of leaving it on disk.
+        let _ = std::fs::remove_file(&staged_path);
+        let _ = std::fs::remove_file(&tag_path);
         return Err("staged update has no recorded tag; refusing unverified apply".into());
     };
     // Anti-downgrade gate: this function has no current-version
     // parameter, so compare against RadCore's own version (the whole
     // workspace is version-lockstep). Equal/older staged tags refuse.
     if !staged_tag_is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+        // A staged binary that is not newer can never be applied: remove
+        // it (and its tag) so it is not re-checked on every update cycle.
+        let _ = std::fs::remove_file(&staged_path);
+        let _ = std::fs::remove_file(&tag_path);
         return Err(format!(
             "staged update tag {tag} is not newer than current version {}; refusing to apply",
             env!("CARGO_PKG_VERSION")
@@ -1678,6 +1675,7 @@ fn decode_hex32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+#[cfg(feature = "updater")]
 fn hex32_to_string(bytes: &[u8; 32]) -> String {
     bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
         use std::fmt::Write;
@@ -1749,6 +1747,7 @@ pub fn lookup_sha256(
 
 /// Streams a file through SHA-256 in bounded chunks (never reads the
 /// whole staged file into RAM).
+#[cfg(feature = "updater")]
 fn hash_file_sha256(path: &Path) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;

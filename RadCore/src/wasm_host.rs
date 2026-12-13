@@ -73,6 +73,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -208,17 +209,22 @@ impl WasmLimits {
     }
 
     /// Engine [`Config`] with fuel consumption and epoch interruption
-    /// enabled and extra Wasm proposals disabled (plan item 3.4).
+    /// enabled, the Wasm operand stack capped, and extra Wasm proposals
+    /// disabled (plan item 3.4).
     ///
-    /// Disabled: multi-memory, memory64, tail-call and extended-const —
-    /// plain wasm32 radon guests need none of them. The features modern
-    /// rustc emits by default for `wasm32-unknown-unknown` (bulk memory,
-    /// reference types, sign-extension, saturating float-to-int,
-    /// multi-value, mutable globals) are kept at wasmtime's defaults —
-    /// disabling them would reject ordinary compiled guests. The threads
-    /// proposal needs no toggle here: the `threads` wasmtime crate feature
-    /// is not enabled, so `Config::wasm_threads` does not exist and shared
-    /// memories/atomics are unavailable.
+    /// Disabled: multi-memory, memory64, tail-call, extended-const, SIMD,
+    /// relaxed SIMD and GC. The features modern rustc emits by default for
+    /// `wasm32-unknown-unknown` (bulk memory, reference types,
+    /// sign-extension, saturating float-to-int, multi-value, mutable
+    /// globals) are kept at wasmtime's defaults — disabling them would
+    /// reject ordinary compiled guests. `wasm_function_references` and
+    /// `wasm_exceptions` are not toggled here: wasmtime 50 only exposes
+    /// those `Config` methods with its `gc` crate feature, which this
+    /// workspace does not enable (GC is disabled below, so neither proposal
+    /// is available). The threads proposal needs no toggle here: the
+    /// `threads` wasmtime crate feature is not enabled, so
+    /// `Config::wasm_threads` does not exist and shared memories/atomics
+    /// are unavailable.
     #[must_use]
     pub fn engine_config(&self) -> Config {
         let mut cfg = Config::default();
@@ -228,6 +234,12 @@ impl WasmLimits {
         cfg.wasm_memory64(false);
         cfg.wasm_tail_call(false);
         cfg.wasm_extended_const(false);
+        cfg.wasm_simd(false);
+        cfg.wasm_relaxed_simd(false);
+        cfg.wasm_gc(false);
+        // Cap the Wasm operand stack (wasmtime default: 512 KiB) at
+        // 256 KiB; fuel/epoch/table caps already bound guest execution.
+        cfg.max_wasm_stack(256 * 1024);
         cfg.wasm_multi_value(true);
         cfg.wasm_bulk_memory(true);
         cfg
@@ -322,20 +334,30 @@ static EPOCH_ENGINES: OnceLock<Mutex<Vec<EngineWeak>>> = OnceLock::new();
 static EPOCH_TICKER_STARTED: OnceLock<()> = OnceLock::new();
 
 /// Registers `engine` with the global epoch ticker, starting the ticker
-/// thread on first use. Call **once per engine** (duplicates would advance
-/// that engine's epoch multiple times per tick); [`WasmLimits::engine`]
-/// does this for you. Dead engines are pruned on each tick via
-/// [`EngineWeak`] upgrade failure.
+/// thread on first use. Registering the same engine twice is a no-op
+/// (duplicates would advance that engine's epoch multiple times per tick);
+/// [`WasmLimits::engine`] does this for you. Dead engines are pruned on each
+/// tick via [`EngineWeak`] upgrade failure.
 pub fn register_epoch_engine(engine: &Engine) {
     EPOCH_TICKER_STARTED.get_or_init(|| {
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(EPOCH_TICK);
-                tick_registered_engines();
-            }
-        });
+        std::thread::Builder::new()
+            .name("radbyte-wasm-epoch".to_owned())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(EPOCH_TICK);
+                    tick_registered_engines();
+                }
+            })
+            .expect("failed to spawn wasm epoch ticker thread");
     });
-    epoch_engines_lock().push(engine.weak());
+    let mut engines = epoch_engines_lock();
+    let already_registered = engines
+        .iter()
+        .filter_map(EngineWeak::upgrade)
+        .any(|existing| Engine::same(&existing, engine));
+    if !already_registered {
+        engines.push(engine.weak());
+    }
 }
 
 fn epoch_engines_lock() -> std::sync::MutexGuard<'static, Vec<EngineWeak>> {
@@ -455,6 +477,47 @@ struct PooledWorldgenInstance {
     blocks: TypedFunc<(), i32>,
     blocks_len: TypedFunc<(), i32>,
     memory: Memory,
+    /// Pool epoch this entry was created under (see
+    /// [`bump_worldgen_pool_epoch`]).
+    epoch: u64,
+}
+
+/// Epoch of the thread-local worldgen instance pool.
+///
+/// Pooled entries pin their `Arc<Module>` in TLS for the lifetime of the
+/// worker thread, so a reloaded worldgen module would otherwise leak its old
+/// compiled module (several MiB) forever. Bumping the epoch makes every
+/// thread drop its whole pool on the next checkout.
+static WORLDGEN_POOL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Bumps the worldgen instance pool epoch.
+///
+/// Call this whenever worldgen modules are reloaded or a
+/// `WorldgenGuestRegistry` is rebuilt (for example on `/reload`): each
+/// worker thread then discards its pooled instances on the next checkout,
+/// releasing the pinned `Arc<Module>`s instead of keeping them alive until
+/// the thread exits. The registry lives outside this crate
+/// (`RadVersions`), so its construction/reload path is responsible for
+/// calling this function.
+pub fn bump_worldgen_pool_epoch() {
+    WORLDGEN_POOL_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+fn current_worldgen_pool_epoch() -> u64 {
+    WORLDGEN_POOL_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Takes the pooled instance for `key`, first clearing the whole
+/// thread-local pool when it holds any entry from an older epoch (see
+/// [`bump_worldgen_pool_epoch`]).
+fn take_pooled_worldgen_instance(key: usize, epoch: u64) -> Option<PooledWorldgenInstance> {
+    WORLDGEN_INSTANCE_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.values().any(|entry| entry.epoch != epoch) {
+            pool.clear();
+        }
+        pool.remove(&key)
+    })
 }
 
 thread_local! {
@@ -503,6 +566,7 @@ fn instantiate_worldgen_instance(
     linker: &Linker<WorldgenHostState>,
     provider: &Arc<dyn RegistryProvider>,
     limits: &WasmLimits,
+    epoch: u64,
 ) -> Result<PooledWorldgenInstance, String> {
     let mut store = Store::new(
         engine,
@@ -533,6 +597,7 @@ fn instantiate_worldgen_instance(
         blocks,
         blocks_len,
         memory,
+        epoch,
     })
 }
 
@@ -619,9 +684,10 @@ pub fn call_worldgen_chunk(
     height: i32,
 ) -> Result<Option<Vec<u16>>, String> {
     let key = Arc::as_ptr(module) as usize;
-    let mut pooled = match WORLDGEN_INSTANCE_POOL.with(|pool| pool.borrow_mut().remove(&key)) {
+    let epoch = current_worldgen_pool_epoch();
+    let mut pooled = match take_pooled_worldgen_instance(key, epoch) {
         Some(pooled) => pooled,
-        None => instantiate_worldgen_instance(module, engine, linker, &provider, limits)?,
+        None => instantiate_worldgen_instance(module, engine, linker, &provider, limits, epoch)?,
     };
     pooled.store.data_mut().provider = Some(provider);
     if let Err(e) = arm_worldgen_store(&mut pooled.store, limits) {
@@ -669,17 +735,19 @@ pub fn call_worldgen_chunk(
             .ok()
             .and_then(|count| count.checked_mul(2))
             .ok_or_else(|| "worldgen buffer length overflow".to_owned())?;
-        let mut raw = vec![0u8; byte_len];
-        pooled
-            .memory
-            .read(&pooled.store, offset, &mut raw)
-            .map_err(|e| format!("worldgen buffer read failed: {e:?}"))?;
-        Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect())
+        let data = pooled.memory.data(&pooled.store);
+        let end = offset
+            .checked_add(byte_len)
+            .ok_or_else(|| "worldgen buffer length overflow".to_owned())?;
+        let raw = data
+            .get(offset..end)
+            .ok_or_else(|| "worldgen buffer read failed: out of bounds memory access".to_owned())?;
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        let blocks = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        Ok(blocks)
     })();
     match read_back {
         Ok(blocks) => {
@@ -912,6 +980,13 @@ mod tests {
         assert!(
             Module::new(&engine, &mem64).is_err(),
             "memory64 module must be rejected"
+        );
+        // SIMD (v128 parameter type, disabled in engine_config).
+        let mut simd = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        simd.extend_from_slice(&[1, 5, 1, 0x60, 1, 0x7B, 0]);
+        assert!(
+            Module::new(&engine, &simd).is_err(),
+            "SIMD module must be rejected"
         );
         // A plain single-memory MVP module still compiles (rustc defaults
         // such as bulk memory / reference types stay enabled).
@@ -1402,6 +1477,45 @@ mod tests {
         assert!(shorter[..256].iter().all(|&state| state == 42));
         assert!(shorter[256..].iter().all(|&state| state == 0));
         assert_eq!(pooled_worldgen_instance_count(), 1);
+    }
+
+    #[test]
+    fn worldgen_pool_epoch_bump_discards_stale_instances() {
+        let limits = WasmLimits::worldgen();
+        let engine = limits.engine().unwrap();
+        let linker = build_worldgen_linker(&engine);
+        // Two distinct modules: distinct `Arc` keys in the pool.
+        let old = Arc::new(Module::new(&engine, worldgen_guest_wasm(false)).unwrap());
+        let new = Arc::new(Module::new(&engine, worldgen_guest_wasm(false)).unwrap());
+        let provider: Arc<dyn RegistryProvider> = Arc::new(BedrockOnlyProvider);
+        let decline = |module: &Arc<Module>| {
+            call_worldgen_chunk(
+                module,
+                &engine,
+                &linker,
+                provider.clone(),
+                &limits,
+                0,
+                0,
+                1,
+                1,
+                0,
+                16,
+            )
+            .unwrap()
+        };
+        // A declined call still pools the instance under the current epoch.
+        assert_eq!(decline(&old), None);
+        assert!(pool_contains(&old));
+        bump_worldgen_pool_epoch();
+        // The next checkout drops the whole stale pool, releasing the old
+        // module's `Arc` instead of pinning it in TLS forever.
+        assert_eq!(decline(&new), None);
+        assert!(
+            !pool_contains(&old),
+            "epoch bump must drop the old pooled module"
+        );
+        assert!(pool_contains(&new));
     }
 
     #[test]
