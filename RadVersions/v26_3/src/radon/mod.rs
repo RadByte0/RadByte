@@ -15,6 +15,44 @@ use wasmi::{
 const WASM_HOOK_FUEL: u64 = 100_000;
 /// Maximum linear memory a single `.wasm` server radon instance may allocate (`16 MiB`).
 const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum `.wasm` file size accepted by the loader (`32 MiB`, matching the
+/// update-download caps elsewhere in the repo). Checked via file metadata
+/// before the file is read into memory.
+const WASM_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum host actions a single `.wasm` hook invocation may queue.
+/// Further actions are silently dropped (no trap), matching fuel-exhaustion
+/// semantics so a misbehaving guest cannot grow host memory unboundedly.
+const MAX_ACTIONS_PER_HOOK: usize = 64;
+/// Per-type sub-cap: broadcasts reach every player, so they are limited tighter.
+const MAX_BROADCASTS_PER_HOOK: usize = 4;
+/// Horizontal world limit for guest-supplied coordinates (`max-world-size`
+/// default; vanilla world border radius).
+const MAX_WORLD_XZ: f64 = 29_999_984.0;
+/// Lowest buildable Y for this version, from the version descriptor.
+const MIN_WORLD_Y: f64 = rad_version::MC_26_3.capabilities.min_world_y as f64;
+/// Exclusive upper Y bound (`min_world_y + world_height`, e.g. `-64 + 384 = 320`).
+const MAX_WORLD_Y_EXCLUSIVE: f64 =
+    MIN_WORLD_Y + rad_version::MC_26_3.capabilities.world_height as f64;
+
+/// Whether guest-supplied teleport coordinates are finite and in world range.
+fn is_valid_teleport_coords(x: f64, y: f64, z: f64) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() <= MAX_WORLD_XZ
+        && z.abs() <= MAX_WORLD_XZ
+        && (MIN_WORLD_Y..MAX_WORLD_Y_EXCLUSIVE).contains(&y)
+}
+
+/// Whether guest-supplied block coordinates are in world range.
+/// NOTE: whether the target chunk is loaded can only be checked at action
+/// execution time (`net/mod.rs`, follow-up for the net owner).
+fn is_valid_block_coords(x: i32, y: i32, z: i32) -> bool {
+    i64::from(x).abs() <= MAX_WORLD_XZ as i64
+        && i64::from(z).abs() <= MAX_WORLD_XZ as i64
+        && y >= MIN_WORLD_Y as i32
+        && i64::from(y) < MAX_WORLD_Y_EXCLUSIVE as i64
+}
 
 fn default_wasm_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
@@ -27,12 +65,57 @@ fn default_wasm_limits() -> StoreLimits {
 }
 
 /// Per-invocation host state exposed to a `.wasm` server radon.
+/// A fresh state is built for every hook invocation
+/// (`build_store_and_instance`), so the action budget below naturally
+/// resets per hook call.
 struct WasmServerState {
+    name: String,
     entity_id: i32,
     username: String,
     config: String,
     actions: Vec<ServerCommandAction>,
+    broadcast_count: usize,
+    budget_warned: bool,
+    coords_warned: bool,
     limits: StoreLimits,
+}
+
+impl WasmServerState {
+    /// Queues a host action if the per-hook budget allows it. Excess
+    /// actions are dropped (returns `false`) without trapping the guest.
+    fn push_action(&mut self, action: ServerCommandAction) -> bool {
+        let is_broadcast = matches!(action, ServerCommandAction::BroadcastChat(_));
+        if self.actions.len() >= MAX_ACTIONS_PER_HOOK
+            || (is_broadcast && self.broadcast_count >= MAX_BROADCASTS_PER_HOOK)
+        {
+            if !self.budget_warned {
+                warn!(
+                    radon = %self.name,
+                    actions = self.actions.len(),
+                    broadcasts = self.broadcast_count,
+                    "wasm radon exceeded per-hook action budget; dropping excess actions"
+                );
+                self.budget_warned = true;
+            }
+            return false;
+        }
+        if is_broadcast {
+            self.broadcast_count += 1;
+        }
+        self.actions.push(action);
+        true
+    }
+
+    /// Logs a rejected-coordinate drop at most once per hook invocation.
+    fn warn_invalid_coords_once(&mut self) {
+        if !self.coords_warned {
+            warn!(
+                radon = %self.name,
+                "wasm radon supplied out-of-range coordinates; dropping action"
+            );
+            self.coords_warned = true;
+        }
+    }
 }
 
 /// Sandboxed WebAssembly radon for `RadServer` (`wasmi`, fuel-metered).
@@ -93,10 +176,14 @@ impl WasmServerRadon {
         let mut store = Store::new(
             &self.engine,
             WasmServerState {
+                name: self.name.clone(),
                 entity_id,
                 username,
                 config: self.config.clone(),
                 actions: Vec::new(),
+                broadcast_count: 0,
+                budget_warned: false,
+                coords_warned: false,
                 limits: default_wasm_limits(),
             },
         );
@@ -136,8 +223,7 @@ impl WasmServerRadon {
                         let eid = caller.data().entity_id;
                         caller
                             .data_mut()
-                            .actions
-                            .push(ServerCommandAction::SendMessage {
+                            .push_action(ServerCommandAction::SendMessage {
                                 entity_id: eid,
                                 message: msg,
                             });
@@ -154,8 +240,7 @@ impl WasmServerRadon {
                     if let Some(msg) = read_guest_str(&mut caller, ptr, len) {
                         caller
                             .data_mut()
-                            .actions
-                            .push(ServerCommandAction::BroadcastChat(msg));
+                            .push_action(ServerCommandAction::BroadcastChat(msg));
                     }
                 },
             )
@@ -166,11 +251,14 @@ impl WasmServerRadon {
                 "radbyte",
                 "rad_teleport_player",
                 |mut caller: Caller<'_, WasmServerState>, x: f64, y: f64, z: f64| {
+                    if !is_valid_teleport_coords(x, y, z) {
+                        caller.data_mut().warn_invalid_coords_once();
+                        return;
+                    }
                     let eid = caller.data().entity_id;
                     caller
                         .data_mut()
-                        .actions
-                        .push(ServerCommandAction::TeleportPlayer {
+                        .push_action(ServerCommandAction::TeleportPlayer {
                             entity_id: eid,
                             x,
                             y,
@@ -185,11 +273,14 @@ impl WasmServerRadon {
                 "radbyte",
                 "rad_set_block",
                 |mut caller: Caller<'_, WasmServerState>, x: i32, y: i32, z: i32, state_id: i32| {
+                    if !is_valid_block_coords(x, y, z) {
+                        caller.data_mut().warn_invalid_coords_once();
+                        return;
+                    }
                     let state = u16::try_from(state_id).unwrap_or(0);
                     caller
                         .data_mut()
-                        .actions
-                        .push(ServerCommandAction::SetBlock {
+                        .push_action(ServerCommandAction::SetBlock {
                             x,
                             y,
                             z,
@@ -385,9 +476,14 @@ impl ServerRadonManager {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("wasm")
-                && let Ok(bytes) = fs::read(&path)
-            {
+            if path.extension().and_then(|s| s.to_str()) == Some("wasm") {
+                let bytes = match read_wasm_file_capped(&path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        warn!(path = %path.display(), error = %e, "skipping WASM server radon");
+                        continue;
+                    }
+                };
                 let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -524,6 +620,18 @@ impl ServerRadonManager {
     fn _allow_const_check() -> i32 {
         ACTION_ALLOW
     }
+}
+
+/// Reads a `.wasm` radon file, rejecting files over [`WASM_MAX_FILE_BYTES`]
+/// based on metadata before any bytes are loaded into memory.
+fn read_wasm_file_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > WASM_MAX_FILE_BYTES {
+        return Err(format!(
+            "wasm radon exceeds {WASM_MAX_FILE_BYTES} byte cap ({len} bytes)"
+        ));
+    }
+    fs::read(path).map_err(|e| e.to_string())
 }
 
 fn write_guest_str(
@@ -779,6 +887,86 @@ mod tests {
                 message: "hello=1".into(),
             }]
         );
+    }
+
+    fn test_state() -> WasmServerState {
+        WasmServerState {
+            name: "test".into(),
+            entity_id: 7,
+            username: "Steve".into(),
+            config: String::new(),
+            actions: Vec::new(),
+            broadcast_count: 0,
+            budget_warned: false,
+            coords_warned: false,
+            limits: default_wasm_limits(),
+        }
+    }
+
+    #[test]
+    fn wasm_server_state_enforces_action_budget() {
+        let mut state = test_state();
+        for i in 0..(MAX_ACTIONS_PER_HOOK + 36) {
+            let accepted = state.push_action(ServerCommandAction::SendMessage {
+                entity_id: 7,
+                message: format!("m{i}"),
+            });
+            assert_eq!(accepted, i < MAX_ACTIONS_PER_HOOK, "push {i}");
+        }
+        assert_eq!(state.actions.len(), MAX_ACTIONS_PER_HOOK);
+        assert!(state.budget_warned);
+    }
+
+    #[test]
+    fn wasm_server_state_caps_broadcasts_below_total_budget() {
+        let mut state = test_state();
+        for _ in 0..(MAX_BROADCASTS_PER_HOOK + 6) {
+            state.push_action(ServerCommandAction::BroadcastChat("hi".into()));
+        }
+        assert_eq!(state.broadcast_count, MAX_BROADCASTS_PER_HOOK);
+        assert_eq!(state.actions.len(), MAX_BROADCASTS_PER_HOOK);
+        // The broadcast sub-cap does not block other action types.
+        assert!(state.push_action(ServerCommandAction::SendMessage {
+            entity_id: 7,
+            message: "direct".into(),
+        }));
+    }
+
+    #[test]
+    fn wasm_guest_coordinate_validation() {
+        assert!(is_valid_teleport_coords(0.0, 64.0, 0.0));
+        assert!(is_valid_teleport_coords(
+            MAX_WORLD_XZ,
+            MIN_WORLD_Y,
+            -MAX_WORLD_XZ
+        ));
+        assert!(!is_valid_teleport_coords(f64::NAN, 64.0, 0.0));
+        assert!(!is_valid_teleport_coords(0.0, f64::INFINITY, 0.0));
+        assert!(!is_valid_teleport_coords(0.0, MAX_WORLD_Y_EXCLUSIVE, 0.0));
+        assert!(!is_valid_teleport_coords(0.0, MIN_WORLD_Y - 1.0, 0.0));
+        assert!(!is_valid_teleport_coords(30_000_000.0, 64.0, 0.0));
+
+        assert!(is_valid_block_coords(0, 319, 0));
+        assert!(!is_valid_block_coords(0, 320, 0));
+        assert!(!is_valid_block_coords(0, -65, 0));
+        assert!(!is_valid_block_coords(30_000_000, 64, 0));
+        assert!(!is_valid_block_coords(i32::MIN, 64, 0));
+    }
+
+    #[test]
+    fn oversize_wasm_file_rejected_by_loader() {
+        let dir = std::env::temp_dir().join(format!("radbyte_wasm_cap_srv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.wasm");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(WASM_MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(read_wasm_file_capped(&path).is_err());
+        assert!(ServerRadonManager::load_dir(&dir).list().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

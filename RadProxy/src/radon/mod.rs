@@ -28,6 +28,10 @@ use wasmi::{
 const WASM_HOOK_FUEL: u64 = 100_000;
 /// Maximum linear memory a single `.wasm` radon instance may allocate (`16 MiB`).
 const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum `.wasm` file size accepted by the loader (`32 MiB`, matching the
+/// update-download caps elsewhere in the repo). Checked via file metadata
+/// before the file is read into memory.
+const WASM_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn default_wasm_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
@@ -231,6 +235,18 @@ fn write_str_to_wasm(
         return -1;
     }
     i32::try_from(write_len).unwrap_or(0)
+}
+
+/// Reads a `.wasm` radon file, rejecting files over [`WASM_MAX_FILE_BYTES`]
+/// based on metadata before any bytes are loaded into memory.
+fn read_wasm_file_capped(path: &Path) -> Result<Vec<u8>> {
+    let len = fs::metadata(path)?.len();
+    if len > WASM_MAX_FILE_BYTES {
+        return Err(Error::InvalidString(format!(
+            "wasm radon exceeds {WASM_MAX_FILE_BYTES} byte cap ({len} bytes)"
+        )));
+    }
+    Ok(fs::read(path)?)
 }
 
 fn read_str_from_wasm(
@@ -520,8 +536,7 @@ impl RadonManager {
             .and_then(|s| s.to_str())
             .unwrap_or("unnamed-wasm");
         let cfg = self.config_for(name).unwrap_or("").to_owned();
-        match fs::read(path)
-            .map_err(Error::Io)
+        match read_wasm_file_capped(path)
             .and_then(|bytes| WasmRadon::from_bytes_with_config(name, &bytes, cfg))
         {
             Ok(radon) => {
@@ -699,6 +714,25 @@ mod tests {
             manager.dispatch_handshake(ctx, &hs),
             RadonAction::Continue
         ));
+    }
+
+    #[test]
+    fn oversize_wasm_file_rejected_by_loader() {
+        let dir =
+            std::env::temp_dir().join(format!("radbyte_wasm_cap_proxy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.wasm");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(WASM_MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(read_wasm_file_capped(&path).is_err());
+        let mut manager = RadonManager::new();
+        manager.load_from_dir(&dir).unwrap();
+        assert_eq!(manager.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
