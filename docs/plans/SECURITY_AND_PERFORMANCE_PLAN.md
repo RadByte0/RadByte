@@ -61,6 +61,18 @@
   20 Hz спуск 10 бл/с) — старий стейджинг сланями +5/450 мс несумісний із 6.1.
   Верифікація хвилі: `rad-version-26-3 --lib` 445 passed, `rad-proxy` 96,
   `rad-version` (common) ok, clippy `--workspace --all-targets` чистий.
+- **2026-12-13 — Хвиля 4 виконана:** пункти 5.5, 7.1, 7.2, 7.3, 7.7, 8.1, 8.3,
+  8.4, 8.6, 8.7, 8.8, 8.9 (compression default 256; seeded-колонка
+  53,829 → 886 байтів у синтетиці; writer-reframing дизайн),
+  8.10 (packet cache у WorldState: ключі за ревізіями+dirty+light-hash,
+  512 записів/32 MiB; join/respawn шляхи кешу не мають — follow-up),
+  8.11 (single peek + dirty-segment прямі записи; peek benches −29…53%),
+  8.12 (streaming compressor без temp-body), 8.20, 8.22.
+  Верифікація хвилі: `rad-version-26-3 --lib` 458 passed, `rad-proxy` 99,
+  `rad-core` 114, common/limbo/server ok, clippy чистий, бенчі компілюються.
+  Залишки: 5.2 читання в `net/mod.rs` (playerdata/level.dat/legacy без капів),
+  deferred-eviction encode-out-of-lock (5.4), streamer droppable-міграція (6.3),
+  metrics-token (2.11), 8.10 для join/respawn шляхів.
 
 **Легенда зусиль:** S — години, M — дні, L — тижні/багато зміни.
 **Верифікація скорочено:** `cargo test -p <crate>`, `cargo clippy --workspace --all-targets`,
