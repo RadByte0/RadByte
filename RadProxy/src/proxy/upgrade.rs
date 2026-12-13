@@ -15,20 +15,20 @@ pub const UPGRADE_MAGIC: &[u8; 8] = b"RBPXUP01";
 /// unbounded decode).
 pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
-/// Unguessable-enough random token for handoff names (pid + clock +
-/// counter through splitmix64). Handoff paths must never be predictable
-/// (`radproxy-upgrade-<pid>`), or a same-host user can plant/read them.
+/// Unguessable 128-bit random token for handoff names, hex-encoded
+/// (32 chars) from the OS CSPRNG. Handoff paths must never be
+/// predictable (`radproxy-upgrade-<pid>`), or a same-host user can
+/// plant/read them.
 pub(crate) fn random_token() -> String {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let mut x = nanos
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    format!("{:016x}", x ^ (x >> 31))
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable for upgrade handoff token");
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    token
 }
 
 /// Snapshot of a bound listener socket.
@@ -276,6 +276,15 @@ pub fn adopt_wsa_socket(proto_bytes: &[u8]) -> std::io::Result<std::os::windows:
 mod tests {
     use super::*;
     use rad_core::security::crypto::MinecraftCipher;
+
+    #[test]
+    fn random_token_is_128_bit_hex_and_unique() {
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 32, "128-bit token hex-encodes to 32 chars");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn upgrade_snapshot_preserves_aes_cfb8_and_compression_continuity() {

@@ -356,6 +356,14 @@ fn run_thread_per_core(
         .unwrap_or_default();
     let adopted_listener_count = adopted_listeners.len();
     let adopted_session_count = adopted_sessions.len();
+    // Pin each adopted session to exactly one worker LocalSet: round-robin
+    // shares are spawned with `spawn_local` inside that worker, never
+    // migrated across threads.
+    let mut adopted_session_shares: Vec<Vec<proxy::upgrade::SessionSnapshot>> =
+        (0..workers).map(|_| Vec::new()).collect();
+    for (idx, sess) in adopted_sessions.into_iter().enumerate() {
+        adopted_session_shares[idx % workers].push(sess);
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // Global connection cap across all workers (per-IP limits alone do
@@ -366,6 +374,10 @@ fn run_thread_per_core(
         let conn_semaphore = Arc::clone(&conn_semaphore);
         let mut worker_shutdown = shutdown_rx.clone();
         let adopted_fd = adopted_listeners.get_mut(idx).and_then(Option::take);
+        let adopted_sessions = adopted_session_shares
+            .get_mut(idx)
+            .map(std::mem::take)
+            .unwrap_or_default();
         std::thread::Builder::new()
             .name(format!("rad-worker-{idx}"))
             .spawn(move || {
@@ -392,6 +404,12 @@ fn run_thread_per_core(
                         },
                     });
                     state.register_upgrade_listener(Arc::clone(&listener));
+                    for sess in adopted_sessions {
+                        let sess_state = Arc::clone(&state);
+                        tokio::task::spawn_local(async move {
+                            proxy::resume_adopted_session(sess, sess_state).await;
+                        });
+                    }
                     loop {
                         tokio::select! {
                             _ = worker_shutdown.changed() => break,
@@ -432,12 +450,6 @@ fn run_thread_per_core(
         .expect("failed to build control runtime");
     rt.block_on(async move {
         if adopted_session_count > 0 || adopted_listener_count > 0 {
-            for sess in adopted_sessions {
-                let sess_state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    proxy::resume_adopted_session(sess, sess_state).await;
-                });
-            }
             info!(
                 sessions = adopted_session_count,
                 listeners = adopted_listener_count,

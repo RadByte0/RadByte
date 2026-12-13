@@ -67,6 +67,17 @@ pub trait ProxyRadon: Send + Sync {
         RadonAction::Continue
     }
 
+    /// Whether this radon can act on `Handshake` packets at all. When no
+    /// loaded radon does, the proxy may keep its fast status path.
+    fn has_handshake_hook(&self) -> bool {
+        true
+    }
+
+    /// Whether this radon can act on `LoginStart` packets at all.
+    fn has_login_hook(&self) -> bool {
+        true
+    }
+
     /// Called once when the radon is disabled on shutdown or reload.
     fn on_disable(&self) {}
 }
@@ -77,7 +88,7 @@ use rad_core::wasm_host::{
     WasmLimits, WasmResourceLimiter, prepare_hook_store, read_guest_str, write_guest_str,
 };
 use tracing::{info, warn};
-use wasmtime::{Caller, Engine, Linker, Module, Store};
+use wasmtime::{Caller, Engine, InstancePre, Linker, Module, Store};
 
 /// Shared sandbox limits live in `rad_core::wasm_host` (single source of
 /// truth for fuel/memory/wall-clock shared with the server host).
@@ -129,7 +140,8 @@ struct WasmHostState {
     ip: String,
     host: String,
     username: String,
-    config: String,
+    /// Shared (refcounted) radonfig text: never copied per call.
+    config: Arc<str>,
     deny_reason: Option<String>,
     /// Wasmtime resource limiter for this hook's store (see
     /// `rad_core::wasm_host`); the wall-clock budget is enforced with an
@@ -151,18 +163,22 @@ struct WasmHostState {
 /// - `radon_on_login(online_players: i32) -> i32` (`0` = Continue, `1` = Deny)
 pub struct WasmRadon {
     name: String,
-    config: String,
+    /// Shared (refcounted) radonfig text: never copied per call.
+    config: Arc<str>,
     /// When `true`, a hook that traps, exhausts fuel, or fails to start
     /// denies the connection instead of falling through to `Continue`.
     /// A hook the guest simply does not export is not an error and still
     /// continues. See [`radon_fail_closed`].
     fail_closed_hooks: bool,
+    /// Cheap clone of the [`RadonManager`]'s shared engine.
     engine: Engine,
-    module: Module,
-    /// Host-function linker built once at load; `instantiate` takes
-    /// `&self`, so per-hook rebuilds (5 func_wrap registrations) are
-    /// pure waste on the login hot path.
-    linker: Linker<WasmHostState>,
+    /// Module pre-linked against the host-function linker at load time:
+    /// per-hook instantiations no longer re-resolve imports.
+    instance_pre: InstancePre<WasmHostState>,
+    /// Whether the guest exports each hook; absent hooks skip
+    /// instantiation entirely (a fresh store/instance is not free).
+    has_handshake: bool,
+    has_login: bool,
 }
 
 impl WasmRadon {
@@ -176,24 +192,42 @@ impl WasmRadon {
     pub fn from_bytes_with_config(
         name: impl Into<String>,
         wasm_bytes: &[u8],
-        config: String,
+        config: impl Into<Arc<str>>,
     ) -> Result<Self> {
         let limits = WasmLimits::proxy();
         let engine = limits
             .engine()
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
+        Self::from_bytes_with_config_and_engine(name, wasm_bytes, config, engine)
+    }
+
+    /// Like [`Self::from_bytes_with_config`] but reuses an existing
+    /// [`Engine`] (one shared engine per [`RadonManager`]).
+    pub fn from_bytes_with_config_and_engine(
+        name: impl Into<String>,
+        wasm_bytes: &[u8],
+        config: impl Into<Arc<str>>,
+        engine: Engine,
+    ) -> Result<Self> {
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
         let linker = Self::build_linker(&engine);
+        let instance_pre = linker
+            .instantiate_pre(&module)
+            .map_err(|e| Error::InvalidString(format!("invalid wasm radon: {e}")))?;
+        let config: Arc<str> = config.into();
         let fail_closed_hooks = radon_fail_closed(&config);
+        let has_handshake = module.get_export("radon_on_handshake").is_some();
+        let has_login = module.get_export("radon_on_login").is_some();
 
         Ok(Self {
             name: name.into(),
             config,
             fail_closed_hooks,
             engine,
-            module,
-            linker,
+            instance_pre,
+            has_handshake,
+            has_login,
         })
     }
 
@@ -260,10 +294,11 @@ impl WasmRadon {
         args: &[i32],
     ) -> (Option<i32>, Option<String>, bool) {
         // Fresh store + instance per hook on purpose (no pooling): the
-        // compiled Module, Engine and Linker are cached on `self` (the
-        // expensive steps), but guest globals/memory must start pristine
-        // for every hook and the guest start section must run per invocation. See
-        // `rad_core::wasm_host` module docs for the pooling rationale.
+        // compiled Module, Engine and pre-linked InstancePre are cached on
+        // `self` (the expensive steps), but guest globals/memory must start
+        // pristine for every hook and the guest start section must run per
+        // invocation. See `rad_core::wasm_host` module docs for the pooling
+        // rationale.
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|state| &mut state.resource_limiter);
         if prepare_hook_store(&mut store, &WasmLimits::proxy()).is_err() {
@@ -271,7 +306,7 @@ impl WasmRadon {
         }
         // Wasmtime instantiation runs the guest `start` section itself
         // (the equivalent of wasmi's former `InstancePre::start`).
-        let Ok(instance) = self.linker.instantiate(&mut store, &self.module) else {
+        let Ok(instance) = self.instance_pre.instantiate(&mut store) else {
             return (None, None, true);
         };
 
@@ -314,7 +349,18 @@ impl ProxyRadon for WasmRadon {
         "wasm"
     }
 
+    fn has_handshake_hook(&self) -> bool {
+        self.has_handshake
+    }
+
+    fn has_login_hook(&self) -> bool {
+        self.has_login
+    }
+
     fn on_handshake(&self, ctx: RadonContext, handshake: &Handshake) -> RadonAction {
+        if !self.has_handshake {
+            return RadonAction::Continue;
+        }
         let state = WasmHostState {
             ip: ctx.peer_addr.ip().to_string(),
             host: handshake.server_address.clone(),
@@ -362,6 +408,9 @@ impl ProxyRadon for WasmRadon {
         handshake: &Handshake,
         login: &LoginStart,
     ) -> RadonAction {
+        if !self.has_login {
+            return RadonAction::Continue;
+        }
         let state = WasmHostState {
             ip: ctx.peer_addr.ip().to_string(),
             host: handshake.server_address.clone(),
@@ -402,6 +451,9 @@ impl ProxyRadon for WasmRadon {
 pub struct RadonManager {
     radons: Vec<Arc<dyn ProxyRadon>>,
     configs: std::collections::HashMap<String, String>,
+    /// One shared wasmtime engine for every loaded `.wasm` radon
+    /// (created lazily on the first wasm load).
+    engine: Option<Engine>,
 }
 
 impl RadonManager {
@@ -507,7 +559,7 @@ impl RadonManager {
     }
 
     fn load_radon_package(&mut self, path: &Path) {
-        let bytes = match fs::read(path) {
+        let bytes = match read_wasm_file_capped(path) {
             Ok(b) => b,
             Err(err) => {
                 warn!(path = %path.display(), %err, "failed to read .radon package");
@@ -610,9 +662,23 @@ impl RadonManager {
             .and_then(|s| s.to_str())
             .unwrap_or("unnamed-wasm");
         let cfg = self.config_for(name).unwrap_or("").to_owned();
-        match read_wasm_file_capped(path)
-            .and_then(|bytes| WasmRadon::from_bytes_with_config(name, &bytes, cfg))
-        {
+        let engine = match self.engine.clone() {
+            Some(engine) => engine,
+            None => {
+                let engine = match WasmLimits::proxy().engine() {
+                    Ok(engine) => engine,
+                    Err(err) => {
+                        warn!(path = %path.display(), %err, "failed to create wasm engine");
+                        return;
+                    }
+                };
+                self.engine = Some(engine.clone());
+                engine
+            }
+        };
+        match read_wasm_file_capped(path).and_then(|bytes| {
+            WasmRadon::from_bytes_with_config_and_engine(name, &bytes, cfg, engine)
+        }) {
             Ok(radon) => {
                 info!(path = %path.display(), name, "loaded WASM radon");
                 self.register(radon);
@@ -623,9 +689,26 @@ impl RadonManager {
         }
     }
 
+    /// Whether any loaded radon can act on `Handshake` packets. When this
+    /// is `false` (e.g. only wasm radons without a handshake export), the
+    /// caller may keep the fast status path instead of dispatching.
+    #[must_use]
+    pub fn has_handshake_hook(&self) -> bool {
+        self.radons.iter().any(|r| r.has_handshake_hook())
+    }
+
+    /// Whether any loaded radon can act on `LoginStart` packets.
+    #[must_use]
+    pub fn has_login_hook(&self) -> bool {
+        self.radons.iter().any(|r| r.has_login_hook())
+    }
+
     /// Runs `on_handshake` across all registered radons.
     #[must_use]
     pub fn dispatch_handshake(&self, ctx: RadonContext, handshake: &Handshake) -> RadonAction {
+        if !self.has_handshake_hook() {
+            return RadonAction::Continue;
+        }
         let mut route_override = None;
         for radon in &self.radons {
             match radon.on_handshake(ctx, handshake) {
@@ -645,6 +728,9 @@ impl RadonManager {
         handshake: &Handshake,
         login: &LoginStart,
     ) -> RadonAction {
+        if !self.has_login_hook() {
+            return RadonAction::Continue;
+        }
         let mut route_override = None;
         for radon in &self.radons {
             match radon.on_login(ctx, handshake, login) {
@@ -756,6 +842,37 @@ mod tests {
     }
 
     #[test]
+    fn wasm_radon_without_hooks_reports_none_and_skips_dispatch() {
+        // Empty module: no exports at all.
+        let wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        let mut manager = RadonManager::new();
+        manager.register(WasmRadon::from_bytes("empty-wasm", wasm).unwrap());
+
+        assert!(!manager.has_handshake_hook());
+        assert!(!manager.has_login_hook());
+
+        let ctx = RadonContext {
+            peer_addr: "127.0.0.1:50000".parse().unwrap(),
+            online_players: 0,
+        };
+        let hs = Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "play.radbyte.xyz".into(),
+            server_port: 25565,
+            next_state: ConnectionState::Login,
+        };
+        let login = LoginStart {
+            username: "Steve".into(),
+            player_uuid: uuid::Uuid::nil(),
+        };
+        assert_eq!(manager.dispatch_handshake(ctx, &hs), RadonAction::Continue);
+        assert_eq!(
+            manager.dispatch_login(ctx, &hs, &login),
+            RadonAction::Continue
+        );
+    }
+
+    #[test]
     fn wasm_radon_enforces_memory_limits() {
         // Module declaring 300 pages (19.2 MiB > 16 MiB limit) and returning 1 (Deny)
         let wasm: &[u8] = &[
@@ -844,12 +961,8 @@ mod tests {
         let wasm_bytes = std::fs::read(&wasm_path).expect("read compiled .wasm");
         let mut manager = RadonManager::new();
         manager.register(
-            WasmRadon::from_bytes_with_config(
-                "radon-guest-example",
-                &wasm_bytes,
-                "deny_proto=999".into(),
-            )
-            .unwrap(),
+            WasmRadon::from_bytes_with_config("radon-guest-example", &wasm_bytes, "deny_proto=999")
+                .unwrap(),
         );
 
         let ctx = RadonContext {
@@ -938,7 +1051,7 @@ mod tests {
         let closed = WasmRadon::from_bytes_with_config(
             "trap-closed",
             &trapping_handshake_wasm(),
-            "fail_closed_hooks = true".into(),
+            "fail_closed_hooks = true",
         )
         .unwrap();
         assert!(closed.fail_closed_hooks);

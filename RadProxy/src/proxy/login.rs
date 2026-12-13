@@ -1791,6 +1791,48 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 max_uncompressed_size: cfg.max_packet_size,
             });
         let uuid = Uuid::from_bytes(sess.uuid);
+        let lower_name = sess.username.to_ascii_lowercase();
+
+        // Re-check access gates against the LIVE config before adopting the
+        // session: bans/maintenance/whitelist may have changed in the new
+        // process (or during the handoff), and an adopted socket must not
+        // bypass them. Reasons mirror the normal login path.
+        let live_cfg = state.current_config();
+        let is_admin = live_cfg.admins.contains(&lower_name);
+        let refuse_reason: Option<String> = if live_cfg
+            .banned_ips
+            .contains(&crate::config::canonical_ip(sess.peer_addr.ip()))
+        {
+            Some("Your IP address is banned from this proxy.".to_owned())
+        } else if live_cfg.banned_players.contains(&lower_name) {
+            Some("You are banned from this proxy.".to_owned())
+        } else if live_cfg.maintenance_mode && !is_admin {
+            Some(live_cfg.maintenance_kick_message.clone())
+        } else if live_cfg.whitelist_enabled
+            && !is_admin
+            && !live_cfg.whitelist.contains(&lower_name)
+        {
+            Some("You are not whitelisted on this server.".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = refuse_reason {
+            info!(
+                peer_addr = %sess.peer_addr,
+                username = %sess.username,
+                reason,
+                "refusing adopted session: access denied by live config"
+            );
+            send_disconnect_for_state(
+                &mut client,
+                wire_state_from_code(sess.client_state),
+                client_compression,
+                &reason,
+            )
+            .await;
+            return;
+        }
+
         let (control_tx, mut control_rx) = mpsc::channel(super::PLAYER_CONTROL_CHANNEL_CAPACITY);
         state.register_player(
             sess.username.clone(),
@@ -2027,11 +2069,14 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                     let mut b_comp: Option<CompressionConfig> = None;
                                     let mut login_ok = false;
                                     loop {
-                                        let Ok(Some(pkt)) = read_next_frame_with_compression(
-                                            &mut new_stream,
-                                            &mut b_buf,
-                                            live_cfg.max_packet_size,
-                                            b_comp,
+                                        let Ok(Ok(Some(pkt))) = tokio::time::timeout(
+                                            live_cfg.handshake_timeout,
+                                            read_next_frame_with_compression(
+                                                &mut new_stream,
+                                                &mut b_buf,
+                                                live_cfg.max_packet_size,
+                                                b_comp,
+                                            ),
                                         )
                                         .await
                                         else {
