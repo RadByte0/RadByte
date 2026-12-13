@@ -70,11 +70,43 @@ use crate::radon::{RadonAction, RadonContext, RadonManager};
 /// Bounded outbound write: a slow or non-reading peer must not park a
 /// session task forever (kicks/transfers queued behind it would never
 /// be delivered). On expiry the caller closes the session.
+///
+/// The common case is a batch that fits in the socket send buffer: one
+/// non-blocking write pass completes it, so no timer-wheel entry is
+/// created (and immediately cancelled) per batch. Only when that pass
+/// makes no progress / leaves bytes does the remainder run under the
+/// 10 s deadline; the fast pass is instantaneous, so the blocking case
+/// still gets the full budget.
 pub(crate) async fn write_all_deadline<W>(writer: &mut W, buf: &[u8]) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(std::time::Duration::from_secs(10), writer.write_all(buf)).await {
+    let (written, pending) = {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::pin::Pin::new(&mut *writer).poll_write(&mut cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => (n, false),
+            std::task::Poll::Ready(Err(err)) => return Err(err),
+            // The poll made no progress and left `buf` untouched: retry
+            // the whole buffer under the deadline with a real waker.
+            std::task::Poll::Pending => (0, true),
+        }
+    };
+    if written == buf.len() {
+        return Ok(());
+    }
+    if !pending && written == 0 && !buf.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "failed to write to proxy peer",
+        ));
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        writer.write_all(&buf[written..]),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -1504,7 +1536,9 @@ pub async fn handle_connection(
             return;
         }
 
-        if radons.len() == 0 {
+        // The stack fast path bypasses only handshake hooks: loaded radons
+        // that never export `radon_on_handshake` must not disable it.
+        if !radons.has_handshake_hook() {
             match Handshake::peek_next_state(payload) {
                 Ok(ConnectionState::Status) => {
                     let mut peek = payload;
@@ -1595,7 +1629,7 @@ pub async fn handle_connection(
     let mut target_backend = resolve_forced_host(&handshake.server_address, &cfg)
         .map(|(_, addr)| addr)
         .or(cfg.backend_addr);
-    if radons.len() > 0 {
+    if radons.has_handshake_hook() {
         let ctx = RadonContext {
             peer_addr,
             online_players: state.online_players.load(Ordering::Relaxed),

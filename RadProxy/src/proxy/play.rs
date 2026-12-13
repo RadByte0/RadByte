@@ -1,6 +1,6 @@
 //! Active Play-state forwarding, server switching, commands, and BungeeCord channel.
 
-use rad_core::codec::peek_raw_frame_prefix_into;
+use rad_core::codec::FramePeeker;
 
 use super::*;
 
@@ -61,6 +61,10 @@ pub(super) async fn proxy_with_server_switch(
     let mut to_backend_out = BytesMut::with_capacity(SESSION_STAGING_BUF_INITIAL);
     let mut to_client_out = BytesMut::with_capacity(SESSION_STAGING_BUF_INITIAL);
     let mut peek_scratch: Vec<u8> = Vec::with_capacity(512);
+    // One reusable peeker per direction for the whole session: the zlib
+    // inflate state and the caller's scratch buffer are reused per frame.
+    let mut client_peeker = FramePeeker::new();
+    let mut backend_peeker = FramePeeker::new();
 
     if !client_buf.is_empty()
         && let Err(exit) = process_client_buf(
@@ -85,6 +89,8 @@ pub(super) async fn proxy_with_server_switch(
             &mut last_keepalive,
             &mut client_rate_limiter,
             &mut peek_scratch,
+            &mut client_peeker,
+            tokio::time::Instant::now(),
         )
         .await
     {
@@ -113,6 +119,7 @@ pub(super) async fn proxy_with_server_switch(
             cfg,
             &mut last_keepalive,
             &mut peek_scratch,
+            &mut backend_peeker,
         )
         .await
     {
@@ -139,6 +146,15 @@ pub(super) async fn proxy_with_server_switch(
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400 * 365));
             read_sleep.as_mut().reset(target);
             read_sleep_deadline = read_deadline;
+        }
+        // Keep spare read capacity for the next read: `read_buf` appends
+        // into whatever spare capacity exists, so a nearly-full buffer
+        // would otherwise read tiny slices (or nothing) per wakeup.
+        if client_buf.capacity() - client_buf.len() < 4096 {
+            client_buf.reserve(8192);
+        }
+        if backend_buf.capacity() - backend_buf.len() < 4096 {
+            backend_buf.reserve(8192);
         }
         tokio::select! {
             _ = quiesce_rx.changed() => {
@@ -234,6 +250,7 @@ pub(super) async fn proxy_with_server_switch(
                     Ok(0) | Err(_) => return ProxyExit::Closed,
                     Ok(_) => last_activity = tokio::time::Instant::now(),
                 }
+                let now = tokio::time::Instant::now();
                 if let Err(exit) = process_client_buf(
                     client,
                     backend,
@@ -256,6 +273,8 @@ pub(super) async fn proxy_with_server_switch(
                     &mut last_keepalive,
                     &mut client_rate_limiter,
                     &mut peek_scratch,
+                    &mut client_peeker,
+                    now,
                 )
                 .await
                 {
@@ -288,6 +307,7 @@ pub(super) async fn proxy_with_server_switch(
                     cfg,
                     &mut last_keepalive,
                     &mut peek_scratch,
+                    &mut backend_peeker,
                 )
                 .await
                 {
@@ -297,37 +317,6 @@ pub(super) async fn proxy_with_server_switch(
         }
     }
 }
-
-/// Serverbound (client→backend) packet IDs the proxy actually inspects
-/// in Play/Configuration; everything else takes the raw pass-through
-/// fast path.
-const CLIENT_INSPECTED_IDS: &[i32] = &[
-    0x00,
-    0x0E,
-    MovePlayerPos::ID,
-    MovePlayerPosRot::ID,
-    LoginAcknowledged::ID,
-    AcknowledgeFinishConfiguration::ID,
-    ConfigurationAcknowledged::ID,
-    ChatCommand::ID,
-    KeepAliveServerbound::ID,
-    SIGNED_CHAT_COMMAND_ID,
-];
-
-/// Backend packet IDs the proxy actually inspects; everything else takes
-/// the zero-copy pass-through fast path.
-const BACKEND_INSPECTED_IDS: &[i32] = &[
-    StartConfiguration::ID,
-    FinishConfiguration::ID,
-    ConfigClientboundPluginMessage::ID,
-    SynchronizePlayerPosition::ID,
-    DeclareCommands::ID,
-    PlayClientboundPluginMessage::ID,
-    PlayDisconnect::ID,
-    ConfigurationDisconnect::ID,
-    KeepAliveClientbound::ID,
-    rad_core::packet::play::PlayLogin::ID,
-];
 
 /// Sustained client→proxy packet-rate allowance. Legitimate vanilla
 /// traffic is ~20 movement packets/s plus keepalives, chunk-batch acks,
@@ -383,10 +372,11 @@ impl ClientRateLimiter {
         }
     }
 
-    /// Admits one frame of `frame_len` bytes at instant `now` if both
-    /// buckets afford it; denied frames deduct nothing.
-    fn try_acquire_at(&mut self, frame_len: usize, now: tokio::time::Instant) -> bool {
-        self.refill(now);
+    /// Admits one frame of `frame_len` bytes at instant `now` using only
+    /// the tokens already in the buckets; callers that process a batch
+    /// refill once up front ([`Self::refill`]) and then check every frame
+    /// without recomputing elapsed time.
+    fn try_consume_no_refill(&mut self, frame_len: usize, now: tokio::time::Instant) -> bool {
         let len = frame_len as f64;
         if self.packet_tokens >= 1.0 && self.byte_tokens >= len {
             self.packet_tokens -= 1.0;
@@ -408,6 +398,14 @@ impl ClientRateLimiter {
         false
     }
 
+    /// Admits one frame of `frame_len` bytes at instant `now` if both
+    /// buckets afford it; denied frames deduct nothing.
+    fn try_acquire_at(&mut self, frame_len: usize, now: tokio::time::Instant) -> bool {
+        self.refill(now);
+        self.try_consume_no_refill(frame_len, now)
+    }
+
+    #[allow(dead_code)]
     fn try_acquire(&mut self, frame_len: usize) -> bool {
         self.try_acquire_at(frame_len, tokio::time::Instant::now())
     }
@@ -456,6 +454,8 @@ async fn process_client_buf(
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
     rate_limiter: &mut ClientRateLimiter,
     peek_scratch: &mut Vec<u8>,
+    peeker: &mut FramePeeker,
+    now: tokio::time::Instant,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -474,6 +474,10 @@ async fn process_client_buf(
     let mut seg_start = 0usize;
     let mut dirty = false;
     let same_compression = client_compression == backend_compression;
+    // Refill once per batch, then every frame is a pure token check:
+    // refilling per frame would recompute elapsed time thousands of times
+    // for a batch of tiny frames.
+    rate_limiter.refill(now);
 
     if legacy_protocol && same_compression {
         // Rate-limited legacy fast path: only the contiguous admitted
@@ -485,7 +489,9 @@ async fn process_client_buf(
             peek_frame_status(&client_buf[consumed..], cfg.max_packet_size)
         {
             consumed += rel_end;
-            if forwarded_end == consumed - rel_end && rate_limiter.try_acquire(rel_end) {
+            if forwarded_end == consumed - rel_end
+                && rate_limiter.try_consume_no_refill(rel_end, now)
+            {
                 forwarded_end = consumed;
                 frames_forwarded += 1;
             }
@@ -523,7 +529,7 @@ async fn process_client_buf(
         let frame_end = consumed + rel_end;
         // Per-connection flood guard: excess frames are dropped (counted,
         // rarely logged inside the limiter), never disconnected on.
-        if !rate_limiter.try_acquire(rel_end) {
+        if !rate_limiter.try_consume_no_refill(rel_end, now) {
             // Dropping this frame breaks the contiguous verbatim
             // segment: stage the clean prefix, then drop as before.
             if !dirty {
@@ -545,10 +551,23 @@ async fn process_client_buf(
         // direct-write segment (staged into `out` only once dirty).
         if same_compression
             && !legacy_protocol
-            && let Some(peek_id) = peek_raw_frame_prefix_into(
+            && let Some(peek_id) = peeker.peek_id_and_prefix(
                 frame,
                 client_compression,
-                CLIENT_PEEK_PREFIX,
+                |id| {
+                    // Only IDs whose handler reads payload bytes need a
+                    // prefix; pure pass-through and ID-only checks get 0,
+                    // so most frames inflate just the ID VarInt.
+                    if id == ChatCommand::ID || id == SIGNED_CHAT_COMMAND_ID {
+                        CLIENT_PEEK_PREFIX
+                    } else if id == MovePlayerPos::ID || id == MovePlayerPosRot::ID {
+                        40 // x/y/z (and yaw/pitch) doubles/floats
+                    } else if id == KeepAliveServerbound::ID {
+                        16 // one i64 token
+                    } else {
+                        0
+                    }
+                },
                 peek_scratch,
             )
         {
@@ -624,7 +643,19 @@ async fn process_client_buf(
                     continue;
                 }
             }
-            if !CLIENT_INSPECTED_IDS.contains(&peek_id) {
+            if !matches!(
+                peek_id,
+                0x00 | 0x0E
+                    | MovePlayerPos::ID
+                    | MovePlayerPosRot::ID
+                    | LoginAcknowledged::ID
+                    // AcknowledgeFinishConfiguration::ID is also 0x03
+                    // (different wire state), already covered above.
+                    | ConfigurationAcknowledged::ID
+                    | ChatCommand::ID
+                    | KeepAliveServerbound::ID
+                    | SIGNED_CHAT_COMMAND_ID
+            ) {
                 if dirty {
                     out.extend_from_slice(frame);
                 }
@@ -787,8 +818,12 @@ async fn process_client_buf(
         } else {
             super::write_all_deadline(backend, out).await
         }
-    } else {
+    } else if consumed > seg_start {
+        // Never issue a 0-byte write: an empty segment has nothing to
+        // flush and would only add a syscall/deadline setup.
         super::write_all_deadline(backend, &client_buf[seg_start..consumed]).await
+    } else {
+        Ok(())
     };
     client_buf.advance(consumed);
     if write_res.is_err() {
@@ -1258,6 +1293,7 @@ async fn process_backend_buf(
     cfg: &ProxyConfig,
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
     peek_scratch: &mut Vec<u8>,
+    peeker: &mut FramePeeker,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -1327,10 +1363,20 @@ async fn process_backend_buf(
         // in a single inflate, reusing `peek_scratch`.
         if same_compression
             && !legacy_protocol
-            && let Some(peek_id) = peek_raw_frame_prefix_into(
+            && let Some(peek_id) = peeker.peek_id_and_prefix(
                 frame,
                 backend_compression,
-                BACKEND_PEEK_PREFIX,
+                |id| {
+                    // Channel peeks need a prefix; keepalive needs its i64
+                    // token; everything else is ID-only or fully decoded.
+                    if id == PlayClientboundPluginMessage::ID {
+                        BACKEND_PEEK_PREFIX
+                    } else if id == KeepAliveClientbound::ID {
+                        16
+                    } else {
+                        0
+                    }
+                },
                 peek_scratch,
             )
         {
@@ -1408,7 +1454,21 @@ async fn process_backend_buf(
                     && !cfg.seamless_restart)
                 || (peek_id == KeepAliveClientbound::ID
                     && protocol_version != rad_core::PROTOCOL_VERSION);
-            if dynamically_uninspected || !BACKEND_INSPECTED_IDS.contains(&peek_id) {
+            if dynamically_uninspected
+                || !matches!(
+                    peek_id,
+                    StartConfiguration::ID
+                        | FinishConfiguration::ID
+                        | ConfigClientboundPluginMessage::ID
+                        | SynchronizePlayerPosition::ID
+                        | DeclareCommands::ID
+                        | PlayClientboundPluginMessage::ID
+                        | PlayDisconnect::ID
+                        | ConfigurationDisconnect::ID
+                        | KeepAliveClientbound::ID
+                        | rad_core::packet::play::PlayLogin::ID
+                )
+            {
                 if dirty {
                     out.extend_from_slice(frame);
                 }
@@ -1738,8 +1798,11 @@ async fn process_backend_buf(
         } else {
             super::write_all_deadline(client, out).await
         }
-    } else {
+    } else if consumed > seg_start {
+        // Never issue a 0-byte write (see process_client_buf).
         super::write_all_deadline(client, &backend_buf[seg_start..consumed]).await
+    } else {
+        Ok(())
     };
     backend_buf.advance(consumed);
     if write_res.is_err() {

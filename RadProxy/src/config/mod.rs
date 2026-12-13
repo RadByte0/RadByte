@@ -425,7 +425,7 @@ fn default_read_timeout_ms() -> u64 {
 }
 
 fn default_compression_threshold() -> i32 {
-    -1
+    256
 }
 
 fn default_compression_level() -> i32 {
@@ -496,7 +496,7 @@ fn default_config_version() -> u32 {
 impl Default for ProxyConfigFile {
     fn default() -> Self {
         let mut servers = HashMap::new();
-        servers.insert("server".into(), "0.0.0.0:25565".into());
+        servers.insert("server".into(), "127.0.0.1:25566".into());
 
         Self {
             config_version: CONFIG_VERSION,
@@ -729,7 +729,7 @@ pub struct ProxyConfig {
     pub prevent_client_proxy_connections: bool,
     /// Advertise Forge `FML` modinfo in Status Ping responses.
     pub announce_forge: bool,
-    /// Packet compression threshold in bytes (`-1` = disabled).
+    /// Packet compression threshold in bytes (`256` default, `-1` = disabled).
     pub compression_threshold: i32,
     /// Zlib compression level (`-1` = default, `0..=9`).
     pub compression_level: i32,
@@ -1506,7 +1506,7 @@ query_show_plugins = {query_show_plugins}
 handshake_timeout_ms = {handshake_timeout_ms}
 connect_timeout_ms = {connect_timeout_ms}
 read_timeout_ms = {read_timeout_ms}        # Idle read timeout in Play/Config (0 = disabled)
-compression_threshold = {compression_threshold}  # -1 = inherit from backend
+compression_threshold = {compression_threshold}  # 256 = default; -1 = inherit from backend
 compression_level = {compression_level}          # -1 = default, 0..=9
 max_packet_size = {max_packet_size}
 "#,

@@ -12,13 +12,32 @@ pub mod http;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Aligns a hot counter to its own cache line so adjacent counters
+/// updated from different threads do not share one (false sharing).
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 // Declare each event once so the live counter and exported reading stay aligned.
 macro_rules! counter_schema {
-    ($($field:ident => $description:literal),+ $(,)?) => {
+    (@counter_ty) => { AtomicU64 };
+    (@counter_ty padded) => { CachePadded<AtomicU64> };
+    ($($field:ident => $description:literal $(@ $padded:ident)?),+ $(,)?) => {
         /// Independently updated event totals belonging to one proxy instance.
         #[derive(Debug, Default)]
         pub struct ProxyMetrics {
-            $(#[doc = $description] pub $field: AtomicU64,)+
+            $(
+                #[doc = $description]
+                pub $field: counter_schema!(@counter_ty $($padded)?),
+            )+
         }
 
         /// Observed totals. Individual reads are atomic; the whole set is not a transaction.
@@ -43,10 +62,10 @@ counter_schema! {
     blocked_by_radon => "Rejected connections attributed to extensions.",
     status_pings => "Handled server-list requests.",
     server_switches => "Completed changes of backend server.",
-    bytes_in => "Total inbound bytes forwarded.",
-    bytes_out => "Total outbound bytes forwarded.",
-    packets_in => "Total inbound packets forwarded.",
-    packets_out => "Total outbound packets forwarded.",
+    bytes_in => "Total inbound bytes forwarded." @padded,
+    bytes_out => "Total outbound bytes forwarded." @padded,
+    packets_in => "Total inbound packets forwarded." @padded,
+    packets_out => "Total outbound packets forwarded." @padded,
     held_sessions => "Currently held sessions awaiting backend recovery.",
     rtt_sum_ms => "Cumulative KeepAlive RTT samples in milliseconds.",
     rtt_samples => "Total KeepAlive RTT samples recorded.",

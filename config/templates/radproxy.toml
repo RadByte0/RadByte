@@ -26,7 +26,7 @@ radonfigs_dir = "radonfigs"
 handshake_timeout_ms = 1500
 connect_timeout_ms = 1500
 read_timeout_ms = 30000
-compression_threshold = -1
+compression_threshold = 256
 compression_level = -1
 max_packet_size = 2097152
 

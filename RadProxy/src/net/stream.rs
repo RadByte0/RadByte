@@ -194,11 +194,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         // (previous write abandoned via timeout-cancel) is then
         // encrypted and sent normally instead of being swallowed.
         if this.pending_off < this.pending.len() {
-            let is_retry = total == this.pending_total
-                && plaintext_hash(std::iter::once(buf)) == this.pending_hash;
+            // Retained batch identity, saved before draining: a completed
+            // drain clears it. The plaintext hash of the caller's buffer
+            // is only computed after the drain finishes (retry check), not
+            // on entry, so a still-Pending drain costs no hashing.
+            let pending_total = this.pending_total;
+            let pending_hash = this.pending_hash;
             match this.poll_drain_pending(cx) {
                 Poll::Ready(Ok(())) => {
-                    if is_retry {
+                    if total == pending_total
+                        && plaintext_hash(std::iter::once(buf)) == pending_hash
+                    {
                         return Poll::Ready(Ok(total));
                     }
                 }
@@ -208,8 +214,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         }
         this.pending.clear();
         this.pending_off = 0;
-        this.pending_total = total;
-        this.pending_hash = plaintext_hash(std::iter::once(buf));
         this.pending.extend_from_slice(buf);
         {
             let cipher = this.cipher.as_mut().expect("checked above");
@@ -218,7 +222,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         match this.poll_drain_pending(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                // Only now is the identity needed: the next poll may retry
+                // this same buffer, and it must be acked without resending.
+                this.pending_total = total;
+                this.pending_hash = plaintext_hash(std::iter::once(buf));
+                Poll::Pending
+            }
         }
     }
 
@@ -257,13 +267,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             return Poll::Ready(Ok(0));
         }
         // Pending at entry: earlier call not yet acknowledged; drain
-        // its encrypted bytes first (caller re-presents nothing).
+        // its encrypted bytes first (caller re-presents nothing). The
+        // retry hash is only computed once the drain completes, never on
+        // entry (a still-Pending drain costs no hashing).
         if this.pending_off < this.pending.len() {
-            let is_retry = total == this.pending_total
-                && plaintext_hash(bufs.iter().map(|b| &**b)) == this.pending_hash;
+            let pending_total = this.pending_total;
+            let pending_hash = this.pending_hash;
             match this.poll_drain_pending(cx) {
                 Poll::Ready(Ok(())) => {
-                    if is_retry {
+                    if total == pending_total
+                        && plaintext_hash(bufs.iter().map(|b| &**b)) == pending_hash
+                    {
                         return Poll::Ready(Ok(total));
                     }
                 }
@@ -276,8 +290,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         // and every retry re-copied/re-encrypted the whole batch).
         this.pending.clear();
         this.pending_off = 0;
-        this.pending_total = total;
-        this.pending_hash = plaintext_hash(bufs.iter().map(|b| &**b));
         for buf in bufs {
             this.pending.extend_from_slice(buf);
         }
@@ -288,7 +300,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         match this.poll_drain_pending(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(total)),
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                // Identity is only needed for a future retry of this batch.
+                this.pending_total = total;
+                this.pending_hash = plaintext_hash(bufs.iter().map(|b| &**b));
+                Poll::Pending
+            }
         }
     }
 
