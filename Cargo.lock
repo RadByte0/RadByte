@@ -1263,13 +1263,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "rad-api"
-version = "0.17.0"
-dependencies = [
- "rad-core",
-]
-
-[[package]]
 name = "rad-core"
 version = "0.17.0"
 dependencies = [
@@ -1284,6 +1277,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "libloading",
+ "radon-abi",
  "reqwest",
  "serde",
  "serde_json",
@@ -1303,8 +1297,8 @@ dependencies = [
  "bytes",
  "libloading",
  "mimalloc",
- "rad-api",
  "rad-core",
+ "radon-abi",
  "reqwest",
  "serde",
  "serde_json",
@@ -1329,7 +1323,6 @@ dependencies = [
  "libloading",
  "mimalloc",
  "parking_lot",
- "rad-api",
  "rad-core",
  "radon-abi",
  "rand 0.8.8",
@@ -1399,9 +1392,9 @@ dependencies = [
  "flate2",
  "mimalloc",
  "parking_lot",
- "rad-api",
  "rad-core",
  "rad-version",
+ "radon-abi",
  "rayon",
  "reqwest",
  "rustc-hash",
@@ -1427,6 +1420,9 @@ dependencies = [
 [[package]]
 name = "radon-abi"
 version = "0.17.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "rand"

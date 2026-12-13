@@ -597,7 +597,7 @@ fn verify_pre_staged_update() -> Result<(), String> {
     let Some(tag) = rad_core::auto_update::staged_binary_update_tag() else {
         return Err("staged update has no recorded tag; refusing unverified apply".into());
     };
-    let (target, _, _) = rad_core::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let (target, _, _) = rad_core::auto_update::target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let asset = format!("rad-proxy-{target}{exe_ext}");
     let repo = option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte");

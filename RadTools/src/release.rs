@@ -88,15 +88,6 @@ pub fn stage(target: &str, build: &Path, out: &Path) -> Result<(), String> {
         format!("{library}{ext}"),
         format!("rad-version-26.3-{target}{ext}"),
     ));
-    let api_lib = if library.starts_with("lib") {
-        "librad_api"
-    } else {
-        "rad_api"
-    };
-    files.push((
-        format!("{api_lib}{ext}"),
-        format!("rad-api-v1-{target}{ext}"),
-    ));
     for (src, _) in &files {
         if !build.join(src).is_file() {
             return Err(format!(
@@ -185,7 +176,6 @@ mod tests {
             "rad-proxy.exe",
             "rad-limbo.exe",
             "rad_version_26_3.dll",
-            "rad_api.dll",
         ] {
             std::fs::write(build.join(f), b"bin").unwrap();
         }
@@ -195,7 +185,6 @@ mod tests {
             out.join("rad-version-26.3-x86_64-pc-windows-msvc.dll")
                 .is_file()
         );
-        assert!(out.join("rad-api-v1-x86_64-pc-windows-msvc.dll").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

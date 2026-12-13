@@ -1,6 +1,5 @@
 //! Shared application utilities: CLI, errors, text components, and Radon manifests.
 
-pub mod api_runtime;
 pub mod auto_update;
 pub mod cli;
 pub mod console_ui;

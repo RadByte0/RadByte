@@ -46,8 +46,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::radon::{ServerCommandAction, ServerEventResult, ServerPlayerContext};
 use bytes::{BufMut, Bytes, BytesMut};
-use rad_api::v1::{ServerCommandAction, ServerEventResult, ServerPlayerContext};
 use rad_core::MINECRAFT_VERSION;
 use rad_core::codec::{
     CompressionConfig, DEFAULT_MAX_PACKET_SIZE, decode_frame_with_compression,
@@ -581,7 +581,7 @@ pub struct ServerState {
     pub vehicles: RwLock<FxHashMap<i32, crate::gameplay::vehicles_bosses::VehicleState>>,
     /// Live boss states keyed by entity ID.
     pub bosses: RwLock<FxHashMap<i32, crate::gameplay::vehicles_bosses::BossState>>,
-    /// Registered native and WASM server radons (`RadAPI v3`).
+    /// Registered native and WASM server radons.
     pub radons: RwLock<ServerRadonManager>,
     /// Loaded runtime crafting recipes (`<world_dir>/datapacks/recipes/*.json`).
     ///

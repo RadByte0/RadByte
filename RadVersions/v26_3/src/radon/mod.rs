@@ -5,8 +5,157 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rad_api::v1::wasm::{ACTION_ALLOW, ACTION_CANCEL};
-use rad_api::v1::{ServerCommandAction, ServerEventResult, ServerPlayerContext, ServerRadon};
+use radon_abi::wasm::{ACTION_ALLOW, ACTION_CANCEL};
+
+// `ServerRadon`/`ServerPlayerContext`/`ServerCommandAction`/
+// `ServerEventResult` moved here from the former `RadAPI` crate
+// (`v1/mod.rs`) in Stage 1b of the RadON consolidation; they are
+// `RadServer`-host-specific, so they live with this version-library
+// host instead of the zero-dependency `radon-abi` crate. They stay
+// `pub` in this module so `crate::radon::{...}` usages are unchanged.
+
+/// Decision returned by a cancellable `RadServer` event hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerEventResult {
+    /// Allow the action to proceed normally.
+    Allow,
+    /// Cancel the action.
+    Cancel,
+}
+
+/// Snapshot of a player passed to [`ServerRadon`] hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerPlayerContext {
+    /// Server-assigned entity ID.
+    pub entity_id: i32,
+    /// Player username.
+    pub username: String,
+    /// World X coordinate.
+    pub x: f64,
+    /// World Y coordinate.
+    pub y: f64,
+    /// World Z coordinate.
+    pub z: f64,
+    /// Current health (`0.0..=20.0`).
+    pub hp: f32,
+}
+
+/// Imperative server manipulation action requested by a [`ServerRadon`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerCommandAction {
+    /// Broadcast a system chat message to all players.
+    BroadcastChat(String),
+    /// Send a system chat message to a specific player.
+    SendMessage {
+        /// Target player entity ID.
+        entity_id: i32,
+        /// Message text.
+        message: String,
+    },
+    /// Teleport a player to `(x, y, z)`.
+    TeleportPlayer {
+        /// Target player entity ID.
+        entity_id: i32,
+        /// Target X coordinate.
+        x: f64,
+        /// Target Y coordinate.
+        y: f64,
+        /// Target Z coordinate.
+        z: f64,
+    },
+    /// Set a block in the world.
+    SetBlock {
+        /// Block X coordinate.
+        x: i32,
+        /// Block Y coordinate.
+        y: i32,
+        /// Block Z coordinate.
+        z: i32,
+        /// Block state ID.
+        state_id: u16,
+    },
+    /// Disconnect a player with a reason.
+    KickPlayer {
+        /// Target player entity ID.
+        entity_id: i32,
+        /// Disconnect reason.
+        reason: String,
+    },
+}
+
+/// Trait implemented by native `RadServer` extensions (Radons).
+pub trait ServerRadon: Send + Sync {
+    /// Unique radon name.
+    fn name(&self) -> &str;
+
+    /// Radon version string.
+    fn version(&self) -> &str;
+
+    /// Called when a player finishes joining `RadServer`.
+    fn on_player_join(
+        &self,
+        _player: &ServerPlayerContext,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) {
+    }
+
+    /// Called when a player disconnects from `RadServer`.
+    fn on_player_quit(
+        &self,
+        _player: &ServerPlayerContext,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) {
+    }
+
+    /// Called when a player sends a chat message.
+    fn on_player_chat(
+        &self,
+        _player: &ServerPlayerContext,
+        _message: &str,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        ServerEventResult::Allow
+    }
+
+    /// Called before a player breaks a block at `(x, y, z)`.
+    fn on_block_break(
+        &self,
+        _player: &ServerPlayerContext,
+        _x: i32,
+        _y: i32,
+        _z: i32,
+        _state_id: u16,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        ServerEventResult::Allow
+    }
+
+    /// Called before a player places a block at `(x, y, z)`.
+    fn on_block_place(
+        &self,
+        _player: &ServerPlayerContext,
+        _x: i32,
+        _y: i32,
+        _z: i32,
+        _state_id: u16,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        ServerEventResult::Allow
+    }
+
+    /// Called before a player takes damage.
+    fn on_player_damage(
+        &self,
+        _player: &ServerPlayerContext,
+        _amount: f32,
+        _actions: &mut Vec<ServerCommandAction>,
+    ) -> ServerEventResult {
+        ServerEventResult::Allow
+    }
+
+    /// Called once per server tick (`20 TPS`).
+    fn on_server_tick(&self, _tick: u64, _actions: &mut Vec<ServerCommandAction>) {}
+}
 use rad_core::wasm_host::{
     WasmLimits, read_guest_str, wall_clock_deadline_exceeded, write_guest_str,
 };

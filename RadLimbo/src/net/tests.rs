@@ -315,7 +315,7 @@ fn prebaked_chunk_cache_stores_and_reuses_encoded_chunks() {
 fn limbo_radon_gate_blocks_until_authenticated() {
     assert_eq!(
         LimboRadonGate::capabilities(),
-        rad_api::v1::capabilities::LIMBO
+        radon_abi::capabilities::LIMBO
     );
     let gate = LimboRadonGate::default();
     assert!(!gate.is_authenticated("PI3AHUHA"));

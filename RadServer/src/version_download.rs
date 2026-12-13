@@ -61,7 +61,7 @@ pub fn install_missing(package: &LoadedVersionPackage) -> Result<(), String> {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
         .ok_or("automatic library installation is available only in tagged release builds")?;
-    let (target, _, ext) = rad_core::api_runtime::api_target_info()
+    let (target, _, ext) = rad_core::auto_update::target_info()
         .map_err(|_| "unsupported platform for automatic library installation".to_owned())?;
     let asset = format!("rad-version-{game_version}-{target}.{ext}");
     let repository = option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte");

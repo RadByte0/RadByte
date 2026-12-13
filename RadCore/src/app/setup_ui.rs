@@ -26,8 +26,6 @@ pub struct AutoUpdateMenu {
     pub interval_buf: String,
     /// Current auto-update settings state.
     pub settings: AutoUpdateSettings,
-    /// Whether to show the `Update RadAPI` toggle.
-    pub include_radapi: bool,
     /// Whether to show the `Update versions` toggle.
     pub include_versions: bool,
     /// Label column width for aligning with surrounding rows.
@@ -37,12 +35,7 @@ pub struct AutoUpdateMenu {
 impl AutoUpdateMenu {
     /// Creates an `AutoUpdateMenu` initialized from `cfg_path`.
     #[must_use]
-    pub fn load(
-        cfg_path: &Path,
-        include_radapi: bool,
-        include_versions: bool,
-        label_width: usize,
-    ) -> Self {
+    pub fn load(cfg_path: &Path, include_versions: bool, label_width: usize) -> Self {
         let settings = load_auto_update_settings(cfg_path);
         Self {
             open: false,
@@ -51,14 +44,13 @@ impl AutoUpdateMenu {
             editing_interval: false,
             interval_buf: settings.interval_minutes.to_string(),
             settings,
-            include_radapi,
             include_versions,
             label_width,
         }
     }
 
     fn item_count(&self) -> usize {
-        3 + usize::from(self.include_radapi) + usize::from(self.include_versions)
+        3 + usize::from(self.include_versions)
     }
 
     /// Renders the main Auto-update row.
@@ -112,20 +104,10 @@ impl AutoUpdateMenu {
             "Check Radons (GH):",
             checkbox(self.settings.radons)
         )));
-        let mut idx = 3usize;
-        if self.include_radapi {
-            out.push_str(&line_fn(&format!(
-                "   {} \x1b[1;37m{:<sw$}\x1b[0m {}",
-                sub_mark(idx),
-                "Update RadAPI:",
-                checkbox(self.settings.radapi)
-            )));
-            idx += 1;
-        }
         if self.include_versions {
             out.push_str(&line_fn(&format!(
                 "   {} \x1b[1;37m{:<sw$}\x1b[0m {}",
-                sub_mark(idx),
+                sub_mark(3),
                 "Update versions:",
                 checkbox(self.settings.versions)
             )));
@@ -229,8 +211,7 @@ impl AutoUpdateMenu {
             }
             1 => self.settings.launcher = !self.settings.launcher,
             2 => self.settings.radons = !self.settings.radons,
-            3 if self.include_radapi => self.settings.radapi = !self.settings.radapi,
-            idx if self.include_versions && idx == 3 + usize::from(self.include_radapi) => {
+            3 if self.include_versions => {
                 self.settings.versions = !self.settings.versions;
             }
             _ => {}
@@ -275,7 +256,7 @@ pub fn ensure_proxy_setup(cfg_path: &Path) -> Result<(), String> {
     let mut fwd_idx = 0usize;
     let mut fwd_open = false;
     let rad_cfg_path = rad_properties_path_for(cfg_path);
-    let mut auto_menu = AutoUpdateMenu::load(&rad_cfg_path, true, false, 17);
+    let mut auto_menu = AutoUpdateMenu::load(&rad_cfg_path, false, 17);
     let mut focused = 0usize; // 0=ip, 1=port, 2=backend, 3=fwd, 4=auto_update, 5=save
     let mut editing: Option<usize> = None;
 
@@ -451,7 +432,7 @@ pub fn ensure_limbo_setup(cfg_path: &Path) -> Result<(), String> {
     let mut fwd_idx = 0usize;
     let mut fwd_open = false;
     let rad_cfg_path = rad_properties_path_for(cfg_path);
-    let mut auto_menu = AutoUpdateMenu::load(&rad_cfg_path, false, false, 17);
+    let mut auto_menu = AutoUpdateMenu::load(&rad_cfg_path, false, 17);
     let mut focused = 0usize; // 0=ip, 1=port, 2=fwd, 3=auto_update, 4=save
     let mut editing: Option<usize> = None;
 

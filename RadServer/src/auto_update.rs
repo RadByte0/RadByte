@@ -1,15 +1,14 @@
-//! Automatic startup updater for `RadServer`, version modules, and `RadAPI` runtimes.
+//! Automatic startup updater for `RadServer` and version modules.
 
 use std::path::Path;
 use std::time::Duration;
 
-use rad_core::api_runtime::{api_library_filename, api_release_asset_name, api_target_info};
 use rad_core::app::auto_update::is_auto_update_radons_enabled;
 use rad_core::auto_update::{
     apply_staged_binary_and_restart, check_and_update_radons, cleanup_old_binary,
     cleanup_stale_staged_update, fetch_latest_release_tag, format_newer_version_notice,
-    is_auto_update_enabled, is_auto_update_launcher_enabled, is_auto_update_radapi_enabled,
-    is_auto_update_versions_enabled, spawn_launcher_update_watcher,
+    is_auto_update_enabled, is_auto_update_launcher_enabled, is_auto_update_versions_enabled,
+    spawn_launcher_update_watcher, target_info,
 };
 use rad_core::version_package::LoadedVersionPackage;
 
@@ -17,7 +16,7 @@ fn release_repo() -> &'static str {
     option_env!("RADBYTE_RELEASE_REPOSITORY").unwrap_or("RadByte0/RadByte")
 }
 
-/// Checks GitHub Releases for newer launcher, version library, and `RadAPI` updates when enabled.
+/// Checks GitHub Releases for newer launcher and version library updates when enabled.
 pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &Path) {
     cleanup_old_binary();
     cleanup_stale_staged_update(env!("CARGO_PKG_VERSION"));
@@ -25,7 +24,7 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
     if !is_auto_update_enabled(cfg_path) {
         return;
     }
-    let Ok((target, _, lib_ext)) = api_target_info() else {
+    let Ok((target, _, lib_ext)) = target_info() else {
         return;
     };
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
@@ -174,46 +173,6 @@ pub fn run_startup_auto_update(cfg_path: &Path, work_dir: &Path, versions_dir: &
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "version library download failed; keeping previous library");
-                }
-            }
-        }
-    }
-
-    // Update installed RadAPI runtime (`apis/v1/`) if present.
-    let api_dir = work_dir.join("apis").join("v1");
-    let api_tag_marker = api_dir.join(".release_tag");
-    let current_api_tag = std::fs::read_to_string(&api_tag_marker).unwrap_or_default();
-    if is_auto_update_radapi_enabled(cfg_path)
-        && api_dir.is_dir()
-        // §4.3 anti-downgrade: strictly newer tags only.
-        && should_update_to_tag(current_api_tag.trim(), latest_tag.trim())
-        && let (Ok(asset), Ok(local_name)) = (api_release_asset_name(1), api_library_filename(1))
-    {
-        let url = format!("https://github.com/{repo}/releases/download/{latest_tag}/{asset}");
-        if let Ok(resp) = dl_client
-            .get(&url)
-            .send()
-            .and_then(|r| r.error_for_status())
-        {
-            let dest = api_dir.join(local_name);
-            // §1.3, mirroring RadProxy: stage, verify, then rename —
-            // a checksum failure leaves the previous runtime untouched.
-            let staging = dest.with_extension("download");
-            if stream_reader_to_file(resp, &staging, 32 * 1024 * 1024, false).is_ok() {
-                match verify_staged_binary_checksum(&dl_client, &url, &staging) {
-                    Ok(()) => match std::fs::rename(&staging, &dest) {
-                        Ok(()) => {
-                            let _ = std::fs::write(&api_tag_marker, &latest_tag);
-                            tracing::info!(tag = %latest_tag, "auto-updated RadAPI v1 runtime");
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&staging);
-                            tracing::warn!(error = %e, "failed to install verified RadAPI runtime");
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!(error = %e, "RadAPI runtime checksum verification failed; keeping previous runtime");
-                    }
                 }
             }
         }
@@ -390,7 +349,7 @@ pub fn stage_version_library_update(
     versions_dir: &Path,
     version_manifest: &LoadedVersionPackage,
 ) -> Result<bool, String> {
-    let Ok((target, _, lib_ext)) = api_target_info() else {
+    let Ok((target, _, lib_ext)) = target_info() else {
         return Err("unsupported platform for update".into());
     };
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
@@ -666,8 +625,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tag_gate_rejects_downgrade_for_version_and_radapi_updates() {
-        // §4.3: version DLL and RadAPI triggers use the strict gate.
+    fn tag_gate_rejects_downgrade_for_version_updates() {
+        // §4.3: version DLL triggers use the strict gate.
         assert!(should_update_to_tag("v0.7.18", "v0.7.20"));
         assert!(!should_update_to_tag("v0.7.20", "v0.7.18"));
         assert!(!should_update_to_tag("v0.7.20", "v0.7.20"));

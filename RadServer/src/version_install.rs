@@ -505,7 +505,7 @@ fn prompt_interactive_tui_setup(work_dir: &Path) -> Result<ConsoleSetupChoice, S
     };
     let cfg_path = work_dir.join("rad.properties");
     let eula_path = work_dir.join("eula.txt");
-    let mut auto_menu = rad_core::setup_ui::AutoUpdateMenu::load(&cfg_path, true, true, 22);
+    let mut auto_menu = rad_core::setup_ui::AutoUpdateMenu::load(&cfg_path, true, 22);
     let mut eula_ok =
         is_eula_file_accepted(&eula_path) || std::env::args().skip(1).any(|a| a == "--accept-eula");
     let mut show_older = false;

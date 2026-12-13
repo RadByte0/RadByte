@@ -18,7 +18,7 @@ flate2 = { workspace = true }
 mimalloc = { workspace = true }
 parking_lot.workspace = true
 rustc-hash.workspace = true
-rad-api = { path = "../../RadAPI", features = ["v1"] }
+radon-abi = { path = "../../RadON/abi" }
 rad-core = { path = "../../RadCore", default-features = false, features = ["updater"] }
 rad-version = { path = "../common", default-features = false }
 serde = { workspace = true }

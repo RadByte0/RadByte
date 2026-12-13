@@ -2,7 +2,6 @@
 
 #![warn(missing_docs)]
 
-mod api_install;
 mod auto_update;
 mod logic_watch;
 mod version_download;
@@ -151,18 +150,6 @@ fn main() {
                 exit_with_pause(1);
             }
         });
-
-    let _api_library = match api_install::ensure_api_installed_if_needed(work_dir, 1) {
-        Ok(Some(lib)) => {
-            info!(api_version = 1, "loaded on-demand RadAPI runtime");
-            Some(lib)
-        }
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(error = %e, api_version = 1, "RadAPI runtime unavailable; continuing with built-in API");
-            None
-        }
-    };
 
     auto_update::spawn_background_watcher(rad_cfg_path.clone());
 

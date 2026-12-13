@@ -917,7 +917,7 @@ impl PrebakedChunkCache {
     }
 }
 
-/// `RadAPI` v1 gate allowing a Radon to hold movement/chat until a player authenticates.
+/// Radon gate allowing a Radon to hold movement/chat until a player authenticates.
 #[derive(Debug, Default)]
 #[allow(dead_code)]
 pub struct LimboRadonGate {
@@ -926,10 +926,10 @@ pub struct LimboRadonGate {
 
 #[allow(dead_code)]
 impl LimboRadonGate {
-    /// Returns the `RadAPI` v1 capability bitmask for `RadLimbo`.
+    /// Returns the RadON capability bitmask for `RadLimbo`.
     #[must_use]
     pub const fn capabilities() -> u32 {
-        rad_api::v1::capabilities::LIMBO
+        radon_abi::capabilities::LIMBO
     }
 
     /// Marks `username` as authenticated, allowing movement and chat.

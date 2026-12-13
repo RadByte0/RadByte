@@ -7,16 +7,70 @@
 //! - Declarative `*.toml` manifests (e.g. hostname-based backend routing).
 //! - Native Rust implementations of [`ProxyRadon`].
 
-mod api_runtime;
-
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use rad_api::v1::API_VERSION;
-pub use rad_api::v1::{ProxyRadon, RadonAction, RadonContext};
+use radon_abi::v1::API_VERSION;
+
+// `ProxyRadon`/`RadonAction`/`RadonContext` moved here from the former
+// `RadAPI` crate (`v1::proxy_types`) in Stage 1b of the RadON
+// consolidation: they depend on `rad-core` packet types, so the
+// zero-dependency `radon-abi` crate cannot host them. Kept `pub` in this
+// module so `crate::radon::{ProxyRadon, RadonAction, RadonContext}`
+// usages (proxy/mod.rs, login.rs) are unchanged.
+
+/// Decision returned by a [`ProxyRadon`] hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RadonAction {
+    /// Allow processing to continue normally.
+    Continue,
+    /// Reject/disconnect the client with a formatted reason.
+    Deny(TextComponent),
+    /// Override the target backend address for this connection.
+    RouteTo(SocketAddr),
+}
+
+/// Shared read-only context passed to radon hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct RadonContext {
+    /// Client socket address.
+    pub peer_addr: SocketAddr,
+    /// Current online player count on the proxy.
+    pub online_players: i32,
+}
+
+/// Trait implemented by all `RadProxy` radons.
+pub trait ProxyRadon: Send + Sync {
+    /// Unique radon name.
+    fn name(&self) -> &str;
+
+    /// Radon version string.
+    fn version(&self) -> &str;
+
+    /// Called once when the radon is enabled.
+    fn on_enable(&self) {}
+
+    /// Called when a client sends a `Handshake` packet.
+    fn on_handshake(&self, _ctx: RadonContext, _handshake: &Handshake) -> RadonAction {
+        RadonAction::Continue
+    }
+
+    /// Called when a client sends a `LoginStart` packet.
+    fn on_login(
+        &self,
+        _ctx: RadonContext,
+        _handshake: &Handshake,
+        _login: &LoginStart,
+    ) -> RadonAction {
+        RadonAction::Continue
+    }
+
+    /// Called once when the radon is disabled on shutdown or reload.
+    fn on_disable(&self) {}
+}
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::login::LoginStart;
 use rad_core::prelude::*;
@@ -392,15 +446,6 @@ impl RadonManager {
         radonfigs_dir: impl AsRef<Path>,
     ) -> Result<()> {
         let radons_path = radons_dir.as_ref();
-        let base_dir = radons_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Err(err) =
-            api_runtime::ensure_api_installed_if_needed(base_dir, radons_path, API_VERSION)
-        {
-            warn!(error = %err, api_version = API_VERSION, "RadAPI runtime unavailable; continuing with built-in API");
-        }
         self.load_radonfigs(radonfigs_dir)?;
         self.load_from_dir(radons_path)
     }
@@ -530,7 +575,7 @@ impl RadonManager {
                         id = %manifest.id,
                         found_api = manifest.api_version,
                         supported_api = API_VERSION,
-                        "radon manifest targets a newer RadAPI version"
+                        "radon manifest targets a newer host API version"
                     );
                 }
                 info!(

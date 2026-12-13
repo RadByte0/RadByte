@@ -12,6 +12,7 @@ updater = ["dep:reqwest", "dep:tracing"]
 
 [dependencies]
 libloading = { workspace = true }
+radon-abi = { path = "../RadON/abi" }
 aes.workspace = true
 arc-swap.workspace = true
 base64.workspace = true

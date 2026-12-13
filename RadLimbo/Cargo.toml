@@ -13,7 +13,7 @@ arc-swap = { workspace = true }
 bytes = { workspace = true }
 libloading = { workspace = true }
 mimalloc = { workspace = true }
-rad-api = { path = "../RadAPI" }
+radon-abi = { path = "../RadON/abi" }
 rad-core = { path = "../RadCore", default-features = false, features = ["updater"] }
 reqwest = { workspace = true, features = ["blocking"] }
 serde = { workspace = true }

@@ -822,7 +822,7 @@ fn try_stage_update(state: &ServerState) -> Result<bool, String> {
     };
 
     let repo = "RadByte0/RadByte";
-    let (target, _, lib_ext) = rad_core::api_runtime::api_target_info().map_err(|e| {
+    let (target, _, lib_ext) = rad_core::auto_update::target_info().map_err(|e| {
         tracing::warn!("unsupported platform for update: {e}");
         e.to_string()
     })?;

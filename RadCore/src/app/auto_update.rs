@@ -1,4 +1,4 @@
-//! Cross-platform auto-update helpers for RadByte launchers, version modules, and `RadAPI` runtimes.
+//! Cross-platform auto-update helpers for RadByte launchers and version modules.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -183,6 +183,32 @@ fn is_falsy(val: &str) -> bool {
     )
 }
 
+/// Returns `(rust_target, library_prefix, shared_ext)` for the current OS and architecture.
+///
+/// Rehomed here from the deleted `app::api_runtime` module (Stage 1b):
+/// launchers and version-library downloads use it to build release
+/// asset names. The RadAPI-specific helpers that lived alongside it
+/// (`api_library_filename`, `api_release_asset_name`,
+/// `resolve_api_library_path`, `has_radons_in_dir`) were removed with
+/// the RadAPI download/install logic.
+pub fn target_info() -> Result<(&'static str, &'static str, &'static str), String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok(("x86_64-pc-windows-msvc", "", "dll")),
+        ("windows", "aarch64") => Ok(("aarch64-pc-windows-msvc", "", "dll")),
+        ("linux", "x86_64") if cfg!(target_env = "musl") => {
+            Ok(("x86_64-unknown-linux-musl", "lib", "so"))
+        }
+        ("linux", "aarch64") if cfg!(target_env = "musl") => {
+            Ok(("aarch64-unknown-linux-musl", "lib", "so"))
+        }
+        ("linux", "x86_64") => Ok(("x86_64-unknown-linux-gnu", "lib", "so")),
+        ("linux", "aarch64") => Ok(("aarch64-unknown-linux-gnu", "lib", "so")),
+        ("macos", "x86_64") => Ok(("x86_64-apple-darwin", "lib", "dylib")),
+        ("macos", "aarch64") => Ok(("aarch64-apple-darwin", "lib", "dylib")),
+        (os, arch) => Err(format!("Unsupported platform: {os}/{arch}")),
+    }
+}
+
 /// Default background update check interval in minutes.
 pub const DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES: u64 = 30;
 /// Minimum allowed background update check interval in minutes.
@@ -205,8 +231,6 @@ pub struct AutoUpdateSettings {
     pub interval_minutes: u64,
     /// Self-update launcher executable (`auto-update-launcher`).
     pub launcher: bool,
-    /// Update `RadAPI` runtime (`auto-update-radapi`).
-    pub radapi: bool,
     /// Update installed Minecraft version module (`auto-update-versions`).
     pub versions: bool,
     /// Check Radons in `radons/` that declare a GitHub repo (`auto-update-radons`).
@@ -225,7 +249,6 @@ impl Default for AutoUpdateSettings {
             enabled: true,
             interval_minutes: DEFAULT_AUTO_UPDATE_INTERVAL_MINUTES,
             launcher: true,
-            radapi: true,
             versions: true,
             radons: true,
             auto_restart: true,
@@ -401,10 +424,6 @@ fn section_for_rad_key(key: &str) -> Option<(&'static str, &'static str)> {
             SECTION_COMPONENTS,
             "# Self-update launcher executable (true | false)",
         )),
-        "auto-update-radapi" => Some((
-            SECTION_COMPONENTS,
-            "# Update RadAPI shared runtime (true | false)",
-        )),
         "auto-update-versions" => Some((
             SECTION_COMPONENTS,
             "# Update Minecraft version packages (true | false)",
@@ -541,7 +560,7 @@ fn write_properties(cfg_path: &Path, pairs: &[(&str, String)]) -> std::io::Resul
     upsert_rad_properties(cfg_path, pairs)
 }
 
-/// Returns `true` when auto-updating launcher, versions, and `RadAPI` is enabled.
+/// Returns `true` when auto-updating launcher and versions is enabled.
 #[must_use]
 pub fn is_auto_update_enabled(cfg_path: &Path) -> bool {
     for arg in std::env::args_os().skip(1) {
@@ -593,12 +612,6 @@ pub fn is_auto_update_launcher_enabled(cfg_path: &Path) -> bool {
     read_bool_property(cfg_path, "auto-update-launcher", true)
 }
 
-/// Returns `true` when `RadAPI` runtime updates are enabled.
-#[must_use]
-pub fn is_auto_update_radapi_enabled(cfg_path: &Path) -> bool {
-    read_bool_property(cfg_path, "auto-update-radapi", true)
-}
-
 /// Returns `true` when Minecraft version module updates are enabled.
 #[must_use]
 pub fn is_auto_update_versions_enabled(cfg_path: &Path) -> bool {
@@ -642,7 +655,6 @@ pub fn load_auto_update_settings(cfg_path: &Path) -> AutoUpdateSettings {
         enabled: is_auto_update_enabled(cfg_path),
         interval_minutes: get_auto_update_interval_minutes(cfg_path),
         launcher: is_auto_update_launcher_enabled(cfg_path),
-        radapi: is_auto_update_radapi_enabled(cfg_path),
         versions: is_auto_update_versions_enabled(cfg_path),
         radons: is_auto_update_radons_enabled(cfg_path),
         auto_restart: is_auto_update_auto_restart_enabled(cfg_path),
@@ -668,7 +680,6 @@ pub fn save_auto_update_settings(
             ("auto-update", b(settings.enabled)),
             ("auto-update-interval-minutes", interval.to_string()),
             ("auto-update-launcher", b(settings.launcher)),
-            ("auto-update-radapi", b(settings.radapi)),
             ("auto-update-versions", b(settings.versions)),
             ("auto-update-radons", b(settings.radons)),
             ("auto-update-auto-restart", b(settings.auto_restart)),
@@ -1020,7 +1031,7 @@ pub fn verify_pre_staged_update(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let (target, _, _) = target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let asset = format!("{asset_prefix}-{target}{exe_ext}");
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
@@ -1117,7 +1128,6 @@ pub fn format_canonical_rad_properties(
         settings.interval_minutes
     ));
     out.push_str(&format!("auto-update-launcher={}\n", settings.launcher));
-    out.push_str(&format!("auto-update-radapi={}\n", settings.radapi));
     out.push_str(&format!("auto-update-versions={}\n", settings.versions));
     out.push_str(&format!(
         "auto-update-auto-restart={}\n",
@@ -1713,7 +1723,7 @@ pub fn check_and_stage_launcher_detailed_with_clients(
     asset_prefix: &str,
     repo: &str,
 ) -> Result<UpdateCheckOutcome, String> {
-    let (target, _, _) = crate::api_runtime::api_target_info().map_err(|e| e.to_string())?;
+    let (target, _, _) = target_info().map_err(|e| e.to_string())?;
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let latest_tag = fetch_latest_release_tag(api_client, repo)?;
     if !is_newer_version(&latest_tag, current_version) {
@@ -1900,7 +1910,6 @@ mod tests {
             enabled: true,
             interval_minutes: 15,
             launcher: false,
-            radapi: true,
             versions: false,
             radons: true,
             auto_restart: true,
@@ -1912,7 +1921,6 @@ mod tests {
         assert_eq!(loaded, custom);
         assert_eq!(get_auto_update_interval_minutes(&cfg), 15);
         assert!(!is_auto_update_launcher_enabled(&cfg));
-        assert!(is_auto_update_radapi_enabled(&cfg));
         assert!(!is_auto_update_versions_enabled(&cfg));
         assert!(is_auto_update_radons_enabled(&cfg));
         assert!(is_auto_update_auto_restart_enabled(&cfg));

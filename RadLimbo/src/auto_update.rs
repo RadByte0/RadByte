@@ -3,13 +3,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rad_core::api_runtime::api_target_info;
 use rad_core::auto_update::{
     apply_staged_binary_and_restart, check_and_stage_launcher_update, check_and_update_radons,
     cleanup_old_binary, cleanup_stale_staged_update, fetch_latest_release_tag,
     format_newer_version_notice, is_auto_update_enabled, is_auto_update_launcher_enabled,
     is_auto_update_radons_enabled, spawn_launcher_update_watcher, stage_binary_update_from_reader,
-    verify_pre_staged_update, verify_staged_binary_checksum,
+    target_info, verify_pre_staged_update, verify_staged_binary_checksum,
 };
 
 fn release_repo() -> &'static str {
@@ -54,7 +53,7 @@ pub fn run_startup_auto_update(cfg_path: &Path) {
         });
         return;
     }
-    let Ok((target, _, _)) = api_target_info() else {
+    let Ok((target, _, _)) = target_info() else {
         return;
     };
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
