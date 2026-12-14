@@ -33,6 +33,7 @@ fn test_play_login() -> rad_core::packet::play::PlayLogin {
 fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode) -> ProxyConfig {
     ProxyConfig {
         config_version: 1,
+        worker_threads: None,
         hold: Default::default(),
         ping: Default::default(),
         restart_disconnect_reasons: vec![

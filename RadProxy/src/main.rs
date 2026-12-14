@@ -315,6 +315,67 @@ fn main() {
     );
 }
 
+/// Parses a cgroup v2 `cpu.max` file (`"<quota> <period>"`, quota may be
+/// `"max"`) into a CPU count. Returns `None` when unlimited or malformed.
+#[cfg_attr(not(unix), allow(dead_code))] // only the unix thread-per-core path uses it (tests cover all platforms)
+fn parse_cgroup_v2_cpu_max(text: &str) -> Option<f64> {
+    let mut fields = text.split_whitespace();
+    let quota = fields.next()?;
+    let period: u64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || period == 0 || quota == "max" {
+        return None;
+    }
+    let quota: u64 = quota.parse().ok()?;
+    (quota > 0).then(|| quota as f64 / period as f64)
+}
+
+/// Parses cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` into a CPU
+/// count. `-1` quota (unlimited) or invalid values yield `None`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_cgroup_v1_quota(quota_us: i64, period_us: i64) -> Option<f64> {
+    if quota_us <= 0 || period_us <= 0 {
+        return None;
+    }
+    Some(quota_us as f64 / period_us as f64)
+}
+
+/// CPU quota imposed by the container's cgroup, if any (Linux only).
+/// cgroup v2 (`/sys/fs/cgroup/cpu.max`) is preferred over v1.
+#[cfg(target_os = "linux")]
+fn cgroup_cpu_quota() -> Option<f64> {
+    if let Ok(text) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        return parse_cgroup_v2_cpu_max(&text);
+    }
+    let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").ok()?;
+    let period = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us").ok()?;
+    parse_cgroup_v1_quota(quota.trim().parse().ok()?, period.trim().parse().ok()?)
+}
+
+/// Number of `rad-worker` threads to run: an explicit config override wins;
+/// otherwise the CPU quota visible to the process (cgroup) caps
+/// `available_parallelism`, with a floor of 2 workers and a fallback to the
+/// OS-reported parallelism when no quota is detectable. This keeps memory
+/// (one runtime + buffers per worker) proportional to the CPU a container is
+/// actually allowed to use rather than to the host's core count.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn effective_worker_count(
+    available: usize,
+    quota: Option<f64>,
+    override_count: Option<usize>,
+) -> usize {
+    if let Some(n) = override_count {
+        return n.clamp(1, 1024);
+    }
+    let available = available.max(1);
+    match quota {
+        Some(q) if q > 0.0 => {
+            let by_quota = (q.ceil() as usize).max(1);
+            by_quota.clamp(2, available.max(2))
+        }
+        _ => available,
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn run_thread_per_core(
@@ -328,9 +389,16 @@ fn run_thread_per_core(
     mut adopted_upgrade: Option<proxy::upgrade::UpgradeSnapshot>,
     rollback_guard: Option<rad_core::hot_upgrade::RollbackGuard>,
 ) {
-    let workers = std::thread::available_parallelism()
+    let available = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .max(1);
+    // Cap workers to the container's real CPU quota so a 1-core Pterodactyl
+    // container does not spawn one runtime per *host* core.
+    #[cfg(target_os = "linux")]
+    let quota = cgroup_cpu_quota();
+    #[cfg(not(target_os = "linux"))]
+    let quota = None;
+    let workers = effective_worker_count(available, quota, state.current_config().worker_threads);
 
     let startup_started = std::time::Instant::now();
     let elapsed = startup_started.elapsed().as_secs_f64();
@@ -1450,5 +1518,44 @@ mod query_challenge_tests {
         if first != second {
             assert!(!store.verify(peer(40001), first, now));
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_limit_tests {
+    use super::*;
+
+    #[test]
+    fn cgroup_v2_cpu_max_parsing() {
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000"), Some(2.0));
+        assert_eq!(parse_cgroup_v2_cpu_max("50000 100000\n"), Some(0.5));
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("garbage"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 0"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000 extra"), None);
+    }
+
+    #[test]
+    fn cgroup_v1_quota_parsing() {
+        assert_eq!(parse_cgroup_v1_quota(200000, 100000), Some(2.0));
+        assert_eq!(parse_cgroup_v1_quota(-1, 100000), None);
+        assert_eq!(parse_cgroup_v1_quota(0, 100000), None);
+        assert_eq!(parse_cgroup_v1_quota(200000, 0), None);
+    }
+
+    #[test]
+    fn effective_worker_count_prefers_override_then_quota_with_floor() {
+        // Explicit override wins within 1..=1024.
+        assert_eq!(effective_worker_count(16, Some(2.0), Some(5)), 5);
+        assert_eq!(effective_worker_count(16, Some(2.0), Some(0)), 1);
+        assert_eq!(effective_worker_count(16, Some(2.0), Some(99999)), 1024);
+        // Quota caps available parallelism, never below 2 workers.
+        assert_eq!(effective_worker_count(16, Some(2.0), None), 2);
+        assert_eq!(effective_worker_count(16, Some(0.5), None), 2);
+        assert_eq!(effective_worker_count(16, Some(4.0), None), 4);
+        // Quota above available cores cannot create more workers than cores.
+        assert_eq!(effective_worker_count(4, Some(64.0), None), 4);
+        // No quota -> OS parallelism.
+        assert_eq!(effective_worker_count(16, None, None), 16);
     }
 }

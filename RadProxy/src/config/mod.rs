@@ -300,6 +300,13 @@ pub struct ProxyConfigFile {
     /// auto-generated: the operator sets it explicitly.
     #[serde(default)]
     pub metrics_token: Option<String>,
+    /// Optional override for the number of `rad-worker` threads on Unix
+    /// (thread-per-core mode). When unset, workers are capped to the
+    /// container's cgroup CPU quota (minimum 2, fallback: detected
+    /// parallelism). Keeps memory proportional to the CPU a container may
+    /// actually use. Valid range `1..=1024`.
+    #[serde(default)]
+    pub worker_threads: Option<usize>,
     /// Log player join/leave events.
     #[serde(default = "default_true")]
     pub log_player_connections: bool,
@@ -548,6 +555,7 @@ impl Default for ProxyConfigFile {
             restricted_servers: HashMap::new(),
             metrics_bind_addr: None,
             metrics_token: None,
+            worker_threads: None,
             log_player_connections: true,
             log_command_executions: true,
             radons_dir: "radons".into(),
@@ -684,6 +692,10 @@ pub struct ProxyConfig {
     /// Optional bearer token required on `/metrics`
     /// (`Authorization: Bearer <token>`); `None` = unauthenticated.
     pub metrics_token: Option<String>,
+    /// Optional override for the number of Unix `rad-worker` threads;
+    /// `None` = derive from the cgroup CPU quota (see `main.rs`).
+    #[cfg_attr(not(unix), allow(dead_code))] // read only by the unix thread-per-core path
+    pub worker_threads: Option<usize>,
     /// Log player join/leave events.
     pub log_player_connections: bool,
     /// Log proxy command executions.
@@ -922,6 +934,14 @@ impl ProxyConfig {
             ),
             _ => None,
         };
+        let worker_threads = raw.worker_threads;
+        if let Some(n) = worker_threads
+            && !(1..=1024).contains(&n)
+        {
+            return Err(Error::InvalidString(format!(
+                "invalid worker_threads {n}: expected 1..=1024"
+            )));
+        }
         let metrics_token = raw
             .metrics_token
             .as_deref()
@@ -1112,6 +1132,7 @@ impl ProxyConfig {
             restricted_servers,
             metrics_bind_addr,
             metrics_token,
+            worker_threads,
             log_player_connections: raw.log_player_connections,
             log_command_executions: raw.log_command_executions,
             radons_dir: raw.radons_dir,
@@ -1244,6 +1265,30 @@ fn write_proxy_toml(file: &ProxyConfigFile) -> String {
     };
 
     let mut out = String::with_capacity(4096);
+    // Top-level optional keys must precede the first [section] header,
+    // otherwise TOML nests them under the previous table and they are lost
+    // on reparse (metrics_token/metrics_bind_addr roundtrip bug).
+    if let Some(ref metrics) = file.metrics_bind_addr {
+        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_bind_addr = \"127.0.0.1:9100\"  # Optional Prometheus /metrics endpoint\n",
+        );
+    }
+    if let Some(ref token) = file.metrics_token {
+        out.push_str(&format!("metrics_token = {token:?}\n"));
+    } else {
+        out.push_str(
+            "# metrics_token = \"...\"  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
+        );
+    }
+    if let Some(workers) = file.worker_threads {
+        out.push_str(&format!("worker_threads = {workers}\n"));
+    } else {
+        out.push_str(
+            "# worker_threads = 4  # Optional Unix rad-worker count override (default: cgroup CPU quota, min 2)\n",
+        );
+    }
     out.push_str(&format!(
         r#"# ==============================================================================
 #  ____      _    ____  ____  ____   ___ __  ____   __
@@ -1463,20 +1508,6 @@ log_command_executions = {log_command_executions}
         log_command_executions = file.log_command_executions,
     ));
 
-    if let Some(ref metrics) = file.metrics_bind_addr {
-        out.push_str(&format!("metrics_bind_addr = {metrics:?}\n"));
-    } else {
-        out.push_str(
-            "# metrics_bind_addr = \"127.0.0.1:9100\"  # Optional Prometheus /metrics endpoint\n",
-        );
-    }
-    if let Some(ref token) = file.metrics_token {
-        out.push_str(&format!("metrics_token = {token:?}\n"));
-    } else {
-        out.push_str(
-            "# metrics_token = \"...\"  # Optional Bearer token required on /metrics (Authorization: Bearer <token>)\n",
-        );
-    }
     out.push_str(&format!(
         "radons_dir = {:?}\nradonfigs_dir = {:?}\n\n",
         file.radons_dir, file.radonfigs_dir
@@ -1953,6 +1984,13 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
     } else {
         out.push_str("# metrics-token=...  # Optional Bearer token required on /metrics\n");
     }
+    if let Some(workers) = file.worker_threads {
+        out.push_str(&format!("worker-threads={workers}\n"));
+    } else {
+        out.push_str(
+            "# worker-threads=4  # Optional Unix worker count (default: cgroup CPU quota, min 2)\n",
+        );
+    }
     out.push_str(&format!(
         "log-player-connections={}\n",
         file.log_player_connections
@@ -2228,6 +2266,16 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
                     None
                 } else {
                     Some(val.to_owned())
+                };
+            }
+            "worker-threads" => {
+                cfg.worker_threads = if val.is_empty() {
+                    None
+                } else {
+                    Some(
+                        val.parse()
+                            .map_err(|_| format!("line {}: invalid worker-threads", idx + 1))?,
+                    )
                 };
             }
             "log-player-connections" => {
@@ -2516,6 +2564,30 @@ mod hold_and_ping_tests {
         assert_eq!(custom_ping.max_players, 50);
         assert_eq!(custom_ping.online_players_mode, "fake_plus_one");
         assert_eq!(custom_ping.cache_seconds, 5);
+    }
+
+    #[test]
+    fn worker_threads_roundtrips_and_rejects_out_of_range() {
+        let file: ProxyConfigFile = toml::from_str("worker_threads = 4").expect("parse");
+        assert_eq!(file.worker_threads, Some(4));
+        let toml_out = write_proxy_toml(&file);
+        assert!(toml_out.contains("worker_threads = 4"), "{toml_out}");
+        let reparsed: ProxyConfigFile = toml::from_str(&toml_out).expect("reparse");
+        assert_eq!(reparsed.worker_threads, Some(4));
+
+        let props = write_proxy_properties(&file).expect("props");
+        assert!(props.contains("worker-threads=4"), "{props}");
+        let back = read_proxy_properties(&props).expect("read props");
+        assert_eq!(back.worker_threads, Some(4));
+
+        // Out-of-range values are rejected when the config is loaded.
+        let dir = std::env::temp_dir().join(format!("rad-worker-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("radproxy.toml");
+        std::fs::write(&path, "worker_threads = 0\n").unwrap();
+        assert!(ProxyConfig::load_or_create(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
