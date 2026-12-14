@@ -3863,3 +3863,1132 @@ fn lock_recover_recovers_poisoned_mutex() {
     *lock_recover(&mutex, "test") = 2;
     assert_eq!(*lock_recover(&mutex, "test"), 2);
 }
+
+// ---------------------------------------------------------------------------
+// Reconnect-engine integration helpers: scripted fake backend incarnations
+// and a scripted fake client, shared by the seamless/fast-reconfigure tests
+// below. Backend tasks collect the frames they receive and report them to
+// the test body over oneshot channels so assertions live in the test, not
+// inside spawned tasks. All blocking reads carry a 10 s timeout that panics
+// with context; the only sleeps are restart-simulation delays (backend1
+// drop settle + the 500 ms rebind gap, mirroring the older seamless test).
+// ---------------------------------------------------------------------------
+
+use rad_core::packet::Packet as _;
+
+const RT_TIMEOUT_SECS: u64 = 10;
+type RtFrame = (i32, Vec<u8>);
+type RtFrames = Vec<RtFrame>;
+
+fn rt_ids() -> &'static super::reconnect::protocol_ids::ProtocolReconnectIds {
+    super::reconnect::protocol_ids::ProtocolReconnectIds::for_version(777)
+        .expect("protocol 777 reconnect ids")
+}
+
+fn rt_varint(value: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut v = value;
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn rt_string_bytes(value: &str) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    rad_core::types::write_string(&mut out, value, 32_767).unwrap();
+    out.to_vec()
+}
+
+/// AddResourcePack-shaped payload: UUID + URL string + hash string.
+fn rt_pack_payload(uuid: [u8; 16], trailer: &str) -> Vec<u8> {
+    let mut out = uuid.to_vec();
+    out.extend_from_slice(&rt_string_bytes("https://example.invalid/pack.zip"));
+    out.extend_from_slice(&rt_string_bytes(trailer));
+    out
+}
+
+fn rt_plugin_payload(channel: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = rt_string_bytes(channel);
+    out.extend_from_slice(data);
+    out
+}
+
+fn rt_payload<P: rad_core::packet::Packet>(pkt: &P) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    pkt.encode_body(&mut out).unwrap();
+    out.to_vec()
+}
+
+fn rt_decode<P: rad_core::packet::Packet>(frame: &RtFrame) -> P {
+    P::decode_body(&mut &frame.1[..]).unwrap()
+}
+
+fn rt_play_login_id() -> i32 {
+    <rad_core::packet::play::PlayLogin as rad_core::packet::Packet>::ID
+}
+
+async fn rt_next<S>(
+    stream: &mut S,
+    buf: &mut BytesMut,
+    comp: Option<CompressionConfig>,
+    ctx: &str,
+) -> Option<RtFrame>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(
+        Duration::from_secs(RT_TIMEOUT_SECS),
+        read_next_frame_with_compression(stream, buf, 65536, comp),
+    )
+    .await
+    {
+        Ok(Ok(Some(frame))) => Some((frame.id, Vec::from(&frame.payload[..]))),
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => panic!("{ctx}: frame read failed: {e:?}"),
+        Err(_) => panic!("{ctx}: timed out after {RT_TIMEOUT_SECS}s waiting for a frame"),
+    }
+}
+
+async fn rt_start_proxy(cfg: ProxyConfig) -> (SocketAddr, Arc<ProxyState>) {
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let s = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                handle_connection(stream, peer, s).await;
+            });
+        }
+    });
+    (addr, state)
+}
+
+fn rt_reconnect_config(
+    backend_addr: SocketAddr,
+    mode: crate::config::ReconnectMode,
+) -> ProxyConfig {
+    let mut cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    cfg.seamless_restart = true;
+    cfg.seamless_restart_timeout_secs = 15;
+    cfg.seamless_restart_poll_ms = 100;
+    cfg.reconnect_mode = mode;
+    cfg
+}
+
+fn rt_assert_metrics(state: &Arc<ProxyState>, ok: u64, hash: u64, challenge: u64, fast: u64) {
+    let snap = state.metrics.snapshot();
+    assert_eq!(
+        (
+            snap.reconnect_seamless_ok,
+            snap.reconnect_seamless_fallback_hash,
+            snap.reconnect_seamless_fallback_challenge,
+            snap.reconnect_fast_reconfig_ok,
+        ),
+        (ok, hash, challenge, fast),
+        "reconnect metrics (seamless_ok, fallback_hash, fallback_challenge, fast_ok): {snap:?}"
+    );
+}
+
+/// One accepted fake-backend login: status probes answered, LoginStart read,
+/// optional `SetCompression` + `LoginSuccess` sent, `LoginAcknowledged` read.
+struct RtBackend {
+    sock: TcpStream,
+    buf: BytesMut,
+    comp: Option<CompressionConfig>,
+}
+
+async fn rt_backend_accept_login(
+    listener: &TcpListener,
+    compression_threshold: Option<i32>,
+) -> RtBackend {
+    loop {
+        let (mut conn, _) =
+            tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), listener.accept())
+                .await
+                .expect("fake backend: timed out accepting a connection")
+                .unwrap();
+        let mut buf = BytesMut::new();
+        let hs_frame = rt_next(&mut conn, &mut buf, None, "fake backend handshake")
+            .await
+            .expect("fake backend: probe/login connection closed before handshake");
+        let hs: Handshake = rt_decode(&hs_frame);
+        if hs.next_state == ConnectionState::Status {
+            let _sr_frame = rt_next(&mut conn, &mut buf, None, "fake backend status request")
+                .await
+                .expect("fake backend: status probe closed early");
+            let mut out = BytesMut::new();
+            encode_packet(
+                &StatusResponse {
+                    json: r#"{"version":{"name":"26.3","protocol":777},"players":{"max":100,"online":0},"description":{"text":"ok"}}"#.to_owned(),
+                },
+                &mut out,
+            )
+            .unwrap();
+            conn.write_all(&out).await.unwrap();
+            continue;
+        }
+        let ls_frame = rt_next(&mut conn, &mut buf, None, "fake backend login start")
+            .await
+            .expect("fake backend: login connection closed before LoginStart");
+        let ls: LoginStart = rt_decode(&ls_frame);
+        let comp = compression_threshold.map(|t| CompressionConfig::new(t as usize));
+        let mut out = BytesMut::new();
+        if let Some(threshold) = compression_threshold {
+            encode_packet(
+                &SetCompression {
+                    threshold: VarInt(threshold),
+                },
+                &mut out,
+            )
+            .unwrap();
+        }
+        encode_packet_with_compression(
+            &LoginSuccess {
+                uuid: ls.player_uuid,
+                username: ls.username,
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+            comp.map(|c| c.threshold),
+        )
+        .unwrap();
+        conn.write_all(&out).await.unwrap();
+        let ack = rt_next(&mut conn, &mut buf, comp, "fake backend login acknowledged")
+            .await
+            .expect("fake backend: login connection closed before LoginAcknowledged");
+        assert_eq!(ack.0, LoginAcknowledged::ID, "fake backend login ack id");
+        return RtBackend {
+            sock: conn,
+            buf,
+            comp,
+        };
+    }
+}
+
+impl RtBackend {
+    async fn send_frames(&mut self, frames: &[RtFrame]) {
+        let mut out = BytesMut::new();
+        for (id, payload) in frames {
+            rad_core::codec::encode_frame_with_compression(
+                *id,
+                payload,
+                &mut out,
+                self.comp.map(|c| c.threshold),
+            )
+            .unwrap();
+        }
+        self.sock.write_all(&out).await.unwrap();
+    }
+
+    async fn send_packet<P: rad_core::packet::Packet>(&mut self, pkt: &P) {
+        let mut out = BytesMut::new();
+        encode_packet_with_compression(pkt, &mut out, self.comp.map(|c| c.threshold)).unwrap();
+        self.sock.write_all(&out).await.unwrap();
+    }
+
+    async fn send_finish(&mut self) {
+        self.send_packet(&FinishConfiguration).await;
+    }
+
+    /// Reads until every `(id, count)` in `wants` has been seen; panics on
+    /// EOF/timeout. Returns every frame collected along the way.
+    async fn collect_until_ids(&mut self, wants: &[(i32, usize)], ctx: &str) -> RtFrames {
+        let mut got: RtFrames = Vec::new();
+        loop {
+            if wants
+                .iter()
+                .all(|(id, n)| got.iter().filter(|(fid, _)| fid == id).count() >= *n)
+            {
+                return got;
+            }
+            let frame = rt_next(&mut self.sock, &mut self.buf, self.comp, ctx)
+                .await
+                .unwrap_or_else(|| panic!("{ctx}: backend connection closed; collected {got:?}"));
+            got.push(frame);
+        }
+    }
+
+    /// Reads until `AcknowledgeFinishConfiguration` or EOF. The boolean is
+    /// whether the ack arrived (silent-fallback connections are dropped by
+    /// the proxy before any ack, which is an expected outcome here).
+    async fn collect_until_finish_ack(&mut self, ctx: &str) -> (RtFrames, bool) {
+        let mut got: RtFrames = Vec::new();
+        loop {
+            match rt_next(&mut self.sock, &mut self.buf, self.comp, ctx).await {
+                Some(frame) => {
+                    let done = frame.0 == rt_ids().sb_ack_finish_config;
+                    got.push(frame);
+                    if done {
+                        return (got, true);
+                    }
+                }
+                None => return (got, false),
+            }
+        }
+    }
+
+    async fn read_move(&mut self, ctx: &str) -> RtFrame {
+        loop {
+            let frame = rt_next(&mut self.sock, &mut self.buf, self.comp, ctx)
+                .await
+                .unwrap_or_else(|| {
+                    panic!("{ctx}: backend connection closed awaiting MovePlayerPos")
+                });
+            if frame.0 == MovePlayerPos::ID {
+                return frame;
+            }
+        }
+    }
+}
+
+/// Serves backend incarnation 1: login, scripted Configuration (waiting for
+/// the client's recorded replies before Finish so the proxy transcript
+/// captures them), scripted Play frames, then drop to trigger the hold.
+fn rt_spawn_backend1(
+    listener: TcpListener,
+    compression_threshold: Option<i32>,
+    config_frames: Vec<RtFrame>,
+    wait_replies: Vec<(i32, usize)>,
+    play_frames: Vec<RtFrame>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let mut backend = rt_backend_accept_login(&listener, compression_threshold).await;
+        backend.send_frames(&config_frames).await;
+        if !wait_replies.is_empty() {
+            backend
+                .collect_until_ids(&wait_replies, "backend1 config replies")
+                .await;
+        }
+        backend.send_finish().await;
+        let (_frames, acked) = backend
+            .collect_until_finish_ack("backend1 finish ack")
+            .await;
+        assert!(
+            acked,
+            "backend1: proxy never acknowledged FinishConfiguration"
+        );
+        backend.send_frames(&play_frames).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(backend.sock);
+        drop(listener);
+        let _ = dropped_tx.send(());
+    });
+    (task, dropped_rx)
+}
+
+struct RtBackendReport {
+    config_frames: RtFrames,
+    saw_finish_ack: bool,
+}
+
+/// Serves backend incarnation 2 for a successful silent reconnect: rebinds
+/// the freed address after the restart delay, sends the identical scripted
+/// Configuration + Finish, reports everything the proxy replayed to it,
+/// sends PlayLogin, then reports the client's first MovePlayerPos.
+fn rt_spawn_backend2_silent(
+    addr: SocketAddr,
+    compression_threshold: Option<i32>,
+    config_frames: Vec<RtFrame>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<RtBackendReport>,
+    tokio::sync::oneshot::Receiver<RtFrame>,
+) {
+    let (report_tx, report_rx) = tokio::sync::oneshot::channel::<RtBackendReport>();
+    let (move_tx, move_rx) = tokio::sync::oneshot::channel::<RtFrame>();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let mut backend = rt_backend_accept_login(&listener, compression_threshold).await;
+        backend.send_frames(&config_frames).await;
+        backend.send_finish().await;
+        let (frames, acked) = backend
+            .collect_until_finish_ack("backend2 silent finish ack")
+            .await;
+        let _ = report_tx.send(RtBackendReport {
+            config_frames: frames,
+            saw_finish_ack: acked,
+        });
+        backend.send_packet(&test_play_login()).await;
+        let mv = backend.read_move("backend2 silent play").await;
+        let _ = move_tx.send(mv);
+    });
+    (task, report_rx, move_rx)
+}
+
+/// Incarnation 2 for the fallback tests: connection 1 is the failed silent
+/// attempt (its config is sent wholesale; the proxy is expected to drop it
+/// before the finish ack), connection 2 is the fast-reconfigure retry.
+fn rt_spawn_backend2_fallback(
+    addr: SocketAddr,
+    attempt_frames: Vec<RtFrame>,
+    fast_frames: Vec<RtFrame>,
+    fast_wait_replies: Vec<(i32, usize)>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<(RtBackendReport, RtBackendReport)>,
+) {
+    let (report_tx, report_rx) =
+        tokio::sync::oneshot::channel::<(RtBackendReport, RtBackendReport)>();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let listener = TcpListener::bind(addr).await.unwrap();
+
+        let mut attempt = rt_backend_accept_login(&listener, None).await;
+        attempt.send_frames(&attempt_frames).await;
+        attempt.send_finish().await;
+        let (frames, acked) = attempt
+            .collect_until_finish_ack("backend2 silent-attempt finish ack")
+            .await;
+        let attempt_report = RtBackendReport {
+            config_frames: frames,
+            saw_finish_ack: acked,
+        };
+        drop(attempt);
+
+        let mut fast = rt_backend_accept_login(&listener, None).await;
+        fast.send_frames(&fast_frames).await;
+        if !fast_wait_replies.is_empty() {
+            fast.collect_until_ids(&fast_wait_replies, "backend2 fast config replies")
+                .await;
+        }
+        fast.send_finish().await;
+        let (frames, acked) = fast
+            .collect_until_finish_ack("backend2 fast finish ack")
+            .await;
+        let fast_report = RtBackendReport {
+            config_frames: frames,
+            saw_finish_ack: acked,
+        };
+        let _ = report_tx.send((attempt_report, fast_report));
+        fast.send_packet(&test_play_login()).await;
+    });
+    (task, report_rx)
+}
+
+/// Scripted replies the fake client gives during a Configuration phase.
+#[derive(Default)]
+struct RtClientScript {
+    /// `(pack uuid bytes, sb_resource_pack_response action VarInts)`.
+    pack_actions: Vec<([u8; 16], Vec<i32>)>,
+    /// `(plugin channel, reply data)` for `sb_plugin_message` replies.
+    plugin_replies: Vec<(String, Vec<u8>)>,
+}
+
+struct RtClient {
+    sock: TcpStream,
+    buf: BytesMut,
+    comp: Option<CompressionConfig>,
+    saw_start_configuration: bool,
+}
+
+impl RtClient {
+    async fn connect(proxy_addr: SocketAddr, username: &str) -> Self {
+        let mut sock = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &Handshake {
+                protocol_version: VarInt(PROTOCOL_VERSION),
+                server_address: "localhost".into(),
+                server_port: proxy_addr.port(),
+                next_state: ConnectionState::Login,
+            },
+            &mut out,
+        )
+        .unwrap();
+        encode_packet(
+            &LoginStart {
+                username: username.into(),
+                player_uuid: offline_player_uuid(username),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+
+        let mut buf = BytesMut::new();
+        let mut comp: Option<CompressionConfig> = None;
+        loop {
+            let frame = rt_next(&mut sock, &mut buf, comp, "fake client login")
+                .await
+                .expect("fake client: proxy closed during login");
+            if frame.0 == SetCompression::ID {
+                let pkt: SetCompression = rt_decode(&frame);
+                if pkt.threshold.0 >= 0 {
+                    comp = Some(CompressionConfig::new(pkt.threshold.0 as usize));
+                }
+                continue;
+            }
+            assert_eq!(frame.0, LoginSuccess::ID, "fake client login success id");
+            break;
+        }
+
+        let mut out = BytesMut::new();
+        encode_packet_with_compression(&LoginAcknowledged, &mut out, comp.map(|c| c.threshold))
+            .unwrap();
+        rad_core::codec::encode_frame_with_compression(
+            rt_ids().sb_client_info,
+            b"client-info-v1",
+            &mut out,
+            comp.map(|c| c.threshold),
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+
+        Self {
+            sock,
+            buf,
+            comp,
+            saw_start_configuration: false,
+        }
+    }
+
+    async fn send_frame(&mut self, id: i32, payload: &[u8]) {
+        let mut out = BytesMut::new();
+        rad_core::codec::encode_frame_with_compression(
+            id,
+            payload,
+            &mut out,
+            self.comp.map(|c| c.threshold),
+        )
+        .unwrap();
+        self.sock.write_all(&out).await.unwrap();
+    }
+
+    async fn next_frame(&mut self, ctx: &str) -> RtFrame {
+        let frame = rt_next(&mut self.sock, &mut self.buf, self.comp, ctx)
+            .await
+            .unwrap_or_else(|| panic!("{ctx}: proxy closed the client connection"));
+        if frame.0 == StartConfiguration::ID {
+            self.saw_start_configuration = true;
+        }
+        frame
+    }
+
+    /// Drives one client-visible Configuration phase: answers scripted
+    /// resource-pack/plugin challenges, acknowledges `StartConfiguration`
+    /// when the fast path sends one, and acknowledges Finish (returning
+    /// once the session is back in Play). Hold-period junk frames (restart
+    /// chat, freeze teleports, boss bars, keepalives) are skipped.
+    async fn run_configuration(&mut self, script: &RtClientScript, ctx: &str) {
+        let ids = rt_ids();
+        loop {
+            let (id, payload) = self.next_frame(ctx).await;
+            if id == StartConfiguration::ID {
+                self.send_frame(ConfigurationAcknowledged::ID, &[]).await;
+            } else if id == ids.cb_add_resource_pack && payload.len() >= 16 {
+                let mut uuid = [0u8; 16];
+                uuid.copy_from_slice(&payload[..16]);
+                if let Some((_, actions)) = script
+                    .pack_actions
+                    .iter()
+                    .find(|(stored, _)| *stored == uuid)
+                {
+                    for action in actions {
+                        let mut reply = uuid.to_vec();
+                        reply.extend_from_slice(&rt_varint(*action));
+                        self.send_frame(ids.sb_resource_pack_response, &reply).await;
+                    }
+                }
+            } else if id == ids.cb_plugin_message {
+                let mut cur = &payload[..];
+                if let Ok(channel) = rad_core::types::read_string(&mut cur, 32_767)
+                    && let Some((_, data)) = script
+                        .plugin_replies
+                        .iter()
+                        .find(|(stored, _)| *stored == channel)
+                {
+                    let reply = rt_plugin_payload(&channel, data);
+                    self.send_frame(ids.sb_plugin_message, &reply).await;
+                }
+            } else if id == FinishConfiguration::ID {
+                self.send_frame(AcknowledgeFinishConfiguration::ID, &[])
+                    .await;
+                return;
+            }
+        }
+    }
+
+    async fn read_until_id(&mut self, want: i32, ctx: &str) -> Vec<u8> {
+        loop {
+            let frame = self.next_frame(ctx).await;
+            if frame.0 == want {
+                return frame.1;
+            }
+        }
+    }
+
+    /// Collects Play frames until PlayLogin (inclusive).
+    async fn read_until_play_login(&mut self, ctx: &str) -> RtFrames {
+        let mut got = Vec::new();
+        loop {
+            let frame = self.next_frame(ctx).await;
+            let done = frame.0 == rt_play_login_id();
+            got.push(frame);
+            if done {
+                return got;
+            }
+        }
+    }
+
+    async fn send_move(&mut self, x: f64) {
+        let mut out = BytesMut::new();
+        encode_packet_with_compression(
+            &MovePlayerPos {
+                x,
+                y: 64.0,
+                z: 0.0,
+                flags: 0x01,
+            },
+            &mut out,
+            self.comp.map(|c| c.threshold),
+        )
+        .unwrap();
+        self.sock.write_all(&out).await.unwrap();
+    }
+}
+
+fn rt_sync_pos_frame() -> RtFrame {
+    (
+        SynchronizePlayerPosition::ID,
+        rt_payload(&SynchronizePlayerPosition {
+            teleport_id: VarInt(1),
+            x: 10.5,
+            y: 64.0,
+            z: -3.5,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 90.0,
+            pitch: 0.0,
+            flags: 0,
+        }),
+    )
+}
+
+fn rt_play_login_and_sync_frames() -> Vec<RtFrame> {
+    vec![
+        (rt_play_login_id(), rt_payload(&test_play_login())),
+        rt_sync_pos_frame(),
+    ]
+}
+
+#[tokio::test]
+async fn seamless_vanilla_ui_cleanup_and_resource_pack() {
+    let ids = rt_ids();
+    let pack_uuid = *Uuid::from_u128(0xC0FFEE01).as_bytes();
+    let tab_uuid = Uuid::from_u128(0xC0FFEE02);
+    let boss_uuid = Uuid::from_u128(0xC0FFEE03);
+
+    let config_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        (ids.cb_update_tags, b"tags-v1".to_vec()),
+        (
+            ids.cb_add_resource_pack,
+            rt_pack_payload(pack_uuid, "hash-v1"),
+        ),
+    ];
+    let script = RtClientScript {
+        pack_actions: vec![(pack_uuid, vec![0, 3])],
+        plugin_replies: Vec::new(),
+    };
+
+    let mut play_frames = vec![
+        (
+            ids.play_cb_player_info_update,
+            rt_payload(&rad_core::packet::play::PlayerInfoUpdate {
+                entries: vec![rad_core::packet::play::PlayerInfoAddEntry {
+                    uuid: tab_uuid,
+                    name: "TabMate".into(),
+                    properties: Vec::new(),
+                    game_mode: VarInt(0),
+                    listed: true,
+                    latency: VarInt(0),
+                }],
+            }),
+        ),
+        (
+            ids.play_cb_boss_bar,
+            rt_payload(&rad_core::packet::play::BossBar {
+                uuid: boss_uuid,
+                action: rad_core::packet::play::BossBarAction::Add {
+                    title: NbtTag::String("Boss".into()),
+                    health: 0.5,
+                    color: rad_core::packet::play::BossBarColor::Red,
+                    division: rad_core::packet::play::BossBarDivision::None,
+                    flags: 0,
+                },
+            }),
+        ),
+    ];
+    play_frames.extend(rt_play_login_and_sync_frames());
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        None,
+        config_frames.clone(),
+        vec![(ids.sb_resource_pack_response, 2)],
+        play_frames,
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::Seamless);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    client.run_configuration(&script, "phase1 config").await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+    let (backend2_task, report_rx, move_rx) =
+        rt_spawn_backend2_silent(backend_addr, None, config_frames);
+
+    let play_frames_seen = client
+        .read_until_play_login("phase2 silent play login")
+        .await;
+    assert!(
+        !client.saw_start_configuration,
+        "silent reconnect must never send StartConfiguration"
+    );
+    let removed: rad_core::packet::play::PlayerInfoRemove = rt_decode(
+        play_frames_seen
+            .iter()
+            .find(|f| f.0 == ids.play_cb_player_info_remove)
+            .expect("expected synthetic PlayerInfoRemove cleanup"),
+    );
+    assert!(
+        removed.uuids.contains(&tab_uuid),
+        "PlayerInfoRemove must contain the tracked tab uuid: {removed:?}"
+    );
+    let bossbar: rad_core::packet::play::BossBar = rt_decode(
+        play_frames_seen
+            .iter()
+            .find(|f| {
+                f.0 == ids.play_cb_boss_bar && {
+                    let bar = rt_decode::<rad_core::packet::play::BossBar>(f);
+                    bar.uuid == boss_uuid
+                        && matches!(bar.action, rad_core::packet::play::BossBarAction::Remove)
+                }
+            })
+            .expect("expected synthetic BossBar Remove cleanup"),
+    );
+    assert_eq!(bossbar.uuid, boss_uuid);
+
+    let report = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), report_rx)
+        .await
+        .expect("backend2 report timed out")
+        .unwrap();
+    assert!(report.saw_finish_ack, "backend2 must see the finish ack");
+    let replayed: Vec<Vec<u8>> = report
+        .config_frames
+        .iter()
+        .filter(|f| f.0 == ids.sb_resource_pack_response)
+        .map(|f| f.1.clone())
+        .collect();
+    let expected: Vec<Vec<u8>> = [0, 3]
+        .iter()
+        .map(|action| {
+            let mut p = pack_uuid.to_vec();
+            p.extend_from_slice(&rt_varint(*action));
+            p
+        })
+        .collect();
+    assert_eq!(
+        replayed, expected,
+        "backend2 must receive the replayed ACCEPTED + SUCCESSFULLY_LOADED replies"
+    );
+
+    client.send_move(11.0).await;
+    let mv = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), move_rx)
+        .await
+        .expect("backend2 move report timed out")
+        .unwrap();
+    let mv: MovePlayerPos = rt_decode(&mv);
+    assert_eq!(mv.x, 11.0);
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 1, 0, 0, 0);
+}
+
+#[tokio::test]
+async fn seamless_fabric_custom_payload_replay() {
+    let ids = rt_ids();
+    let channel = "fabric:registry/sync";
+    let config_frames = vec![(ids.cb_plugin_message, rt_plugin_payload(channel, b"v1"))];
+    let script = RtClientScript {
+        pack_actions: Vec::new(),
+        plugin_replies: vec![(channel.into(), b"resp1".to_vec())],
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        None,
+        config_frames.clone(),
+        vec![(ids.sb_plugin_message, 1)],
+        rt_play_login_and_sync_frames(),
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::Seamless);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    client.run_configuration(&script, "phase1 config").await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+    let (backend2_task, report_rx, move_rx) =
+        rt_spawn_backend2_silent(backend_addr, None, config_frames);
+
+    let _play = client
+        .read_until_play_login("phase2 silent play login")
+        .await;
+    assert!(
+        !client.saw_start_configuration,
+        "silent reconnect must never send StartConfiguration"
+    );
+
+    let report = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), report_rx)
+        .await
+        .expect("backend2 report timed out")
+        .unwrap();
+    assert!(report.saw_finish_ack, "backend2 must see the finish ack");
+    let expected_reply = rt_plugin_payload(channel, b"resp1");
+    assert!(
+        report
+            .config_frames
+            .iter()
+            .any(|f| f.0 == ids.sb_plugin_message && f.1 == expected_reply),
+        "backend2 must receive the replayed fabric reply: {:?}",
+        report.config_frames
+    );
+
+    client.send_move(7.0).await;
+    let mv = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), move_rx)
+        .await
+        .expect("backend2 move report timed out")
+        .unwrap();
+    let mv: MovePlayerPos = rt_decode(&mv);
+    assert_eq!(mv.x, 7.0);
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 1, 0, 0, 0);
+}
+
+#[tokio::test]
+async fn hash_mismatch_falls_back_to_start_configuration() {
+    let ids = rt_ids();
+    let pack_uuid = *Uuid::from_u128(0xC0FFEE04).as_bytes();
+    let phase1_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        (
+            ids.cb_add_resource_pack,
+            rt_pack_payload(pack_uuid, "hash-v1"),
+        ),
+    ];
+    // Same UUID, different trailer bytes: deterministic hash differs.
+    let phase2_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        (
+            ids.cb_add_resource_pack,
+            rt_pack_payload(pack_uuid, "hash-v2"),
+        ),
+    ];
+    let script = RtClientScript {
+        pack_actions: vec![(pack_uuid, vec![0, 3])],
+        plugin_replies: Vec::new(),
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        None,
+        phase1_frames,
+        vec![(ids.sb_resource_pack_response, 2)],
+        rt_play_login_and_sync_frames(),
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::Seamless);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    client.run_configuration(&script, "phase1 config").await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+    let (backend2_task, report_rx) = rt_spawn_backend2_fallback(
+        backend_addr,
+        phase2_frames.clone(),
+        phase2_frames,
+        vec![(ids.sb_resource_pack_response, 2)],
+    );
+
+    client
+        .run_configuration(&script, "phase2 fast config")
+        .await;
+    assert!(
+        client.saw_start_configuration,
+        "hash mismatch must fall back to StartConfiguration"
+    );
+    let _play = client.read_until_play_login("phase2 fast play login").await;
+
+    let (attempt, fast) = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), report_rx)
+        .await
+        .expect("backend2 report timed out")
+        .unwrap();
+    assert!(
+        !attempt.saw_finish_ack,
+        "silent attempt must be dropped at Finish on hash mismatch"
+    );
+    let replayed: Vec<&[u8]> = attempt
+        .config_frames
+        .iter()
+        .filter(|f| f.0 == ids.sb_resource_pack_response)
+        .map(|f| f.1.as_slice())
+        .collect();
+    assert_eq!(
+        replayed.len(),
+        2,
+        "silent attempt replays both pack replies"
+    );
+    assert!(fast.saw_finish_ack, "fast retry must see the finish ack");
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 0, 1, 0, 1);
+}
+
+#[tokio::test]
+async fn unknown_cookie_challenge_falls_back() {
+    let ids = rt_ids();
+    let channel = "fabric:registry/sync";
+    let plugin_frame = (ids.cb_plugin_message, rt_plugin_payload(channel, b"v1"));
+    let phase1_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        plugin_frame.clone(),
+    ];
+    let attempt_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        (ids.cb_cookie_request, rt_string_bytes("test:key")),
+        plugin_frame.clone(),
+    ];
+    // Fast retry simply omits the cookie challenge.
+    let fast_frames = vec![(ids.cb_registry_data, b"reg-v1".to_vec()), plugin_frame];
+    let script = RtClientScript {
+        pack_actions: Vec::new(),
+        plugin_replies: vec![(channel.into(), b"resp1".to_vec())],
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        None,
+        phase1_frames,
+        vec![(ids.sb_plugin_message, 1)],
+        rt_play_login_and_sync_frames(),
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::Seamless);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    client.run_configuration(&script, "phase1 config").await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+    let (backend2_task, report_rx) = rt_spawn_backend2_fallback(
+        backend_addr,
+        attempt_frames,
+        fast_frames,
+        vec![(ids.sb_plugin_message, 1)],
+    );
+
+    client
+        .run_configuration(&script, "phase2 fast config")
+        .await;
+    assert!(
+        client.saw_start_configuration,
+        "unknown cookie challenge must fall back to StartConfiguration"
+    );
+    let _play = client.read_until_play_login("phase2 fast play login").await;
+
+    let (attempt, fast) = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), report_rx)
+        .await
+        .expect("backend2 report timed out")
+        .unwrap();
+    assert!(
+        !attempt.saw_finish_ack,
+        "silent attempt must be dropped on the unknown cookie challenge"
+    );
+    assert!(
+        !attempt
+            .config_frames
+            .iter()
+            .any(|f| f.0 == ids.sb_cookie_response),
+        "no cookie response may be invented for an unrecorded challenge"
+    );
+    assert!(fast.saw_finish_ack, "fast retry must see the finish ack");
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 0, 0, 1, 1);
+}
+
+#[tokio::test]
+async fn fast_reconfigure_mode_always_start_configuration() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        None,
+        Vec::new(),
+        Vec::new(),
+        rt_play_login_and_sync_frames(),
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::FastReconfigure);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    let empty_script = RtClientScript::default();
+    client
+        .run_configuration(&empty_script, "phase1 config")
+        .await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+
+    let backend2_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let listener = TcpListener::bind(backend_addr).await.unwrap();
+        let mut backend = rt_backend_accept_login(&listener, None).await;
+        backend.send_finish().await;
+        let (_frames, acked) = backend
+            .collect_until_finish_ack("backend2 fast finish ack")
+            .await;
+        assert!(
+            acked,
+            "backend2: proxy never acknowledged FinishConfiguration"
+        );
+        backend.send_packet(&test_play_login()).await;
+    });
+
+    client
+        .run_configuration(&empty_script, "phase2 fast config")
+        .await;
+    assert!(
+        client.saw_start_configuration,
+        "fast_reconfigure mode must always send StartConfiguration"
+    );
+    let _play = client.read_until_play_login("phase2 fast play login").await;
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 0, 0, 0, 1);
+}
+
+#[tokio::test]
+async fn seamless_with_changed_backend_compression() {
+    let ids = rt_ids();
+    let channel = "fabric:registry/sync";
+    let config_frames = vec![
+        (ids.cb_registry_data, b"reg-v1".to_vec()),
+        (ids.cb_plugin_message, rt_plugin_payload(channel, b"v1")),
+    ];
+    let script = RtClientScript {
+        pack_actions: Vec::new(),
+        plugin_replies: vec![(channel.into(), b"resp1".to_vec())],
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    // Phase 1 negotiates compression 256 on both proxy hops.
+    let (backend1_task, dropped_rx) = rt_spawn_backend1(
+        backend_listener,
+        Some(256),
+        config_frames.clone(),
+        vec![(ids.sb_plugin_message, 1)],
+        rt_play_login_and_sync_frames(),
+    );
+
+    let cfg = rt_reconnect_config(backend_addr, crate::config::ReconnectMode::Seamless);
+    let (proxy_addr, state) = rt_start_proxy(cfg).await;
+
+    let mut client = RtClient::connect(proxy_addr, "ReconnectTester").await;
+    assert_eq!(
+        client.comp.map(|c| c.threshold),
+        Some(256),
+        "phase1 backend compression must propagate to the client"
+    );
+    client.run_configuration(&script, "phase1 config").await;
+    client
+        .read_until_id(SynchronizePlayerPosition::ID, "phase1 sync pos")
+        .await;
+    dropped_rx.await.unwrap();
+    // Phase 2 sends no SetCompression: the proxy must transcode between
+    // the still-compressed client hop and the uncompressed backend hop.
+    let (backend2_task, report_rx, move_rx) =
+        rt_spawn_backend2_silent(backend_addr, None, config_frames);
+
+    let _play = client
+        .read_until_play_login("phase2 silent play login")
+        .await;
+    assert!(
+        !client.saw_start_configuration,
+        "silent reconnect must never send StartConfiguration"
+    );
+
+    let report = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), report_rx)
+        .await
+        .expect("backend2 report timed out")
+        .unwrap();
+    assert!(report.saw_finish_ack, "backend2 must see the finish ack");
+
+    client.send_move(42.0).await;
+    let mv = tokio::time::timeout(Duration::from_secs(RT_TIMEOUT_SECS), move_rx)
+        .await
+        .expect("backend2 move report timed out")
+        .unwrap();
+    let mv: MovePlayerPos = rt_decode(&mv);
+    assert_eq!(
+        mv.x, 42.0,
+        "compressed client move must reach backend2 decoded"
+    );
+
+    backend1_task.await.unwrap();
+    backend2_task.await.unwrap();
+    drop(client);
+    rt_assert_metrics(&state, 1, 0, 0, 0);
+}
