@@ -317,7 +317,7 @@ fn main() {
 
 /// Parses a cgroup v2 `cpu.max` file (`"<quota> <period>"`, quota may be
 /// `"max"`) into a CPU count. Returns `None` when unlimited or malformed.
-#[cfg_attr(not(unix), allow(dead_code))] // only the unix thread-per-core path uses it (tests cover all platforms)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the Linux quota path uses it (tests cover all platforms)
 fn parse_cgroup_v2_cpu_max(text: &str) -> Option<f64> {
     let mut fields = text.split_whitespace();
     let quota = fields.next()?;
@@ -331,7 +331,7 @@ fn parse_cgroup_v2_cpu_max(text: &str) -> Option<f64> {
 
 /// Parses cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` into a CPU
 /// count. `-1` quota (unlimited) or invalid values yield `None`.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the Linux quota path uses it (tests cover all platforms)
 fn parse_cgroup_v1_quota(quota_us: i64, period_us: i64) -> Option<f64> {
     if quota_us <= 0 || period_us <= 0 {
         return None;
