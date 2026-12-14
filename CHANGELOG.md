@@ -11,9 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Release checksum manifest renamed from `SHA256SUMS` / `SHA256SUMS.sig` to `SHA256S` / `SHA256S.sig` for upcoming releases (`>= 0.17.2`; `0.17.1` remains on `SHA256SUMS`). Release `build` job timeout bumped from 30 to 60 minutes.
+### Fixed
+
+## [0.17.3] — 2026-12-14
+
+### Changed
+
+- Dependency updates: `parking_lot` 0.13, `windows-sys` 0.101, `rustc-hash` 2.1.4, `criterion` 0.8, refreshed GitHub Actions pins (`checkout` v7, `upload-artifact` v7, `setup-java` v6, `sccache-action` 0.0.11).
+- `RadProxy` on Linux now caps thread-per-core `rad-worker` threads to the container's cgroup CPU quota (cgroup v2 `cpu.max`, v1 `cfs_quota_us`/`cfs_period_us`), minimum 2 workers, falling back to `available_parallelism`; an optional `worker_threads` config key overrides it. Keeps memory proportional to the CPU a container may actually use.
 
 ### Fixed
+
+- Hot-swap continuity test bound is profile/CI-aware instead of a hard 2 ms (per `docs/PROJECT_RULES.md` §7), removing a shared-runner flake while keeping the continuity assertion.
+- `metrics_bind_addr`/`metrics_token` are written as top-level TOML keys (they were emitted after `[logging]` and lost on reparse).
+
+## [0.17.2] — 2026-12-13
+
+### Changed
+
+- Release checksum manifest renamed from `SHA256SUMS` / `SHA256SUMS.sig` to `SHA256S` / `SHA256S.sig` (`>= 0.17.2`; `0.17.1` remains on `SHA256SUMS`). Release `build` job timeout bumped from 30 to 60 minutes.
+- 3-OS CI matrix (ubuntu/windows/macos) with a `dlopen` smoke test of the `v26_3` cdylib on every OS; `mimalloc` uses `local_dynamic_tls` so Linux `dlopen` no longer fails with a static-TLS allocation error.
 
 ## [0.17.1] — 2026-12-13
 
