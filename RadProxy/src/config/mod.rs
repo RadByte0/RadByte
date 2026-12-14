@@ -52,6 +52,18 @@ pub enum LoadBalanceStrategy {
     RoundRobin,
 }
 
+/// Backend reconnect strategy used when a held session rejoins a restarted backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconnectMode {
+    /// Silent reconnect without replaying `StartConfiguration` when the
+    /// recorded deterministic configuration transcript still matches.
+    #[default]
+    Seamless,
+    /// Accelerated reconnect through a fresh `StartConfiguration` exchange.
+    FastReconfigure,
+}
+
 /// Current `rad.toml` schema version.
 pub const CONFIG_VERSION: u32 = 2;
 
@@ -377,6 +389,13 @@ pub struct ProxyConfigFile {
     /// Chat/BossBar message shown to players while waiting for a restarting backend.
     #[serde(default = "default_seamless_restart_message", alias = "message")]
     pub seamless_restart_message: String,
+    /// Backend reconnect strategy on restart (`"seamless"` or `"fast_reconfigure"`).
+    #[serde(default)]
+    pub reconnect_mode: ReconnectMode,
+    /// Maximum bytes of stored serverbound configuration replies replayed
+    /// during a silent reconnect (clamped to `4096..=262144` at load).
+    #[serde(default = "default_reconnect_transcript_max_bytes")]
+    pub reconnect_transcript_max_bytes: usize,
     /// ActionBar message shown to players while holding during a backend restart.
     #[serde(default = "default_restart_actionbar")]
     pub actionbar: String,
@@ -481,7 +500,11 @@ fn default_seamless_restart_timeout_secs() -> u64 {
 }
 
 fn default_seamless_restart_poll_ms() -> u64 {
-    300
+    200
+}
+
+fn default_reconnect_transcript_max_bytes() -> usize {
+    65_536
 }
 
 fn default_seamless_restart_message() -> String {
@@ -571,6 +594,8 @@ impl Default for ProxyConfigFile {
             seamless_restart_freeze: true,
             seamless_restart_bossbar: true,
             seamless_restart_message: default_seamless_restart_message(),
+            reconnect_mode: ReconnectMode::Seamless,
+            reconnect_transcript_max_bytes: default_reconnect_transcript_max_bytes(),
             transfer_on_restart: true,
             transfer_host: None,
             transfer_port: None,
@@ -727,6 +752,12 @@ pub struct ProxyConfig {
     pub seamless_restart_bossbar: bool,
     /// ActionBar/chat message shown to players while waiting for a restarting backend.
     pub seamless_restart_message: String,
+    /// Backend reconnect strategy on restart.
+    #[allow(dead_code)] // read by the reconnect engine integration
+    pub reconnect_mode: ReconnectMode,
+    /// Maximum stored serverbound configuration reply bytes for silent reconnect replay.
+    #[allow(dead_code)] // read by the reconnect engine integration
+    pub reconnect_transcript_max_bytes: usize,
     /// Send native `Transfer` packet to `1.20.5+` clients on proxy `update` restart instead of kicking.
     pub transfer_on_restart: bool,
     /// Optional public host override for `Transfer` on proxy restart.
@@ -1152,6 +1183,8 @@ impl ProxyConfig {
             } else {
                 raw.seamless_restart_message
             },
+            reconnect_mode: raw.reconnect_mode,
+            reconnect_transcript_max_bytes: raw.reconnect_transcript_max_bytes.clamp(4096, 262_144),
             transfer_on_restart: raw.transfer_on_restart,
             transfer_host: raw.transfer_host.filter(|s| !s.trim().is_empty()),
             transfer_port: raw.transfer_port.filter(|&p| p > 0),
@@ -1262,6 +1295,10 @@ fn write_proxy_toml(file: &ProxyConfigFile) -> String {
     let lb_strategy = match file.load_balance_strategy {
         LoadBalanceStrategy::LeastPlayers => "least_players",
         LoadBalanceStrategy::RoundRobin => "round_robin",
+    };
+    let reconnect_mode = match file.reconnect_mode {
+        ReconnectMode::Seamless => "seamless",
+        ReconnectMode::FastReconfigure => "fast_reconfigure",
     };
 
     let mut out = String::with_capacity(4096);
@@ -1523,6 +1560,9 @@ poll_interval_ms = {seamless_restart_poll_ms}
 freeze_player = {seamless_restart_freeze}
 show_bossbar = {seamless_restart_bossbar}
 message = {seamless_restart_message:?}
+# Backend reconnect mode: "seamless" | "fast_reconfigure"
+reconnect_mode = {reconnect_mode:?}
+reconnect_transcript_max_bytes = {reconnect_transcript_max_bytes}
 actionbar = {actionbar:?}
 transfer_on_restart = {transfer_on_restart}
 auto_return_from_fallback = {auto_return_from_fallback}
@@ -1548,6 +1588,8 @@ max_packet_size = {max_packet_size}
         seamless_restart_freeze = file.seamless_restart_freeze,
         seamless_restart_bossbar = file.seamless_restart_bossbar,
         seamless_restart_message = file.seamless_restart_message,
+        reconnect_mode = reconnect_mode,
+        reconnect_transcript_max_bytes = file.reconnect_transcript_max_bytes,
         actionbar = file.actionbar,
         transfer_on_restart = file.transfer_on_restart,
         auto_return_from_fallback = file.auto_return_from_fallback,
@@ -1799,6 +1841,10 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
         LoadBalanceStrategy::LeastPlayers => "least_players",
         LoadBalanceStrategy::RoundRobin => "round_robin",
     };
+    let reconnect_mode = match file.reconnect_mode {
+        ReconnectMode::Seamless => "seamless",
+        ReconnectMode::FastReconfigure => "fast_reconfigure",
+    };
 
     let mut out = String::new();
     out.push_str("# RadProxy Configuration (Velocity-style version passthrough)\n");
@@ -2021,6 +2067,11 @@ fn write_proxy_properties(file: &ProxyConfigFile) -> std::result::Result<String,
     out.push_str(&format!(
         "seamless-restart-message={}\n",
         file.seamless_restart_message
+    ));
+    out.push_str(&format!("reconnect-mode={reconnect_mode}\n"));
+    out.push_str(&format!(
+        "reconnect-transcript-max-bytes={}\n",
+        file.reconnect_transcript_max_bytes
     ));
     out.push('\n');
 
@@ -2346,6 +2397,20 @@ fn read_proxy_properties(raw: &str) -> std::result::Result<ProxyConfigFile, Stri
             }
             "seamless-restart-message" => {
                 cfg.seamless_restart_message = val.to_owned();
+            }
+            "reconnect-mode" => {
+                cfg.reconnect_mode = match val.to_ascii_lowercase().as_str() {
+                    "seamless" => ReconnectMode::Seamless,
+                    "fast_reconfigure" | "fast-reconfigure" => ReconnectMode::FastReconfigure,
+                    _ => {
+                        return Err(format!("line {}: invalid reconnect-mode '{val}'", idx + 1));
+                    }
+                };
+            }
+            "reconnect-transcript-max-bytes" => {
+                cfg.reconnect_transcript_max_bytes = val.parse().map_err(|_| {
+                    format!("line {}: invalid reconnect-transcript-max-bytes", idx + 1)
+                })?;
             }
             "forwarding-secret-file" => {
                 cfg.forwarding_secret_file = (!val.is_empty()).then(|| val.to_owned());

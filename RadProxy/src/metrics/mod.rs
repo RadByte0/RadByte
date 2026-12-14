@@ -69,6 +69,12 @@ counter_schema! {
     held_sessions => "Currently held sessions awaiting backend recovery.",
     rtt_sum_ms => "Cumulative KeepAlive RTT samples in milliseconds.",
     rtt_samples => "Total KeepAlive RTT samples recorded.",
+    reconnect_seamless_ok => "Completed silent reconnects without StartConfiguration.",
+    reconnect_seamless_fallback_hash =>
+        "Silent reconnects that fell back to fast_reconfigure due to config/registry/pack hash change.",
+    reconnect_seamless_fallback_challenge =>
+        "Silent reconnects that fell back due to unknown challenge, cap overflow, or backend error.",
+    reconnect_fast_reconfig_ok => "Completed accelerated StartConfiguration reconnects.",
 }
 
 impl ProxyMetrics {
@@ -111,6 +117,36 @@ impl ProxyMetrics {
     pub fn record_rtt_ms(&self, ms: u64) {
         let _ = self.rtt_sum_ms.fetch_add(ms, Ordering::Relaxed);
         let _ = self.rtt_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed silent (seamless) reconnect.
+    #[allow(dead_code)] // called by the reconnect engine integration
+    pub fn record_reconnect_seamless_ok(&self) {
+        let _ = self.reconnect_seamless_ok.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one silent reconnect that fell back due to a config hash change.
+    #[allow(dead_code)] // called by the reconnect engine integration
+    pub fn record_reconnect_seamless_fallback_hash(&self) {
+        let _ = self
+            .reconnect_seamless_fallback_hash
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one silent reconnect that fell back due to a challenge/cap/backend error.
+    #[allow(dead_code)] // called by the reconnect engine integration
+    pub fn record_reconnect_seamless_fallback_challenge(&self) {
+        let _ = self
+            .reconnect_seamless_fallback_challenge
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed accelerated (fast reconfigure) reconnect.
+    #[allow(dead_code)] // called by the reconnect engine integration
+    pub fn record_reconnect_fast_reconfig_ok(&self) {
+        let _ = self
+            .reconnect_fast_reconfig_ok
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns the average recorded KeepAlive RTT in milliseconds (0 if no samples).

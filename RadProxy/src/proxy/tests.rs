@@ -101,6 +101,8 @@ fn test_config(backend_addr: Option<SocketAddr>, forwarding_mode: ForwardingMode
         seamless_restart_poll_ms: 100,
         seamless_restart_freeze: true,
         seamless_restart_message: "Server is restarting, please wait...".into(),
+        reconnect_mode: crate::config::ReconnectMode::Seamless,
+        reconnect_transcript_max_bytes: 65_536,
         transfer_on_restart: false,
         transfer_host: None,
         transfer_port: None,
@@ -2048,6 +2050,10 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
     cfg.seamless_restart_timeout_secs = 15;
     cfg.seamless_restart_poll_ms = 100;
     cfg.seamless_restart_freeze = true;
+    // This test pins the classic StartConfiguration reconnect flow
+    // (freeze behavior is what it verifies); the seamless silent-replay
+    // default has its own coverage in the reconnect tests below.
+    cfg.reconnect_mode = crate::config::ReconnectMode::FastReconfigure;
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();

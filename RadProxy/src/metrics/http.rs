@@ -253,7 +253,19 @@ pub fn format_prometheus(state: &ProxyState) -> String {
          radproxy_held_sessions {}\n\
          # HELP radproxy_average_rtt_ms Average KeepAlive RTT in milliseconds.\n\
          # TYPE radproxy_average_rtt_ms gauge\n\
-         radproxy_average_rtt_ms {avg_rtt}\n",
+         radproxy_average_rtt_ms {avg_rtt}\n\
+         # HELP radproxy_reconnect_seamless_total Completed silent reconnects without StartConfiguration.\n\
+         # TYPE radproxy_reconnect_seamless_total counter\n\
+         radproxy_reconnect_seamless_total {}\n\
+         # HELP radproxy_reconnect_seamless_fallback_hash_total Silent reconnects that fell back to fast_reconfigure due to config/registry/pack hash change.\n\
+         # TYPE radproxy_reconnect_seamless_fallback_hash_total counter\n\
+         radproxy_reconnect_seamless_fallback_hash_total {}\n\
+         # HELP radproxy_reconnect_seamless_fallback_challenge_total Silent reconnects that fell back due to unknown challenge, cap overflow, or backend error.\n\
+         # TYPE radproxy_reconnect_seamless_fallback_challenge_total counter\n\
+         radproxy_reconnect_seamless_fallback_challenge_total {}\n\
+         # HELP radproxy_reconnect_fast_reconfig_total Completed accelerated StartConfiguration reconnects.\n\
+         # TYPE radproxy_reconnect_fast_reconfig_total counter\n\
+         radproxy_reconnect_fast_reconfig_total {}\n",
         snap.total_connections,
         snap.blocked_by_filter,
         snap.blocked_by_radon,
@@ -264,6 +276,10 @@ pub fn format_prometheus(state: &ProxyState) -> String {
         snap.packets_in,
         snap.packets_out,
         snap.held_sessions,
+        snap.reconnect_seamless_ok,
+        snap.reconnect_seamless_fallback_hash,
+        snap.reconnect_seamless_fallback_challenge,
+        snap.reconnect_fast_reconfig_ok,
     )
 }
 
