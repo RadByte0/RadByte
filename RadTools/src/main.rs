@@ -13,6 +13,9 @@ fn usage() -> &'static str {
     "Usage: rad-tools stage-release <target> [build-directory] [output-directory]\n\
      rad-tools release-notes <repository> <tag> [assets-directory] [output-file]\n\
      rad-tools sha256sums <assets-directory> [out-file]\n\
+     rad-tools release keygen\n\
+     rad-tools release sign --key-env <ENV_VAR> <manifest> <sig-out>\n\
+     rad-tools release verify (--public-key <hex32>|--key-env <ENV_VAR>) <manifest> <sig>\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
      rad-tools radon keygen <signer-id>\n\
@@ -94,6 +97,12 @@ fn run() -> Result<(), String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             provenance::audit(&root)
         }
+        "release" if args.len() >= 2 => match args[1].to_str() {
+            Some("keygen") => release::release_keygen(&args[2..]),
+            Some("sign") => release::release_sign(&args[2..]),
+            Some("verify") => release::release_verify(&args[2..]),
+            _ => Err(usage().into()),
+        },
         "radon" if args.len() >= 2 => match args[1].to_str() {
             Some("keygen") => radon::keygen(&args[2..]),
             Some("pack") => radon::pack(&args[2..]),
@@ -119,6 +128,9 @@ mod tests {
         let usage = usage();
         for command in [
             "stage-release",
+            "release keygen",
+            "release sign --key-env",
+            "release verify (--public-key",
             "release-notes",
             "package-version",
             "audit-provenance",

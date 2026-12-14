@@ -6,8 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, features = ["rand_core"] }
 getrandom.workspace = true
+rand_core = { version = "0.6", features = ["std"] }
 rad-core = { path = "../RadCore" }
 rad-version-26-3 = { path = "../RadVersions/v26_3" }
 radon-abi = { path = "../RadON/abi" }

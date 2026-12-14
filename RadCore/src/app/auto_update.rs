@@ -1609,6 +1609,55 @@ const MAX_SIDECAR_BYTES: u64 = 4096;
 #[cfg(feature = "updater")]
 pub const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
 
+/// Ed25519 public key that must have signed the release `SHA256S`
+/// manifest (`SHA256S.sig`).
+///
+/// Paste the 32-byte Ed25519 public key from `rad-tools release keygen`
+/// here during the owner's key ceremony to require signatures, e.g.
+/// `pub const RELEASE_VERIFYING_KEY: Option<[u8; 32]> = Some([0x.., ..]);`.
+/// While this is `None` (the pre-ceremony default), releases are
+/// verified by SHA-256 manifest hashes only, exactly as before.
+pub const RELEASE_VERIFYING_KEY: Option<[u8; 32]> = None;
+
+/// Maximum accepted `SHA256S.sig` size in bytes. A genuine Ed25519
+/// signature is 64 bytes; the cap only bounds hostile/compromised
+/// responses before [`verify_release_signature`] rejects them.
+pub const MAX_RELEASE_SIGNATURE_BYTES: u64 = 256;
+
+/// Verifies an Ed25519 signature over the raw bytes of a release
+/// `SHA256S` manifest against the 32-byte public key `key`.
+///
+/// Pure and network-free so it can be unit-tested directly. The
+/// signature must be exactly 64 bytes; any other length, an invalid
+/// public key, or a failed verification is a
+/// [`crate::error::Error::Crypto`] error.
+pub fn verify_release_signature(
+    manifest: &[u8],
+    signature: &[u8],
+    key: [u8; 32],
+) -> crate::error::Result<()> {
+    use ed25519_dalek::Verifier as _;
+    if signature.len() != 64 {
+        return Err(crate::error::Error::Crypto(format!(
+            "release signature must be exactly 64 bytes, got {} bytes",
+            signature.len()
+        )));
+    }
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&key)
+        .map_err(|e| crate::error::Error::Crypto(format!("invalid release verifying key: {e}")))?;
+    let signature_bytes: [u8; 64] = signature.try_into().map_err(|_| {
+        crate::error::Error::Crypto(format!(
+            "release signature must be exactly 64 bytes, got {} bytes",
+            signature.len()
+        ))
+    })?;
+    let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
+    verifying_key.verify(manifest, &signature).map_err(|_| {
+        crate::error::Error::Crypto("release signature verification failed".to_owned())
+    })?;
+    Ok(())
+}
+
 /// Reads a response body with a hard size cap, so a hostile or
 /// compromised endpoint cannot OOM the updater with a huge response.
 /// Reads at most `cap + 1` bytes; more than the cap is an `Err`.
@@ -1634,10 +1683,29 @@ fn read_sidecar_text_capped<R: std::io::Read>(reader: R) -> Result<String, Strin
     read_text_capped(reader, MAX_SIDECAR_BYTES, "sha256 sidecar")
 }
 
-/// Reads a `SHA256SUMS` manifest body capped at [`MAX_SHA256SUMS_BYTES`].
+/// Reads a response body with a hard size cap, returning the raw bytes
+/// (unlike [`read_text_capped`], no lossy UTF-8 conversion). Reads at
+/// most `cap + 1` bytes; more than the cap is an `Err`.
 #[cfg(feature = "updater")]
-fn read_sha256sums_text_capped<R: std::io::Read>(reader: R) -> Result<String, String> {
-    read_text_capped(reader, MAX_SHA256SUMS_BYTES, "SHA256SUMS manifest")
+fn read_bytes_capped<R: std::io::Read>(reader: R, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader
+        .take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed reading {what}: {e}"))?;
+    if buf.len() as u64 > cap {
+        return Err(format!(
+            "{what} exceeds {cap} byte cap; refusing oversized {what}"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a `SHA256S.sig` body capped at [`MAX_RELEASE_SIGNATURE_BYTES`].
+#[cfg(feature = "updater")]
+fn read_release_signature_capped<R: std::io::Read>(reader: R) -> Result<Vec<u8>, String> {
+    read_bytes_capped(reader, MAX_RELEASE_SIGNATURE_BYTES, "SHA256S signature")
 }
 
 /// Returns `true` when downloads from `tag` of a RadByte release must
@@ -1874,25 +1942,80 @@ pub fn verify_staged_binary_sidecar(
     Ok(())
 }
 
-/// Fetches the text of a release `SHA256SUMS` manifest from `url`
+/// Fetches the raw bytes of a release `SHA256SUMS` manifest from `url`
 /// with the [`MAX_SHA256SUMS_BYTES`] cap; non-200 (via
-/// `error_for_status`) and oversize responses are `Err`.
+/// `error_for_status`) and oversize responses are `Err`. Raw bytes (not
+/// lossy text) so a `SHA256S` signature can be verified over exactly
+/// the bytes that were downloaded.
 #[cfg(feature = "updater")]
-fn fetch_sha256sums_text(
+fn fetch_sha256sums_bytes(
     dl_client: &reqwest::blocking::Client,
     url: &str,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let resp = dl_client
         .get(url)
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("failed to fetch SHA256SUMS manifest {url}: {e}"))?;
-    read_sha256sums_text_capped(resp)
+    read_bytes_capped(resp, MAX_SHA256SUMS_BYTES, "SHA256SUMS manifest")
+}
+
+/// Returns `true` when `manifest_url` names the `SHA256S` manifest
+/// (`>= 0.17.2`), as opposed to the `0.17.1` `SHA256SUMS` manifest or
+/// any other URL. Only the `SHA256S` path carries a signature.
+#[cfg(feature = "updater")]
+fn is_sha256s_manifest_url(manifest_url: &str) -> bool {
+    manifest_url == "SHA256S" || manifest_url.ends_with("/SHA256S")
+}
+
+/// When [`RELEASE_VERIFYING_KEY`] is configured and `manifest_url` is a
+/// `SHA256S` URL, downloads `<manifest_url>.sig` (capped at
+/// [`MAX_RELEASE_SIGNATURE_BYTES`]) and verifies it over the raw
+/// manifest bytes `raw`. Callers must invoke this *before* parsing any
+/// hashes from `raw`. Missing/unparsable/oversize signatures and
+/// verification failures are fail-closed `Err`s. When no key is
+/// configured (or this is not the `SHA256S` path) this is a no-op and
+/// the previous, hash-only behaviour is preserved.
+#[cfg(feature = "updater")]
+fn verify_sha256s_signature_if_required(
+    dl_client: &reqwest::blocking::Client,
+    manifest_url: &str,
+    raw: &[u8],
+) -> Result<(), String> {
+    let Some(key) = RELEASE_VERIFYING_KEY else {
+        return Ok(());
+    };
+    if !is_sha256s_manifest_url(manifest_url) {
+        return Ok(());
+    }
+    let sig_url = format!("{manifest_url}.sig");
+    let resp = dl_client
+        .get(&sig_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| {
+            format!(
+                "failed to fetch SHA256S signature {sig_url}: {e}; refusing to apply unverified update"
+            )
+        })?;
+    let signature = read_release_signature_capped(resp).map_err(|e| {
+        format!(
+            "failed to fetch SHA256S signature {sig_url}: {e}; refusing to apply unverified update"
+        )
+    })?;
+    verify_release_signature(raw, &signature, key).map_err(|e| {
+        format!(
+            "SHA256S signature verification failed for {manifest_url}: {e}; refusing to apply unverified update"
+        )
+    })
 }
 
 /// Fetches the release checksum manifest (`SHA256S` for `>= 0.17.2`,
 /// `SHA256SUMS` for `0.17.1`, capped at [`MAX_SHA256SUMS_BYTES`]); a
 /// missing manifest (404), oversize body, or non-200 status is an `Err`.
+/// For the `SHA256S` path with [`RELEASE_VERIFYING_KEY`] configured, the
+/// detached `SHA256S.sig` signature is verified over the raw manifest
+/// bytes first, and any failure is an `Err`.
 #[cfg(feature = "updater")]
 pub fn fetch_release_sha256sums(
     dl_client: &reqwest::blocking::Client,
@@ -1901,7 +2024,9 @@ pub fn fetch_release_sha256sums(
 ) -> Result<String, String> {
     let manifest = manifest_filename_for_tag(tag);
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{manifest}");
-    fetch_sha256sums_text(dl_client, &url)
+    let raw = fetch_sha256sums_bytes(dl_client, &url)?;
+    verify_sha256s_signature_if_required(dl_client, &url, &raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Process-lifetime cache of parsed `SHA256SUMS` manifests, keyed by
@@ -1935,7 +2060,13 @@ fn get_cached_sha256sums(
     {
         return Ok(hit.clone());
     }
-    let text = fetch_sha256sums_text(dl_client, manifest_url)?;
+    let raw = fetch_sha256sums_bytes(dl_client, manifest_url)?;
+    // Fail-closed: for the SHA256S path with a configured verifying
+    // key, the detached signature must verify over the raw manifest
+    // bytes *before* any hash is parsed (and nothing is cached on
+    // failure). With no key configured this is a no-op.
+    verify_sha256s_signature_if_required(dl_client, manifest_url, &raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let parsed = std::sync::Arc::new(parse_sha256sums(&text)?);
     let mut cache = sha256sums_cache()
         .lock()
@@ -2908,9 +3039,71 @@ mod tests {
     #[test]
     fn sha256sums_capped_read_rejects_oversize() {
         let at_cap = vec![b'a'; MAX_SHA256SUMS_BYTES as usize];
-        assert!(read_sha256sums_text_capped(std::io::Cursor::new(at_cap)).is_ok());
+        assert!(
+            read_bytes_capped(
+                std::io::Cursor::new(at_cap),
+                MAX_SHA256SUMS_BYTES,
+                "SHA256SUMS manifest"
+            )
+            .is_ok()
+        );
         let over_cap = vec![b'a'; MAX_SHA256SUMS_BYTES as usize + 1];
-        let err = read_sha256sums_text_capped(std::io::Cursor::new(over_cap)).unwrap_err();
+        let err = read_bytes_capped(
+            std::io::Cursor::new(over_cap),
+            MAX_SHA256SUMS_BYTES,
+            "SHA256SUMS manifest",
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn release_signature_verification_accepts_valid_and_rejects_tampering() {
+        use ed25519_dalek::Signer as _;
+        // Deterministic fixed-seed test keypair (never a real key).
+        let seed = [7u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let manifest = b"<64hex>  rad-proxy-x86_64-unknown-linux-gnu\n";
+        let signature = signing_key.sign(manifest).to_bytes();
+
+        // Valid signature over the manifest verifies.
+        assert!(verify_release_signature(manifest, &signature, public_key).is_ok());
+
+        // Flipped byte in the manifest fails.
+        let mut tampered_manifest = manifest.to_vec();
+        tampered_manifest[0] ^= 0xFF;
+        assert!(verify_release_signature(&tampered_manifest, &signature, public_key).is_err());
+
+        // Flipped byte in the signature fails.
+        let mut tampered_signature = signature;
+        tampered_signature[0] ^= 0xFF;
+        assert!(verify_release_signature(manifest, &tampered_signature, public_key).is_err());
+
+        // Signature from a different key fails under this public key.
+        let other_seed = [9u8; 32];
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&other_seed);
+        let other_signature = other_key.sign(manifest).to_bytes();
+        assert!(verify_release_signature(manifest, &other_signature, public_key).is_err());
+        // And this signature fails under the other public key.
+        let other_public = other_key.verifying_key().to_bytes();
+        assert!(verify_release_signature(manifest, &signature, other_public).is_err());
+
+        // Wrong-length signatures are rejected.
+        assert!(verify_release_signature(manifest, &signature[..63], public_key).is_err());
+        assert!(verify_release_signature(manifest, &[], public_key).is_err());
+        let mut long_signature = signature.to_vec();
+        long_signature.push(0);
+        assert!(verify_release_signature(manifest, &long_signature, public_key).is_err());
+    }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn release_signature_capped_read_rejects_oversize() {
+        let at_cap = vec![0u8; MAX_RELEASE_SIGNATURE_BYTES as usize];
+        assert!(read_release_signature_capped(std::io::Cursor::new(at_cap)).is_ok());
+        let over_cap = vec![0u8; MAX_RELEASE_SIGNATURE_BYTES as usize + 1];
+        let err = read_release_signature_capped(std::io::Cursor::new(over_cap)).unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
     }
 

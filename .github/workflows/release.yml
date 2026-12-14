@@ -326,21 +326,35 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No release signing key configured; skipping SHA256S.sig (optional)"
           fi
+      - name: Setup Rust for release signing (optional)
+        if: steps.signing.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100'
+      - name: Cache Rust build for release signing (optional)
+        if: steps.signing.outputs.present == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-x86_64-unknown-linux-gnu
+          cache-on-failure: true
       - name: Sign SHA256S with Ed25519 (optional)
         if: steps.signing.outputs.present == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SIGNING_KEY: ${{ secrets.RADBYTE_RELEASE_SIGNING_KEY }}
+          # RADBYTE_RELEASE_SIGNING_KEY is the 64-char hex Ed25519 seed
+          # printed by `rad-tools release keygen`; --key-env names the
+          # env var rad-tools reads it from (never a CLI argument).
+          RADBYTE_RELEASE_SIGNING_KEY: ${{ secrets.RADBYTE_RELEASE_SIGNING_KEY }}
         run: |
           tag="${GITHUB_REF_NAME#refs/tags/}"
-          key="$(mktemp)"
-          trap 'rm -f "$key"' EXIT
-          # RADBYTE_RELEASE_SIGNING_KEY is a PEM-encoded Ed25519 private key.
-          printf '%s' "$SIGNING_KEY" > "$key"
-          chmod 600 "$key"
-          # -rawin: Ed25519 signs the file bytes directly; 64-byte signature.
-          openssl pkeyutl -sign -inkey "$key" -rawin \
-            -in release-assets/SHA256S -out release-assets/SHA256S.sig
+          cargo run --locked --release -p rad-tools -- release sign \
+            --key-env RADBYTE_RELEASE_SIGNING_KEY \
+            release-assets/SHA256S release-assets/SHA256S.sig
+          # Self-check: derive the public key from the signing key and
+          # verify the signature just produced before uploading it.
+          cargo run --locked --release -p rad-tools -- release verify \
+            --key-env RADBYTE_RELEASE_SIGNING_KEY \
+            release-assets/SHA256S release-assets/SHA256S.sig
           gh release upload "$tag" -R "$GITHUB_REPOSITORY" release-assets/SHA256S.sig --clobber
 
   publish-release:
