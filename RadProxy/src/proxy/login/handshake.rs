@@ -1,0 +1,448 @@
+//! Handshake validation, online-mode authentication, initial backend
+//! login negotiation (compatibility forwarding), status-ping probes,
+//! and state-aware disconnect packets.
+
+use super::super::*;
+use super::*;
+
+/// Single generic disconnect reason for every online-mode verify-token /
+/// shared-secret failure, so the RSA phase cannot be used as an oracle
+/// distinguishing decrypt failure, token mismatch, and bad secret size.
+pub(crate) const LOGIN_VERIFY_FAILED_MESSAGE: &str = "Failed to verify login";
+
+fn login_verify_failed() -> TextComponent {
+    TextComponent::text(LOGIN_VERIFY_FAILED_MESSAGE).color("red")
+}
+
+/// Validates handshake and `LoginStart` fields before RSA decryption or Mojang API calls.
+pub(crate) fn validate_login_pre_auth(
+    handshake: &Handshake,
+    login: &LoginStart,
+) -> std::result::Result<(), &'static str> {
+    if handshake.protocol_version.0 <= 0 {
+        return Err("Invalid protocol version.");
+    }
+    if handshake.server_address.is_empty()
+        || handshake.server_address.len() > 255
+        || handshake.server_address.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid handshake server address.");
+    }
+    if !matches!(handshake.next_state, ConnectionState::Login) {
+        return Err("Invalid handshake next state.");
+    }
+    let name = login.username.as_str();
+    if name.is_empty()
+        || name.len() > 16
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("Invalid Minecraft username.");
+    }
+    Ok(())
+}
+
+pub(super) async fn probe_status_ping(addr: SocketAddr) -> bool {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(75), TcpStream::connect(addr)).await
+    else {
+        return false;
+    };
+    let hs = Handshake {
+        protocol_version: VarInt(rad_core::PROTOCOL_VERSION),
+        server_address: addr.ip().to_string(),
+        server_port: addr.port(),
+        next_state: rad_core::state::ConnectionState::Status,
+    };
+    let mut out = BytesMut::new();
+    if encode_packet_with_compression(&hs, &mut out, None).is_err()
+        || encode_packet_with_compression(&StatusRequest, &mut out, None).is_err()
+    {
+        return false;
+    }
+    if tokio::time::timeout(Duration::from_millis(75), stream.write_all(&out))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = BytesMut::with_capacity(1024);
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            read_next_frame(&mut stream, &mut buf, 65_536),
+        )
+        .await,
+        Ok(Ok(Some(pkt))) if pkt.id == StatusResponse::ID
+    )
+}
+
+/// Performs `EncryptionRequest` / `EncryptionResponse` + Mojang `hasJoined` verification
+/// and activates `AES-128-CFB8` on `client`.
+pub(crate) async fn authenticate_online_client(
+    client: &mut EncryptedStream,
+    read_buf: &mut BytesMut,
+    login: &LoginStart,
+    peer_addr: SocketAddr,
+    state: &ProxyState,
+    cfg: &ProxyConfig,
+) -> std::result::Result<PlayerIdentity, TextComponent> {
+    let keypair = state
+        .keypair
+        .as_ref()
+        .ok_or_else(|| TextComponent::text("Proxy RSA keypair not initialized.").color("red"))?;
+
+    let mut verify_token = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut verify_token);
+
+    let enc_req = EncryptionRequest {
+        server_id: String::new(),
+        public_key: keypair.public_key_der.clone(),
+        verify_token: verify_token.to_vec(),
+        should_authenticate: true,
+    };
+
+    let mut out = BytesMut::new();
+    if encode_packet(&enc_req, &mut out).is_err()
+        || super::write_all_deadline(client, &out).await.is_err()
+    {
+        return Err(TextComponent::text("Failed to send encryption request.").color("red"));
+    }
+
+    let resp_frame = match timeout(
+        cfg.handshake_timeout,
+        read_next_frame(client, read_buf, cfg.max_packet_size),
+    )
+    .await
+    {
+        Ok(Ok(Some(f))) if f.id == EncryptionResponse::ID => f,
+        _ => return Err(TextComponent::text("Encryption response timed out.").color("red")),
+    };
+
+    let enc_resp = resp_frame
+        .decode_as::<EncryptionResponse>()
+        .map_err(|_| TextComponent::text("Malformed encryption response.").color("red"))?;
+
+    // RSA PKCS#1 decrypts on the blocking pool so a login flood cannot
+    // stall the connection's core thread. `keypair` is an
+    // `Arc<ProxyKeypair>`, so this clone is a refcount bump, not a deep
+    // copy of the private key.
+    let (token_result, secret_result) = {
+        let keypair_clone = std::sync::Arc::clone(keypair);
+        let verify_ciphertext = enc_resp.verify_token.clone();
+        let secret_ciphertext = enc_resp.shared_secret.clone();
+        tokio::task::spawn_blocking(move || {
+            (
+                keypair_clone.decrypt(&verify_ciphertext),
+                keypair_clone.decrypt(&secret_ciphertext),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Err(rad_core::error::Error::Crypto(
+                    "rsa decrypt task panicked".into(),
+                )),
+                Err(rad_core::error::Error::Crypto(
+                    "rsa decrypt task panicked".into(),
+                )),
+            )
+        })
+    };
+    // Every decrypt/token failure returns the same generic reason and
+    // the token comparison is constant-time: distinct messages would
+    // let an unauthenticated peer oracle-probe the RSA phase.
+    let decrypted_token = token_result.map_err(|_| login_verify_failed())?;
+    if !constant_time_eq(&decrypted_token, &verify_token) {
+        return Err(login_verify_failed());
+    }
+
+    let decrypted_secret = secret_result.map_err(|_| login_verify_failed())?;
+    let secret: [u8; 16] = decrypted_secret
+        .try_into()
+        .map_err(|_| login_verify_failed())?;
+
+    client.enable_encryption(&secret);
+
+    let server_hash = mojang_server_hash("", &secret, &keypair.public_key_der);
+    let client_ip = cfg.prevent_client_proxy_connections.then(|| peer_addr.ip());
+    let mut profile = verify_mojang_session(&state.http, &login.username, &server_hash, client_ip)
+        .await
+        .map_err(|error| {
+            warn!(
+                player = %login.username,
+                %error,
+                "Rejecting player: invalid Mojang session (set online_mode = false in rad.properties only for offline/proxy clients)"
+            );
+            TextComponent::text("Failed to verify username with Mojang.").color("red")
+        })?;
+
+    let (properties, cache_result) = state.profile_cache.resolve_verified(
+        profile.uuid,
+        &profile.name,
+        std::mem::take(&mut profile.properties),
+    );
+    if let Err(error) = cache_result {
+        warn!(username = %profile.name, %error, "could not persist authenticated profile cache");
+    }
+    profile.properties = properties;
+
+    Ok(PlayerIdentity {
+        uuid: profile.uuid,
+        username: profile.name,
+        properties: profile.properties,
+    })
+}
+
+/// Negotiates initial Login with the backend for all forwarding modes (`None`, `Legacy`,
+/// `BungeeGuard`, and `Modern`), tracking `SetCompression` until `LoginSuccess` or `LoginDisconnect`.
+///
+/// Returns `Some((client_compression, backend_compression, leftover_backend_buf))` on `LoginSuccess`, or `None` if login failed.
+pub(crate) async fn negotiate_initial_backend_login(
+    client: &mut EncryptedStream,
+    backend: &mut TcpStream,
+    peer_addr: SocketAddr,
+    identity: &PlayerIdentity,
+    config: &ProxyConfig,
+) -> Option<(
+    Option<CompressionConfig>,
+    Option<CompressionConfig>,
+    BytesMut,
+)> {
+    let mut backend_buf = BytesMut::with_capacity(1024);
+    let mut client_compression: Option<CompressionConfig> = None;
+    let mut backend_compression: Option<CompressionConfig> = None;
+
+    loop {
+        let frame = match timeout(
+            config.handshake_timeout,
+            read_next_frame_with_compression(
+                backend,
+                &mut backend_buf,
+                config.max_packet_size,
+                backend_compression,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(Some(frame))) => frame,
+            _ => return None,
+        };
+
+        match frame.id {
+            LoginPluginRequest::ID => {
+                let Ok(req) = frame.decode_as::<LoginPluginRequest>() else {
+                    return None;
+                };
+                if config.forwarding_mode == ForwardingMode::Modern
+                    && req.channel == VELOCITY_FORWARDING_CHANNEL
+                {
+                    let data = ForwardingData {
+                        address: peer_addr.ip().to_string(),
+                        uuid: identity.uuid,
+                        username: identity.username.clone(),
+                        properties: identity.properties.clone(),
+                    };
+                    let Ok(signed) = encode_velocity_forwarding(&data, &config.forwarding_secret)
+                    else {
+                        return None;
+                    };
+                    let resp = LoginPluginResponse {
+                        message_id: req.message_id,
+                        successful: true,
+                        data: signed,
+                    };
+                    let mut out = BytesMut::new();
+                    if encode_packet_with_compression(
+                        &resp,
+                        &mut out,
+                        backend_compression.map(|c| c.threshold),
+                    )
+                    .is_err()
+                        || super::write_all_deadline(backend, &out).await.is_err()
+                    {
+                        return None;
+                    }
+                    debug!(%peer_addr, username = %identity.username, "sent Velocity Modern Forwarding payload");
+                } else {
+                    let mut out = BytesMut::new();
+                    if encode_frame_with_compression(
+                        frame.id,
+                        &frame.payload,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                    )
+                    .is_err()
+                        || super::write_all_deadline(client, &out).await.is_err()
+                    {
+                        return None;
+                    }
+                }
+            }
+            SetCompression::ID => {
+                let Ok(pkt) = frame.decode_as::<SetCompression>() else {
+                    return None;
+                };
+                let mut out = BytesMut::new();
+                if encode_packet_with_compression(
+                    &pkt,
+                    &mut out,
+                    client_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
+                {
+                    return None;
+                }
+                if pkt.threshold.0 >= 0 {
+                    let comp = Some(compression_config(
+                        pkt.threshold.0 as usize,
+                        config.max_packet_size,
+                    ));
+                    backend_compression = comp;
+                    client_compression = comp;
+                }
+            }
+            LoginSuccess::ID | LoginDisconnect::ID => {
+                let is_disconnect = frame.id == LoginDisconnect::ID;
+                if !is_disconnect
+                    && client_compression.is_none()
+                    && config.compression_threshold >= 0
+                {
+                    let thresh = config.compression_threshold;
+                    let mut comp_out = BytesMut::new();
+                    if encode_packet(
+                        &SetCompression {
+                            threshold: VarInt(thresh),
+                        },
+                        &mut comp_out,
+                    )
+                    .is_err()
+                        || super::write_all_deadline(client, &comp_out).await.is_err()
+                    {
+                        return None;
+                    }
+                    client_compression =
+                        Some(compression_config(thresh as usize, config.max_packet_size));
+                }
+                let mut out = BytesMut::new();
+                if encode_frame_with_compression(
+                    frame.id,
+                    &frame.payload,
+                    &mut out,
+                    client_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
+                {
+                    return None;
+                }
+                return (!is_disconnect).then_some((
+                    client_compression,
+                    backend_compression,
+                    backend_buf,
+                ));
+            }
+            EncryptionRequest::ID => {
+                warn!(
+                    %peer_addr,
+                    player = %identity.username,
+                    "backend server sent EncryptionRequest; backend servers behind RadProxy must have online-mode=false"
+                );
+                let reason = TextComponent::text(
+                    "Backend server has online-mode=true. Set online-mode=false on the backend server.",
+                )
+                .color("red");
+                send_login_disconnect(client, &reason, client_compression.map(|c| c.threshold))
+                    .await;
+                return None;
+            }
+            _ => {
+                let mut out = BytesMut::new();
+                if encode_frame_with_compression(
+                    frame.id,
+                    &frame.payload,
+                    &mut out,
+                    client_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || super::write_all_deadline(client, &out).await.is_err()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn send_login_disconnect(
+    client: &mut EncryptedStream,
+    reason: &TextComponent,
+    compression_threshold: Option<usize>,
+) {
+    if let Ok(pkt) = LoginDisconnect::from_text(reason) {
+        let mut out = BytesMut::new();
+        if encode_packet_with_compression(&pkt, &mut out, compression_threshold).is_ok() {
+            let _ = super::write_all_deadline(client, &out).await;
+        }
+    }
+}
+
+pub(crate) async fn send_disconnect_for_state(
+    client: &mut EncryptedStream,
+    state: WireState,
+    compression: Option<CompressionConfig>,
+    reason: &str,
+) {
+    let mut out = BytesMut::new();
+    let encoded = match state {
+        WireState::Login => LoginDisconnect::from_text(&TextComponent::text(reason).color("red"))
+            .and_then(|pkt| {
+                encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
+            }),
+        WireState::Configuration => {
+            let pkt = ConfigurationDisconnect {
+                reason: NbtTag::String(reason.to_owned()),
+            };
+            encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
+        }
+        WireState::Play => {
+            let pkt = PlayDisconnect {
+                reason: NbtTag::String(reason.to_owned()),
+            };
+            encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
+        }
+    };
+    if encoded.is_ok() {
+        let _ = super::write_all_deadline(client, &out).await;
+    }
+}
+
+pub(crate) async fn send_component_disconnect_for_state(
+    client: &mut EncryptedStream,
+    state: WireState,
+    compression: Option<CompressionConfig>,
+    reason: NbtTag,
+) {
+    let mut out = BytesMut::new();
+    let encoded = match state {
+        WireState::Login => LoginDisconnect::from_text(&TextComponent::text(
+            super::play::format_nbt_reason(&reason),
+        ))
+        .and_then(|pkt| {
+            encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))
+        }),
+        WireState::Configuration => encode_packet_with_compression(
+            &ConfigurationDisconnect { reason },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+        WireState::Play => encode_packet_with_compression(
+            &PlayDisconnect { reason },
+            &mut out,
+            compression.map(|c| c.threshold),
+        ),
+    };
+    if encoded.is_ok() {
+        let _ = super::write_all_deadline(client, &out).await;
+    }
+}
