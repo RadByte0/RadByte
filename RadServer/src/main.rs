@@ -32,20 +32,89 @@ fn cstr_bytes_to_str(buf: &[u8]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("<invalid-utf8>")
 }
 
+/// Prints the unified `--help`/`-h` output shared by all RadByte binaries.
+fn print_cli_help() {
+    println!(
+        "RadServer {}\n\nUsage: RadServer [OPTIONS]\n\nOptions:\n  --version, -V      Print version and exit\n  --help, -h         Print this help and exit\n  --config <path>    Load configuration from <path> (default: server.toml)\n  --check-config     Validate the configuration and exit without starting the server\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// Whether `--check-config` was passed on the command line.
+fn has_check_config_arg() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .any(|arg| arg.to_string_lossy() == "--check-config")
+}
+
+/// Validates the server configuration without loading the version library or
+/// opening any port. The host launcher itself does not parse `server.toml`
+/// (the version DLL consumes it via `RadServerStartOptions`), so check mode
+/// verifies the file exists and is syntactically valid: TOML for `.toml`
+/// paths, `key=value` lines otherwise. Returns the process exit code.
+fn check_server_config() -> i32 {
+    let cfg_path = resolve_config_path("server.toml");
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!(
+                "RadServer: cannot read config {}: {err}",
+                cfg_path.display()
+            );
+            return 1;
+        }
+    };
+    let is_toml = cfg_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+    let result: Result<(), String> = if is_toml {
+        toml::from_str::<toml::Value>(&raw)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        let mut invalid: Option<String> = None;
+        for (index, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let valid = trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| !key.trim().is_empty());
+            if !valid {
+                invalid = Some(format!(
+                    "line {} is not a key=value property: {trimmed}",
+                    index + 1
+                ));
+                break;
+            }
+        }
+        invalid.map_or(Ok(()), Err)
+    };
+    match result {
+        Ok(()) => {
+            println!("RadServer: config OK ({})", cfg_path.display());
+            0
+        }
+        Err(err) => {
+            eprintln!("RadServer: invalid config {}: {err}", cfg_path.display());
+            1
+        }
+    }
+}
+
 fn main() {
     let cli = rad_core::app::launcher::parse_launcher_cli_args(std::env::args_os().skip(1));
-    if cli.version {
-        println!(
-            "{}",
-            rad_core::app::launcher::format_startup_metadata(
-                rad_core::app::launcher::LauncherKind::Server,
-                env!("CARGO_PKG_VERSION"),
-                "0.0.0.0:25565",
-                3,
-                "mc=26.3"
-            )
-        );
+    if cli.help {
+        print_cli_help();
         return;
+    }
+    if cli.version {
+        println!("RadServer {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if has_check_config_arg() {
+        std::process::exit(check_server_config());
     }
     tracing_subscriber::fmt()
         .with_target(false)

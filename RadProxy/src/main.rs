@@ -23,20 +23,58 @@ use crate::proxy::auth::ProxyKeypair;
 use crate::proxy::{ProxyState, handle_connection};
 use crate::radon::RadonManager;
 
+/// Prints the unified `--help`/`-h` output shared by all RadByte binaries.
+fn print_cli_help() {
+    println!(
+        "RadProxy {}\n\nUsage: RadProxy [OPTIONS]\n\nOptions:\n  --version, -V      Print version and exit\n  --help, -h         Print this help and exit\n  --config <path>    Load configuration from <path> (default: proxy.toml)\n  --check-config     Validate the configuration and exit without starting the proxy\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// Whether `--check-config` was passed on the command line.
+fn has_check_config_arg() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .any(|arg| arg.to_string_lossy() == "--check-config")
+}
+
+/// Validates the proxy configuration without binding any listener: loads it
+/// through the normal loader (which creates a default file when none exists
+/// yet) and reports the result. Returns the process exit code.
+fn check_proxy_config() -> i32 {
+    let cfg_path = resolve_config_path("proxy.toml");
+    let existed_before = cfg_path.exists();
+    match ProxyConfig::load_or_create(&cfg_path) {
+        Ok(_) => {
+            if existed_before {
+                println!("RadProxy: config OK ({})", cfg_path.display());
+            } else {
+                println!(
+                    "RadProxy: config OK ({}; no config existed, loader created a default)",
+                    cfg_path.display()
+                );
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("RadProxy: invalid config {}: {err}", cfg_path.display());
+            1
+        }
+    }
+}
+
 fn main() {
     let cli = rad_core::app::launcher::parse_launcher_cli_args(std::env::args_os().skip(1));
-    if cli.version {
-        println!(
-            "{}",
-            rad_core::app::launcher::format_startup_metadata(
-                rad_core::app::launcher::LauncherKind::Proxy,
-                env!("CARGO_PKG_VERSION"),
-                "0.0.0.0:25565",
-                3,
-                "multi-version"
-            )
-        );
+    if cli.help {
+        print_cli_help();
         return;
+    }
+    if cli.version {
+        println!("RadProxy {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if has_check_config_arg() {
+        std::process::exit(check_proxy_config());
     }
     #[cfg(unix)]
     #[allow(unused_variables)]

@@ -6,6 +6,7 @@ Generated index of every Markdown file under docs/. The documentation describes 
 
 Documents describing the current implementation, configuration, and operations.
 
+- [Architecture](ARCHITECTURE.md)
 - [Audit Matrix](AUDIT_MATRIX.md)
 - [Blocks Items Coverage](BLOCKS_ITEMS_COVERAGE.md)
 - [Block Hitbox Coverage](BLOCK_HITBOX_COVERAGE.md)
