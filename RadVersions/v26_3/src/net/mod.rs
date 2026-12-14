@@ -33,8 +33,9 @@ use play::*;
 use play_helpers::handle_player_move;
 use tick::apply_player_damage;
 pub use tick::{
-    spawn_and_broadcast_dropped_item, spawn_tick_loop, spawn_tick_loop_with_shutdown,
-    step_player_survival_tick, step_world_tick, step_world_tick_in_area,
+    spawn_and_broadcast_dropped_item, spawn_mob_death_loot, spawn_tick_loop,
+    spawn_tick_loop_with_shutdown, step_player_survival_tick, step_world_tick,
+    step_world_tick_in_area,
 };
 
 use std::collections::HashSet;

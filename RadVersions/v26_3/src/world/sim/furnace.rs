@@ -187,11 +187,10 @@ impl FurnaceEntity {
                 },
             );
 
-        if self.burn_time > 0 {
-            self.burn_time -= 1;
-            changed = true;
-        }
-
+        // The fuel-load tick itself burns: load first, then tick the burn
+        // down, so a coal (1600 ticks) smelting one blast-furnace item
+        // (100 ticks) leaves 1600/2 - 100 = 700 burn ticks, not 701.
+        let mut burning = self.burn_time > 0;
         if self.burn_time == 0
             && can_smelt
             && self.fuel_count > 0
@@ -202,10 +201,15 @@ impl FurnaceEntity {
                 self.fuel_item = 0;
             }
             self.burn_time = (ticks / self.kind.fuel_divisor()).max(1);
+            burning = true;
+            changed = true;
+        }
+        if burning {
+            self.burn_time = self.burn_time.saturating_sub(1);
             changed = true;
         }
 
-        if self.burn_time > 0 && can_smelt {
+        if burning && can_smelt {
             self.cook_progress += 1;
             changed = true;
             if self.cook_progress >= self.kind.cook_ticks() {

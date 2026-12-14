@@ -1358,14 +1358,14 @@ pub(super) async fn run_play(
                             .entry(player_uuid)
                             .or_default()
                             .mobs_killed += 1;
-                        if mob_kind == Some(crate::gameplay::entity::MobKind::Pig)
-                            && inventory
-                                .lock()
-                                .unwrap()
-                                .give_item(state.registries.items.cooked_porkchop, 1)
-                        {
-                            sync_player_inventory(&state, entity_id, &inventory, &tx).await;
+                        // Death loot as dropped items at the corpse (the old
+                        // pig-only direct cooked_porkchop gift is superseded
+                        // by the general MobKind::death_loot table, shared
+                        // with the projectile/sunburn kill paths in tick.rs).
+                        if let Some((mx, my, mz, mkind)) = mob_snapshot {
+                            spawn_mob_death_loot(&state, cur_dim, mkind, mx, my, mz).await;
                         }
+                        let _ = mob_kind;
                         if let Some(p) = state.players.write().get_mut(&entity_id) {
                             p.xp.add_points(5);
                             if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {

@@ -1686,3 +1686,659 @@ fn survival_e2e_parallel_chunk_benchmark_256_chunks_v0_13_2() {
     // Verify chunks are loaded into world state
     assert!(world.cached_chunk_count() >= 256);
 }
+
+// ---------------------------------------------------------------------------
+// Wave 10 survival parity: player persistence roundtrip, mob spawn/chase/
+// attack/kill/loot/despawn, chest conservation, crafting consume, furnace.
+// ---------------------------------------------------------------------------
+
+fn wave10_test_registries() -> Arc<rad_version_26_3::registries::Version26_3Registries> {
+    Arc::new(
+        rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(rad_version_26_3::registries::synthetic_26_3_test_provider()),
+            true,
+        )
+        .expect("synthetic registries"),
+    )
+}
+
+#[tokio::test]
+async fn survival_e2e_wave10_player_persistence_roundtrip_across_restart() {
+    use rad_version_26_3::net::{PlayerStats, SavedPlayerData, SavedSlot};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rad-wave10-persist-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let registries = wave10_test_registries();
+    let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+        view_distance: 2,
+        compression_threshold: -1,
+        ..Default::default()
+    })
+    .unwrap();
+    let pkg = Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[]));
+    let state = Arc::new(ServerState::new_with_world_dir_and_registries(
+        cfg.clone(),
+        Some(dir.clone()),
+        Arc::clone(&pkg),
+        Arc::clone(&registries),
+    ));
+
+    let iron = registries.item_by_name("minecraft:iron_ingot").unwrap();
+    let apple = registries.item_by_name("minecraft:apple").unwrap();
+    let stick = registries.item_by_name("minecraft:stick").unwrap();
+    let mut inventory = vec![SavedSlot::default(); 46];
+    inventory[36] = SavedSlot {
+        count: 7,
+        item_id: iron,
+        ..Default::default()
+    }; // hotbar 0
+    inventory[9] = SavedSlot {
+        count: 12,
+        item_id: stick,
+        ..Default::default()
+    }; // main
+    inventory[5] = SavedSlot {
+        count: 1,
+        item_id: apple,
+        ..Default::default()
+    }; // armor (helmet mapping)
+    inventory[45] = SavedSlot {
+        count: 3,
+        item_id: apple,
+        ..Default::default()
+    }; // offhand
+
+    let uuid = Uuid::from_u128(0xCAFE_0001);
+    let data = SavedPlayerData {
+        x: 12.5,
+        y: 65.25,
+        z: -4.5,
+        yaw: 90.0,
+        pitch: -15.0,
+        hp: 16.5,
+        food: 17,
+        saturation: 3.25,
+        xp_level: 7,
+        xp_progress: 0.5,
+        total_xp: 91,
+        game_mode: 0,
+        inventory: inventory.clone(),
+        selected_hotbar: 3,
+        dimension: DimensionId::Nether,
+        stats: PlayerStats {
+            blocks_broken: 11,
+            blocks_placed: 22,
+            mobs_killed: 33,
+        },
+    };
+    state.save_player_data(uuid, &data).await.unwrap();
+
+    let assert_matches = |loaded: &SavedPlayerData| {
+        assert_eq!(loaded.x, 12.5);
+        assert_eq!(loaded.y, 65.25);
+        assert_eq!(loaded.z, -4.5);
+        assert_eq!(loaded.yaw, 90.0);
+        assert_eq!(loaded.pitch, -15.0);
+        assert_eq!(loaded.hp, 16.5);
+        assert_eq!(loaded.food, 17);
+        assert_eq!(loaded.saturation, 3.25);
+        assert_eq!(loaded.xp_level, 7);
+        assert_eq!(loaded.xp_progress, 0.5);
+        assert_eq!(loaded.total_xp, 91);
+        assert_eq!(loaded.selected_hotbar, 3);
+        assert_eq!(loaded.dimension, DimensionId::Nether);
+        assert_eq!(
+            loaded.stats,
+            PlayerStats {
+                blocks_broken: 11,
+                blocks_placed: 22,
+                mobs_killed: 33,
+            }
+        );
+        assert_eq!(loaded.inventory.len(), 46);
+        for &idx in &[5usize, 9, 36, 45] {
+            assert_eq!(
+                loaded.inventory[idx], inventory[idx],
+                "persisted slot {idx} must round-trip (armor/offhand/main/hotbar)"
+            );
+        }
+        assert_eq!(
+            loaded.inventory.iter().filter(|s| s.count > 0).count(),
+            4,
+            "exactly the four saved stacks must survive"
+        );
+    };
+
+    // Relogin path: same live server reloads the file.
+    let loaded = state.load_player_data(uuid).await.expect("saved player");
+    assert_matches(&loaded);
+
+    // Server restart path: a fresh ServerState over the same world dir.
+    let restarted = Arc::new(ServerState::new_with_world_dir_and_registries(
+        cfg,
+        Some(dir.clone()),
+        pkg,
+        registries,
+    ));
+    let reloaded = restarted
+        .load_player_data(uuid)
+        .await
+        .expect("player after restart");
+    assert_matches(&reloaded);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn survival_e2e_wave10_mob_spawn_chase_attack_kill_loot_and_despawn() {
+    use rad_version_26_3::gameplay::entity::{MOB_DESPAWN_RADIUS, MobTickEvent, ProjectileKind};
+    use rad_version_26_3::net::spawn_mob_death_loot;
+
+    let registries = wave10_test_registries();
+    let mut world = WorldState::new_with_registries(None, Arc::clone(&registries));
+    let bedrock = registries.blocks.bedrock.min_state;
+    for x in -48..=48 {
+        for z in -48..=48 {
+            world.set_block_in(DimensionId::Overworld, x, 63, z, bedrock);
+        }
+    }
+    let area = SimulationArea::all_active();
+
+    // --- Natural spawn by radius (deterministic tick scan) ---
+    let mut spawner = EntityManager::new();
+    let mut next_id = 9000i32;
+    let mut spawned = None;
+    for tick_num in 1..=200u64 {
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        if let Some(s) = spawner.try_natural_spawn(
+            &mut world,
+            registries.provider().as_ref(),
+            DimensionId::Overworld,
+            0.5,
+            0.5,
+            tick_num,
+            false,
+            1,
+            70,
+            &mut alloc,
+        ) {
+            spawned = Some(s);
+            break;
+        }
+    }
+    let (_dim, spawn_eid, _uuid, _kind, sx, _sy, sz) = spawned.expect("natural spawn");
+    let spawn_dist = (sx - 0.5).hypot(sz - 0.5);
+    assert!(
+        (17.0..=29.0).contains(&spawn_dist),
+        "natural spawn must land 18..=28 blocks from the player, got {spawn_dist}"
+    );
+    assert!(spawner.get(spawn_eid).is_some());
+
+    // --- Chase + attack ---
+    let player = MobPlayerTarget {
+        entity_id: 77,
+        dimension: DimensionId::Overworld,
+        x: 0.5,
+        y: 64.0,
+        z: 0.5,
+        can_be_targeted: true,
+        yaw: 90.0,
+        pitch: 0.0,
+        held_item_is_breeding_food: false,
+    };
+    let mut mobs = EntityManager::new();
+    mobs.spawn_mob_in(DimensionId::Overworld, 500, MobKind::Zombie, 9.5, 64.0, 0.5);
+    let mut attacked = false;
+    for _ in 0..200 {
+        // Night day_time (13000) so the zombie does not burn up mid-chase.
+        let events = mobs.tick_in_area_with_context(
+            &mut world,
+            std::slice::from_ref(&player),
+            &area,
+            13_000,
+            false,
+        );
+        attacked |= events.iter().any(|e| {
+            matches!(
+                e,
+                MobTickEvent::AttackedPlayer {
+                    player_entity_id: 77,
+                    ..
+                }
+            )
+        });
+        if attacked {
+            break;
+        }
+    }
+    assert!(attacked, "chasing zombie must reach and attack the player");
+    let zombie_x = mobs.get(500).expect("zombie alive").x;
+    assert!(
+        zombie_x < 9.5,
+        "zombie must have chased toward the player (x={zombie_x})"
+    );
+
+    // --- Kill (arrow) emits MobKilled with loot context ---
+    mobs.spawn_mob_in(
+        DimensionId::Overworld,
+        501,
+        MobKind::Zombie,
+        20.5,
+        64.0,
+        20.5,
+    );
+    let wound = mobs
+        .damage_mob(501, MobKind::Zombie.max_hp() - 1.0, 0.0, 0.0)
+        .unwrap();
+    assert!(!wound.killed);
+    mobs.spawn_projectile_in(
+        DimensionId::Overworld,
+        601,
+        ProjectileKind::Arrow,
+        999,
+        [20.6, 65.0, 20.5],
+        [0.0, 0.0, 0.0],
+    );
+    let events = mobs.tick_in_area_with_context(&mut world, &[], &area, 13_000, false);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            MobTickEvent::MobKilled {
+                entity_id: 501,
+                kind: MobKind::Zombie,
+                ..
+            }
+        )),
+        "arrow kill must emit MobKilled carrying kind for loot: {events:?}"
+    );
+    assert!(mobs.get(501).is_none(), "killed zombie must be removed");
+
+    // --- Net loot: MobKilled path spawns dropped item entities ---
+    let pkg = Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[]));
+    let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+        view_distance: 2,
+        compression_threshold: -1,
+        ..Default::default()
+    })
+    .unwrap();
+    let state = Arc::new(ServerState::new_with_world_dir_and_registries(
+        cfg,
+        None,
+        pkg,
+        Arc::clone(&registries),
+    ));
+    spawn_mob_death_loot(
+        &state,
+        DimensionId::Overworld,
+        MobKind::Zombie,
+        20.5,
+        64.0,
+        20.5,
+    )
+    .await;
+    let flesh = registries
+        .item_by_name("minecraft:rotten_flesh")
+        .expect("synthetic rotten_flesh");
+    let entities = state.entities.read();
+    let loot: Vec<_> = entities
+        .all_dropped_items()
+        .filter(|i| i.stack.item_id == flesh)
+        .collect();
+    assert_eq!(
+        loot.len(),
+        1,
+        "zombie death must drop exactly one rotten_flesh"
+    );
+    assert_eq!(loot[0].stack.count, 1);
+    assert_eq!(loot[0].dimension, DimensionId::Overworld);
+
+    // --- Radius despawn ---
+    let mut despawn_mgr = EntityManager::new();
+    despawn_mgr.spawn_mob_in(
+        DimensionId::Overworld,
+        502,
+        MobKind::Zombie,
+        300.5,
+        64.0,
+        0.5,
+    );
+    despawn_mgr.spawn_mob_in(DimensionId::Overworld, 503, MobKind::Zombie, 2.5, 64.0, 0.5);
+    // No players -> nothing despawns (no reference point).
+    assert!(
+        despawn_mgr
+            .despawn_far_mobs(&[], MOB_DESPAWN_RADIUS)
+            .is_empty()
+    );
+    let removed = despawn_mgr.despawn_far_mobs(
+        &[(DimensionId::Overworld, 0.5, 64.0, 0.5)],
+        MOB_DESPAWN_RADIUS,
+    );
+    assert_eq!(removed, vec![(DimensionId::Overworld, 502)]);
+    assert!(despawn_mgr.get(502).is_none());
+    assert!(
+        despawn_mgr.get(503).is_some(),
+        "nearby mob must survive despawn"
+    );
+}
+
+#[test]
+fn survival_e2e_wave10_chest_moves_conserve_items() {
+    use rad_core::packet::play::SimpleSlot;
+    use rad_version_26_3::gameplay::inventory::PlayerInventory;
+    use rad_version_26_3::world::containers::ContainerStore;
+
+    let registries = wave10_test_registries();
+    let apple = registries.item_by_name("minecraft:apple").unwrap();
+    let stick = registries.item_by_name("minecraft:stick").unwrap();
+
+    let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+    for slot in &mut inv.slots {
+        *slot = SimpleSlot::default();
+    }
+    let mut chest = vec![SimpleSlot::default(); 27];
+    chest[0] = SimpleSlot {
+        count: 10,
+        item_id: apple,
+    };
+    chest[1] = SimpleSlot {
+        count: 5,
+        item_id: stick,
+    };
+
+    let total = |inv: &PlayerInventory, chest: &[SimpleSlot], item_id: i32| -> i32 {
+        let in_inv: i32 = inv
+            .slots
+            .iter()
+            .filter(|s| s.item_id == item_id)
+            .map(|s| s.count)
+            .sum();
+        let in_chest: i32 = chest
+            .iter()
+            .filter(|s| s.item_id == item_id)
+            .map(|s| s.count)
+            .sum();
+        let carried = if inv.carried.item_id == item_id {
+            inv.carried.count
+        } else {
+            0
+        };
+        in_inv + in_chest + carried
+    };
+    let assert_conserved = |inv: &PlayerInventory, chest: &[SimpleSlot]| {
+        assert_eq!(total(inv, chest, apple), 10, "apple count must conserve");
+        assert_eq!(total(inv, chest, stick), 5, "stick count must conserve");
+    };
+    assert_conserved(&inv, &chest);
+
+    // Shift-click chest -> player inventory (window 1, mode 1).
+    inv.apply_container_click_with_components(1, inv.state_id, 0, 0, 1, Some((&mut chest, None)))
+        .unwrap();
+    assert_conserved(&inv, &chest);
+    assert_eq!(chest[0], SimpleSlot::default(), "source chest slot emptied");
+
+    // Shift-click the player stack back into the chest.
+    let pidx = inv
+        .slots
+        .iter()
+        .position(|s| s.item_id == apple && s.count == 10)
+        .expect("apple stack in player inventory");
+    let window_slot = 27 + (pidx - 9) as i16;
+    inv.apply_container_click_with_components(
+        1,
+        inv.state_id,
+        window_slot,
+        0,
+        1,
+        Some((&mut chest, None)),
+    )
+    .unwrap();
+    assert_conserved(&inv, &chest);
+
+    // Pickup/place (mode 0): chest slot 1 -> cursor -> chest slot 2.
+    inv.apply_container_click_with_components(1, inv.state_id, 1, 0, 0, Some((&mut chest, None)))
+        .unwrap();
+    assert_eq!(inv.carried.item_id, stick);
+    assert_conserved(&inv, &chest);
+    inv.apply_container_click_with_components(1, inv.state_id, 2, 0, 0, Some((&mut chest, None)))
+        .unwrap();
+    assert_eq!(inv.carried, SimpleSlot::default());
+    assert_conserved(&inv, &chest);
+
+    // Stale state_id replay must be rejected without touching any slot.
+    let snapshot_before = (inv.slots.clone(), chest.clone(), inv.carried);
+    let rejected = inv.apply_container_click_with_components(
+        1,
+        inv.state_id - 1,
+        1,
+        0,
+        0,
+        Some((&mut chest, None)),
+    );
+    assert!(
+        rejected.is_err(),
+        "stale ContainerClick state_id must be rejected"
+    );
+    assert_eq!(inv.slots, snapshot_before.0);
+    assert_eq!(chest, snapshot_before.1);
+    assert_eq!(inv.carried, snapshot_before.2);
+    assert_conserved(&inv, &chest);
+
+    // The chest contents travel through ContainerStore persistence untouched.
+    let dir = std::env::temp_dir().join(format!(
+        "rad-wave10-chest-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = ContainerStore::default();
+    store.ensure_chest_in(DimensionId::Overworld, 4, 64, 4);
+    store
+        .get_chest_mut_in(DimensionId::Overworld, 4, 64, 4)
+        .unwrap()
+        .copy_from_slice(&chest);
+    store.set_chest_slots_in(
+        DimensionId::Overworld,
+        4,
+        64,
+        4,
+        chest.clone(),
+        vec![Default::default(); 27],
+    );
+    store.mark_dirty();
+    let (_rev, snap) = store.snapshot_if_dirty().unwrap().unwrap();
+    ContainerStore::write_snapshot_atomic(&dir, &snap).unwrap();
+    let mut loaded = ContainerStore::load_from_dir(&dir);
+    let loaded_chest = loaded
+        .get_chest_and_components_mut_in(DimensionId::Overworld, 4, 64, 4)
+        .map(|(slots, _)| slots.clone())
+        .unwrap();
+    assert_eq!(
+        loaded_chest, chest,
+        "chest survives save/restart byte-for-byte"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn survival_e2e_wave10_crafting_table_take_consumes_ingredients() {
+    use rad_core::packet::play::SimpleSlot;
+    use rad_version_26_3::gameplay::inventory::{CRAFTING_WINDOW_ID, PlayerInventory};
+
+    let registries = wave10_test_registries();
+    let planks = registries.item_by_name("minecraft:oak_planks").unwrap();
+    let table = registries.item_by_name("minecraft:crafting_table").unwrap();
+
+    let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+    for slot in &mut inv.slots {
+        *slot = SimpleSlot::default();
+    }
+    // One ingredient per 2x2 cell (grid indices 1,2,4,5), three crafts' worth.
+    for idx in [1usize, 2, 4, 5] {
+        inv.craft3x3[idx] = SimpleSlot {
+            count: 3,
+            item_id: planks,
+        };
+    }
+    inv.update_craft3x3_result();
+    assert_eq!(
+        inv.craft3x3[0],
+        SimpleSlot {
+            count: 1,
+            item_id: table
+        },
+        "2x2 planks must yield a crafting table result"
+    );
+
+    for expected_crafts in 1..=3 {
+        inv.apply_container_click_with_components(CRAFTING_WINDOW_ID, inv.state_id, 0, 0, 0, None)
+            .unwrap();
+        assert_eq!(inv.carried.item_id, table);
+        assert_eq!(inv.carried.count, expected_crafts);
+        let remaining = 3 - expected_crafts;
+        for idx in [1usize, 2, 4, 5] {
+            assert_eq!(
+                inv.craft3x3[idx].count, remaining,
+                "grid slot {idx} must lose exactly one ingredient per craft"
+            );
+        }
+    }
+    assert_eq!(
+        inv.craft3x3[0],
+        SimpleSlot::default(),
+        "exhausted grid must produce no further result"
+    );
+
+    // Taking from an empty result is a no-op (no duplication).
+    inv.apply_container_click_with_components(CRAFTING_WINDOW_ID, inv.state_id, 0, 0, 0, None)
+        .unwrap();
+    assert_eq!(
+        inv.carried.count, 3,
+        "empty-result take must not mint items"
+    );
+
+    // Shift-click take (mode 1) into the player inventory also consumes.
+    let mut inv2 = PlayerInventory::new_with_registries(Arc::clone(&registries));
+    for slot in &mut inv2.slots {
+        *slot = SimpleSlot::default();
+    }
+    for idx in [1usize, 2, 4, 5] {
+        inv2.craft3x3[idx] = SimpleSlot {
+            count: 1,
+            item_id: planks,
+        };
+    }
+    inv2.update_craft3x3_result();
+    inv2.apply_container_click_with_components(CRAFTING_WINDOW_ID, inv2.state_id, 0, 0, 1, None)
+        .unwrap();
+    let in_inv: i32 = inv2
+        .slots
+        .iter()
+        .filter(|s| s.item_id == table)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(
+        in_inv, 1,
+        "shift-crafted table must land in player inventory"
+    );
+    assert!(
+        [1usize, 2, 4, 5]
+            .iter()
+            .all(|&i| inv2.craft3x3[i].count == 0),
+        "shift-craft must consume every ingredient"
+    );
+}
+
+#[test]
+fn survival_e2e_wave10_furnace_smelts_and_consumes_fuel() {
+    use rad_version_26_3::world::sim::{FurnaceEntity, FurnaceStore};
+
+    let registries = wave10_test_registries();
+    let raw_iron = registries.item_by_name("minecraft:raw_iron").unwrap();
+    let iron_ingot = registries.item_by_name("minecraft:iron_ingot").unwrap();
+    let coal = registries.item_by_name("minecraft:coal").unwrap();
+    let area = SimulationArea::all_active();
+    let provider = registries.provider();
+
+    let mut store = FurnaceStore::default();
+    store.insert_in(
+        DimensionId::Overworld,
+        1,
+        64,
+        1,
+        FurnaceEntity {
+            input_item: raw_iron,
+            input_count: 2,
+            fuel_item: coal,
+            fuel_count: 1,
+            ..Default::default()
+        },
+    );
+    // No-fuel furnace must never smelt.
+    store.insert_in(
+        DimensionId::Overworld,
+        2,
+        64,
+        1,
+        FurnaceEntity {
+            input_item: raw_iron,
+            input_count: 1,
+            ..Default::default()
+        },
+    );
+
+    for _ in 0..200 {
+        store.tick_in_area_with(&area, provider.as_ref());
+    }
+    let f = store
+        .get_in(DimensionId::Overworld, 1, 64, 1)
+        .unwrap()
+        .clone();
+    assert_eq!(f.output_item, iron_ingot);
+    assert_eq!(f.output_count, 1);
+    assert_eq!(f.input_count, 1, "one input consumed per smelt");
+    assert_eq!(f.fuel_count, 0, "the single coal was consumed as fuel");
+    assert_eq!(f.fuel_item, 0);
+    let idle = store.get_in(DimensionId::Overworld, 2, 64, 1).unwrap();
+    assert_eq!(idle.output_count, 0, "unfuelled furnace must not smelt");
+    assert_eq!(idle.input_count, 1);
+    assert_eq!(idle.cook_progress, 0);
+
+    // Second smelt runs on the remaining coal burn time.
+    for _ in 0..200 {
+        store.tick_in_area_with(&area, provider.as_ref());
+    }
+    let f = store.get_in(DimensionId::Overworld, 1, 64, 1).unwrap();
+    assert_eq!(f.output_count, 2);
+    assert_eq!(f.input_count, 0);
+    assert_eq!(f.input_item, 0);
+
+    // Furnace state survives the on-disk roundtrip.
+    let dir = std::env::temp_dir().join(format!(
+        "rad-wave10-furnace-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    FurnaceStore::write_snapshot_atomic(&dir, &store.all_furnaces()).unwrap();
+    let loaded = FurnaceStore::load_from_dir(&dir);
+    assert_eq!(
+        loaded.get_in(DimensionId::Overworld, 1, 64, 1),
+        store.get_in(DimensionId::Overworld, 1, 64, 1)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -474,6 +474,41 @@ pub(crate) fn spawn_tick_loop_with_hook(
                         .await;
                 }
                 if tick_num.is_multiple_of(tps * 5) && state.config.max_mobs > 0 {
+                    // Distance despawn (vanilla 128 blocks): mobs beyond the
+                    // radius of every same-dimension player are removed and
+                    // clients in that dimension are told. Scoped to this 5 s
+                    // cadence alongside natural spawning; the scan is over
+                    // the (capped) live mob set only.
+                    let despawned = {
+                        let coords: Vec<(crate::world::worldgen::DimensionId, f64, f64, f64)> = {
+                            let players = state.players.read();
+                            players
+                                .values()
+                                .map(|p| (p.dimension, p.x, p.y, p.z))
+                                .collect()
+                        };
+                        let mut entities = state.entities.write();
+                        entities
+                            .despawn_far_mobs(&coords, crate::gameplay::entity::MOB_DESPAWN_RADIUS)
+                    };
+                    if !despawned.is_empty() {
+                        let mut by_dim: std::collections::HashMap<
+                            crate::world::worldgen::DimensionId,
+                            Vec<i32>,
+                        > = std::collections::HashMap::new();
+                        for (dim, eid) in despawned {
+                            by_dim.entry(dim).or_default().push(eid);
+                        }
+                        for (dim, ids) in by_dim {
+                            let bytes = encode_to_bytes(&RemoveEntities {
+                                entity_ids: ids.into_iter().map(VarInt).collect(),
+                            })
+                            .unwrap();
+                            state
+                                .broadcast_bytes_in_dimension_except(dim, bytes, None)
+                                .await;
+                        }
+                    }
                     let first_overworld = {
                         let players = state.players.read();
                         players
@@ -1036,10 +1071,6 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
             MobTickEvent::ProjectileDespawned {
                 dimension,
                 entity_id,
-            }
-            | MobTickEvent::MobKilled {
-                dimension,
-                entity_id,
             } => {
                 state
                     .broadcast_in_dimension_except(
@@ -1050,6 +1081,25 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                         None,
                     )
                     .await;
+            }
+            MobTickEvent::MobKilled {
+                dimension,
+                entity_id,
+                kind,
+                x,
+                y,
+                z,
+            } => {
+                state
+                    .broadcast_in_dimension_except(
+                        dimension,
+                        &RemoveEntities {
+                            entity_ids: vec![VarInt(entity_id)],
+                        },
+                        None,
+                    )
+                    .await;
+                spawn_mob_death_loot(state, dimension, kind, x, y, z).await;
             }
             MobTickEvent::MobDamaged {
                 dimension,
@@ -1509,6 +1559,37 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                 }
             }
         }
+    }
+}
+
+/// Spawns the deterministic [`crate::gameplay::entity::MobKind::death_loot`]
+/// drops of a killed mob as dropped-item entities at `(x, y, z)` and broadcasts
+/// them to the dimension. Loot entries the registry cannot resolve are skipped.
+pub async fn spawn_mob_death_loot(
+    state: &ServerState,
+    dimension: crate::world::worldgen::DimensionId,
+    kind: crate::gameplay::entity::MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    for &(name, count) in kind.death_loot() {
+        let Some(item_id) = state.registries.item_by_name(name) else {
+            continue;
+        };
+        let _ = spawn_and_broadcast_dropped_item(
+            state,
+            dimension,
+            [x, y + 0.3, z],
+            [0.0, 0.0, 0.0],
+            rad_core::packet::play::ItemStack {
+                count,
+                item_id,
+                components: Default::default(),
+            },
+            10,
+        )
+        .await;
     }
 }
 

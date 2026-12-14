@@ -572,16 +572,56 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Find slot index containing COOKED_PORKCHOP_ITEM_ID
-    let pork_slot = {
+    // Wave-10 loot semantics: a pig kill now drops raw porkchop item
+    // entities in the world (general MobKind::death_loot), replacing the
+    // old pig-only direct cooked-porkchop inventory gift.
+    {
+        let porkchop_id = state
+            .registries
+            .item_by_name("minecraft:porkchop")
+            .expect("test registries must resolve minecraft:porkchop");
+        let entities = state.entities.read();
+        let dropped_porkchop: i32 = entities
+            .all_dropped_items()
+            .filter(|i| i.stack.item_id == porkchop_id)
+            .map(|i| i.stack.count)
+            .sum();
+        assert_eq!(
+            dropped_porkchop, 2,
+            "killing Pig should drop its porkchop loot into the world"
+        );
+    }
+
+    // Seed a cooked porkchop directly for the eating half of this test
+    // (the loot half is asserted above; feeding is exercised live below).
+    let hunter_eid = {
         let players = state.players.read();
-        let hunter = players.values().find(|p| p.username == "Hunter").unwrap();
-        hunter
-            .inventory
-            .iter()
-            .position(|s| s.item_id == mc777::items::COOKED_PORKCHOP && s.count > 0)
-            .expect("Killing Pig should drop cooked porkchop into inventory")
+        players
+            .values()
+            .find(|p| p.username == "Hunter")
+            .unwrap()
+            .entity_id
     };
+    let hunter_inv = state
+        .live_inventories
+        .read()
+        .get(&hunter_eid)
+        .expect("Hunter live inventory")
+        .clone();
+    assert!(
+        hunter_inv
+            .lock()
+            .unwrap()
+            .give_item(state.registries.items.cooked_porkchop, 1),
+        "seeded cooked porkchop must fit in Hunter's inventory"
+    );
+    let pork_slot = hunter_inv
+        .lock()
+        .unwrap()
+        .slots
+        .iter()
+        .position(|s| s.item_id == mc777::items::COOKED_PORKCHOP && s.count > 0)
+        .expect("seeded cooked porkchop present in live inventory");
     assert!(
         (36..45).contains(&pork_slot),
         "Porkchop should land in hotbar, got slot {pork_slot}"

@@ -674,6 +674,27 @@ pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
         "minecraft:stick",
         "minecraft:torch",
         "minecraft:wooden_pickaxe",
+        // Appended (indices/IDs of the entries above must stay stable for
+        // tests that hardcode early synthetic IDs): survival loot + furnace.
+        "minecraft:beef",
+        "minecraft:bone",
+        "minecraft:chicken",
+        "minecraft:cobblestone",
+        "minecraft:ender_pearl",
+        "minecraft:feather",
+        "minecraft:gunpowder",
+        "minecraft:iron_ingot",
+        "minecraft:leather",
+        "minecraft:mutton",
+        "minecraft:phantom_membrane",
+        "minecraft:poppy",
+        "minecraft:porkchop",
+        "minecraft:rabbit",
+        "minecraft:rabbit_hide",
+        "minecraft:raw_iron",
+        "minecraft:rotten_flesh",
+        "minecraft:string",
+        "minecraft:white_wool",
     ];
     let mut items = FxHashMap::default();
     let mut item_names = FxHashMap::default();

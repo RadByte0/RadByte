@@ -288,7 +288,35 @@ impl MobKind {
                 | Self::Villager
         )
     }
+
+    /// Deterministic simplified death loot `(item resource name, count)` pairs.
+    ///
+    /// Vanilla rolls randomized counts; the server fixes the minimum drop so
+    /// survival behaviour stays deterministic and testable. Names that the
+    /// active registry provider cannot resolve are skipped by callers.
+    #[must_use]
+    pub const fn death_loot(self) -> &'static [(&'static str, i32)] {
+        match self {
+            Self::Zombie | Self::Husk | Self::Drowned => &[("minecraft:rotten_flesh", 1)],
+            Self::Skeleton => &[("minecraft:bone", 1), ("minecraft:arrow", 1)],
+            Self::Spider => &[("minecraft:string", 1)],
+            Self::Creeper => &[("minecraft:gunpowder", 1)],
+            Self::Enderman => &[("minecraft:ender_pearl", 1)],
+            Self::Phantom => &[("minecraft:phantom_membrane", 1)],
+            Self::Pig => &[("minecraft:porkchop", 2)],
+            Self::Cow => &[("minecraft:beef", 2), ("minecraft:leather", 1)],
+            Self::Sheep => &[("minecraft:mutton", 1), ("minecraft:white_wool", 1)],
+            Self::Chicken => &[("minecraft:chicken", 1), ("minecraft:feather", 1)],
+            Self::Rabbit => &[("minecraft:rabbit", 1), ("minecraft:rabbit_hide", 1)],
+            Self::Wolf | Self::Cat | Self::Villager => &[],
+            Self::IronGolem => &[("minecraft:iron_ingot", 2), ("minecraft:poppy", 1)],
+        }
+    }
 }
+
+/// Vanilla despawn distance: mobs farther than this from every player in
+/// their dimension are removed by [`EntityManager::despawn_far_mobs`].
+pub const MOB_DESPAWN_RADIUS: f64 = 128.0;
 
 /// Active mob instance in the world.
 #[derive(Debug, Clone)]
@@ -573,12 +601,21 @@ pub enum MobTickEvent {
         /// Knockback velocity Z in `1/8000` units.
         knockback_vz: i16,
     },
-    /// Mob died and was removed.
+    /// Mob died and was removed. Carries the death context so the network
+    /// layer can spawn [`MobKind::death_loot`] drops at the corpse.
     MobKilled {
         /// Dimension of the mob.
         dimension: DimensionId,
         /// Mob entity ID.
         entity_id: i32,
+        /// Species of the dead mob (loot table key).
+        kind: MobKind,
+        /// World X coordinate at death.
+        x: f64,
+        /// World Y coordinate at death.
+        y: f64,
+        /// World Z coordinate at death.
+        z: f64,
     },
     /// Creeper fuse metadata changed.
     CreeperSwell {
@@ -1363,6 +1400,47 @@ impl EntityManager {
         Some(outcome)
     }
 
+    /// Removes every mob farther than `radius` (3D distance) from all players
+    /// in its dimension, returning `(dimension, entity_id)` of each removal
+    /// sorted by entity ID for deterministic broadcasting.
+    ///
+    /// A mob survives if at least one player in the same dimension is within
+    /// `radius`. With no players at all nothing is removed (there is no
+    /// reference point to measure distance from). Bucket entries and cached
+    /// paths are dropped with the mob record; `session_chunks` keeps the
+    /// chunk marked so the next entity save clears its stale on-disk records.
+    pub fn despawn_far_mobs(
+        &mut self,
+        players: &[(DimensionId, f64, f64, f64)],
+        radius: f64,
+    ) -> Vec<(DimensionId, i32)> {
+        if players.is_empty() || radius <= 0.0 {
+            return Vec::new();
+        }
+        let radius_sq = radius * radius;
+        let mut doomed: Vec<(DimensionId, i32)> = self
+            .mobs
+            .values()
+            .filter(|mob| {
+                !players.iter().any(|&(dim, px, py, pz)| {
+                    dim == mob.dimension
+                        && (mob.x - px).powi(2) + (mob.y - py).powi(2) + (mob.z - pz).powi(2)
+                            <= radius_sq
+                })
+            })
+            .map(|mob| (mob.dimension, mob.entity_id, mob.chunk_coords()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(dim, eid, chunk)| {
+                self.mobs.remove(&eid);
+                self.remove_mob_from_index(eid, chunk);
+                (dim, eid)
+            })
+            .collect();
+        doomed.sort_by_key(|&(_, eid)| eid);
+        doomed
+    }
+
     /// Advances mob AI, gravity, voxel collision, and melee attacks by one tick (`50 ms`)
     /// (treating all chunks as active).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1994,6 +2072,10 @@ impl EntityManager {
                 events.push(MobTickEvent::MobKilled {
                     dimension,
                     entity_id,
+                    kind: mob.kind,
+                    x: mob.x,
+                    y: mob.y,
+                    z: mob.z,
                 });
             }
         }
@@ -2094,6 +2176,9 @@ impl EntityManager {
             }
 
             if let Some(mid) = hit_mob {
+                // `damage_mob` removes a killed mob, so capture the death
+                // context (species/position for loot) before applying damage.
+                let victim = self.mobs.get(&mid).map(|m| (m.kind, m.x, m.y, m.z));
                 if let Some(outcome) = self.damage_mob(mid, proj.kind.damage(), proj.vx, proj.vz) {
                     if let Some(mob) = self.mobs.get_mut(&mid)
                         && mob.kind == MobKind::Enderman
@@ -2102,9 +2187,14 @@ impl EntityManager {
                         mob.anger_ticks = 1200;
                     }
                     if outcome.killed {
+                        let (kind, x, y, z) = victim.unwrap_or((MobKind::Zombie, nx, ny, nz));
                         events.push(MobTickEvent::MobKilled {
                             dimension: proj.dimension,
                             entity_id: mid,
+                            kind,
+                            x,
+                            y,
+                            z,
                         });
                     } else {
                         events.push(MobTickEvent::MobDamaged {
