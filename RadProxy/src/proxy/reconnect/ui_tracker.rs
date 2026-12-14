@@ -469,9 +469,39 @@ fn skip_byte_array(cur: &mut &[u8]) -> Result<(), ()> {
     skip_len_prefixed(cur)
 }
 
+/// Reads a big-endian `u16` (classic NBT string/name length).
+fn read_u16_be(cur: &mut &[u8]) -> Result<u16, ()> {
+    let bytes = read_bytes(cur, 2)?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+/// Reads a big-endian `i32` (classic NBT array/list length).
+fn read_i32_be(cur: &mut &[u8]) -> Result<i32, ()> {
+    let bytes = read_bytes(cur, 4)?;
+    Ok(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Skips a classic NBT string: big-endian `u16` length + bytes.
+fn skip_nbt_string(cur: &mut &[u8]) -> Result<(), ()> {
+    let len = usize::from(read_u16_be(cur)?);
+    skip_bytes(cur, len)
+}
+
+/// Skips a classic NBT byte array: big-endian `i32` length (bounded by
+/// [`MAX_SKIP_LEN`]) + bytes.
+fn skip_nbt_byte_array(cur: &mut &[u8]) -> Result<(), ()> {
+    let len = usize::try_from(read_i32_be(cur)?).map_err(|_| ())?;
+    if len > MAX_SKIP_LEN {
+        return Err(());
+    }
+    skip_bytes(cur, len)
+}
+
 /// Skips one network-NBT value: a root tag-type byte followed by its payload
-/// (no root name). All lengths are VarInts, per network NBT. `0` (End) at
-/// the root consumes just the type byte. Nesting deeper than
+/// (no root name). Per Java Edition network NBT only the root name is
+/// omitted — inner lengths stay classic big-endian (`u16` strings, `i32`
+/// array/list counts), matching `rad_core::nbt::encode_network_nbt`.
+/// `0` (End) at the root consumes just the type byte. Nesting deeper than
 /// [`MAX_NBT_DEPTH`] is rejected.
 fn skip_network_nbt(cur: &mut &[u8], depth: u32) -> Result<(), ()> {
     let tag = read_u8(cur)?;
@@ -489,14 +519,17 @@ fn skip_nbt_payload(cur: &mut &[u8], tag: u8, depth: u32) -> Result<(), ()> {
         4 => skip_bytes(cur, 8),
         5 => skip_bytes(cur, 4),
         6 => skip_bytes(cur, 8),
-        7 => skip_byte_array(cur),
-        8 => skip_string(cur),
+        7 => skip_nbt_byte_array(cur),
+        8 => skip_nbt_string(cur),
         9 => {
             if depth > MAX_NBT_DEPTH {
                 return Err(());
             }
             let elem_type = read_u8(cur)?;
-            let len = usize::try_from(read_varint(cur)?).map_err(|_| ())?;
+            let len = usize::try_from(read_i32_be(cur)?).map_err(|_| ())?;
+            if len > MAX_SKIP_LEN {
+                return Err(());
+            }
             if len == 0 {
                 return Ok(());
             }
@@ -520,18 +553,24 @@ fn skip_nbt_payload(cur: &mut &[u8], tag: u8, depth: u32) -> Result<(), ()> {
                 if child > 12 {
                     return Err(());
                 }
-                skip_string(cur)?;
+                skip_nbt_string(cur)?;
                 skip_nbt_payload(cur, child, depth + 1)?;
             }
         }
         11 => {
-            let len = usize::try_from(read_varint(cur)?).map_err(|_| ())?;
+            let len = usize::try_from(read_i32_be(cur)?).map_err(|_| ())?;
             let bytes = len.checked_mul(4).ok_or(())?;
+            if bytes > MAX_SKIP_LEN {
+                return Err(());
+            }
             skip_bytes(cur, bytes)
         }
         12 => {
-            let len = usize::try_from(read_varint(cur)?).map_err(|_| ())?;
+            let len = usize::try_from(read_i32_be(cur)?).map_err(|_| ())?;
             let bytes = len.checked_mul(8).ok_or(())?;
+            if bytes > MAX_SKIP_LEN {
+                return Err(());
+            }
             skip_bytes(cur, bytes)
         }
         _ => Err(()),
@@ -581,26 +620,31 @@ mod tests {
         out.extend_from_slice(value);
     }
 
-    /// Network NBT compound: {"text": "Hi", "extra": ["a", "b"],
-    /// "nested": {"n": 7(int)}} using VarInt string lengths throughout.
+    /// Real Java network NBT (classic big-endian lengths, root name
+    /// omitted) via RadCore's encoder: {"text": "Hi",
+    /// "extra": ["a", "b"], "arr": [1, -2, 3],
+    /// "nested": {"n": 7(int)}}.
     fn write_display_name_nbt(out: &mut Vec<u8>) {
-        out.push(10); // root Compound
-        out.push(8); // "text": String
-        write_string(out, "text");
-        write_string(out, "Hi");
-        out.push(9); // "extra": List<String>
-        write_string(out, "extra");
-        out.push(8); // element type String
-        write_varint(out, 2);
-        write_string(out, "a");
-        write_string(out, "b");
-        out.push(10); // "nested": Compound
-        write_string(out, "nested");
-        out.push(3); // "n": Int
-        write_string(out, "n");
-        out.extend_from_slice(&7i32.to_be_bytes());
-        out.push(0); // end nested
-        out.push(0); // end root
+        use rad_core::nbt::NbtTag;
+        let tag = NbtTag::Compound(std::collections::BTreeMap::from([
+            ("text".to_owned(), NbtTag::String("Hi".to_owned())),
+            (
+                "extra".to_owned(),
+                NbtTag::List(vec![
+                    NbtTag::String("a".to_owned()),
+                    NbtTag::String("b".to_owned()),
+                ]),
+            ),
+            ("arr".to_owned(), NbtTag::IntArray(vec![1, -2, 3])),
+            (
+                "nested".to_owned(),
+                NbtTag::Compound(std::collections::BTreeMap::from([(
+                    "n".to_owned(),
+                    NbtTag::Int(7),
+                )])),
+            ),
+        ]));
+        rad_core::nbt::encode_network_nbt(&tag, &mut *out).expect("encode network NBT");
     }
 
     ///mask 0xFF PlayerInfoUpdate with `count` entries, exercising every
@@ -790,8 +834,9 @@ mod tests {
         out.push(1); // has display name
         out.push(10); // root Compound
         out.push(8); // "text": String
-        write_string(&mut out, "text");
-        write_varint(&mut out, 10);
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(b"text");
+        out.extend_from_slice(&10u16.to_be_bytes());
         out.extend_from_slice(b"ab"); // truncated
         tracker.observe_clientbound(ids.play_cb_player_info_update, &out);
         assert!(tracker.overflow);
