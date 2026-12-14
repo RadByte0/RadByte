@@ -1,0 +1,284 @@
+//! Accelerated `StartConfiguration` reconnect: the client's
+//! `ConfigurationAcknowledged` wait and the backend's
+//! `Handshake -> Login` exchange run concurrently (`tokio::try_join!`)
+//! instead of sequentially, so a reconnect costs roughly the slower of
+//! the two round-trips rather than their sum.
+
+use std::net::SocketAddr;
+
+use bytes::BytesMut;
+use rad_core::codec::{
+    CompressionConfig, encode_frame_with_compression, encode_packet, encode_packet_with_compression,
+};
+use rad_core::error::{Error, Result};
+use rad_core::packet::Packet as _;
+use rad_core::packet::handshake::Handshake;
+use rad_core::packet::login::{
+    EncryptionRequest, LoginAcknowledged, LoginDisconnect, LoginPluginRequest, LoginPluginResponse,
+    LoginStart, LoginSuccess, SetCompression,
+};
+use rad_core::packet::play::{ConfigurationAcknowledged, StartConfiguration};
+use rad_core::security::forwarding::{
+    ForwardingData, VELOCITY_FORWARDING_CHANNEL, encode_velocity_forwarding,
+};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tracing::warn;
+
+use crate::config::{ForwardingMode, ProxyConfig};
+use crate::net::stream::EncryptedStream;
+
+use super::super::login::compression_config;
+use super::super::{PlayerIdentity, read_next_frame_with_compression};
+
+/// Completes the Login phase with a new backend on behalf of a client that is
+/// already in `Configuration` state (after [`begin_server_switch`]).
+///
+/// Consumes the backend's `LoginSuccess`, sends `LoginAcknowledged` to the backend,
+/// and returns the backend's negotiated compression state plus any buffered Configuration bytes
+/// without leaking `Login`-state packets to the `Configuration`-state client.
+pub(crate) async fn complete_backend_login_for_switch(
+    backend: &mut TcpStream,
+    peer_addr: SocketAddr,
+    identity: &PlayerIdentity,
+    cfg: &ProxyConfig,
+) -> Option<(Option<CompressionConfig>, BytesMut)> {
+    let mut backend_buf = BytesMut::with_capacity(2048);
+    let mut backend_compression: Option<CompressionConfig> = None;
+    let deadline = tokio::time::Instant::now() + cfg.handshake_timeout;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let frame = timeout(
+            remaining,
+            read_next_frame_with_compression(
+                backend,
+                &mut backend_buf,
+                cfg.max_packet_size,
+                backend_compression,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()??;
+
+        match frame.id {
+            LoginPluginRequest::ID => {
+                let Ok(req) = frame.decode_as::<LoginPluginRequest>() else {
+                    return None;
+                };
+                let (successful, data) = if cfg.forwarding_mode == ForwardingMode::Modern
+                    && req.channel == VELOCITY_FORWARDING_CHANNEL
+                {
+                    let data = ForwardingData {
+                        address: peer_addr.ip().to_string(),
+                        uuid: identity.uuid,
+                        username: identity.username.clone(),
+                        properties: identity.properties.clone(),
+                    };
+                    let Ok(signed) = encode_velocity_forwarding(&data, &cfg.forwarding_secret)
+                    else {
+                        return None;
+                    };
+                    (true, signed)
+                } else {
+                    (false, Vec::new())
+                };
+                let resp = LoginPluginResponse {
+                    message_id: req.message_id,
+                    successful,
+                    data,
+                };
+                let mut out = BytesMut::new();
+                if encode_packet_with_compression(
+                    &resp,
+                    &mut out,
+                    backend_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || super::super::write_all_deadline(backend, &out)
+                        .await
+                        .is_err()
+                {
+                    return None;
+                }
+            }
+            SetCompression::ID => {
+                let Ok(pkt) = frame.decode_as::<SetCompression>() else {
+                    return None;
+                };
+                if pkt.threshold.0 >= 0 {
+                    backend_compression = Some(compression_config(
+                        pkt.threshold.0 as usize,
+                        cfg.max_packet_size,
+                    ));
+                }
+            }
+            LoginSuccess::ID => {
+                let mut out = BytesMut::new();
+                if encode_packet_with_compression(
+                    &LoginAcknowledged,
+                    &mut out,
+                    backend_compression.map(|c| c.threshold),
+                )
+                .is_err()
+                    || super::super::write_all_deadline(backend, &out)
+                        .await
+                        .is_err()
+                {
+                    return None;
+                }
+                return Some((backend_compression, backend_buf));
+            }
+            LoginDisconnect::ID => return None,
+            EncryptionRequest::ID => {
+                warn!(
+                    %peer_addr,
+                    player = %identity.username,
+                    "backend server sent EncryptionRequest; backend servers behind RadProxy must have online-mode=false"
+                );
+                return None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Transitions an active `Play` client back to `Configuration` state using
+/// [`StartConfiguration`] so `RadProxy` can connect them to a new backend server.
+pub(crate) async fn begin_server_switch(
+    client: &mut EncryptedStream,
+    client_buf: &mut BytesMut,
+    compression: Option<CompressionConfig>,
+    config: &ProxyConfig,
+) -> Result<()> {
+    let mut out = BytesMut::new();
+    encode_packet_with_compression(
+        &StartConfiguration,
+        &mut out,
+        compression.map(|c| c.threshold),
+    )?;
+    super::super::write_all_deadline(client, &out).await?;
+
+    // Wait for client's Play `ConfigurationAcknowledged` (`0x10` in 777), ignoring any
+    // in-flight Play packets sent by the client before it processed `StartConfiguration`.
+    let deadline = tokio::time::Instant::now() + config.handshake_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::InvalidString("server switch timed out".into()));
+        }
+        let frame = timeout(
+            remaining,
+            read_next_frame_with_compression(
+                client,
+                client_buf,
+                config.max_packet_size,
+                compression,
+            ),
+        )
+        .await
+        .map_err(|_| Error::InvalidString("server switch timed out".into()))??
+        .ok_or(Error::UnexpectedEof { needed: 1 })?;
+
+        if frame.id == ConfigurationAcknowledged::ID {
+            return Ok(());
+        }
+    }
+}
+
+/// Sends the forwarded `Handshake` + verified `LoginStart` (the identity
+/// established at proxy login, never client-supplied fields) to a fresh
+/// backend connection.
+pub(crate) async fn begin_backend_login(
+    backend: &mut TcpStream,
+    handshake: &Handshake,
+    peer_addr: SocketAddr,
+    identity: &PlayerIdentity,
+    cfg: &ProxyConfig,
+    legacy_protocol: bool,
+) -> Result<()> {
+    let forwarded =
+        super::super::routing::format_forwarded_handshake(handshake, peer_addr, identity, cfg);
+    let mut out = BytesMut::with_capacity(256);
+    encode_packet(&forwarded, &mut out)?;
+    let verified = LoginStart {
+        username: identity.username.clone(),
+        player_uuid: identity.uuid,
+    };
+    if legacy_protocol {
+        let mut payload = BytesMut::new();
+        rad_core::types::write_string(
+            &mut payload,
+            &verified.username,
+            LoginStart::MAX_USERNAME_LEN,
+        )?;
+        encode_frame_with_compression(LoginStart::ID, &payload, &mut out, None)?;
+    } else {
+        encode_packet(&verified, &mut out)?;
+    }
+    super::super::write_all_deadline(backend, &out).await?;
+    Ok(())
+}
+
+/// Runs the client-side `StartConfiguration` handshake and the backend
+/// `Handshake -> Login` exchange concurrently and returns the backend
+/// stream already in `WireState::Configuration` (client side too).
+///
+/// `backend_stream` is a bare TCP connection (e.g. the hold-loop probe);
+/// when `None`, a new connection to `backend_addr` is opened inside the
+/// backend branch. `None` is returned when either branch fails (the
+/// caller closes/falls back; a half-open backend stream is dropped).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn parallel_switch_to_backend(
+    client: &mut EncryptedStream,
+    client_buf: &mut BytesMut,
+    client_compression: Option<CompressionConfig>,
+    backend_stream: Option<TcpStream>,
+    backend_addr: SocketAddr,
+    handshake: &Handshake,
+    peer_addr: SocketAddr,
+    identity: &PlayerIdentity,
+    cfg: &ProxyConfig,
+    legacy_protocol: bool,
+) -> Option<(TcpStream, Option<CompressionConfig>, BytesMut)> {
+    let backend_fut = async {
+        let mut stream = match backend_stream {
+            Some(stream) => stream,
+            None => {
+                let connect_timeout = cfg.connect_timeout.max(std::time::Duration::from_millis(1));
+                timeout(connect_timeout, TcpStream::connect(backend_addr))
+                    .await
+                    .ok()?
+                    .ok()?
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        begin_backend_login(
+            &mut stream,
+            handshake,
+            peer_addr,
+            identity,
+            cfg,
+            legacy_protocol,
+        )
+        .await
+        .ok()?;
+        let (compression, buf) =
+            complete_backend_login_for_switch(&mut stream, peer_addr, identity, cfg).await?;
+        Some((stream, compression, buf))
+    };
+    let client_fut = begin_server_switch(client, client_buf, client_compression, cfg);
+    // `tokio::join!` runs both branches concurrently (the client
+    // `ConfigurationAcknowledged` wait overlaps the backend login);
+    // `try_join!` is unusable here because the branches have different
+    // error types.
+    let (client_res, backend_res) = tokio::join!(client_fut, backend_fut);
+    match (client_res, backend_res) {
+        (Ok(()), Some(backend)) => Some(backend),
+        _ => None,
+    }
+}

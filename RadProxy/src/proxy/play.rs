@@ -2,7 +2,21 @@
 
 use rad_core::codec::FramePeeker;
 
+use super::reconnect::protocol_ids::ProtocolReconnectIds;
+use super::reconnect::transcript::{ConfigTranscript, TranscriptRecorder};
+use super::reconnect::ui_tracker::PlayUiTracker;
 use super::*;
+
+/// Creates a Configuration transcript recorder when seamless reconnect
+/// is enabled for this protocol; `None` (zero allocation) otherwise.
+fn new_recorder(cfg: &ProxyConfig, protocol_version: i32) -> Option<TranscriptRecorder> {
+    if cfg.reconnect_mode == crate::config::ReconnectMode::Seamless {
+        ProtocolReconnectIds::for_version(protocol_version)
+            .map(|ids| TranscriptRecorder::new(ids, cfg.reconnect_transcript_max_bytes))
+    } else {
+        None
+    }
+}
 
 /// Initial spare capacity for per-session read buffers (item 8.6):
 /// 8 KiB covers the common small-frame case immediately; larger
@@ -46,7 +60,18 @@ pub(super) async fn proxy_with_server_switch(
     protocol_version: i32,
     return_target: Option<&(String, SocketAddr)>,
     cfg: &ProxyConfig,
+    transcript_slot: &mut Option<ConfigTranscript>,
+    ui_tracker: &mut PlayUiTracker,
 ) -> ProxyExit {
+    // Transcript recorder for the Configuration phase this call starts
+    // in (server switch / fast-reconfigure entry); phases entered
+    // mid-session (backend StartConfiguration, login ack) create a
+    // fresh recorder at the transition points below.
+    let mut recorder: Option<TranscriptRecorder> = if *backend_state == WireState::Configuration {
+        new_recorder(cfg, protocol_version)
+    } else {
+        None
+    };
     let mut commands_sent = false;
     let mut last_keepalive: Option<(i64, tokio::time::Instant)> = None;
     let mut client_rate_limiter = ClientRateLimiter::new(tokio::time::Instant::now());
@@ -91,6 +116,7 @@ pub(super) async fn proxy_with_server_switch(
             &mut peek_scratch,
             &mut client_peeker,
             tokio::time::Instant::now(),
+            &mut recorder,
         )
         .await
     {
@@ -120,6 +146,9 @@ pub(super) async fn proxy_with_server_switch(
             &mut last_keepalive,
             &mut peek_scratch,
             &mut backend_peeker,
+            &mut recorder,
+            transcript_slot,
+            ui_tracker,
         )
         .await
     {
@@ -275,6 +304,7 @@ pub(super) async fn proxy_with_server_switch(
                     &mut peek_scratch,
                     &mut client_peeker,
                     now,
+                    &mut recorder,
                 )
                 .await
                 {
@@ -308,6 +338,9 @@ pub(super) async fn proxy_with_server_switch(
                     &mut last_keepalive,
                     &mut peek_scratch,
                     &mut backend_peeker,
+                    &mut recorder,
+                    transcript_slot,
+                    ui_tracker,
                 )
                 .await
                 {
@@ -456,6 +489,7 @@ async fn process_client_buf(
     peek_scratch: &mut Vec<u8>,
     peeker: &mut FramePeeker,
     now: tokio::time::Instant,
+    recorder: &mut Option<TranscriptRecorder>,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -655,7 +689,8 @@ async fn process_client_buf(
                     | ChatCommand::ID
                     | KeepAliveServerbound::ID
                     | SIGNED_CHAT_COMMAND_ID
-            ) {
+            ) && !(*client_state == WireState::Configuration && recorder.is_some())
+            {
                 if dirty {
                     out.extend_from_slice(frame);
                 }
@@ -666,6 +701,12 @@ async fn process_client_buf(
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, client_compression) else {
             return Err(ProxyExit::Closed);
         };
+
+        if *client_state == WireState::Configuration
+            && let Some(rec) = recorder.as_mut()
+        {
+            rec.observe_serverbound(pkt.id, &pkt.payload);
+        }
 
         if !legacy_protocol {
             if ((*client_state == WireState::Configuration && pkt.id == 0x00)
@@ -706,9 +747,11 @@ async fn process_client_buf(
             if *client_state == WireState::Login && pkt.id == LoginAcknowledged::ID {
                 *client_state = WireState::Configuration;
                 *backend_state = WireState::Configuration;
+                *recorder = new_recorder(cfg, protocol_version);
             } else if *client_state == WireState::Play && pkt.id == ConfigurationAcknowledged::ID {
                 // Backend-initiated reconfiguration (StartConfiguration).
                 *client_state = WireState::Configuration;
+                *recorder = new_recorder(cfg, protocol_version);
             } else if *client_state == WireState::Configuration
                 && pkt.id == AcknowledgeFinishConfiguration::ID
             {
@@ -1294,6 +1337,9 @@ async fn process_backend_buf(
     last_keepalive: &mut Option<(i64, tokio::time::Instant)>,
     peek_scratch: &mut Vec<u8>,
     peeker: &mut FramePeeker,
+    recorder: &mut Option<TranscriptRecorder>,
+    transcript_slot: &mut Option<ConfigTranscript>,
+    ui_tracker: &mut PlayUiTracker,
 ) -> std::result::Result<(), ProxyExit> {
     let mut consumed = 0usize;
     let mut frames_forwarded: u64 = 0;
@@ -1454,20 +1500,27 @@ async fn process_backend_buf(
                     && !cfg.seamless_restart)
                 || (peek_id == KeepAliveClientbound::ID
                     && protocol_version != rad_core::PROTOCOL_VERSION);
-            if dynamically_uninspected
-                || !matches!(
-                    peek_id,
-                    StartConfiguration::ID
-                        | FinishConfiguration::ID
-                        | ConfigClientboundPluginMessage::ID
-                        | SynchronizePlayerPosition::ID
-                        | DeclareCommands::ID
-                        | PlayClientboundPluginMessage::ID
-                        | PlayDisconnect::ID
-                        | ConfigurationDisconnect::ID
-                        | KeepAliveClientbound::ID
-                        | rad_core::packet::play::PlayLogin::ID
-                )
+            // Transcript/UI observation needs the decoded payload for
+            // Configuration packets (recorder active) and tracked Play
+            // UI packets; those bypass the raw-forward shortcut.
+            let needs_observe_decode = (*backend_state == WireState::Configuration
+                && recorder.is_some())
+                || ui_tracker.observes_packet(peek_id);
+            if !needs_observe_decode
+                && (dynamically_uninspected
+                    || !matches!(
+                        peek_id,
+                        StartConfiguration::ID
+                            | FinishConfiguration::ID
+                            | ConfigClientboundPluginMessage::ID
+                            | SynchronizePlayerPosition::ID
+                            | DeclareCommands::ID
+                            | PlayClientboundPluginMessage::ID
+                            | PlayDisconnect::ID
+                            | ConfigurationDisconnect::ID
+                            | KeepAliveClientbound::ID
+                            | rad_core::packet::play::PlayLogin::ID
+                    ))
             {
                 if dirty {
                     out.extend_from_slice(frame);
@@ -1481,13 +1534,27 @@ async fn process_backend_buf(
             return Err(ProxyExit::BackendClosed { kick_reason: None });
         };
 
+        if *backend_state == WireState::Configuration
+            && let Some(rec) = recorder.as_mut()
+        {
+            rec.observe_clientbound(pkt.id, &pkt.payload);
+        }
+        if *backend_state == WireState::Play {
+            ui_tracker.observe_clientbound(pkt.id, &pkt.payload);
+        }
+
         if !legacy_protocol {
             if *backend_state == WireState::Play && pkt.id == StartConfiguration::ID {
                 // Backend-initiated reconfiguration.
                 *backend_state = WireState::Configuration;
+                *recorder = new_recorder(cfg, protocol_version);
             }
             if *backend_state == WireState::Configuration && pkt.id == FinishConfiguration::ID {
                 *backend_state = WireState::Play;
+                if let Some(rec) = recorder.take() {
+                    let addr = backend.peer_addr().unwrap_or(peer_addr);
+                    *transcript_slot = Some(rec.finalize(addr, protocol_version));
+                }
             }
 
             if *backend_state == WireState::Configuration

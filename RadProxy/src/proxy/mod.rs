@@ -4,6 +4,7 @@ pub mod auth;
 mod login;
 mod play;
 pub mod plugin_msg;
+pub(crate) mod reconnect;
 mod routing;
 pub mod upgrade;
 
@@ -1426,7 +1427,7 @@ impl ProxyState {
 
 /// Authenticated (or offline) player identity established during `Login`.
 #[derive(Debug, Clone)]
-struct PlayerIdentity {
+pub(super) struct PlayerIdentity {
     uuid: Uuid,
     username: String,
     properties: Vec<GameProfileProperty>,

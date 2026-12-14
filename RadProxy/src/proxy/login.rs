@@ -1,5 +1,8 @@
 //! Login, Mojang authentication, and Velocity forwarding for `RadProxy`.
 
+pub(super) use super::reconnect::fast_reconfig::{
+    begin_server_switch, complete_backend_login_for_switch,
+};
 use super::*;
 
 /// Builds a session compression config whose uncompressed-size cap is
@@ -351,6 +354,19 @@ pub(super) async fn handle_login(
     let mut last_pos = PlayerHoldPos::default();
     let mut player_lang = PlayerLocaleState::default();
     let mut preconnected_backend: Option<TcpStream> = None;
+    let mut preconnected_ready: Option<(
+        TcpStream,
+        Option<CompressionConfig>,
+        BytesMut,
+        WireState,
+    )> = None;
+    let mut reconnect_transcript: Option<super::reconnect::transcript::ConfigTranscript> = None;
+    let mut ui_tracker = super::reconnect::ui_tracker::PlayUiTracker::new(
+        cfg.reconnect_mode == crate::config::ReconnectMode::Seamless,
+        super::reconnect::protocol_ids::ProtocolReconnectIds::for_version(
+            handshake.protocol_version.0,
+        ),
+    );
     let mut return_target: Option<(String, SocketAddr)> = None;
 
     loop {
@@ -439,74 +455,88 @@ pub(super) async fn handle_login(
         state.update_player_server(&identity.username, current_server.clone());
         let _ = backend.set_nodelay(true);
 
-        // Replay Handshake + LoginStart to the backend (with optional Legacy/BungeeGuard forwarding).
-        let forwarded_handshake = format_forwarded_handshake(handshake, peer_addr, &identity, cfg);
-        let mut initial_out = BytesMut::with_capacity(256);
-        if encode_packet(&forwarded_handshake, &mut initial_out).is_err() {
-            break;
-        }
-        // Replay the verified identity, never the client-supplied
-        // LoginStart fields: a modded client can claim any UUID in its
-        // packet, and backends trusting `LoginStart.player_uuid` must see
-        // the UUID the proxy authenticated/derived. Mirrors the
-        // server-switch path. Legacy (<1.20.2) LoginStart carries no UUID
-        // field on the wire, so replay only the verified username there.
-        let verified_login = LoginStart {
-            username: identity.username.clone(),
-            player_uuid: identity.uuid,
-        };
-        let login_encoded = if legacy_protocol {
-            let mut payload = BytesMut::new();
-            match rad_core::types::write_string(
-                &mut payload,
-                &verified_login.username,
-                LoginStart::MAX_USERNAME_LEN,
-            ) {
-                Ok(()) => {
-                    encode_frame_with_compression(LoginStart::ID, &payload, &mut initial_out, None)
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            encode_packet(&verified_login, &mut initial_out)
-        };
-        if login_encoded.is_err()
-            || super::write_all_deadline(&mut backend, &initial_out)
-                .await
-                .is_err()
-        {
-            break;
-        }
-
-        let (backend_compression, initial_backend_buf, mut backend_state) = if client_state
-            == WireState::Configuration
-        {
-            let Some((backend_comp, buf)) =
-                complete_backend_login_for_switch(&mut backend, peer_addr, &identity, cfg).await
-            else {
-                break;
-            };
-            (backend_comp, buf, WireState::Configuration)
-        } else {
-            let Some((client_comp, backend_comp, buf)) = negotiate_initial_backend_login(
-                &mut client,
-                &mut backend,
-                peer_addr,
-                &identity,
-                cfg,
-            )
-            .await
-            else {
-                break;
-            };
-            client_compression = client_comp;
-            if legacy_protocol {
-                client_state = WireState::Play;
-                (backend_comp, buf, WireState::Play)
+        let (backend_compression, initial_backend_buf, mut backend_state) =
+            if let Some((ready_backend, ready_comp, ready_buf, ready_state)) =
+                preconnected_ready.take()
+            {
+                // Reconnect engine already completed the backend login
+                // (silent replay lands in Play, parallel fast-reconfigure
+                // in Configuration); skip the handshake/login replay.
+                backend = ready_backend;
+                (ready_comp, ready_buf, ready_state)
             } else {
-                (backend_comp, buf, WireState::Login)
-            }
-        };
+                // Replay Handshake + LoginStart to the backend (with optional Legacy/BungeeGuard forwarding).
+                let forwarded_handshake =
+                    format_forwarded_handshake(handshake, peer_addr, &identity, cfg);
+                let mut initial_out = BytesMut::with_capacity(256);
+                if encode_packet(&forwarded_handshake, &mut initial_out).is_err() {
+                    break;
+                }
+                // Replay the verified identity, never the client-supplied
+                // LoginStart fields: a modded client can claim any UUID in its
+                // packet, and backends trusting `LoginStart.player_uuid` must see
+                // the UUID the proxy authenticated/derived. Mirrors the
+                // server-switch path. Legacy (<1.20.2) LoginStart carries no UUID
+                // field on the wire, so replay only the verified username there.
+                let verified_login = LoginStart {
+                    username: identity.username.clone(),
+                    player_uuid: identity.uuid,
+                };
+                let login_encoded = if legacy_protocol {
+                    let mut payload = BytesMut::new();
+                    match rad_core::types::write_string(
+                        &mut payload,
+                        &verified_login.username,
+                        LoginStart::MAX_USERNAME_LEN,
+                    ) {
+                        Ok(()) => encode_frame_with_compression(
+                            LoginStart::ID,
+                            &payload,
+                            &mut initial_out,
+                            None,
+                        ),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    encode_packet(&verified_login, &mut initial_out)
+                };
+                if login_encoded.is_err()
+                    || super::write_all_deadline(&mut backend, &initial_out)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+
+                if client_state == WireState::Configuration {
+                    let Some((backend_comp, buf)) =
+                        complete_backend_login_for_switch(&mut backend, peer_addr, &identity, cfg)
+                            .await
+                    else {
+                        break;
+                    };
+                    (backend_comp, buf, WireState::Configuration)
+                } else {
+                    let Some((client_comp, backend_comp, buf)) = negotiate_initial_backend_login(
+                        &mut client,
+                        &mut backend,
+                        peer_addr,
+                        &identity,
+                        cfg,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    client_compression = client_comp;
+                    if legacy_protocol {
+                        client_state = WireState::Play;
+                        (backend_comp, buf, WireState::Play)
+                    } else {
+                        (backend_comp, buf, WireState::Login)
+                    }
+                }
+            };
 
         if let Some(ref server_name) = current_server {
             state.increment_server_player(server_name);
@@ -514,6 +544,7 @@ pub(super) async fn handle_login(
 
         info!(%peer_addr, username = %identity.username, %backend_addr, server = ?current_server, "proxying connection");
 
+        ui_tracker.set_enabled(cfg.reconnect_mode == crate::config::ReconnectMode::Seamless);
         let exit = proxy_with_server_switch(
             &mut client,
             &mut backend,
@@ -535,6 +566,8 @@ pub(super) async fn handle_login(
             handshake.protocol_version.0,
             return_target.as_ref(),
             cfg,
+            &mut reconnect_transcript,
+            &mut ui_tracker,
         )
         .await;
 
@@ -621,19 +654,74 @@ pub(super) async fn handle_login(
                             stream,
                             queued,
                         } => {
+                            if name.is_none() {
+                                // Same-backend restart: the client is
+                                // still in Play and was NOT sent
+                                // StartConfiguration by the hold. The
+                                // reconnect engine either replays the
+                                // Configuration silently (client stays
+                                // in Play) or fast-reconfigures it in
+                                // parallel; limbo escalation below keeps
+                                // the legacy path.
+                                match super::reconnect::execute_reconnect(
+                                    &mut client,
+                                    &mut read_buf,
+                                    client_compression,
+                                    Some(stream),
+                                    addr,
+                                    handshake,
+                                    peer_addr,
+                                    &identity,
+                                    cfg,
+                                    legacy_protocol,
+                                    handshake.protocol_version.0,
+                                    reconnect_transcript.as_ref(),
+                                    &mut ui_tracker,
+                                    &state.metrics,
+                                )
+                                .await
+                                {
+                                    super::reconnect::ReconnectOutcome::Play {
+                                        backend,
+                                        backend_compression: bcomp,
+                                        backend_buf: bbuf,
+                                    } => {
+                                        state.clear_backend_restarting(addr);
+                                        requeue_hold_controls(&control_tx, queued);
+                                        backend_addr = addr;
+                                        preconnected_ready =
+                                            Some((backend, bcomp, bbuf, WireState::Play));
+                                    }
+                                    super::reconnect::ReconnectOutcome::Configuration {
+                                        backend,
+                                        backend_compression: bcomp,
+                                        backend_buf: bbuf,
+                                    } => {
+                                        state.clear_backend_restarting(addr);
+                                        requeue_hold_controls(&control_tx, queued);
+                                        backend_addr = addr;
+                                        client_state = WireState::Configuration;
+                                        preconnected_ready =
+                                            Some((backend, bcomp, bbuf, WireState::Configuration));
+                                        pending_chat = Some(rad_core::i18n::translate(
+                                            player_lang.effective(),
+                                            rad_core::i18n::ClientMsg::Reconnected,
+                                        ));
+                                    }
+                                    super::reconnect::ReconnectOutcome::ClientClosed => break,
+                                }
+                                continue;
+                            }
                             // Limbo escalation (10.1/10.2): the hold
                             // reconnected to a different server; keep
                             // the original as the auto-return target.
                             if cfg.auto_return_from_fallback
-                                && name.is_some()
                                 && name != current_server
                                 && let Some(prev_name) = current_server.clone()
                             {
                                 return_target = Some((prev_name, backend_addr));
                             }
-                            if name.is_some() {
-                                current_server = name;
-                            }
+                            current_server = name;
                             // Only the connected addr clears its
                             // restarting mark (10.1): limbo leaves the
                             // original backend's mark in place.
@@ -1518,8 +1606,10 @@ async fn hold_player_during_restart(
     let mut prev_ready = false;
     let mut retry_ready = false;
     let mut connect_backoff_until = now;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(cfg.seamless_restart_poll_ms));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Adaptive hold poll: 150 ms for the first 5 s of the hold, then
+    // 250 ms — but never more often than `seamless_restart_poll_ms`
+    // (capped at 250 ms), so an operator-raised poll interval still wins.
+    let mut next_poll_at = now + Duration::from_millis(cfg.seamless_restart_poll_ms);
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ka_id = 1i64;
@@ -1558,7 +1648,15 @@ async fn hold_player_during_restart(
                     None => {}
                 }
             }
-            _ = poll_tick.tick() => {
+            _ = tokio::time::sleep_until(next_poll_at) => {
+                let poll_elapsed = tokio::time::Instant::now() - hold_started;
+                let desired_ms = if poll_elapsed < Duration::from_secs(5) {
+                    150
+                } else {
+                    250
+                };
+                let period_ms = desired_ms.max(cfg.seamless_restart_poll_ms.min(250));
+                next_poll_at = tokio::time::Instant::now() + Duration::from_millis(period_ms);
                 if tokio::time::Instant::now() < cooldown_until {
                     continue;
                 }
@@ -1626,16 +1724,18 @@ async fn hold_player_during_restart(
                     if cfg.seamless_restart_bossbar {
                         remove_hold_bossbar(client, client_compression, bossbar_id).await;
                     }
-                    if begin_server_switch(client, read_buf, client_compression, cfg).await.is_ok() {
-                        warn_hold_control_dropped(dropped_controls);
-                        return HoldResult::Reconnected {
-                            name: None,
-                            addr: backend_addr,
-                            stream: probe,
-                            queued: queued_controls,
-                        };
-                    }
-                    return HoldResult::ClientClosed;
+                    // Same-backend reconnect: the caller runs
+                    // `reconnect::execute_reconnect` (silent replay or
+                    // accelerated fast-reconfigure) while the client is
+                    // still in Play — do NOT send StartConfiguration
+                    // here (that would forfeit the seamless path).
+                    warn_hold_control_dropped(dropped_controls);
+                    return HoldResult::Reconnected {
+                        name: None,
+                        addr: backend_addr,
+                        stream: probe,
+                        queued: queued_controls,
+                    };
                 }
                 // Probe said ready but the connect failed: schedule
                 // one backoff-paced retry (still gated on ready).
@@ -1868,6 +1968,16 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
         };
         let mut player_lang = PlayerLocaleState::default();
         let mut backend_buf_cur = backend_buf;
+        // Adopted sessions start with no Configuration transcript (the
+        // binary snapshot format is unchanged): silent replay becomes
+        // available only after a fresh Configuration phase records one.
+        let mut reconnect_transcript: Option<super::reconnect::transcript::ConfigTranscript> = None;
+        let mut ui_tracker = super::reconnect::ui_tracker::PlayUiTracker::new(
+            live_cfg.reconnect_mode == crate::config::ReconnectMode::Seamless,
+            super::reconnect::protocol_ids::ProtocolReconnectIds::for_version(
+                sess.protocol_version,
+            ),
+        );
         let mut pending_chat: Option<String> = sess.pending_chat.clone().or_else(|| {
             if cfg
                 .admins
@@ -1882,6 +1992,8 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
 
         loop {
             let live_cfg = state.config.load();
+            ui_tracker
+                .set_enabled(live_cfg.reconnect_mode == crate::config::ReconnectMode::Seamless);
             let exit = super::play::proxy_with_server_switch(
                 &mut client,
                 &mut backend,
@@ -1903,6 +2015,8 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 sess.protocol_version,
                 return_target.as_ref(),
                 &live_cfg,
+                &mut reconnect_transcript,
+                &mut ui_tracker,
             )
             .await;
 
@@ -2016,6 +2130,79 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                     queued,
                                 } => {
                                     let _ = new_stream.set_nodelay(true);
+                                    if reconnected_name.is_none() {
+                                        // Same-backend restart with the
+                                        // client still in Play: run the
+                                        // reconnect engine (silent replay
+                                        // when a transcript was recorded
+                                        // in this process, else parallel
+                                        // fast-reconfigure).
+                                        let identity = PlayerIdentity {
+                                            uuid,
+                                            username: sess.username.clone(),
+                                            properties: sess.properties.clone(),
+                                        };
+                                        let hs = Handshake {
+                                            protocol_version: VarInt(sess.protocol_version),
+                                            server_address: reconnected_addr.ip().to_string(),
+                                            server_port: reconnected_addr.port(),
+                                            next_state: ConnectionState::Login,
+                                        };
+                                        match super::reconnect::execute_reconnect(
+                                            &mut client,
+                                            &mut client_buf,
+                                            client_compression,
+                                            Some(new_stream),
+                                            reconnected_addr,
+                                            &hs,
+                                            sess.peer_addr,
+                                            &identity,
+                                            &live_cfg,
+                                            sess.protocol_version < 764,
+                                            sess.protocol_version,
+                                            reconnect_transcript.as_ref(),
+                                            &mut ui_tracker,
+                                            &state.metrics,
+                                        )
+                                        .await
+                                        {
+                                            super::reconnect::ReconnectOutcome::Play {
+                                                backend: b,
+                                                backend_compression: bc,
+                                                backend_buf: bb,
+                                            } => {
+                                                backend = b;
+                                                backend_compression = bc;
+                                                backend_buf_cur = bb;
+                                                client_state = WireState::Play;
+                                                backend_state = WireState::Play;
+                                            }
+                                            super::reconnect::ReconnectOutcome::Configuration {
+                                                backend: b,
+                                                backend_compression: bc,
+                                                backend_buf: bb,
+                                            } => {
+                                                backend = b;
+                                                backend_compression = bc;
+                                                backend_buf_cur = bb;
+                                                client_state = WireState::Configuration;
+                                                backend_state = WireState::Configuration;
+                                                pending_chat = Some(rad_core::i18n::translate(
+                                                    player_lang.effective(),
+                                                    rad_core::i18n::ClientMsg::Reconnected,
+                                                ));
+                                            }
+                                            super::reconnect::ReconnectOutcome::ClientClosed => {
+                                                break;
+                                            }
+                                        }
+                                        state.clear_backend_restarting(reconnected_addr);
+                                        requeue_hold_controls(&control_tx, queued);
+                                        if let Some(ref server_name) = current_server {
+                                            state.increment_server_player(server_name);
+                                        }
+                                        continue;
+                                    }
                                     // Limbo escalation (10.1/10.2) in
                                     // the resumed-session path: track
                                     // the new server + auto-return.
@@ -2604,162 +2791,6 @@ pub(super) async fn negotiate_initial_backend_login(
                     return None;
                 }
             }
-        }
-    }
-}
-
-/// Completes the Login phase with a new backend on behalf of a client that is
-/// already in `Configuration` state (after [`begin_server_switch`]).
-///
-/// Consumes the backend's `LoginSuccess`, sends `LoginAcknowledged` to the backend,
-/// and returns the backend's negotiated compression state plus any buffered Configuration bytes
-/// without leaking `Login`-state packets to the `Configuration`-state client.
-async fn complete_backend_login_for_switch(
-    backend: &mut TcpStream,
-    peer_addr: SocketAddr,
-    identity: &PlayerIdentity,
-    cfg: &ProxyConfig,
-) -> Option<(Option<CompressionConfig>, BytesMut)> {
-    let mut backend_buf = BytesMut::with_capacity(2048);
-    let mut backend_compression: Option<CompressionConfig> = None;
-    let deadline = tokio::time::Instant::now() + cfg.handshake_timeout;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let frame = timeout(
-            remaining,
-            read_next_frame_with_compression(
-                backend,
-                &mut backend_buf,
-                cfg.max_packet_size,
-                backend_compression,
-            ),
-        )
-        .await
-        .ok()?
-        .ok()??;
-
-        match frame.id {
-            LoginPluginRequest::ID => {
-                let Ok(req) = frame.decode_as::<LoginPluginRequest>() else {
-                    return None;
-                };
-                let (successful, data) = if cfg.forwarding_mode == ForwardingMode::Modern
-                    && req.channel == VELOCITY_FORWARDING_CHANNEL
-                {
-                    let data = ForwardingData {
-                        address: peer_addr.ip().to_string(),
-                        uuid: identity.uuid,
-                        username: identity.username.clone(),
-                        properties: identity.properties.clone(),
-                    };
-                    let Ok(signed) = encode_velocity_forwarding(&data, &cfg.forwarding_secret)
-                    else {
-                        return None;
-                    };
-                    (true, signed)
-                } else {
-                    (false, Vec::new())
-                };
-                let resp = LoginPluginResponse {
-                    message_id: req.message_id,
-                    successful,
-                    data,
-                };
-                let mut out = BytesMut::new();
-                if encode_packet_with_compression(
-                    &resp,
-                    &mut out,
-                    backend_compression.map(|c| c.threshold),
-                )
-                .is_err()
-                    || super::write_all_deadline(backend, &out).await.is_err()
-                {
-                    return None;
-                }
-            }
-            SetCompression::ID => {
-                let Ok(pkt) = frame.decode_as::<SetCompression>() else {
-                    return None;
-                };
-                if pkt.threshold.0 >= 0 {
-                    backend_compression = Some(compression_config(
-                        pkt.threshold.0 as usize,
-                        cfg.max_packet_size,
-                    ));
-                }
-            }
-            LoginSuccess::ID => {
-                let mut out = BytesMut::new();
-                if encode_packet_with_compression(
-                    &LoginAcknowledged,
-                    &mut out,
-                    backend_compression.map(|c| c.threshold),
-                )
-                .is_err()
-                    || super::write_all_deadline(backend, &out).await.is_err()
-                {
-                    return None;
-                }
-                return Some((backend_compression, backend_buf));
-            }
-            LoginDisconnect::ID => return None,
-            EncryptionRequest::ID => {
-                warn!(
-                    %peer_addr,
-                    player = %identity.username,
-                    "backend server sent EncryptionRequest; backend servers behind RadProxy must have online-mode=false"
-                );
-                return None;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Transitions an active `Play` client back to `Configuration` state using
-/// [`StartConfiguration`] so `RadProxy` can connect them to a new backend server.
-#[allow(dead_code)]
-pub async fn begin_server_switch(
-    client: &mut EncryptedStream,
-    client_buf: &mut BytesMut,
-    compression: Option<CompressionConfig>,
-    config: &ProxyConfig,
-) -> Result<()> {
-    let mut out = BytesMut::new();
-    encode_packet_with_compression(
-        &StartConfiguration,
-        &mut out,
-        compression.map(|c| c.threshold),
-    )?;
-    super::write_all_deadline(client, &out).await?;
-
-    // Wait for client's Play `ConfigurationAcknowledged` (`0x10` in 777), ignoring any
-    // in-flight Play packets sent by the client before it processed `StartConfiguration`.
-    let deadline = tokio::time::Instant::now() + config.handshake_timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::InvalidString("server switch timed out".into()));
-        }
-        let frame = timeout(
-            remaining,
-            read_next_frame_with_compression(
-                client,
-                client_buf,
-                config.max_packet_size,
-                compression,
-            ),
-        )
-        .await
-        .map_err(|_| Error::InvalidString("server switch timed out".into()))??
-        .ok_or(Error::UnexpectedEof { needed: 1 })?;
-
-        if frame.id == ConfigurationAcknowledged::ID {
-            return Ok(());
         }
     }
 }
