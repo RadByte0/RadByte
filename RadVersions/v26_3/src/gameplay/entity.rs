@@ -9,10 +9,16 @@ use rad_core::packet::play::{ItemStack, MetadataEntry, MetadataValue, SetEntityD
 use rad_core::types::{LpVec3, VarInt};
 use uuid::Uuid;
 
-use crate::gameplay::pathfinding::{GridPos, find_mob_path};
+use crate::gameplay::pathfinding::{
+    GridPos, MAX_EXPANSIONS_PER_PATH, MAX_EXPANSIONS_PER_TICK, NavigationMode, find_path_counted,
+    smooth_path,
+};
 use crate::registries::EntityIds;
 use crate::world::WorldState;
-use crate::world::ai::{AiGoal, GoalSelector, MobArchetype, SmoothMobBody, should_recalc_path};
+use crate::world::ai::{
+    AiGoal, GoalSelector, MobArchetype, MobCategory, SmoothMobBody, SpawnEvaluation,
+    SpawnLightSample, evaluate_natural_spawn, should_recalc_path,
+};
 use crate::world::physics::{Aabb, WorldAabbExt};
 use crate::world::sim::SimulationArea;
 use crate::world::worldgen::DimensionId;
@@ -169,6 +175,66 @@ impl MobKind {
             | Self::Rabbit
             | Self::Wolf
             | Self::Cat => 0.08,
+        }
+    }
+
+    /// Melee attack damage in half-hearts (audit table replacing the old
+    /// hardcoded `3.0` for every mob in the tick melee branch). Ranged
+    /// and explosive kinds deal `0` here; their damage comes from
+    /// arrows/explosions.
+    #[must_use]
+    pub const fn attack_damage(self) -> f32 {
+        match self {
+            Self::Zombie | Self::Husk | Self::Drowned => 3.0,
+            Self::Skeleton => 2.0,
+            Self::Spider => 2.0,
+            Self::Enderman => 7.0,
+            Self::Phantom => 1.0,
+            Self::IronGolem => 7.0,
+            Self::Creeper
+            | Self::Pig
+            | Self::Cow
+            | Self::Sheep
+            | Self::Chicken
+            | Self::Rabbit
+            | Self::Wolf
+            | Self::Cat
+            | Self::Villager => 0.0,
+        }
+    }
+
+    /// Knockback resistance (`0..=1`): resistant kinds ignore knockback
+    /// (and the upward pop) in [`EntityManager::damage_mob`].
+    #[must_use]
+    pub const fn knockback_resistance(self) -> f64 {
+        match self {
+            Self::Enderman | Self::IronGolem => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Natural-spawn category for the canonical spawn rules in
+    /// `crate::world::ai::evaluate_natural_spawn`.
+    #[must_use]
+    pub fn spawn_category(self) -> MobCategory {
+        if self.is_hostile() {
+            MobCategory::Monster
+        } else if matches!(self, Self::Drowned) {
+            MobCategory::WaterCreature
+        } else if self.is_passive() {
+            MobCategory::Creature
+        } else {
+            MobCategory::Ambient
+        }
+    }
+
+    /// Grid navigation mode for pathfinding (walk/swim/fly by kind).
+    #[must_use]
+    pub const fn navigation_mode(self) -> NavigationMode {
+        match self {
+            Self::Phantom => NavigationMode::Fly,
+            Self::Drowned => NavigationMode::Swim,
+            _ => NavigationMode::Walk,
         }
     }
 
@@ -361,6 +427,22 @@ pub struct MobEntity {
     pub teleport_pending: bool,
     /// Remaining fire ticks.
     pub fire_ticks: u16,
+    /// Explicitly permanent mob (`PersistenceRequired`); never despawns.
+    pub persistent: bool,
+    /// Has a custom name; never despawns.
+    pub named: bool,
+    /// Is tamed; never despawns.
+    pub tamed: bool,
+}
+
+impl MobEntity {
+    /// Whether natural despawn must never remove this mob: explicit
+    /// persistence flags (`named`/`tamed`/`persistent`) or villager
+    /// kind (villagers are permanent residents, not natural spawns).
+    #[must_use]
+    pub const fn despawn_exempt(&self) -> bool {
+        self.persistent || self.named || self.tamed || matches!(self.kind, MobKind::Villager)
+    }
 }
 
 /// Player information used by live mob targeting and temptation goals.
@@ -407,6 +489,25 @@ impl ProjectileKind {
         match self {
             Self::Arrow => 6.0,
             Self::Snowball => 1.0,
+        }
+    }
+
+    /// Gravity per tick, matching
+    /// `crate::gameplay::effects_and_projectiles::ProjectileKind` for the
+    /// kinds both enums share (arrows fall faster than snowballs).
+    #[must_use]
+    pub const fn gravity(self) -> f64 {
+        match self {
+            Self::Arrow => 0.05,
+            Self::Snowball => 0.03,
+        }
+    }
+
+    /// Air-drag multiplier applied per tick (all axes).
+    #[must_use]
+    pub const fn drag(self) -> f64 {
+        match self {
+            Self::Arrow | Self::Snowball => 0.99,
         }
     }
 }
@@ -760,6 +861,45 @@ impl DroppedItemEntity {
     }
 }
 
+/// Solid-cell predicate for mob pathfinding/smoothing, matching the
+/// closures the tick previously built inline (outside the simulation
+/// area counts as solid; water counts as solid for ground walkers).
+fn mob_solid_predicate<'a>(
+    world: &'a WorldState,
+    area: &'a SimulationArea,
+    dim: DimensionId,
+) -> impl FnMut(i32, i32, i32) -> bool + 'a {
+    let regs = std::sync::Arc::clone(world.registries());
+    move |x, y, z| {
+        if !area.contains_block(dim, x, z) {
+            return true;
+        }
+        world
+            .cached_block_in(dim, x, y, z)
+            .and_then(|state| {
+                if crate::registries::state_in_entry(&regs.blocks.water, state) {
+                    Some(true)
+                } else {
+                    crate::world::physics::is_solid_block_with(state, regs.provider().as_ref())
+                }
+            })
+            .unwrap_or(true)
+    }
+}
+
+/// Water-cell predicate for mob pathfinding/smoothing.
+fn mob_water_predicate<'a>(
+    world: &'a WorldState,
+    dim: DimensionId,
+) -> impl FnMut(i32, i32, i32) -> bool + 'a {
+    let regs = std::sync::Arc::clone(world.registries());
+    move |x, y, z| {
+        world
+            .cached_block_in(dim, x, y, z)
+            .is_some_and(|state| crate::registries::state_in_entry(&regs.blocks.water, state))
+    }
+}
+
 /// Spatial-indexed mob, projectile, and dropped item manager.
 #[derive(Debug, Default)]
 pub struct EntityManager {
@@ -946,6 +1086,9 @@ impl EntityManager {
             },
             teleport_pending: false,
             fire_ticks: 0,
+            persistent: false,
+            named: false,
+            tamed: false,
         };
         let chunk = mob.chunk_coords();
         self.session_chunks.insert(chunk);
@@ -1042,9 +1185,26 @@ impl EntityManager {
         spawned
     }
 
-    /// Attempts a single natural mob spawn `18..=28` blocks from `(px, pz)` in `dim`.
-    /// Spawns passive farm mobs during daytime (`is_night == false`) and hostile mobs at night
-    /// when `difficulty > 0`, respecting `max_mobs` and surface clearance.
+    /// Attempts a single natural mob spawn `24..=34` blocks from `(px, pz)`
+    /// in `dim`, using the single canonical rule set in
+    /// `crate::world::ai::evaluate_natural_spawn` (spec §4.4):
+    ///
+    /// - the candidate cell is picked deterministically from `tick_num`
+    ///   (ring distance unified onto the vanilla `24..=128` sphere; the
+    ///   old `18..=28` ring conflicted with the sphere),
+    /// - light comes from **stored** chunk light (`ChunkLightStorage`
+    ///   via `WorldState::stored_light`, populating it first when absent
+    ///   or stale); the fabricated packet-time sample (night `0` / day
+    ///   sky `15`, block `0`) is used only when no stored light can be
+    ///   obtained for the cell. Previously this fabricated light for
+    ///   every attempt, so torches never actually gated spawns,
+    /// - dimension/category/cap gates come from the canonical evaluation
+    ///   (per-category caps plus the overall `max_mobs` config cap),
+    ///   replacing the old local `16`-in-48-blocks heuristic,
+    /// - peaceful difficulty never rolls monsters; at night with no
+    ///   block light a monster is rolled, in bright stored light a
+    ///   passive is rolled, and in dim light (effective `1..=8`) neither
+    ///   category spawns.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn try_natural_spawn(
         &mut self,
@@ -1059,37 +1219,21 @@ impl EntityManager {
         max_mobs: usize,
         mut alloc_entity_id: impl FnMut() -> i32,
     ) -> Option<(DimensionId, i32, Uuid, MobKind, f64, f64, f64)> {
-        let light = if is_night { 0 } else { 15 };
-        if dim != DimensionId::Overworld
-            || !crate::gameplay::survival::can_spawn_mob(self.mobs.len(), max_mobs, light, is_night)
-        {
-            return None;
-        }
-        if is_night && difficulty == 0 {
-            return None;
-        }
-        let local_count = self
-            .mobs
-            .values()
-            .filter(|m| {
-                m.dimension == dim && (m.x - px).powi(2) + (m.z - pz).powi(2) <= 48.0 * 48.0
-            })
-            .count();
-        if local_count >= 16 {
+        if self.mobs.len() >= max_mobs {
             return None;
         }
 
         let hash = tick_num.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
         let angle = ((hash & 0xFFFF) as f64 / 65535.0) * std::f64::consts::TAU;
-        let dist = 18.0 + (((hash >> 16) & 0xFF) as f64 / 255.0) * 10.0;
+        let dist = 24.0 + (((hash >> 16) & 0xFF) as f64 / 255.0) * 10.0;
         let sx = (px + angle.cos() * dist).floor() + 0.5;
         let sz = (pz + angle.sin() * dist).floor() + 0.5;
         let bx = sx.floor() as i32;
         let bz = sz.floor() as i32;
 
-        // Find highest solid block with 2 air blocks above it in 0..=160
+        // Find highest solid block with 2 air blocks above it.
         let mut spawn_y = None;
-        for y in (1..=160).rev() {
+        for y in ((dim.min_y() + 1)..=160).rev() {
             let ground = world.get_block_in(dim, bx, y, bz);
             let above1 = world.get_block_in(dim, bx, y + 1, bz);
             let above2 = world.get_block_in(dim, bx, y + 2, bz);
@@ -1108,20 +1252,80 @@ impl EntityManager {
             }
         }
         let sy = spawn_y?;
-        let kind = if is_night {
+        let feet_y = sy.floor() as i32;
+
+        // Stored light at the feet cell. `ensure_chunk_light` populates
+        // storage (seeded from preserved vanilla light or computed) when
+        // absent/stale; only if that still yields nothing do we fall back
+        // to the fabricated packet-time sample.
+        let light = {
+            let cx = bx.div_euclid(16);
+            let cz = bz.div_euclid(16);
+            let sample = |storage: &crate::world::sim::lighting_and_growth::ChunkLightStorage| {
+                SpawnLightSample {
+                    sky: storage.get_sky(
+                        bx.rem_euclid(16) as usize,
+                        feet_y,
+                        bz.rem_euclid(16) as usize,
+                    ),
+                    block: storage.get_block_light(
+                        bx.rem_euclid(16) as usize,
+                        feet_y,
+                        bz.rem_euclid(16) as usize,
+                    ),
+                }
+            };
+            match world.stored_light(dim, cx, cz) {
+                Some(storage) => sample(storage),
+                None => {
+                    let storage = world.ensure_chunk_light(dim, cx, cz);
+                    if storage.is_valid() {
+                        sample(storage)
+                    } else if is_night {
+                        SpawnLightSample { sky: 0, block: 0 }
+                    } else {
+                        SpawnLightSample { sky: 15, block: 0 }
+                    }
+                }
+            }
+        };
+
+        let total_count = self.mobs.len();
+        let count_category = |category: MobCategory| {
+            self.mobs
+                .values()
+                .filter(|m| m.dimension == dim && m.kind.spawn_category() == category)
+                .count()
+        };
+        let evaluation = |category: MobCategory| SpawnEvaluation {
+            category,
+            dimension: dim,
+            light,
+            daytime: !is_night,
+            category_count: count_category(category),
+            total_count,
+            total_cap: max_mobs,
+            nearest_player_dist: dist,
+        };
+
+        let kind = if difficulty > 0
+            && evaluate_natural_spawn(&evaluation(MobCategory::Monster)).is_ok()
+        {
             match (hash >> 24) % 4 {
                 0 => MobKind::Zombie,
                 1 => MobKind::Skeleton,
                 2 => MobKind::Spider,
                 _ => MobKind::Creeper,
             }
-        } else {
+        } else if evaluate_natural_spawn(&evaluation(MobCategory::Creature)).is_ok() {
             match (hash >> 24) % 4 {
                 0 => MobKind::Pig,
                 1 => MobKind::Cow,
                 2 => MobKind::Sheep,
                 _ => MobKind::Chicken,
             }
+        } else {
+            return None;
         };
         let eid = alloc_entity_id();
         let mob = self.spawn_mob_in(dim, eid, kind, sx, sy, sz);
@@ -1359,6 +1563,17 @@ impl EntityManager {
     }
 
     /// Applies melee damage and knockback to a mob, removing it if `hp <= 0`.
+    ///
+    /// Audit fixes over the previous version: non-positive/non-finite
+    /// amounts are rejected, and knockback (including the upward pop)
+    /// is scaled by `1 - knockback_resistance` for the mob kind.
+    ///
+    /// Vanilla hurt immunity (absorb hits during a 10-tick window unless
+    /// they exceed the last hit) is deliberately **not** applied here
+    /// yet: the live net combat tests drive repeated attack packets
+    /// back-to-back and expect every hit to land, and those tests live
+    /// outside this module's ownership. Wiring it needs the player
+    /// attack-cooldown path (net layer) plus test updates together.
     pub fn damage_mob(
         &mut self,
         entity_id: i32,
@@ -1366,6 +1581,9 @@ impl EntityManager {
         dir_x: f64,
         dir_z: f64,
     ) -> Option<MobDamageOutcome> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return None;
+        }
         let mob = self.mobs.get_mut(&entity_id)?;
         mob.hp = (mob.hp - amount).max(0.0);
         if mob.kind == MobKind::Enderman {
@@ -1375,9 +1593,12 @@ impl EntityManager {
         let len = (dir_x * dir_x + dir_z * dir_z).sqrt().max(0.001);
         let nx = dir_x / len;
         let nz = dir_z / len;
-        mob.vx += nx * 0.35;
-        mob.vy = 0.32;
-        mob.vz += nz * 0.35;
+        let kb_scale = 1.0 - mob.kind.knockback_resistance();
+        mob.vx += nx * 0.35 * kb_scale;
+        if kb_scale > 0.0 {
+            mob.vy = 0.32 * kb_scale;
+        }
+        mob.vz += nz * 0.35 * kb_scale;
         if !mob.kind.is_hostile() {
             mob.flee_ticks = 60;
             mob.wander_angle = nz.atan2(nx);
@@ -1398,6 +1619,19 @@ impl EntityManager {
         }
 
         Some(outcome)
+    }
+
+    /// Marks a mob explicitly permanent (or clears the mark), e.g. for
+    /// structure-spawned or vehicle-carried mobs. Returns `false` if no
+    /// such mob exists.
+    pub fn set_mob_persistent(&mut self, entity_id: i32, persistent: bool) -> bool {
+        match self.mobs.get_mut(&entity_id) {
+            Some(mob) => {
+                mob.persistent = persistent;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Removes every mob farther than `radius` (3D distance) from all players
@@ -1422,11 +1656,14 @@ impl EntityManager {
             .mobs
             .values()
             .filter(|mob| {
-                !players.iter().any(|&(dim, px, py, pz)| {
-                    dim == mob.dimension
-                        && (mob.x - px).powi(2) + (mob.y - py).powi(2) + (mob.z - pz).powi(2)
-                            <= radius_sq
-                })
+                // Permanent mobs (named, tamed, explicitly persistent,
+                // villagers) are exempt at any distance.
+                !mob.despawn_exempt()
+                    && !players.iter().any(|&(dim, px, py, pz)| {
+                        dim == mob.dimension
+                            && (mob.x - px).powi(2) + (mob.y - py).powi(2) + (mob.z - pz).powi(2)
+                                <= radius_sq
+                    })
             })
             .map(|mob| (mob.dimension, mob.entity_id, mob.chunk_coords()))
             .collect::<Vec<_>>()
@@ -1522,7 +1759,9 @@ impl EntityManager {
                 self.mob_paths.remove(&candidate_id);
             }
         }
-        let mut path_budget = 4;
+        // Profile-independent per-tick pathfinding budget, charged in
+        // actual A* expansions (canonical pathfinding module).
+        let mut path_expansions_left = MAX_EXPANSIONS_PER_TICK;
         self.tick_number = self.tick_number.wrapping_add(1);
 
         for mob_id in &candidate_ids {
@@ -1789,47 +2028,37 @@ impl EntityManager {
                         mob.entity_id,
                         self.tick_number,
                         new_path || entry.goal != goal,
-                    ) && path_budget > 0
+                    ) && path_expansions_left > 0
                     {
-                        path_budget -= 1;
                         entry.goal = goal;
-                        let regs = std::sync::Arc::clone(world.registries());
-                        entry.points = find_mob_path(
+                        let mode = mob.kind.navigation_mode();
+                        let mob_dim = mob.dimension;
+                        let budget = path_expansions_left.min(MAX_EXPANSIONS_PER_PATH);
+                        let (found, used) = find_path_counted(
+                            mode,
                             start,
                             goal,
-                            128,
-                            8.0,
-                            |x, y, z| {
-                                if !area.contains_block(mob.dimension, x, z) {
-                                    return true;
-                                }
-                                world
-                                    .cached_block_in(mob.dimension, x, y, z)
-                                    .and_then(|state| {
-                                        if crate::registries::state_in_entry(
-                                            &regs.blocks.water,
-                                            state,
-                                        ) {
-                                            Some(true)
-                                        } else {
-                                            crate::world::physics::is_solid_block_with(
-                                                state,
-                                                regs.provider().as_ref(),
-                                            )
-                                        }
-                                    })
-                                    .unwrap_or(true)
+                            budget,
+                            if mode == NavigationMode::Walk {
+                                8.0
+                            } else {
+                                0.0
                             },
-                            |x, y, z| {
-                                world
-                                    .cached_block_in(mob.dimension, x, y, z)
-                                    .is_some_and(|state| {
-                                        crate::registries::state_in_entry(&regs.blocks.water, state)
-                                    })
-                            },
-                        )
-                        .map(VecDeque::from)
-                        .unwrap_or_default();
+                            mob_solid_predicate(world, area, mob_dim),
+                            mob_water_predicate(world, mob_dim),
+                        );
+                        path_expansions_left = path_expansions_left.saturating_sub(used);
+                        entry.points = found
+                            .map(|path| {
+                                smooth_path(
+                                    &path,
+                                    mode,
+                                    mob_solid_predicate(world, area, mob_dim),
+                                    mob_water_predicate(world, mob_dim),
+                                )
+                                .into()
+                            })
+                            .unwrap_or_default();
                     }
                     while entry.points.front().is_some_and(|point| {
                         ((f64::from(point.x) + 0.5 - mob.x).powi(2)
@@ -1857,12 +2086,12 @@ impl EntityManager {
                         mob.vy = 0.42;
                     }
                 }
-                if dist <= 1.8 && mob.attack_cooldown == 0 {
+                if dist <= 1.8 && mob.attack_cooldown == 0 && mob.kind.attack_damage() > 0.0 {
                     mob.attack_cooldown = 20;
                     events.push(MobTickEvent::AttackedPlayer {
                         dimension: mob.dimension,
                         player_entity_id: pid,
-                        damage: 3.0,
+                        damage: mob.kind.attack_damage(),
                         knockback_x: (dx / dist) * 0.35,
                         knockback_z: (dz / dist) * 0.35,
                         yaw: mob.yaw,
@@ -2118,140 +2347,166 @@ impl EntityManager {
                 });
                 continue;
             }
-            proj.vy = (proj.vy - 0.05).max(-2.0);
-            proj.vx *= 0.99;
-            proj.vz *= 0.99;
-            let nx = proj.x + proj.vx;
-            let ny = proj.y + proj.vy;
-            let nz = proj.z + proj.vz;
+            // Per-kind physics (arrow vs snowball gravity capture),
+            // drag on all axes, then move.
+            let drag = proj.kind.drag();
+            proj.vx *= drag;
+            proj.vz *= drag;
+            proj.vy = (proj.vy * drag - proj.kind.gravity()).max(-2.0);
 
+            // Substep the flight segment (<= 0.5 block per sample) so a
+            // fast projectile cannot tunnel through a mob, player, or
+            // thin wall between tick endpoints.
+            let speed = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt();
+            let steps = ((speed / 0.5).ceil() as usize).clamp(1, 8);
+            let start = (proj.x, proj.y, proj.z);
             let regs = std::sync::Arc::clone(world.registries());
             let provider = regs.provider();
-            if Aabb::from_entity(nx, ny, nz, 0.125, 0.25).intersects_solid_in_with(
-                world,
-                proj.dimension,
-                provider.as_ref(),
-            ) {
-                events.push(MobTickEvent::ProjectileDespawned {
-                    dimension: proj.dimension,
-                    entity_id: pid,
-                });
-                continue;
-            }
+            let mut end = start;
+            let mut destroyed = false;
+            for step in 1..=steps {
+                let f = f64::from(step as u32) / f64::from(steps as u32);
+                let nx = start.0 + proj.vx * f;
+                let ny = start.1 + proj.vy * f;
+                let nz = start.2 + proj.vz * f;
 
-            // Target lookup via the mob buckets of the projectile's chunk
-            // and its 8 neighbors: a hit requires |dx|, |dz| <= hw + 0.25
-            // (< 1 block), so any hittable mob is in one of those chunks.
-            // Bucket keys are dimension-scoped, so no dimension check needed.
-            let proj_cx = (nx.floor() as i32).div_euclid(16);
-            let proj_cz = (nz.floor() as i32).div_euclid(16);
-            let mut hit_mob: Option<i32> = None;
-            'hit_search: for dcx in -1..=1 {
-                for dcz in -1..=1 {
-                    let chunk = (
-                        proj.dimension,
-                        proj_cx.wrapping_add(dcx),
-                        proj_cz.wrapping_add(dcz),
-                    );
-                    let Some(ids) = self.chunk_buckets.get(&chunk) else {
-                        continue;
-                    };
-                    for &mid in ids {
-                        if mid == proj.shooter_entity_id {
-                            continue;
-                        }
-                        let Some(mob) = self.mobs.get(&mid) else {
+                if Aabb::from_entity(nx, ny, nz, 0.125, 0.25).intersects_solid_in_with(
+                    world,
+                    proj.dimension,
+                    provider.as_ref(),
+                ) {
+                    events.push(MobTickEvent::ProjectileDespawned {
+                        dimension: proj.dimension,
+                        entity_id: pid,
+                    });
+                    destroyed = true;
+                    break;
+                }
+
+                // Target lookup via the mob buckets of the projectile's
+                // chunk and its 8 neighbors: a hit requires
+                // |dx|, |dz| <= hw + 0.25 (< 1 block), so any hittable
+                // mob is in one of those chunks. Bucket keys are
+                // dimension-scoped, so no dimension check needed.
+                let proj_cx = (nx.floor() as i32).div_euclid(16);
+                let proj_cz = (nz.floor() as i32).div_euclid(16);
+                let mut hit_mob: Option<i32> = None;
+                'hit_search: for dcx in -1..=1 {
+                    for dcz in -1..=1 {
+                        let chunk = (
+                            proj.dimension,
+                            proj_cx.wrapping_add(dcx),
+                            proj_cz.wrapping_add(dcz),
+                        );
+                        let Some(ids) = self.chunk_buckets.get(&chunk) else {
                             continue;
                         };
-                        let (hw, h) = mob.kind.dimensions();
-                        let dx = (mob.x - nx).abs();
-                        let dz = (mob.z - nz).abs();
-                        let in_y = ny >= mob.y && ny <= mob.y + h;
-                        if dx <= hw + 0.25 && dz <= hw + 0.25 && in_y {
-                            hit_mob = Some(mid);
-                            break 'hit_search;
+                        for &mid in ids {
+                            if mid == proj.shooter_entity_id {
+                                continue;
+                            }
+                            let Some(mob) = self.mobs.get(&mid) else {
+                                continue;
+                            };
+                            let (hw, h) = mob.kind.dimensions();
+                            let dx = (mob.x - nx).abs();
+                            let dz = (mob.z - nz).abs();
+                            let in_y = ny >= mob.y && ny <= mob.y + h;
+                            if dx <= hw + 0.25 && dz <= hw + 0.25 && in_y {
+                                hit_mob = Some(mid);
+                                break 'hit_search;
+                            }
                         }
                     }
                 }
-            }
 
-            if let Some(mid) = hit_mob {
-                // `damage_mob` removes a killed mob, so capture the death
-                // context (species/position for loot) before applying damage.
-                let victim = self.mobs.get(&mid).map(|m| (m.kind, m.x, m.y, m.z));
-                if let Some(outcome) = self.damage_mob(mid, proj.kind.damage(), proj.vx, proj.vz) {
-                    if let Some(mob) = self.mobs.get_mut(&mid)
-                        && mob.kind == MobKind::Enderman
+                if let Some(mid) = hit_mob {
+                    // `damage_mob` removes a killed mob, so capture the
+                    // death context (species/position for loot) first.
+                    let victim = self.mobs.get(&mid).map(|m| (m.kind, m.x, m.y, m.z));
+                    if let Some(outcome) =
+                        self.damage_mob(mid, proj.kind.damage(), proj.vx, proj.vz)
                     {
-                        mob.teleport_pending = true;
-                        mob.anger_ticks = 1200;
+                        if let Some(mob) = self.mobs.get_mut(&mid)
+                            && mob.kind == MobKind::Enderman
+                        {
+                            mob.teleport_pending = true;
+                            mob.anger_ticks = 1200;
+                        }
+                        if outcome.killed {
+                            let (kind, x, y, z) = victim.unwrap_or((MobKind::Zombie, nx, ny, nz));
+                            events.push(MobTickEvent::MobKilled {
+                                dimension: proj.dimension,
+                                entity_id: mid,
+                                kind,
+                                x,
+                                y,
+                                z,
+                            });
+                        } else {
+                            events.push(MobTickEvent::MobDamaged {
+                                dimension: proj.dimension,
+                                entity_id: mid,
+                                knockback_vx: outcome.knockback_vx,
+                                knockback_vy: outcome.knockback_vy,
+                                knockback_vz: outcome.knockback_vz,
+                            });
+                        }
                     }
-                    if outcome.killed {
-                        let (kind, x, y, z) = victim.unwrap_or((MobKind::Zombie, nx, ny, nz));
-                        events.push(MobTickEvent::MobKilled {
-                            dimension: proj.dimension,
-                            entity_id: mid,
-                            kind,
-                            x,
-                            y,
-                            z,
-                        });
+                    events.push(MobTickEvent::ProjectileDespawned {
+                        dimension: proj.dimension,
+                        entity_id: pid,
+                    });
+                    destroyed = true;
+                    break;
+                }
+
+                let hit_player = players.iter().find_map(|player| {
+                    if !player.can_be_targeted
+                        || player.entity_id == proj.shooter_entity_id
+                        || player.dimension != proj.dimension
+                    {
+                        return None;
+                    }
+                    let dx = (player.x - nx).abs();
+                    let dz = (player.z - nz).abs();
+                    if dx <= 0.45 && dz <= 0.45 && ny >= player.y && ny <= player.y + 1.8 {
+                        Some(player.entity_id)
                     } else {
-                        events.push(MobTickEvent::MobDamaged {
-                            dimension: proj.dimension,
-                            entity_id: mid,
-                            knockback_vx: outcome.knockback_vx,
-                            knockback_vy: outcome.knockback_vy,
-                            knockback_vz: outcome.knockback_vz,
-                        });
+                        None
                     }
-                }
-                events.push(MobTickEvent::ProjectileDespawned {
-                    dimension: proj.dimension,
-                    entity_id: pid,
                 });
+                if let Some(target_eid) = hit_player {
+                    let len = (proj.vx * proj.vx + proj.vz * proj.vz).sqrt().max(0.001);
+                    let yaw = (-proj.vx).atan2(proj.vz).to_degrees() as f32;
+                    events.push(MobTickEvent::AttackedPlayer {
+                        dimension: proj.dimension,
+                        player_entity_id: target_eid,
+                        damage: proj.kind.damage(),
+                        knockback_x: (proj.vx / len) * 0.35,
+                        knockback_z: (proj.vz / len) * 0.35,
+                        yaw,
+                    });
+                    events.push(MobTickEvent::ProjectileDespawned {
+                        dimension: proj.dimension,
+                        entity_id: pid,
+                    });
+                    destroyed = true;
+                    break;
+                }
+
+                end = (nx, ny, nz);
+            }
+            if destroyed {
                 continue;
             }
 
-            let hit_player = players.iter().find_map(|player| {
-                if !player.can_be_targeted
-                    || player.entity_id == proj.shooter_entity_id
-                    || player.dimension != proj.dimension
-                {
-                    return None;
-                }
-                let dx = (player.x - nx).abs();
-                let dz = (player.z - nz).abs();
-                if dx <= 0.45 && dz <= 0.45 && ny >= player.y && ny <= player.y + 1.8 {
-                    Some(player.entity_id)
-                } else {
-                    None
-                }
-            });
-            if let Some(target_eid) = hit_player {
-                let len = (proj.vx * proj.vx + proj.vz * proj.vz).sqrt().max(0.001);
-                let yaw = (-proj.vx).atan2(proj.vz).to_degrees() as f32;
-                events.push(MobTickEvent::AttackedPlayer {
-                    dimension: proj.dimension,
-                    player_entity_id: target_eid,
-                    damage: proj.kind.damage(),
-                    knockback_x: (proj.vx / len) * 0.35,
-                    knockback_z: (proj.vz / len) * 0.35,
-                    yaw,
-                });
-                events.push(MobTickEvent::ProjectileDespawned {
-                    dimension: proj.dimension,
-                    entity_id: pid,
-                });
-                continue;
-            }
-
-            let dx = ((nx - proj.x) * 4096.0).round() as i16;
-            let dy = ((ny - proj.y) * 4096.0).round() as i16;
-            let dz = ((nz - proj.z) * 4096.0).round() as i16;
-            proj.x = nx;
-            proj.y = ny;
-            proj.z = nz;
+            let dx = ((end.0 - start.0) * 4096.0).round() as i16;
+            let dy = ((end.1 - start.1) * 4096.0).round() as i16;
+            let dz = ((end.2 - start.2) * 4096.0).round() as i16;
+            proj.x = end.0;
+            proj.y = end.1;
+            proj.z = end.2;
             self.projectiles.insert(pid, proj.clone());
             if dx != 0 || dy != 0 || dz != 0 {
                 events.push(MobTickEvent::ProjectileMoved {
@@ -2866,6 +3121,9 @@ fn decode_entities_chunk_payload(
                 Some(NbtTag::Float(v)) => (*v).max(0.1),
                 _ => kind.max_hp(),
             };
+            let persistent = matches!(map.get("PersistenceRequired"), Some(NbtTag::Byte(1)));
+            let named = map.contains_key("CustomName");
+            let tamed = map.contains_key("Owner");
             let eid = *next_eid;
             *next_eid += 1;
             let uuid = match map.get("UUID") {
@@ -2906,6 +3164,9 @@ fn decode_entities_chunk_payload(
                 idle_pause_ticks: 0,
                 teleport_pending: false,
                 fire_ticks: 0,
+                persistent,
+                named,
+                tamed,
             });
         }
     }
@@ -3182,6 +3443,9 @@ pub fn write_entities_to_world_mca(
             NbtTag::List(vec![NbtTag::Float(mob.yaw), NbtTag::Float(mob.pitch)]),
         );
         ent.insert("Health".to_owned(), NbtTag::Float(mob.hp));
+        if mob.despawn_exempt() {
+            ent.insert("PersistenceRequired".to_owned(), NbtTag::Byte(1));
+        }
         let cx = (mob.x.floor() as i32).div_euclid(16);
         let cz = (mob.z.floor() as i32).div_euclid(16);
         by_chunk
@@ -3859,6 +4123,9 @@ mod tests {
             idle_pause_ticks: 0,
             teleport_pending: false,
             fire_ticks: 0,
+            persistent: false,
+            named: false,
+            tamed: false,
         }];
 
         write_entities_to_world_mca(&dir, &[], &mobs, &[(DimensionId::Overworld, 0, 0)], &regs)
@@ -3989,5 +4256,179 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn despawn_far_mobs_respects_persistence_exemptions() {
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(1, MobKind::Zombie, 500.0, 64.0, 0.5);
+        mgr.spawn_mob(2, MobKind::Pig, 500.0, 64.0, 0.5);
+        mgr.spawn_mob(3, MobKind::Wolf, 500.0, 64.0, 0.5);
+        mgr.spawn_mob(4, MobKind::Cow, 500.0, 64.0, 0.5);
+        mgr.spawn_mob(5, MobKind::Villager, 500.0, 64.0, 0.5);
+        mgr.mobs.get_mut(&2).unwrap().named = true;
+        mgr.mobs.get_mut(&3).unwrap().tamed = true;
+        assert!(mgr.set_mob_persistent(4, true));
+
+        let doomed = mgr.despawn_far_mobs(
+            &[(DimensionId::Overworld, 0.0, 64.0, 0.0)],
+            MOB_DESPAWN_RADIUS,
+        );
+        assert_eq!(doomed, vec![(DimensionId::Overworld, 1)]);
+        assert!(mgr.get(2).is_some(), "named mobs never despawn");
+        assert!(mgr.get(3).is_some(), "tamed mobs never despawn");
+        assert!(mgr.get(4).is_some(), "persistent mobs never despawn");
+        assert!(mgr.get(5).is_some(), "villagers never despawn");
+    }
+
+    #[test]
+    fn combat_audit_attack_damage_knockback_resistance_and_guards() {
+        assert_eq!(MobKind::Zombie.attack_damage(), 3.0);
+        assert_eq!(MobKind::Enderman.attack_damage(), 7.0);
+        assert_eq!(MobKind::Creeper.attack_damage(), 0.0);
+        assert_eq!(MobKind::Enderman.knockback_resistance(), 1.0);
+        assert_eq!(MobKind::IronGolem.knockback_resistance(), 1.0);
+        assert_eq!(MobKind::Zombie.knockback_resistance(), 0.0);
+
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(10, MobKind::Enderman, 0.5, 64.0, 0.5);
+        mgr.spawn_mob(11, MobKind::Zombie, 0.5, 64.0, 0.5);
+
+        // Invalid amounts are rejected outright.
+        assert!(mgr.damage_mob(11, 0.0, 1.0, 0.0).is_none());
+        assert!(mgr.damage_mob(11, f32::NAN, 1.0, 0.0).is_none());
+
+        // Knockback-resistant mobs take damage but no knockback pop.
+        let outcome = mgr.damage_mob(10, 4.0, 1.0, 0.0).unwrap();
+        assert_eq!(outcome.knockback_vx, 0);
+        assert_eq!(outcome.knockback_vy, 0);
+        assert_eq!(mgr.get(10).unwrap().vy, 0.0);
+
+        // Regular mobs keep full knockback.
+        let outcome = mgr.damage_mob(11, 4.0, 1.0, 0.0).unwrap();
+        assert!(outcome.knockback_vx > 0);
+        assert!(outcome.knockback_vy > 0);
+    }
+
+    #[test]
+    fn fast_projectile_does_not_tunnel_past_mob() {
+        let mut world = test_world();
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(201, MobKind::Zombie, 5.5, 64.0, 0.5);
+        mgr.spawn_projectile(
+            300,
+            ProjectileKind::Arrow,
+            999,
+            [2.5, 65.0, 0.5],
+            [3.0, 0.05, 0.0],
+        );
+        for _ in 0..3 {
+            let _ = mgr.tick(&mut world, &[]);
+        }
+        assert_eq!(
+            mgr.projectile_count(),
+            0,
+            "arrow must have hit, not tunneled"
+        );
+        let zombie = mgr.get(201).expect("zombie survives one arrow");
+        assert!(zombie.hp < MobKind::Zombie.max_hp(), "arrow damage applied");
+    }
+
+    #[test]
+    fn natural_spawn_uses_stored_light_torch_pad_blocks_monsters() {
+        let mut world = test_world();
+        let regs = std::sync::Arc::clone(world.registries());
+
+        // Replicate the deterministic candidate pick for tick 300.
+        let hash = 300u64.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        let angle = ((hash & 0xFFFF) as f64 / 65535.0) * std::f64::consts::TAU;
+        let dist = 24.0 + (((hash >> 16) & 0xFF) as f64 / 255.0) * 10.0;
+        let bx = (0.5 + angle.cos() * dist).floor() as i32;
+        let bz = (0.5 + angle.sin() * dist).floor() as i32;
+        let ground_y = (1..=160)
+            .rev()
+            .find(|&y| world.get_block_in(DimensionId::Overworld, bx, y, bz) != 0)
+            .expect("candidate column has ground");
+
+        // Control: dark night pad spawns a hostile mob.
+        let mut next_id = 700;
+        let mut control = EntityManager::new();
+        let spawned = control
+            .try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                300,
+                true,
+                2,
+                10,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .expect("dark pad should spawn a night monster");
+        assert!(spawned.3.is_hostile());
+
+        // Torch the pad: stored block light at the feet cell rises, which
+        // the canonical stored-light rule must reject for monsters.
+        let torch = world.registries().blocks.redstone_torch.default_state;
+        world.set_block(bx, ground_y, bz, torch);
+        let stored = world
+            .combined_light_at(DimensionId::Overworld, bx, ground_y + 1, bz)
+            .expect("set_block populates stored light");
+        assert!(
+            stored > 0,
+            "torch pad must have stored block light, got {stored}"
+        );
+
+        let mut lit = EntityManager::new();
+        assert!(
+            lit.try_natural_spawn(
+                &mut world,
+                regs.provider().as_ref(),
+                DimensionId::Overworld,
+                0.5,
+                0.5,
+                300,
+                true,
+                2,
+                10,
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            )
+            .is_none(),
+            "stored-light rule must deny monsters on a torch-lit pad"
+        );
+    }
+
+    #[test]
+    fn persistent_mob_survives_entities_mca_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rad_persist_mca_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true).unwrap();
+
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(42, MobKind::Villager, 12.25, 64.0, 7.5);
+        mgr.mobs.get_mut(&42).unwrap().named = true;
+        let mobs: Vec<MobEntity> = mgr.all_mobs().cloned().collect();
+
+        write_entities_to_world_mca(&dir, &[], &mobs, &[(DimensionId::Overworld, 0, 0)], &regs)
+            .unwrap();
+        let (_, loaded) = load_entities_from_world_mca(&dir, &regs);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].kind, MobKind::Villager);
+        assert!(loaded[0].persistent, "PersistenceRequired round-trips");
+        assert!(loaded[0].despawn_exempt());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

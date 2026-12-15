@@ -1,4 +1,11 @@
 //! Core survival physics helpers: AABB collision, fall damage, and mob spawn caps.
+//!
+//! Spawn-cap note: the single canonical natural-spawn rule set lives in
+//! `crate::world::ai::evaluate_natural_spawn` (stored-light gating,
+//! dimension gates, per-category caps). [`can_spawn_mob`] below is a
+//! legacy-shaped shim delegating to it; do not add new rules here.
+
+use crate::world::ai::{MobCategory, SpawnEvaluation, SpawnLightSample};
 
 /// Default natural mob cap per world.
 pub const DEFAULT_MAX_MOBS: usize = 70;
@@ -31,22 +38,36 @@ pub fn compute_fall_damage(fall_distance: f32) -> f32 {
     (fall_distance - 3.0).max(0.0)
 }
 
-/// Returns `true` if a mob may naturally spawn given `current_mobs`, `max_mobs`, and `light_level`.
+/// Legacy-shaped spawn check, delegating to the canonical rule set in
+/// `crate::world::ai::evaluate_natural_spawn`.
+///
+/// `light_level` is interpreted as the combined stored light at the
+/// candidate cell (both channels), with daytime sky counting. Hostile
+/// mobs map to the monster category (effective light `0`), others to
+/// the creature category (effective light `>= 9`). The per-category
+/// vanilla cap now applies on top of the caller-supplied `max_mobs`
+/// overall cap (previously this helper enforced only the overall cap,
+/// which is why passive counts at the creature cap of 10 are now denied).
 #[must_use]
-pub const fn can_spawn_mob(
-    current_mobs: usize,
-    max_mobs: usize,
-    light_level: u8,
-    hostile: bool,
-) -> bool {
-    if current_mobs >= max_mobs {
-        return false;
-    }
-    if hostile {
-        light_level == 0
-    } else {
-        light_level >= 9
-    }
+pub fn can_spawn_mob(current_mobs: usize, max_mobs: usize, light_level: u8, hostile: bool) -> bool {
+    crate::world::ai::evaluate_natural_spawn(&SpawnEvaluation {
+        category: if hostile {
+            MobCategory::Monster
+        } else {
+            MobCategory::Creature
+        },
+        dimension: crate::world::worldgen::DimensionId::Overworld,
+        light: SpawnLightSample {
+            sky: light_level,
+            block: light_level,
+        },
+        daytime: true,
+        category_count: current_mobs,
+        total_count: current_mobs,
+        total_cap: max_mobs,
+        nearest_player_dist: 32.0,
+    })
+    .is_ok()
 }
 
 #[cfg(test)]
@@ -73,6 +94,9 @@ mod tests {
         assert!(can_spawn_mob(69, DEFAULT_MAX_MOBS, 0, true));
         assert!(!can_spawn_mob(70, DEFAULT_MAX_MOBS, 0, true));
         assert!(!can_spawn_mob(10, DEFAULT_MAX_MOBS, 7, true));
-        assert!(can_spawn_mob(10, DEFAULT_MAX_MOBS, 9, false));
+        assert!(can_spawn_mob(9, DEFAULT_MAX_MOBS, 9, false));
+        // Unified per-category cap: creatures stop at the vanilla cap of
+        // 10 even when the overall config cap is higher.
+        assert!(!can_spawn_mob(10, DEFAULT_MAX_MOBS, 9, false));
     }
 }

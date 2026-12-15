@@ -1,4 +1,14 @@
 //! Bounded 3D A* grid pathfinding for mobs (stepping up 1 block and dropping up to 3 blocks).
+//!
+//! This is the **canonical** A* implementation for the server (spec §4.5):
+//! it is the one wired into the live mob tick (`gameplay::entity`), has
+//! 2-block headroom rules for step-ups/drops, and water avoidance. The
+//! former duplicate in `world::ai` (`find_path_3d`, no other callers) was
+//! removed so there is exactly one search implementation. On top of the
+//! walk search this module provides swim/fly navigation modes selected
+//! per mob kind, expansion counting for the per-tick node budget
+//! ([`MAX_EXPANSIONS_PER_TICK`]), and greedy corner-cutting smoothing
+//! ([`smooth_path`]).
 
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
@@ -53,6 +63,36 @@ impl PartialOrd for Node {
     }
 }
 
+/// Cost scale: one grid step costs `STEP_COST`; fractional penalties
+/// (e.g. a `1.5` water penalty) are scaled by the same factor instead of
+/// truncating to integers (which made any penalty `< 1.0` free and
+/// `1.5` cost the same as `1.0`).
+pub const STEP_COST: i32 = 10;
+
+/// Per-path expansion cap used by the live mob tick.
+pub const MAX_EXPANSIONS_PER_PATH: usize = 128;
+
+/// Profile-independent per-tick expansion budget shared by all mob path
+/// searches in one tick. Callers charge the expansions reported by
+/// [`find_path_counted`] against this budget and defer recalcs once it
+/// is exhausted (keeping the mob's previous path).
+pub const MAX_EXPANSIONS_PER_TICK: usize = 512;
+
+/// How a mob traverses the grid, selected by mob kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationMode {
+    /// Ground walking: step up 1, drop up to 3, needs solid ground and
+    /// 2-block headroom; water cells are penalised, not forbidden.
+    Walk,
+    /// Swimming: walk rules plus swim cells (feet in water, no ground
+    /// required, can move ±1 vertically through water and climb out
+    /// onto a shore via the walk rules).
+    Swim,
+    /// Flying: any cell with 2-block clearance, no ground required,
+    /// ±1 vertical step per node.
+    Fly,
+}
+
 /// Finds a walkable 3D path from `start` to `goal` using bounded A* search.
 ///
 /// `is_solid(x, y, z)` returns `true` for solid blocking terrain and `false` for passable air.
@@ -66,16 +106,45 @@ pub fn find_mob_path<F, W>(
     goal: GridPos,
     max_expansions: usize,
     water_penalty: f32,
-    mut is_solid: F,
-    mut is_water: W,
+    is_solid: F,
+    is_water: W,
 ) -> Option<Vec<GridPos>>
 where
     F: FnMut(i32, i32, i32) -> bool,
     W: FnMut(i32, i32, i32) -> bool,
 {
+    find_path_counted(
+        NavigationMode::Walk,
+        start,
+        goal,
+        max_expansions,
+        water_penalty,
+        is_solid,
+        is_water,
+    )
+    .0
+}
+
+/// Finds a path in the given navigation `mode`, returning the path and
+/// the number of node expansions consumed (for per-tick budgets).
+#[must_use]
+pub fn find_path_counted<F, W>(
+    mode: NavigationMode,
+    start: GridPos,
+    goal: GridPos,
+    max_expansions: usize,
+    water_penalty: f32,
+    mut is_solid: F,
+    mut is_water: W,
+) -> (Option<Vec<GridPos>>, usize)
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
+{
     if start == goal {
-        return Some(vec![start]);
+        return (Some(vec![start]), 0);
     }
+    let water_cost = (f64::from(water_penalty) * f64::from(STEP_COST)).round() as i32;
 
     let mut open = BinaryHeap::new();
     let mut came_from: FxHashMap<GridPos, GridPos> = FxHashMap::default();
@@ -84,7 +153,7 @@ where
     g_scores.insert(start, 0);
     open.push(Node {
         pos: start,
-        f_score: start.manhattan(goal),
+        f_score: start.manhattan(goal) * STEP_COST,
         g_score: 0,
     });
 
@@ -100,12 +169,12 @@ where
                 cur = prev;
             }
             path.reverse();
-            return Some(path);
+            return (Some(path), expansions);
         }
 
         expansions += 1;
         if expansions > max_expansions {
-            return None;
+            return (None, expansions);
         }
 
         if let Some(&best_g) = g_scores.get(&current.pos)
@@ -117,61 +186,179 @@ where
         for (dx, dz) in dirs {
             let nx = current.pos.x + dx;
             let nz = current.pos.z + dz;
+            let mut candidates: Vec<(GridPos, i32)> = Vec::new();
 
-            // Candidate Y transitions: flat (0), step-up (+1), or drop (-1..-3).
-            let mut candidate_y = None;
-            let mut penalty = 0.0;
-            if !is_solid(nx, current.pos.y, nz)
-                && !is_solid(nx, current.pos.y + 1, nz)
-                && is_solid(nx, current.pos.y - 1, nz)
-            {
-                candidate_y = Some(current.pos.y);
-                if is_water(nx, current.pos.y, nz) {
-                    penalty += water_penalty;
-                }
-            } else if !is_solid(current.pos.x, current.pos.y + 2, current.pos.z)
-                && !is_solid(nx, current.pos.y + 1, nz)
-                && !is_solid(nx, current.pos.y + 2, nz)
-                && is_solid(nx, current.pos.y, nz)
-            {
-                candidate_y = Some(current.pos.y + 1);
-                if is_water(nx, current.pos.y + 1, nz) {
-                    penalty += water_penalty;
-                }
-            } else if !is_solid(nx, current.pos.y, nz) && !is_solid(nx, current.pos.y + 1, nz) {
-                for drop in 1..=3 {
-                    let ty = current.pos.y - drop;
-                    if is_solid(nx, ty, nz) || is_solid(nx, ty + 1, nz) {
-                        break;
+            if mode != NavigationMode::Fly {
+                // Walk candidates: flat (0), step-up (+1), or drop (-1..-3).
+                let mut walk_y = None;
+                let mut penalty = 0;
+                if !is_solid(nx, current.pos.y, nz)
+                    && !is_solid(nx, current.pos.y + 1, nz)
+                    && is_solid(nx, current.pos.y - 1, nz)
+                {
+                    walk_y = Some(current.pos.y);
+                    if is_water(nx, current.pos.y, nz) {
+                        penalty += water_cost;
                     }
-                    if is_solid(nx, ty - 1, nz) {
-                        candidate_y = Some(ty);
-                        if is_water(nx, ty, nz) {
-                            penalty += water_penalty;
+                } else if !is_solid(current.pos.x, current.pos.y + 2, current.pos.z)
+                    && !is_solid(nx, current.pos.y + 1, nz)
+                    && !is_solid(nx, current.pos.y + 2, nz)
+                    && is_solid(nx, current.pos.y, nz)
+                {
+                    walk_y = Some(current.pos.y + 1);
+                    if is_water(nx, current.pos.y + 1, nz) {
+                        penalty += water_cost;
+                    }
+                } else if !is_solid(nx, current.pos.y, nz) && !is_solid(nx, current.pos.y + 1, nz) {
+                    for drop in 1..=3 {
+                        let ty = current.pos.y - drop;
+                        if is_solid(nx, ty, nz) || is_solid(nx, ty + 1, nz) {
+                            break;
                         }
-                        break;
+                        if is_solid(nx, ty - 1, nz) {
+                            walk_y = Some(ty);
+                            if is_water(nx, ty, nz) {
+                                penalty += water_cost;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(ny) = walk_y {
+                    // Swimmers do not pay the terrestrial water penalty.
+                    let cost = if mode == NavigationMode::Swim {
+                        0
+                    } else {
+                        penalty
+                    };
+                    candidates.push((GridPos::new(nx, ny, nz), cost));
+                }
+            }
+
+            if mode == NavigationMode::Swim {
+                for dy in [0, 1, -1] {
+                    let ny = current.pos.y + dy;
+                    if is_water(nx, ny, nz) && !is_solid(nx, ny, nz) && !is_solid(nx, ny + 1, nz) {
+                        candidates.push((GridPos::new(nx, ny, nz), 0));
                     }
                 }
             }
 
-            let Some(ny) = candidate_y else {
-                continue;
-            };
-            let next = GridPos::new(nx, ny, nz);
-            let tentative_g = current.g_score + 1 + penalty as i32;
-            if tentative_g < *g_scores.get(&next).unwrap_or(&i32::MAX) {
-                came_from.insert(next, current.pos);
-                g_scores.insert(next, tentative_g);
-                open.push(Node {
-                    pos: next,
-                    f_score: tentative_g + next.manhattan(goal),
-                    g_score: tentative_g,
-                });
+            if mode == NavigationMode::Fly {
+                for dy in [0, 1, -1] {
+                    let ny = current.pos.y + dy;
+                    if !is_solid(nx, ny, nz) && !is_solid(nx, ny + 1, nz) {
+                        candidates.push((GridPos::new(nx, ny, nz), 0));
+                    }
+                }
+            }
+
+            for (next, penalty) in candidates {
+                let tentative_g = current.g_score + STEP_COST + penalty;
+                if tentative_g < *g_scores.get(&next).unwrap_or(&i32::MAX) {
+                    came_from.insert(next, current.pos);
+                    g_scores.insert(next, tentative_g);
+                    open.push(Node {
+                        pos: next,
+                        f_score: tentative_g + next.manhattan(goal) * STEP_COST,
+                        g_score: tentative_g,
+                    });
+                }
             }
         }
     }
 
-    None
+    (None, expansions)
+}
+
+/// Whether a mob in `mode` can occupy cell `(x, y, z)` (feet at `y`).
+fn cell_passable<F, W>(
+    mode: NavigationMode,
+    x: i32,
+    y: i32,
+    z: i32,
+    is_solid: &mut F,
+    is_water: &mut W,
+) -> bool
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
+{
+    if is_solid(x, y, z) || is_solid(x, y + 1, z) {
+        return false;
+    }
+    match mode {
+        NavigationMode::Walk => is_solid(x, y - 1, z),
+        NavigationMode::Swim => is_solid(x, y - 1, z) || is_water(x, y, z),
+        NavigationMode::Fly => true,
+    }
+}
+
+/// Straight-corridor check used by [`smooth_path`]: every interpolated
+/// cell between `a` and `b` must be passable in `mode`, with vertical
+/// change of at most 1 per step (so ledge steps are never cut across).
+fn corridor_clear<F, W>(
+    mode: NavigationMode,
+    a: GridPos,
+    b: GridPos,
+    is_solid: &mut F,
+    is_water: &mut W,
+) -> bool
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
+{
+    let dx = b.x - a.x;
+    let dz = b.z - a.z;
+    let dy = b.y - a.y;
+    let steps = dx.abs().max(dz.abs()).max(1);
+    let mut prev_y = a.y;
+    for i in 1..=steps {
+        let t = f64::from(i) / f64::from(steps);
+        let x = a.x + (f64::from(dx) * t).round() as i32;
+        let z = a.z + (f64::from(dz) * t).round() as i32;
+        let y = a.y + (f64::from(dy) * t).round() as i32;
+        if (y - prev_y).abs() > 1 {
+            return false;
+        }
+        if !cell_passable(mode, x, y, z, is_solid, is_water) {
+            return false;
+        }
+        prev_y = y;
+    }
+    true
+}
+
+/// Greedy corner-cutting smoothing of a found path: from each kept node,
+/// jump to the farthest later node reachable through a clear corridor
+/// (see [`corridor_clear`]). Endpoints are preserved and the result is
+/// never longer than the input.
+#[must_use]
+pub fn smooth_path<F, W>(
+    path: &[GridPos],
+    mode: NavigationMode,
+    mut is_solid: F,
+    mut is_water: W,
+) -> Vec<GridPos>
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
+{
+    if path.len() <= 2 {
+        return path.to_vec();
+    }
+    let mut smoothed = Vec::with_capacity(path.len());
+    smoothed.push(path[0]);
+    let mut i = 0usize;
+    while i + 1 < path.len() {
+        let mut j = path.len() - 1;
+        while j > i + 1 && !corridor_clear(mode, path[i], path[j], &mut is_solid, &mut is_water) {
+            j -= 1;
+        }
+        smoothed.push(path[j]);
+        i = j;
+    }
+    smoothed
 }
 
 #[cfg(test)]
@@ -236,5 +423,162 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn fractional_water_penalty_is_not_truncated() {
+        // Direct route wades through 2 water cells; detour costs 6 steps.
+        let solid = |_x: i32, y: i32, _z: i32| y < 0;
+        let water = |x: i32, y: i32, z: i32| y == 0 && z == 0 && (1..=2).contains(&x);
+        // Penalty 1.5 per water cell (scaled cost 15): direct 40+30=70
+        // beats nothing against the 60-cost detour, so the detour wins.
+        // (Truncating 1.5 to 1 would tie at 6 and could pick either.)
+        let path = find_mob_path(
+            GridPos::new(0, 0, 0),
+            GridPos::new(4, 0, 0),
+            500,
+            1.5,
+            solid,
+            water,
+        )
+        .expect("detour path");
+        assert!(
+            !path.iter().any(|p| water(p.x, p.y, p.z)),
+            "fractional penalty must price water above the detour: {path:?}"
+        );
+        // A tiny penalty (0.5) makes the direct wade cheaper again.
+        let path = find_mob_path(
+            GridPos::new(0, 0, 0),
+            GridPos::new(4, 0, 0),
+            500,
+            0.5,
+            solid,
+            water,
+        )
+        .expect("direct path");
+        assert_eq!(path.len(), 5);
+    }
+
+    #[test]
+    fn swim_mode_crosses_water_gap_walk_cannot() {
+        // Floor with a water-filled pit; side walls block walking around.
+        let solid = |x: i32, y: i32, z: i32| -> bool {
+            if y < 0 {
+                return !(2..=4).contains(&x) && z == 0;
+            }
+            // Side walls along the pit so there is no dry detour.
+            (2..=4).contains(&x) && z.abs() == 1 && y <= 2
+        };
+        let water = |x: i32, _y: i32, z: i32| (2..=4).contains(&x) && z == 0;
+        assert!(
+            find_path_counted(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(5, 0, 0),
+                500,
+                8.0,
+                solid,
+                water,
+            )
+            .0
+            .is_none()
+        );
+        let (path, expansions) = find_path_counted(
+            NavigationMode::Swim,
+            GridPos::new(0, 0, 0),
+            GridPos::new(5, 0, 0),
+            500,
+            8.0,
+            solid,
+            water,
+        );
+        let path = path.expect("swim path through the pit");
+        assert!(expansions > 0);
+        assert_eq!(path.last().copied(), Some(GridPos::new(5, 0, 0)));
+        assert!(path.iter().any(|p| water(p.x, p.y, p.z)));
+    }
+
+    #[test]
+    fn fly_mode_climbs_over_wall_walk_cannot() {
+        let solid = |x: i32, y: i32, _z: i32| y < 0 || (x == 2 && (0..=2).contains(&y));
+        let water = |_, _, _| false;
+        assert!(
+            find_path_counted(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(5, 0, 0),
+                500,
+                8.0,
+                solid,
+                water,
+            )
+            .0
+            .is_none()
+        );
+        let (path, _) = find_path_counted(
+            NavigationMode::Fly,
+            GridPos::new(0, 0, 0),
+            GridPos::new(5, 0, 0),
+            500,
+            0.0,
+            solid,
+            water,
+        );
+        let path = path.expect("fly path over the wall");
+        assert!(path.iter().any(|p| p.x == 2 && p.y >= 3));
+    }
+
+    #[test]
+    fn smoothing_cuts_corners_but_never_through_walls() {
+        let solid = |x: i32, y: i32, z: i32| y < 0 || (x == 1 && z == 1 && y == 0);
+        let water = |_, _, _| false;
+        let path = vec![
+            GridPos::new(0, 0, 0),
+            GridPos::new(1, 0, 0),
+            GridPos::new(2, 0, 0),
+            GridPos::new(2, 0, 1),
+            GridPos::new(2, 0, 2),
+        ];
+        let smoothed = smooth_path(&path, NavigationMode::Walk, solid, water);
+        assert_eq!(smoothed.first().copied(), path.first().copied());
+        assert_eq!(smoothed.last().copied(), path.last().copied());
+        assert!(
+            smoothed.len() < path.len(),
+            "corner should be cut: {smoothed:?}"
+        );
+        assert!(
+            !smoothed.contains(&GridPos::new(1, 0, 1)),
+            "smoothing must not cut through the pillar: {smoothed:?}"
+        );
+        // Every smoothed node is a passable stand cell.
+        for p in &smoothed {
+            assert!(!solid(p.x, p.y, p.z) && !solid(p.x, p.y + 1, p.z));
+        }
+    }
+
+    #[test]
+    fn counted_search_reports_expansion_budget_use() {
+        let solid = |x: i32, y: i32, _z: i32| y < 0 || x == 10_000;
+        let water = |_, _, _| false;
+        let (_, used) = find_path_counted(
+            NavigationMode::Walk,
+            GridPos::new(0, 0, 0),
+            GridPos::new(3, 0, 0),
+            500,
+            8.0,
+            solid,
+            water,
+        );
+        assert!(used > 0 && used <= MAX_EXPANSIONS_PER_TICK);
+        let (none, _) = find_path_counted(
+            NavigationMode::Walk,
+            GridPos::new(0, 0, 0),
+            GridPos::new(3, 0, 0),
+            0,
+            8.0,
+            solid,
+            water,
+        );
+        assert!(none.is_none());
     }
 }

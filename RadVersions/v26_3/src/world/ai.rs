@@ -1,7 +1,15 @@
-//! Vanilla-style 20 TPS mob AI goal selector, Creeper fuse, and 3D grid pathfinding.
+//! Vanilla-style 20 TPS mob AI goal selector, Creeper fuse, canonical
+//! natural-spawn rules, and despawn/persistence rules.
+//!
+//! Pathfinding note: the canonical A* implementation is
+//! `crate::gameplay::pathfinding::find_mob_path` (the one wired into the
+//! live mob tick in `gameplay::entity`, with step-up/drop headroom and
+//! water-cost rules). The former duplicate `find_path_3d` in this module
+//! had no callers outside its own test and was removed in favour of that
+//! single implementation; mob navigation modes, per-tick expansion
+//! budgets, and path smoothing live with the canonical implementation.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use crate::world::worldgen::DimensionId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiGoal {
@@ -72,94 +80,9 @@ impl CreeperFuse {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Node {
-    f_cost: i32,
-    g_cost: i32,
-    pos: (i32, i32, i32),
-}
-
-impl Ord for Node {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .f_cost
-            .cmp(&self.f_cost)
-            .then_with(|| self.g_cost.cmp(&other.g_cost))
-    }
-}
-
-impl PartialOrd for Node {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[must_use]
-pub fn find_path_3d(
-    start: (i32, i32, i32),
-    goal: (i32, i32, i32),
-    max_nodes: usize,
-    is_solid: impl Fn(i32, i32, i32) -> bool,
-) -> Option<Vec<(i32, i32, i32)>> {
-    let heuristic =
-        |a: (i32, i32, i32)| (a.0 - goal.0).abs() + (a.1 - goal.1).abs() + (a.2 - goal.2).abs();
-
-    let mut open = BinaryHeap::new();
-    let mut came_from: HashMap<(i32, i32, i32), (i32, i32, i32)> = HashMap::new();
-    let mut g_score: HashMap<(i32, i32, i32), i32> = HashMap::new();
-
-    g_score.insert(start, 0);
-    open.push(Node {
-        f_cost: heuristic(start),
-        g_cost: 0,
-        pos: start,
-    });
-
-    let mut visited = 0;
-    while let Some(current) = open.pop() {
-        if current.pos == goal {
-            let mut path = vec![goal];
-            let mut cur = goal;
-            while let Some(&prev) = came_from.get(&cur) {
-                path.push(prev);
-                cur = prev;
-                if cur == start {
-                    break;
-                }
-            }
-            path.reverse();
-            return Some(path);
-        }
-        visited += 1;
-        if visited >= max_nodes {
-            break;
-        }
-
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let nx = current.pos.0 + dx;
-            let nz = current.pos.2 + dz;
-            // Try same Y, +1 step/jump, or safe drops up to 3 blocks.
-            for dy in [0, 1, -1, -2, -3] {
-                let ny = current.pos.1 + dy;
-                if !is_solid(nx, ny, nz) && !is_solid(nx, ny + 1, nz) && is_solid(nx, ny - 1, nz) {
-                    let next = (nx, ny, nz);
-                    let tentative_g = current.g_cost + 1 + dy.abs();
-                    if tentative_g < *g_score.get(&next).unwrap_or(&i32::MAX) {
-                        came_from.insert(next, current.pos);
-                        g_score.insert(next, tentative_g);
-                        open.push(Node {
-                            f_cost: tentative_g + heuristic(next),
-                            g_cost: tentative_g,
-                            pos: next,
-                        });
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    None
-}
+// The duplicate `find_path_3d` A* that used to live here was removed:
+// `crate::gameplay::pathfinding::find_mob_path` is the canonical A*
+// (live-wired into mob ticking; this module's copy had no other callers).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobCategory {
@@ -181,6 +104,128 @@ impl MobCategory {
     }
 }
 
+/// Stored-light sample at a candidate spawn cell (`0..=15` per channel).
+///
+/// Callers fill this from `WorldState::stored_light` /
+/// `ChunkLightStorage` (Wave 13) whenever valid stored light exists for
+/// the chunk; the fabricated packet-time fallback (night `0` / day sky
+/// `15`) is only for chunks with no stored light at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnLightSample {
+    /// Stored sky-light nibble at the cell.
+    pub sky: u8,
+    /// Stored block-light nibble at the cell.
+    pub block: u8,
+}
+
+impl SpawnLightSample {
+    /// Combined stored light (`max(sky, block)`), as stored on disk/wire.
+    #[must_use]
+    pub const fn combined(self) -> u8 {
+        if self.sky > self.block {
+            self.sky
+        } else {
+            self.block
+        }
+    }
+
+    /// Effective spawn light: stored block light always counts; stored
+    /// sky light only counts while it is daytime. Stored sky nibbles stay
+    /// `15` on open surface around the clock (day/night brightness is a
+    /// time-of-day rendering effect, not a nibble change), so without the
+    /// daytime gate monsters would either never spawn on the surface at
+    /// night or would spawn in broad daylight. `daytime` is the caller's
+    /// packet-time day/night judgement for the tick.
+    #[must_use]
+    pub const fn effective(self, daytime: bool) -> u8 {
+        let sky = if daytime { self.sky } else { 0 };
+        if sky > self.block { sky } else { self.block }
+    }
+}
+
+/// Why a natural-spawn evaluation denied the candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnDeny {
+    /// Category is not spawnable in this dimension.
+    Dimension,
+    /// Stored light at the cell forbids this category.
+    Light,
+    /// Per-category or overall (config) cap reached.
+    Cap,
+    /// Candidate is outside the `24..=128` spawn sphere of every player.
+    Distance,
+}
+
+/// Inputs to the single canonical natural-spawn rule set.
+#[derive(Debug, Clone, Copy)]
+pub struct SpawnEvaluation {
+    /// Mob category being spawned.
+    pub category: MobCategory,
+    /// Dimension of the candidate cell.
+    pub dimension: DimensionId,
+    /// Stored light at the candidate cell.
+    pub light: SpawnLightSample,
+    /// Whether it is daytime at evaluation time (gates sky light, see
+    /// [`SpawnLightSample::effective`]).
+    pub daytime: bool,
+    /// Live mobs of this category in the candidate dimension.
+    pub category_count: usize,
+    /// Live mobs overall (all categories/dimensions), vs `total_cap`.
+    pub total_count: usize,
+    /// Overall config cap (`max_mobs`); both caps must have room.
+    pub total_cap: usize,
+    /// Distance from the nearest player in the dimension to the cell.
+    pub nearest_player_dist: f64,
+}
+
+/// The one canonical natural-spawn rule set (spec §4.4), replacing the
+/// three conflicting rule sets that previously lived in `survival.rs`,
+/// this module, and `entity.rs::try_natural_spawn`:
+///
+/// - Distance: candidate must be `24..=128` blocks from the nearest
+///   player (the vanilla spawn sphere; the old `18..=28` ring in
+///   `try_natural_spawn` conflicted with this and was unified onto it).
+/// - Dimension: passives/ambient/water creatures only in the Overworld;
+///   monsters (the only natural-spawn kinds this server rolls) also in
+///   the Nether and End.
+/// - Light (stored): monsters require effective light `0` (hence block
+///   light `0`, so torch-lit cells never spawn them, day or night);
+///   creatures (passives) require effective light `>= 9`; ambient
+///   requires block light `0`; water creatures have no light gate (the
+///   surface/water scan owns placement).
+/// - Caps: per-category vanilla caps ([`MobCategory::cap`]) **and** the
+///   overall config cap must both have room.
+pub fn evaluate_natural_spawn(eval: &SpawnEvaluation) -> Result<(), SpawnDeny> {
+    if !(24.0..=128.0).contains(&eval.nearest_player_dist) {
+        return Err(SpawnDeny::Distance);
+    }
+    let dimension_ok = match eval.dimension {
+        DimensionId::Overworld => true,
+        DimensionId::Nether | DimensionId::End => eval.category == MobCategory::Monster,
+    };
+    if !dimension_ok {
+        return Err(SpawnDeny::Dimension);
+    }
+    let effective = eval.light.effective(eval.daytime);
+    let light_ok = match eval.category {
+        MobCategory::Monster => effective == 0,
+        MobCategory::Creature => effective >= 9,
+        MobCategory::Ambient => eval.light.block == 0,
+        MobCategory::WaterCreature => true,
+    };
+    if !light_ok {
+        return Err(SpawnDeny::Light);
+    }
+    if eval.category_count >= eval.category.cap() || eval.total_count >= eval.total_cap {
+        return Err(SpawnDeny::Cap);
+    }
+    Ok(())
+}
+
+/// Legacy-shaped wrapper kept for existing callers (`net/tick.rs`).
+/// `block_light` is treated as both channels of the stored sample with
+/// daytime sky counting; prefer [`evaluate_natural_spawn`] with a real
+/// stored-light sample.
 #[must_use]
 pub fn can_natural_spawn(
     cat: MobCategory,
@@ -188,13 +233,20 @@ pub fn can_natural_spawn(
     nearest_player_dist: f64,
     block_light: u8,
 ) -> bool {
-    if count >= cat.cap() || !(24.0..=128.0).contains(&nearest_player_dist) {
-        return false;
-    }
-    match cat {
-        MobCategory::Monster => block_light == 0,
-        _ => true,
-    }
+    evaluate_natural_spawn(&SpawnEvaluation {
+        category: cat,
+        dimension: DimensionId::Overworld,
+        light: SpawnLightSample {
+            sky: block_light,
+            block: block_light,
+        },
+        daytime: true,
+        category_count: count,
+        total_count: count,
+        total_cap: cat.cap(),
+        nearest_player_dist,
+    })
+    .is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +272,45 @@ pub fn evaluate_despawn(
     } else {
         DespawnDecision::Keep
     }
+}
+
+/// Despawn-exemption reasons for a mob (spec §4.4 persistence rules).
+/// Any one reason makes the mob permanent: natural despawn never
+/// removes it, at any distance.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MobPersistence {
+    /// Has a custom name.
+    pub named: bool,
+    /// Is tamed.
+    pub tamed: bool,
+    /// Is ridden/inside a vehicle.
+    pub in_vehicle: bool,
+    /// Was spawned by a structure (spawner/village/etc.).
+    pub from_structure: bool,
+    /// Explicitly marked permanent (`PersistenceRequired` in NBT).
+    pub permanent: bool,
+}
+
+impl MobPersistence {
+    /// Whether any exemption reason applies.
+    #[must_use]
+    pub const fn is_persistent(self) -> bool {
+        self.named || self.tamed || self.in_vehicle || self.from_structure || self.permanent
+    }
+}
+
+/// [`evaluate_despawn`] with the full persistence-exemption set.
+#[must_use]
+pub fn evaluate_despawn_for(
+    nearest_player_dist: f64,
+    inactive_ticks: u32,
+    persistence: MobPersistence,
+) -> DespawnDecision {
+    evaluate_despawn(
+        nearest_player_dist,
+        inactive_ticks,
+        persistence.is_persistent(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,12 +423,200 @@ mod tests {
 
     #[test]
     fn pathfinder_steps_over_one_block_obstacle() {
-        let path = find_path_3d((0, 64, 0), (3, 64, 0), 256, |x, y, _z| {
-            y < 64 || (x == 1 && y == 64)
-        })
+        // Canonical A* lives in gameplay::pathfinding (see module doc).
+        use crate::gameplay::pathfinding::{GridPos, find_mob_path};
+        let path = find_mob_path(
+            GridPos::new(0, 64, 0),
+            GridPos::new(3, 64, 0),
+            256,
+            8.0,
+            |x, y, _z| y < 64 || (x == 1 && y == 64),
+            |_, _, _| false,
+        )
         .expect("path over 1-block ledge");
-        assert!(path.contains(&(1, 65, 0)));
-        assert_eq!(path.last().copied(), Some((3, 64, 0)));
+        assert!(path.contains(&GridPos::new(1, 65, 0)));
+        assert_eq!(path.last().copied(), Some(GridPos::new(3, 64, 0)));
+    }
+
+    fn eval(
+        category: MobCategory,
+        dimension: DimensionId,
+        sky: u8,
+        block: u8,
+        daytime: bool,
+    ) -> SpawnEvaluation {
+        SpawnEvaluation {
+            category,
+            dimension,
+            light: SpawnLightSample { sky, block },
+            daytime,
+            category_count: 0,
+            total_count: 0,
+            total_cap: 70,
+            nearest_player_dist: 32.0,
+        }
+    }
+
+    #[test]
+    fn spawn_light_gating_uses_stored_light() {
+        // Night, open surface: stored sky nibble is still 15 but does not
+        // count at night; block 0 -> monster may spawn.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Monster,
+                DimensionId::Overworld,
+                15,
+                0,
+                false
+            )),
+            Ok(())
+        );
+        // Night, torch-lit pad: stored block light forbids monster spawns.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Monster,
+                DimensionId::Overworld,
+                0,
+                14,
+                false
+            )),
+            Err(SpawnDeny::Light)
+        );
+        // Daytime, open surface: sky 15 forbids monster spawns.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Monster,
+                DimensionId::Overworld,
+                15,
+                0,
+                true
+            )),
+            Err(SpawnDeny::Light)
+        );
+        // A single block-light point next to the cell still forbids it.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Monster,
+                DimensionId::Overworld,
+                15,
+                1,
+                false
+            )),
+            Err(SpawnDeny::Light)
+        );
+        // Passives need bright effective light.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Creature,
+                DimensionId::Overworld,
+                15,
+                0,
+                true
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Creature,
+                DimensionId::Overworld,
+                15,
+                0,
+                false
+            )),
+            Err(SpawnDeny::Light)
+        );
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Creature,
+                DimensionId::Overworld,
+                0,
+                9,
+                false
+            )),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn spawn_dimension_and_cap_gates() {
+        // Passives never spawn outside the Overworld; monsters may.
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Creature,
+                DimensionId::Nether,
+                0,
+                0,
+                false
+            )),
+            Err(SpawnDeny::Dimension)
+        );
+        assert_eq!(
+            evaluate_natural_spawn(&eval(
+                MobCategory::Monster,
+                DimensionId::Nether,
+                0,
+                0,
+                false
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_natural_spawn(&eval(MobCategory::Monster, DimensionId::End, 15, 0, false)),
+            Ok(())
+        );
+        // Per-category cap and overall cap both gate.
+        let mut capped = eval(MobCategory::Monster, DimensionId::Overworld, 0, 0, false);
+        capped.category_count = MobCategory::Monster.cap();
+        assert_eq!(evaluate_natural_spawn(&capped), Err(SpawnDeny::Cap));
+        let mut total_capped = eval(MobCategory::Creature, DimensionId::Overworld, 15, 0, true);
+        total_capped.total_count = total_capped.total_cap;
+        assert_eq!(evaluate_natural_spawn(&total_capped), Err(SpawnDeny::Cap));
+        // Outside the spawn sphere.
+        let mut far = eval(MobCategory::Monster, DimensionId::Overworld, 0, 0, false);
+        far.nearest_player_dist = 140.0;
+        assert_eq!(evaluate_natural_spawn(&far), Err(SpawnDeny::Distance));
+        let mut close = eval(MobCategory::Monster, DimensionId::Overworld, 0, 0, false);
+        close.nearest_player_dist = 10.0;
+        assert_eq!(evaluate_natural_spawn(&close), Err(SpawnDeny::Distance));
+    }
+
+    #[test]
+    fn despawn_persistence_exemptions_keep_mobs() {
+        for persistence in [
+            MobPersistence {
+                named: true,
+                ..Default::default()
+            },
+            MobPersistence {
+                tamed: true,
+                ..Default::default()
+            },
+            MobPersistence {
+                in_vehicle: true,
+                ..Default::default()
+            },
+            MobPersistence {
+                from_structure: true,
+                ..Default::default()
+            },
+            MobPersistence {
+                permanent: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                evaluate_despawn_for(1_000.0, 100_000, persistence),
+                DespawnDecision::Keep
+            );
+        }
+        assert_eq!(
+            evaluate_despawn_for(1_000.0, 0, MobPersistence::default()),
+            DespawnDecision::HardDespawn
+        );
+        assert_eq!(
+            evaluate_despawn_for(40.0, 600, MobPersistence::default()),
+            DespawnDecision::SoftDespawn
+        );
     }
 
     #[test]
@@ -743,11 +1022,13 @@ mod desync_tests {
 }
 
 /// Strict vanilla mob cap limits for loaded areas and per-chunk spawning.
+/// The global limits are the canonical [`MobCategory`] caps (the former
+/// passive `15` here conflated the ambient cap with the creature cap).
 pub struct MobCapLimits;
 
 impl MobCapLimits {
-    pub const MAX_HOSTILE: usize = 70;
-    pub const MAX_PASSIVE: usize = 15;
+    pub const MAX_HOSTILE: usize = MobCategory::Monster.cap();
+    pub const MAX_PASSIVE: usize = MobCategory::Creature.cap();
     pub const MAX_PER_CHUNK: usize = 4;
     pub const PASSIVE_SPAWN_COOLDOWN_TICKS: u64 = 400;
 }
