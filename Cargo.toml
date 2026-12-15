@@ -11,6 +11,7 @@ members = [
     "RadWorld",
     "RadVersions/common",
     "RadVersions/v26_3",
+    "RadVersions/v26_4",
 ]
 
 [workspace.package]

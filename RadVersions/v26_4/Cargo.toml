@@ -1,0 +1,12 @@
+[package]
+name = "rad-version-26-4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RadByte Minecraft 26.4 (protocol 778) version package — skeleton over rad-world (Wave 18)"
+
+[dependencies]
+rad-world = { path = "../../RadWorld" }
+
+[lib]
+path = "src/lib.rs"
