@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::registry_provider::{RegistryTagSet, TagDefinition};
+use crate::registry_provider::{PackageTags, RegistryTagSet, TagDefinition};
 
 /// Current `version.json` manifest schema version.
 pub const VERSION_PACKAGE_SCHEMA_VERSION: u32 = 1;
@@ -23,6 +23,21 @@ pub const MAX_VERSION_MANIFEST_BYTES: u64 = 256 * 1024;
 pub const MAX_VERSION_DATA_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum allowed native version library size (`256 MiB`).
 pub const MAX_VERSION_LIBRARY_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total tag definitions accepted from a packaged `data/tags.json`.
+pub const MAX_PACKAGE_TAG_DEFINITIONS: usize = 250_000;
+/// Maximum tags in any single registry of a packaged `data/tags.json`
+/// (aligned with the configuration packet bound).
+pub const MAX_PACKAGE_TAGS_PER_REGISTRY: usize = 65_536;
+/// Maximum members in any single packaged tag (aligned with the packet bound).
+pub const MAX_PACKAGE_TAG_MEMBERS: usize = 65_536;
+/// Maximum length of a tag name or member identifier in `data/tags.json`.
+pub const MAX_PACKAGE_TAG_IDENTIFIER_LEN: usize = 512;
+/// Maximum number of datapack tag files consumed by the converter.
+pub const MAX_DATAPACK_TAG_FILES: usize = 65_536;
+/// Maximum size of a single datapack tag file consumed by the converter.
+pub const MAX_DATAPACK_TAG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum `#tag` reference expansion depth in the converter.
+pub const MAX_TAG_REFERENCE_DEPTH: usize = 64;
 
 /// C ABI status code: operation succeeded.
 pub const RAD_VERSION_OK: i32 = 0;
@@ -365,9 +380,7 @@ pub struct LoadedVersionPackage {
     menus_by_name: HashMap<String, i32>,
     biomes_by_name: Option<HashMap<String, i32>>,
     biomes_ordered: Option<Vec<(String, i32)>>,
-    block_tags: Option<Vec<TagDefinition>>,
-    item_tags: Option<Vec<TagDefinition>>,
-    core_registry_tags: Option<Vec<RegistryTagSet>>,
+    tags: Option<PackageTags>,
 }
 
 impl LoadedVersionPackage {
@@ -568,23 +581,15 @@ impl LoadedVersionPackage {
             (None, None)
         };
 
-        let (block_tags, item_tags, core_registry_tags) = if let Some((tags_path, tags_meta)) =
-            resolved_files.get("tags")
-        {
-            let tags_bytes = read_and_verify_data_file(tags_path, tags_meta)?;
-            let tags_json: TagsJsonFile = serde_json::from_slice(&tags_bytes)
-                .map_err(|e| VersionPackageError::new(tags_path, format!("invalid JSON: {e}")))?;
-            let (bt, it, ct) = parse_tags(
-                tags_json,
-                tags_path,
-                tags_meta.entry_count,
-                &blocks_by_name,
-                &items_by_name,
-            )?;
-            (Some(bt), Some(it), Some(ct))
-        } else {
-            (None, None, None)
-        };
+        let tags = load_package_tags(
+            &resolved_files,
+            package_dir,
+            &canonical_pkg,
+            &blocks_by_name,
+            &items_by_name,
+            &entities_by_name,
+            &biomes_by_name,
+        )?;
 
         let mut blocks_by_state: Vec<BlockPackageDef> = blocks_by_name.values().cloned().collect();
         blocks_by_state.sort_unstable_by_key(|b| b.min_state);
@@ -599,9 +604,7 @@ impl LoadedVersionPackage {
             menus_by_name,
             biomes_by_name,
             biomes_ordered,
-            block_tags,
-            item_tags,
-            core_registry_tags,
+            tags,
         })
     }
 
@@ -831,9 +834,7 @@ impl LoadedVersionPackage {
             menus_by_name: HashMap::new(),
             biomes_by_name: None,
             biomes_ordered: None,
-            block_tags: None,
-            item_tags: None,
-            core_registry_tags: None,
+            tags: None,
         }
     }
 
@@ -889,22 +890,38 @@ impl LoadedVersionPackage {
         self.menus_by_name.get(&key).copied()
     }
 
+    /// Returns the complete packaged tag set (`data/tags.json`), or `None`
+    /// when the package carries no tags file (legacy installed packages).
+    /// Package tags take precedence over any static fallback in consumers;
+    /// see [`PackageTags`] and
+    /// `ConfigUpdateTags::for_registries_with_provider_or_fallback`.
+    #[must_use]
+    pub fn tags(&self) -> Option<&PackageTags> {
+        self.tags.as_ref()
+    }
+
+    /// Whether this package carries a packaged `data/tags.json`.
+    #[must_use]
+    pub fn has_packaged_tags(&self) -> bool {
+        self.tags.is_some()
+    }
+
     /// Returns packaged block tags if `data/tags.json` was provided.
     #[must_use]
     pub fn block_tags(&self) -> Option<&[TagDefinition]> {
-        self.block_tags.as_deref()
+        self.tags.as_ref().map(|t| t.block_tags.as_slice())
     }
 
     /// Returns packaged item tags if `data/tags.json` was provided.
     #[must_use]
     pub fn item_tags(&self) -> Option<&[TagDefinition]> {
-        self.item_tags.as_deref()
+        self.tags.as_ref().map(|t| t.item_tags.as_slice())
     }
 
     /// Returns packaged core registry tags if `data/tags.json` was provided.
     #[must_use]
     pub fn core_registry_tags(&self) -> Option<&[RegistryTagSet]> {
-        self.core_registry_tags.as_deref()
+        self.tags.as_ref().map(|t| t.core_registry_tags.as_slice())
     }
 
     /// Resolves a biome registry ID by namespaced or short name.
@@ -1348,15 +1365,164 @@ fn parse_named_ids(
     Ok(by_name)
 }
 
-type ParsedTags = (Vec<TagDefinition>, Vec<TagDefinition>, Vec<RegistryTagSet>);
+/// Loads packaged tags: manifest-listed `tags` (SHA-256 verified against
+/// `version.json`) first; otherwise a legacy/hand-assembled `data/tags.json`
+/// present in the package directory (bounded, strictly validated, but not
+/// hash-verified because no manifest entry covers it); otherwise `None`
+/// (back-compat for installed packages without tags).
+fn load_package_tags(
+    resolved_files: &HashMap<String, (PathBuf, VersionPackageFile)>,
+    package_dir: &Path,
+    canonical_pkg: &Path,
+    blocks_by_name: &HashMap<String, BlockPackageDef>,
+    items_by_name: &HashMap<String, i32>,
+    entities_by_name: &HashMap<String, i32>,
+    biomes_by_name: &Option<HashMap<String, i32>>,
+) -> Result<Option<PackageTags>, VersionPackageError> {
+    if let Some((tags_path, tags_meta)) = resolved_files.get("tags") {
+        let tags_bytes = read_and_verify_data_file(tags_path, tags_meta)?;
+        let text = tags_bytes
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(&tags_bytes);
+        let tags_json: TagsJsonFile = serde_json::from_slice(text)
+            .map_err(|e| VersionPackageError::new(tags_path, format!("invalid JSON: {e}")))?;
+        return parse_tags(
+            tags_json,
+            tags_path,
+            Some(tags_meta.entry_count),
+            blocks_by_name,
+            items_by_name,
+            entities_by_name,
+            biomes_by_name.as_ref(),
+        )
+        .map(Some);
+    }
+    let tags_path = package_dir.join("data/tags.json");
+    match std::fs::symlink_metadata(&tags_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(VersionPackageError::new(
+                &tags_path,
+                format!("cannot access data/tags.json: {e}"),
+            ));
+        }
+    }
+    ensure_not_symlink(&tags_path, "data/tags.json")?;
+    let canonical_file = std::fs::canonicalize(&tags_path).map_err(|e| {
+        VersionPackageError::new(&tags_path, format!("cannot resolve 'data/tags.json': {e}"))
+    })?;
+    if !canonical_file.starts_with(canonical_pkg) {
+        return Err(VersionPackageError::new(
+            &tags_path,
+            "data/tags.json escapes package directory",
+        ));
+    }
+    let tags_bytes = read_bounded_file(&tags_path, MAX_VERSION_DATA_FILE_BYTES, "data/tags.json")?;
+    let text = tags_bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&tags_bytes);
+    let tags_json: TagsJsonFile = serde_json::from_slice(text)
+        .map_err(|e| VersionPackageError::new(&tags_path, format!("invalid JSON: {e}")))?;
+    parse_tags(
+        tags_json,
+        &tags_path,
+        None,
+        blocks_by_name,
+        items_by_name,
+        entities_by_name,
+        biomes_by_name.as_ref(),
+    )
+    .map(Some)
+}
+
+fn validate_tag_identifier(
+    value: &str,
+    path: &Path,
+    what: &str,
+) -> Result<(), VersionPackageError> {
+    if value.trim().is_empty()
+        || value.trim() != value
+        || value.len() > MAX_PACKAGE_TAG_IDENTIFIER_LEN
+        || value.chars().any(char::is_control)
+    {
+        return Err(VersionPackageError::new(
+            path,
+            format!("invalid {what} '{value}' in tags.json"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tag_list(
+    entries: Vec<TagJsonEntry>,
+    path: &Path,
+    kind: &str,
+    validate_member: &dyn Fn(&str) -> bool,
+) -> Result<Vec<TagDefinition>, VersionPackageError> {
+    if entries.len() > MAX_PACKAGE_TAGS_PER_REGISTRY {
+        return Err(VersionPackageError::new(
+            path,
+            format!(
+                "{kind} tag count {} exceeds maximum {MAX_PACKAGE_TAGS_PER_REGISTRY}",
+                entries.len()
+            ),
+        ));
+    }
+    let mut seen_names = HashSet::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len());
+    for t in entries {
+        validate_tag_identifier(&t.name, path, &format!("{kind} tag name"))?;
+        if !seen_names.insert(t.name.clone()) {
+            return Err(VersionPackageError::new(
+                path,
+                format!("duplicate {kind} tag name '{}' in tags.json", t.name),
+            ));
+        }
+        if t.members.len() > MAX_PACKAGE_TAG_MEMBERS {
+            return Err(VersionPackageError::new(
+                path,
+                format!(
+                    "{kind} tag '{}' has {} members, exceeding maximum {MAX_PACKAGE_TAG_MEMBERS}",
+                    t.name,
+                    t.members.len()
+                ),
+            ));
+        }
+        let mut seen_members = HashSet::new();
+        let mut members = Vec::with_capacity(t.members.len());
+        for member in t.members {
+            validate_tag_identifier(&member, path, &format!("{kind} tag member"))?;
+            if !validate_member(&member) {
+                return Err(VersionPackageError::new(
+                    path,
+                    format!(
+                        "{kind} tag '{}' references unknown member '{member}'",
+                        t.name
+                    ),
+                ));
+            }
+            if seen_members.insert(member.clone()) {
+                members.push(member);
+            }
+        }
+        out.push(TagDefinition {
+            name: t.name,
+            members,
+        });
+    }
+    Ok(out)
+}
 
 fn parse_tags(
     file: TagsJsonFile,
     path: &Path,
-    expected_count: usize,
+    expected_count: Option<usize>,
     blocks_by_name: &HashMap<String, BlockPackageDef>,
     items_by_name: &HashMap<String, i32>,
-) -> Result<ParsedTags, VersionPackageError> {
+    entities_by_name: &HashMap<String, i32>,
+    biomes_by_name: Option<&HashMap<String, i32>>,
+) -> Result<PackageTags, VersionPackageError> {
     let actual_count = file.block_tags.len()
         + file.item_tags.len()
         + file
@@ -1364,80 +1530,98 @@ fn parse_tags(
             .iter()
             .map(|r| r.tags.len())
             .sum::<usize>();
-    if actual_count != expected_count {
+    if actual_count > MAX_PACKAGE_TAG_DEFINITIONS {
+        return Err(VersionPackageError::new(
+            path,
+            format!(
+                "tags.json defines {actual_count} tags, exceeding maximum {MAX_PACKAGE_TAG_DEFINITIONS}"
+            ),
+        ));
+    }
+    if let Some(expected_count) = expected_count
+        && actual_count != expected_count
+    {
         return Err(VersionPackageError::new(
             path,
             format!("tags entry_count mismatch: manifest={expected_count}, actual={actual_count}"),
         ));
     }
 
-    let mut block_tags = Vec::with_capacity(file.block_tags.len());
-    for t in file.block_tags {
-        if t.name.trim().is_empty() {
-            return Err(VersionPackageError::new(path, "empty block tag name"));
-        }
-        for member in &t.members {
-            if !blocks_by_name.contains_key(member) {
-                return Err(VersionPackageError::new(
-                    path,
-                    format!("block tag '{}' references unknown block '{member}'", t.name),
-                ));
-            }
-        }
-        block_tags.push(TagDefinition {
-            name: t.name,
-            members: t.members,
-        });
-    }
+    let block_tags = parse_tag_list(file.block_tags, path, "block", &|member| {
+        blocks_by_name.contains_key(member)
+    })?;
+    let item_tags = parse_tag_list(file.item_tags, path, "item", &|member| {
+        items_by_name.contains_key(member)
+    })?;
 
-    let mut item_tags = Vec::with_capacity(file.item_tags.len());
-    for t in file.item_tags {
-        if t.name.trim().is_empty() {
-            return Err(VersionPackageError::new(path, "empty item tag name"));
-        }
-        for member in &t.members {
-            if !items_by_name.contains_key(member) {
-                return Err(VersionPackageError::new(
-                    path,
-                    format!("item tag '{}' references unknown item '{member}'", t.name),
-                ));
-            }
-        }
-        item_tags.push(TagDefinition {
-            name: t.name,
-            members: t.members,
-        });
-    }
-
-    let mut core_tags = Vec::with_capacity(file.core_registry_tags.len());
+    // Merge duplicate core registry IDs (keeping first-appearance order) so
+    // duplicate-tag validation applies across the merged set. Unknown/other
+    // registries are preserved generically without member validation, except
+    // entity/biome sets whose registries ship in the same package.
+    let mut merged_order: Vec<String> = Vec::new();
+    let mut merged: HashMap<String, Vec<TagJsonEntry>> = HashMap::new();
     for set in file.core_registry_tags {
-        if set.registry_id.trim().is_empty() {
-            return Err(VersionPackageError::new(path, "empty registry_id in tags"));
+        validate_tag_identifier(&set.registry_id, path, "core registry_id")?;
+        if !merged.contains_key(&set.registry_id) {
+            merged_order.push(set.registry_id.clone());
         }
-        let mut tags = Vec::with_capacity(set.tags.len());
-        for t in set.tags {
-            if t.name.trim().is_empty() {
-                return Err(VersionPackageError::new(path, "empty core tag name"));
-            }
-            tags.push(TagDefinition {
-                name: t.name,
-                members: t.members,
-            });
-        }
-        core_tags.push(RegistryTagSet {
-            registry_id: set.registry_id,
-            tags,
-        });
+        merged.entry(set.registry_id).or_default().extend(set.tags);
+    }
+    let mut core_registry_tags = Vec::with_capacity(merged_order.len());
+    for registry_id in merged_order {
+        let entries = merged.remove(&registry_id).unwrap_or_default();
+        let tags = match registry_id.as_str() {
+            "minecraft:entity_type" => parse_tag_list(entries, path, "entity_type", &|member| {
+                entities_by_name.contains_key(member)
+            })?,
+            "minecraft:worldgen/biome" => match biomes_by_name {
+                Some(biomes) => parse_tag_list(entries, path, "worldgen/biome", &|member| {
+                    biomes.contains_key(member)
+                })?,
+                None => parse_tag_list(entries, path, "worldgen/biome", &|_| true)?,
+            },
+            _ => parse_tag_list(entries, path, "core", &|_| true)?,
+        };
+        core_registry_tags.push(RegistryTagSet { registry_id, tags });
     }
 
-    Ok((block_tags, item_tags, core_tags))
+    Ok(PackageTags {
+        block_tags,
+        item_tags,
+        core_registry_tags,
+    })
 }
 
 /// Converts Mojang data-generator reports (`registries.json`, `blocks.json`) into
 /// RadByte version-package data files (`items.json`, `blocks.json` with property
 /// tables, `entities.json`, `menus.json`, `biomes.json`).
+///
+/// When the generated datapack sits next to the reports directory
+/// (`<gen>/reports` + `<gen>/data`, the `--reports --output gen` layout), its
+/// tags (`data/<namespace>/tags/**`) are also consumed and emitted as
+/// `tags.json` in the loader shape. Reports-only invocations (no sibling
+/// datapack) write no `tags.json`, preserving the historical behaviour.
 // Mojang reports conversion (shared by RadServer installer and RadTools).
 pub fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result<(), String> {
+    convert_mojang_reports_with_datapack(reports_dir, None, out_data_dir)
+}
+
+/// Like [`convert_mojang_reports`], with an explicit datapack `data` directory
+/// (the directory containing `<namespace>/tags/**`, e.g. `<gen>/data` from a
+/// `--reports --output gen` run; a `<gen>` root containing `data/` is also
+/// accepted). `None` derives the sibling datapack of `reports_dir`.
+pub fn convert_mojang_reports_with_datapack(
+    reports_dir: &Path,
+    datapack_data_dir: Option<&Path>,
+    out_data_dir: &Path,
+) -> Result<(), String> {
+    let resolved_datapack: Option<PathBuf> = match datapack_data_dir {
+        Some(path) => Some(normalize_datapack_data_dir(path)?),
+        None => reports_dir
+            .parent()
+            .map(|parent| parent.join("data"))
+            .filter(|path| path.is_dir()),
+    };
     std::fs::create_dir_all(out_data_dir).map_err(|e| e.to_string())?;
     let registries_raw = std::fs::read(reports_dir.join("registries.json"))
         .map_err(|e| format!("Cannot read generated registries.json: {e}"))?;
@@ -1476,11 +1660,15 @@ pub fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result
     )
     .map_err(|e| e.to_string())?;
 
+    let mut entity_names: HashSet<String> = HashSet::new();
     for (reg_key, file_name) in [
         ("minecraft:entity_type", "entities.json"),
         ("minecraft:menu", "menus.json"),
     ] {
         let entries = collect_registry(reg_key)?;
+        if reg_key == "minecraft:entity_type" {
+            entity_names = entries.iter().map(|(name, _)| name.clone()).collect();
+        }
         let json = serde_json::json!({
             "entries": entries.iter().map(|(name, id)| serde_json::json!({ "id": name, "id_num": id })).collect::<Vec<_>>()
         });
@@ -1491,6 +1679,7 @@ pub fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result
         .map_err(|e| e.to_string())?;
     }
 
+    let mut biome_names: Option<HashSet<String>> = None;
     if let Some(entries) = registries["minecraft:worldgen/biome"]["entries"].as_object() {
         let mut biomes: Vec<(String, i32)> = entries
             .iter()
@@ -1502,6 +1691,7 @@ pub fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result
             })
             .collect();
         biomes.sort_by_key(|(_, id)| *id);
+        biome_names = Some(biomes.iter().map(|(name, _)| name.clone()).collect());
         let biomes_json = serde_json::json!({
             "entries": biomes
                 .iter()
@@ -1641,7 +1831,420 @@ pub fn convert_mojang_reports(reports_dir: &Path, out_data_dir: &Path) -> Result
         serde_json::to_vec(&blocks_json).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+
+    if let Some(datapack_data_dir) = resolved_datapack.as_deref() {
+        let item_names: HashSet<String> = items.iter().map(|(name, _)| name.clone()).collect();
+        let block_names: HashSet<String> = block_ids.keys().cloned().collect();
+        let fluid_names: Option<HashSet<String>> =
+            if registries["minecraft:fluid"]["entries"].is_object() {
+                Some(
+                    collect_registry("minecraft:fluid")?
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        emit_datapack_tags_json(
+            datapack_data_dir,
+            out_data_dir,
+            &TagValidationSets {
+                blocks: &block_names,
+                items: &item_names,
+                entities: &entity_names,
+                biomes: biome_names.as_ref(),
+                fluids: fluid_names.as_ref(),
+            },
+        )?;
+    }
     Ok(())
+}
+
+/// Registry name sets used to validate datapack tag members during conversion.
+struct TagValidationSets<'a> {
+    blocks: &'a HashSet<String>,
+    items: &'a HashSet<String>,
+    entities: &'a HashSet<String>,
+    biomes: Option<&'a HashSet<String>>,
+    fluids: Option<&'a HashSet<String>>,
+}
+
+impl TagValidationSets<'_> {
+    /// Whether `member` is a known member of the registry for `kind`.
+    /// `None` means the registry is not part of the reports, so membership
+    /// cannot (and must not) be validated.
+    fn known_member(&self, kind: &str, member: &str) -> Option<bool> {
+        match kind {
+            "block" => Some(self.blocks.contains(member)),
+            "item" => Some(self.items.contains(member)),
+            "entity_type" => Some(self.entities.contains(member)),
+            "fluid" => self.fluids.map(|set| set.contains(member)),
+            "worldgen/biome" => self.biomes.map(|set| set.contains(member)),
+            _ => None,
+        }
+    }
+}
+
+/// One raw entry of a datapack tag file: a concrete member or a `#tag`
+/// reference, with its `required` flag (object entries default to required).
+struct RawTagEntry {
+    id: String,
+    reference: bool,
+    required: bool,
+}
+
+/// Accepts either the datapack `data` directory itself (`<gen>/data`) or the
+/// generator output root containing it (`<gen>`).
+fn normalize_datapack_data_dir(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_dir() {
+        return Err(format!(
+            "datapack data directory '{}' does not exist or is not a directory",
+            path.display()
+        ));
+    }
+    let nested = path.join("data");
+    if nested.is_dir() {
+        let has_namespace_tags = std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().is_dir() && entry.path().join("tags").is_dir())
+            })
+            .unwrap_or(false);
+        if !has_namespace_tags {
+            return Ok(nested);
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Collects `(file, namespace, kind, tag_name)` for every `*.json` file under
+/// `<datapack_data>/<namespace>/tags/**`, sorted for determinism. The first
+/// path component below `tags/` is the registry kind (`block`, `item`,
+/// `entity_type`, `fluid`, `worldgen/biome`, ...); the remainder plus the
+/// namespace forms the tag name (`minecraft:mineable/pickaxe`).
+fn collect_datapack_tag_files(
+    datapack_data_dir: &Path,
+) -> Result<Vec<(PathBuf, String, String)>, String> {
+    let mut namespaces: Vec<PathBuf> = Vec::new();
+    let entries = std::fs::read_dir(datapack_data_dir).map_err(|e| {
+        format!(
+            "cannot read datapack data directory '{}': {e}",
+            datapack_data_dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink in datapack data directory: '{}'",
+                path.display()
+            ));
+        }
+        if meta.is_dir() && path.join("tags").is_dir() {
+            namespaces.push(path);
+        }
+    }
+    namespaces.sort();
+
+    let mut out: Vec<(PathBuf, String, String)> = Vec::new();
+    for namespace_dir in namespaces {
+        let namespace = namespace_dir.file_name().map_or_else(String::new, |name| {
+            name.to_string_lossy().to_ascii_lowercase()
+        });
+        let tags_dir = namespace_dir.join("tags");
+        let mut stack = vec![tags_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let mut children: Vec<PathBuf> = Vec::new();
+            let read = std::fs::read_dir(&dir)
+                .map_err(|e| format!("cannot read '{}': {e}", dir.display()))?;
+            for entry in read {
+                let entry = entry.map_err(|e| e.to_string())?;
+                children.push(entry.path());
+            }
+            children.sort();
+            // Process in reverse so the stack pop yields sorted order.
+            for path in children.into_iter().rev() {
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink in datapack tags: '{}'", path.display()));
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+                    if out.len() >= MAX_DATAPACK_TAG_FILES {
+                        return Err(format!(
+                            "datapack has more than {MAX_DATAPACK_TAG_FILES} tag files"
+                        ));
+                    }
+                    let relative = path
+                        .strip_prefix(&tags_dir)
+                        .map_err(|e| e.to_string())?
+                        .to_path_buf();
+                    let mut components: Vec<String> = relative
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(part) => {
+                                Some(part.to_string_lossy().to_ascii_lowercase())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(stem) = components.pop() else {
+                        continue;
+                    };
+                    let stem = stem.strip_suffix(".json").unwrap_or(&stem).to_owned();
+                    // `worldgen/biome` is a two-component kind
+                    // (`tags/worldgen/biome/<tag>.json` -> tag
+                    // `minecraft:<tag>` in registry `minecraft:worldgen/biome`);
+                    // every other kind is the first component.
+                    let skip = if components.len() >= 2 && components[0] == "worldgen" {
+                        2
+                    } else if components.is_empty() {
+                        0
+                    } else {
+                        1
+                    };
+                    let kind = components[..skip].join("/");
+                    let mut tag_path: Vec<String> = components.into_iter().skip(skip).collect();
+                    tag_path.push(stem);
+                    let tag_name = format!("{namespace}:{}", tag_path.join("/"));
+                    out.push((path, kind, tag_name));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Parses one datapack tag file (`{"values": [...]}` with string or
+/// `{"id": ..., "required": ...}` entries) into normalized raw entries.
+fn parse_datapack_tag_file(path: &Path) -> Result<Vec<RawTagEntry>, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+    if meta.len() > MAX_DATAPACK_TAG_FILE_BYTES {
+        return Err(format!(
+            "datapack tag file '{}' is {} bytes, exceeding maximum {MAX_DATAPACK_TAG_FILE_BYTES}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let value: serde_json::Value = serde_json::from_slice(text)
+        .map_err(|e| format!("invalid datapack tag file '{}': {e}", path.display()))?;
+    let values = value["values"]
+        .as_array()
+        .ok_or_else(|| format!("datapack tag file '{}' has no values array", path.display()))?;
+    let mut out = Vec::with_capacity(values.len());
+    for entry in values {
+        let (raw_id, required) = if let Some(text) = entry.as_str() {
+            (text, true)
+        } else if let Some(obj) = entry.as_object() {
+            let id = obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "datapack tag entry in '{}' has no string id",
+                        path.display()
+                    )
+                })?;
+            let required = match obj.get("required") {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    format!(
+                        "datapack tag entry in '{}' has a non-boolean required flag",
+                        path.display()
+                    )
+                })?,
+            };
+            (id, required)
+        } else {
+            return Err(format!(
+                "datapack tag entry in '{}' is neither a string nor an object",
+                path.display()
+            ));
+        };
+        let (reference, bare) = match raw_id.strip_prefix('#') {
+            Some(rest) => (true, rest),
+            None => (false, raw_id),
+        };
+        let id = normalize_namespaced(bare)
+            .ok_or_else(|| format!("empty tag entry in '{}'", path.display()))?;
+        out.push(RawTagEntry {
+            id,
+            reference,
+            required,
+        });
+    }
+    Ok(out)
+}
+
+/// Emits `tags.json` (loader shape) from a generated datapack's
+/// `data/<namespace>/tags/**` tree into `out_data_dir`, resolving `#tag`
+/// references transitively with cycle detection and validating block/item/
+/// entity (and, when present in the reports, fluid/biome) members against
+/// the generated registries. Unknown/other tag kinds are preserved
+/// generically under `core_registry_tags` with registry `minecraft:<kind>`
+/// (`minecraft:tags` for files directly under `tags/`). Returns the tag
+/// count written, or `None` when the datapack carries no tag files.
+fn emit_datapack_tags_json(
+    datapack_data_dir: &Path,
+    out_data_dir: &Path,
+    sets: &TagValidationSets<'_>,
+) -> Result<Option<usize>, String> {
+    let files = collect_datapack_tag_files(datapack_data_dir)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    // (kind, tag name) -> raw entries, in deterministic file order.
+    let mut raw: BTreeMap<(String, String), Vec<RawTagEntry>> = BTreeMap::new();
+    for (path, kind, tag_name) in &files {
+        let entries = parse_datapack_tag_file(path)?;
+        raw.entry((kind.clone(), tag_name.clone()))
+            .or_default()
+            .extend(entries);
+    }
+
+    let mut resolved: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut block_tags: Vec<serde_json::Value> = Vec::new();
+    let mut item_tags: Vec<serde_json::Value> = Vec::new();
+    let mut core: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let mut total = 0usize;
+    for key in raw.keys() {
+        let mut stack: Vec<(String, String)> = Vec::new();
+        let members = resolve_datapack_tag(key, &raw, &mut resolved, &mut stack, sets)?;
+        total += 1;
+        let json = serde_json::json!({ "name": key.1, "members": members });
+        match key.0.as_str() {
+            "block" => block_tags.push(json),
+            "item" => item_tags.push(json),
+            other => {
+                let registry_id = if other.is_empty() {
+                    "minecraft:tags".to_owned()
+                } else {
+                    format!("minecraft:{other}")
+                };
+                core.entry(registry_id).or_default().push(json);
+            }
+        }
+    }
+    let core_registry_tags: Vec<serde_json::Value> = core
+        .into_iter()
+        .map(|(registry_id, tags)| serde_json::json!({ "registry_id": registry_id, "tags": tags }))
+        .collect();
+    let tags_json = serde_json::json!({
+        "block_tags": block_tags,
+        "item_tags": item_tags,
+        "core_registry_tags": core_registry_tags,
+    });
+    let bytes = serde_json::to_vec(&tags_json).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_VERSION_DATA_FILE_BYTES {
+        return Err(format!(
+            "generated tags.json is {} bytes, exceeding maximum {MAX_VERSION_DATA_FILE_BYTES}",
+            bytes.len()
+        ));
+    }
+    std::fs::create_dir_all(out_data_dir).map_err(|e| e.to_string())?;
+    std::fs::write(out_data_dir.join("tags.json"), &bytes).map_err(|e| e.to_string())?;
+    Ok(Some(total))
+}
+
+/// Resolves one datapack tag to its flat, de-duplicated member list.
+fn resolve_datapack_tag(
+    key: &(String, String),
+    raw: &BTreeMap<(String, String), Vec<RawTagEntry>>,
+    resolved: &mut HashMap<(String, String), Vec<String>>,
+    stack: &mut Vec<(String, String)>,
+    sets: &TagValidationSets<'_>,
+) -> Result<Vec<String>, String> {
+    if let Some(members) = resolved.get(key) {
+        return Ok(members.clone());
+    }
+    if stack.contains(key) {
+        let chain: Vec<String> = stack
+            .iter()
+            .chain(std::iter::once(key))
+            .map(|(kind, name)| format!("{kind}:{name}"))
+            .collect();
+        return Err(format!(
+            "cycle in datapack tag references: {}",
+            chain.join(" -> ")
+        ));
+    }
+    if stack.len() >= MAX_TAG_REFERENCE_DEPTH {
+        return Err(format!(
+            "datapack tag reference depth exceeds maximum {MAX_TAG_REFERENCE_DEPTH} at '{}'",
+            key.1
+        ));
+    }
+    let entries = raw
+        .get(key)
+        .ok_or_else(|| format!("unknown datapack tag '{}' ({})", key.1, key.0))?;
+    stack.push(key.clone());
+    let mut members: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries {
+        if entry.reference {
+            let ref_key = (key.0.clone(), entry.id.clone());
+            if !raw.contains_key(&ref_key) {
+                if entry.required {
+                    stack.pop();
+                    return Err(format!(
+                        "tag '{}' references unknown tag '{}'",
+                        key.1, entry.id
+                    ));
+                }
+                continue;
+            }
+            let sub = resolve_datapack_tag(&ref_key, raw, resolved, stack, sets)?;
+            for member in sub {
+                if seen.insert(member.clone()) {
+                    members.push(member);
+                }
+            }
+        } else {
+            match sets.known_member(&key.0, &entry.id) {
+                Some(true) => {
+                    if seen.insert(entry.id.clone()) {
+                        members.push(entry.id.clone());
+                    }
+                }
+                Some(false) => {
+                    if entry.required {
+                        stack.pop();
+                        return Err(format!(
+                            "tag '{}' references unknown member '{}' for registry '{}'",
+                            key.1, entry.id, key.0
+                        ));
+                    }
+                }
+                None => {
+                    if seen.insert(entry.id.clone()) {
+                        members.push(entry.id.clone());
+                    }
+                }
+            }
+        }
+        if members.len() > MAX_PACKAGE_TAG_MEMBERS {
+            stack.pop();
+            return Err(format!(
+                "tag '{}' exceeds maximum {MAX_PACKAGE_TAG_MEMBERS} members after expansion",
+                key.1
+            ));
+        }
+    }
+    stack.pop();
+    resolved.insert(key.clone(), members.clone());
+    Ok(members)
 }
 
 /// Derives the mixed-radix property order (most significant first) from the
@@ -1916,5 +2519,380 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wave19_temp_root(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("rad_wave19_{label}_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Writes a minimal synthetic `<gen>/reports` tree and returns `gen`.
+    fn wave19_write_reports(gen_dir: &Path) {
+        let reports = gen_dir.join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("registries.json"),
+            r#"{
+              "minecraft:block": { "entries": { "minecraft:air": { "protocol_id": 0 }, "minecraft:stone": { "protocol_id": 1 }, "minecraft:lever": { "protocol_id": 2 } } },
+              "minecraft:item": { "entries": { "minecraft:air": { "protocol_id": 0 }, "minecraft:stone": { "protocol_id": 1 }, "minecraft:stick": { "protocol_id": 2 } } },
+              "minecraft:entity_type": { "entries": { "minecraft:pig": { "protocol_id": 94 } } },
+              "minecraft:menu": { "entries": { "minecraft:generic_9x3": { "protocol_id": 2 } } },
+              "minecraft:worldgen/biome": { "entries": { "minecraft:plains": { "protocol_id": 0 }, "minecraft:desert": { "protocol_id": 1 } } },
+              "minecraft:fluid": { "entries": { "minecraft:water": { "protocol_id": 0 }, "minecraft:lava": { "protocol_id": 1 } } }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            reports.join("blocks.json"),
+            r#"{
+              "minecraft:air": { "states": [ { "id": 0, "default": true } ] },
+              "minecraft:stone": { "states": [ { "id": 1, "default": true } ] },
+              "minecraft:lever": {
+                "properties": { "powered": ["false", "true"], "facing": ["north", "east"] },
+                "states": [
+                  { "id": 2, "default": true, "properties": { "facing": "north", "powered": "false" } },
+                  { "id": 3, "properties": { "facing": "north", "powered": "true" } },
+                  { "id": 4, "properties": { "facing": "east", "powered": "false" } },
+                  { "id": 5, "properties": { "facing": "east", "powered": "true" } }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+    }
+
+    fn wave19_write_tag(gen_dir: &Path, rel: &str, json: &str) {
+        let path = gen_dir.join("data").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json).unwrap();
+    }
+
+    #[test]
+    fn converter_emits_tags_json_from_synthetic_datapack() {
+        let root = wave19_temp_root("converter_tags");
+        let gen_dir = root.join("gen");
+        wave19_write_reports(&gen_dir);
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/base.json",
+            r#"{"values":["minecraft:stone"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/mineable/pickaxe.json",
+            r##"{"values":["#minecraft:base","minecraft:lever",{"id":"minecraft:does_not_exist","required":false},"minecraft:stone"]}"##,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/empty_tag.json",
+            r#"{"values":[]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/item/sticks.json",
+            r#"{"values":["minecraft:stick"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/entity_type/passive.json",
+            r#"{"values":["minecraft:pig"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/fluid/lava_like.json",
+            r#"{"values":["minecraft:lava"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/worldgen/biome/is_hot.json",
+            r#"{"values":["minecraft:desert"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/misc/custom_kind.json",
+            r#"{"values":["minecraft:stone"]}"#,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "custom/tags/block/custom_block_tag.json",
+            r#"{"values":["minecraft:air"]}"#,
+        );
+        wave19_write_tag(&gen_dir, "minecraft/tags/block/README.txt", "not json");
+
+        // Derived sibling datapack via the historical entry point.
+        let out = root.join("out");
+        convert_mojang_reports(&gen_dir.join("reports"), &out).unwrap();
+        let tags: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("tags.json")).unwrap()).unwrap();
+
+        let block_tags = tags["block_tags"].as_array().unwrap();
+        let find = |name: &str| {
+            block_tags
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing block tag {name}"))
+        };
+        // `#minecraft:base` expanded inline, optional unknown dropped,
+        // duplicate stone de-duplicated, order preserved.
+        assert_eq!(
+            find("minecraft:mineable/pickaxe")["members"],
+            serde_json::json!(["minecraft:stone", "minecraft:lever"])
+        );
+        assert_eq!(
+            find("minecraft:empty_tag")["members"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            find("custom:custom_block_tag")["members"],
+            serde_json::json!(["minecraft:air"])
+        );
+        assert_eq!(
+            tags["item_tags"],
+            serde_json::json!([{"name":"minecraft:sticks","members":["minecraft:stick"]}])
+        );
+
+        let core = tags["core_registry_tags"].as_array().unwrap();
+        let core_set = |registry_id: &str| {
+            core.iter()
+                .find(|s| s["registry_id"] == registry_id)
+                .unwrap_or_else(|| panic!("missing core registry {registry_id}"))
+        };
+        assert_eq!(
+            core_set("minecraft:entity_type")["tags"],
+            serde_json::json!([{"name":"minecraft:passive","members":["minecraft:pig"]}])
+        );
+        assert_eq!(
+            core_set("minecraft:fluid")["tags"],
+            serde_json::json!([{"name":"minecraft:lava_like","members":["minecraft:lava"]}])
+        );
+        assert_eq!(
+            core_set("minecraft:worldgen/biome")["tags"],
+            serde_json::json!([{"name":"minecraft:is_hot","members":["minecraft:desert"]}])
+        );
+        // Unknown kind preserved generically.
+        assert_eq!(
+            core_set("minecraft:misc")["tags"],
+            serde_json::json!([{"name":"minecraft:custom_kind","members":["minecraft:stone"]}])
+        );
+
+        // Explicit datapack entry point (installer path), gen-root shape.
+        let out2 = root.join("out2");
+        convert_mojang_reports_with_datapack(&gen_dir.join("reports"), Some(&gen_dir), &out2)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(out2.join("tags.json")).unwrap(),
+            std::fs::read(out.join("tags.json")).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn converter_rejects_tag_cycles_and_unknown_required_members() {
+        let root = wave19_temp_root("converter_tags_bad");
+        let gen_dir = root.join("gen");
+        wave19_write_reports(&gen_dir);
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/a.json",
+            r##"{"values":["#minecraft:b"]}"##,
+        );
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/b.json",
+            r##"{"values":["#minecraft:a"]}"##,
+        );
+        let err = convert_mojang_reports(&gen_dir.join("reports"), &root.join("out")).unwrap_err();
+        assert!(err.contains("cycle"), "unexpected error: {err}");
+
+        wave19_write_tag(
+            &gen_dir,
+            "minecraft/tags/block/b.json",
+            r#"{"values":["minecraft:no_such_block"]}"#,
+        );
+        let err = convert_mojang_reports(&gen_dir.join("reports"), &root.join("out")).unwrap_err();
+        assert!(
+            err.contains("unknown member 'minecraft:no_such_block'"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn converter_without_datapack_writes_no_tags_json() {
+        let root = wave19_temp_root("converter_no_datapack");
+        // Synthetic reports under a gen root with no sibling `data/`.
+        let gen_dir = root.join("gen");
+        wave19_write_reports(&gen_dir);
+        let out = root.join("out");
+        convert_mojang_reports(&gen_dir.join("reports"), &out).unwrap();
+        assert!(out.join("blocks.json").is_file());
+        assert!(!out.join("tags.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Builds a synthetic package under `root/versions/0.0-synth`.
+    /// `tags` is `(manifest_listed, bytes)`; the manifest entry count is
+    /// computed from the bytes when they parse as loader-shaped JSON.
+    fn wave19_build_package(root: &Path, tags: Option<(bool, &[u8])>) {
+        let pkg_dir = root.join("versions/0.0-synth");
+        let data_dir = pkg_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let items_json =
+            br#"{"entries":[{"id":0,"name":"test:air"},{"id":1,"name":"test:stone"}]}"#;
+        let blocks_json = br#"{"blocks":[{"block_id":0,"name":"test:air","default_state":0,"min_state":0,"max_state":0},{"block_id":1,"name":"test:stone","default_state":1,"min_state":1,"max_state":1}]}"#;
+        let entities_json = br#"{"entries":[{"id":"test:pig","id_num":1}]}"#;
+        let menus_json = br#"{"entries":[{"id":"test:menu","id_num":0}]}"#;
+        let mut files = Vec::new();
+        for (id, rel, bytes, count) in [
+            ("items", "data/items.json", items_json.as_slice(), 2),
+            ("blocks", "data/blocks.json", blocks_json.as_slice(), 2),
+            (
+                "entities",
+                "data/entities.json",
+                entities_json.as_slice(),
+                1,
+            ),
+            ("menus", "data/menus.json", menus_json.as_slice(), 1),
+        ] {
+            std::fs::write(pkg_dir.join(rel), bytes).unwrap();
+            files.push(VersionPackageFile {
+                id: id.to_owned(),
+                path: rel.to_owned(),
+                size_bytes: bytes.len() as u64,
+                sha256: hex_lower(&Sha256::digest(bytes)),
+                entry_count: count,
+            });
+        }
+        if let Some((listed, bytes)) = tags {
+            std::fs::write(data_dir.join("tags.json"), bytes).unwrap();
+            if listed {
+                let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+                let count = ["block_tags", "item_tags"]
+                    .iter()
+                    .map(|k| parsed[*k].as_array().map_or(0, Vec::len))
+                    .sum::<usize>()
+                    + parsed["core_registry_tags"].as_array().map_or(0, |sets| {
+                        sets.iter()
+                            .map(|s| s["tags"].as_array().map_or(0, Vec::len))
+                            .sum()
+                    });
+                files.push(VersionPackageFile {
+                    id: "tags".to_owned(),
+                    path: "data/tags.json".to_owned(),
+                    size_bytes: bytes.len() as u64,
+                    sha256: hex_lower(&Sha256::digest(bytes)),
+                    entry_count: count,
+                });
+            }
+        }
+        let manifest = VersionManifest {
+            schema_version: VERSION_PACKAGE_SCHEMA_VERSION,
+            game_version: "0.0-synth".to_owned(),
+            protocol_version: 999,
+            package_format_version: VERSION_PACKAGE_FORMAT_VERSION,
+            world_data_version: 1,
+            source: "synthetic-unit-test-fixture".to_owned(),
+            generated_utc: "2026-11-15T00:00:00Z".to_owned(),
+            notes: Some("Synthetic unit test fixture; not Minecraft data".to_owned()),
+            library: None,
+            files,
+        };
+        std::fs::write(
+            pkg_dir.join("version.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn loader_parses_tags_manifest_file_and_legacy_file_and_missing() {
+        use crate::registry_provider::{LoadedPackageRegistryProvider, RegistryProvider};
+
+        let tags_json = br#"{
+          "block_tags": [{"name": "minecraft:base", "members": ["test:stone", "test:stone"]}],
+          "item_tags": [{"name": "minecraft:hot", "members": ["test:stone"]}],
+          "core_registry_tags": [
+            {"registry_id": "minecraft:entity_type", "tags": [{"name": "minecraft:passive", "members": ["test:pig"]}]},
+            {"registry_id": "minecraft:fluid", "tags": [{"name": "minecraft:lava_like", "members": ["test:whatever_fluid"]}]}
+          ]
+        }"#;
+
+        // Manifest-listed (hash-verified) tags.
+        let root = wave19_temp_root("loader_tags_manifest");
+        wave19_build_package(&root, Some((true, tags_json)));
+        let loaded =
+            LoadedVersionPackage::load_from_versions_dir(&root.join("versions"), "0.0-synth")
+                .unwrap();
+        assert!(loaded.has_packaged_tags());
+        let tags = loaded.tags().unwrap();
+        assert_eq!(tags.total_tag_count(), 4);
+        // Duplicate members de-duplicated by the loader.
+        assert_eq!(tags.block_tags[0].members, vec!["test:stone".to_owned()]);
+        let provider = LoadedPackageRegistryProvider::new(&loaded);
+        assert_eq!(provider.block_tags().unwrap()[0].name, "minecraft:base");
+        assert_eq!(provider.core_registry_tags().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Legacy/hand-assembled: file present, no manifest entry.
+        let root = wave19_temp_root("loader_tags_legacy");
+        wave19_build_package(&root, Some((false, tags_json)));
+        let loaded =
+            LoadedVersionPackage::load_from_versions_dir(&root.join("versions"), "0.0-synth")
+                .unwrap();
+        assert!(loaded.has_packaged_tags());
+        assert_eq!(loaded.tags().unwrap().total_tag_count(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Missing entirely: back-compat None.
+        let root = wave19_temp_root("loader_tags_missing");
+        wave19_build_package(&root, None);
+        let loaded =
+            LoadedVersionPackage::load_from_versions_dir(&root.join("versions"), "0.0-synth")
+                .unwrap();
+        assert!(!loaded.has_packaged_tags());
+        assert!(loaded.tags().is_none());
+        assert!(loaded.block_tags().is_none());
+        assert!(
+            LoadedPackageRegistryProvider::new(&loaded)
+                .block_tags()
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loader_rejects_malformed_tags_json() {
+        for (label, bytes) in [
+            ("not_json", b"not json".as_slice()),
+            (
+                "unknown_block_member",
+                br#"{"block_tags":[{"name":"minecraft:base","members":["test:nope"]}]}"#
+                    .as_slice(),
+            ),
+            (
+                "duplicate_tag_name",
+                br#"{"block_tags":[{"name":"minecraft:base","members":[]},{"name":"minecraft:base","members":[]}]}"#
+                    .as_slice(),
+            ),
+            (
+                "wrong_shape",
+                br#"{"block_tags":{"name":"minecraft:base"}}"#.as_slice(),
+            ),
+        ] {
+            let root = wave19_temp_root(&format!("loader_tags_bad_{label}"));
+            wave19_build_package(&root, Some((true, bytes)));
+            let result =
+                LoadedVersionPackage::load_from_versions_dir(&root.join("versions"), "0.0-synth");
+            assert!(result.is_err(), "case {label} must fail to load");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

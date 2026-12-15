@@ -376,3 +376,21 @@ Status remains: **not a clean-room implementation** and not legally
 cleared. What changed since 2026-12-09 is completeness of the inventory
 and identification of the one structural gap (tags) that blocks the
 runtime-generation story from being true end-to-end.
+
+## Wave 19 addendum (2026-12-15): tags.json generation shipped
+
+Plan A is implemented: `convert_mojang_reports_with_datapack` in
+`RadCore/src/version_package.rs` now also walks the same run's generated
+datapack tags (`gen/data/<ns>/tags/**`), expands `#tag` references
+(transitively, cycle-capped), and emits `tags.json` into the version
+package (`block_tags` / `item_tags` / `core_registry_tags` — the exact
+shape the loader already parsed). The RadServer Mojang installer passes
+the datapack dir instead of discarding it. `LoadedVersionPackage` gained
+a unified `tags()` accessor with hardened bounds (duplicate names and
+unknown entity/biome members rejected); `ConfigUpdateTags` resolves
+package tags first, with `fallback_tags.rs` only on `MissingData`.
+New installs therefore serve real packaged tags end-to-end; legacy
+tag-less packages keep working via the fallback. Remaining: delete or
+shrink `fallback_tags.rs` after a generated package is login-verified
+against a real client (v26_3-owned), and note the loader accepts a
+present-but-unlisted `data/tags.json` without hash verification.

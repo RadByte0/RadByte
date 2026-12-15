@@ -65,6 +65,40 @@ pub struct RegistryTagSet {
     pub tags: Vec<TagDefinition>,
 }
 
+/// Complete tag set of a version package (`data/tags.json` in the loader shape:
+/// `block_tags` / `item_tags` / `core_registry_tags`).
+///
+/// Resolution precedence (Wave 19): packaged tags are authoritative. Callers
+/// may fall back to a labelled static fallback (e.g. the hand-written names in
+/// `rad-version-26-3`) **only** when a package carries no `PackageTags`
+/// (`MissingData`), never to mask malformed packaged tags. See
+/// `ConfigUpdateTags::for_registries_with_provider_or_fallback`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackageTags {
+    /// Block-registry tags (`minecraft:block`).
+    pub block_tags: Vec<TagDefinition>,
+    /// Item-registry tags (`minecraft:item`).
+    pub item_tags: Vec<TagDefinition>,
+    /// Tags for every other registry, grouped by registry ID. Unknown/other
+    /// datapack tag kinds are preserved here generically (e.g.
+    /// `minecraft:fluid`, `minecraft:entity_type`, `minecraft:worldgen/biome`).
+    pub core_registry_tags: Vec<RegistryTagSet>,
+}
+
+impl PackageTags {
+    /// Total number of tag definitions across all registries.
+    #[must_use]
+    pub fn total_tag_count(&self) -> usize {
+        self.block_tags.len()
+            + self.item_tags.len()
+            + self
+                .core_registry_tags
+                .iter()
+                .map(|set| set.tags.len())
+                .sum::<usize>()
+    }
+}
+
 /// Errors returned by a [`RegistryProvider`] or validator.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RegistryProviderError {

@@ -995,6 +995,32 @@ impl ConfigUpdateTags {
             registries: out_registries,
         })
     }
+
+    /// Builds a [`ConfigUpdateTags`] packet with packaged-tag precedence:
+    /// tags from `provider` (ultimately the version package's `tags.json`)
+    /// win whenever they are present and valid; `fallback` is invoked
+    /// **only** when the provider reports [`RegistryProviderError::MissingData`]
+    /// (package carries no tags). Validation errors from packaged tags are
+    /// propagated, never masked by the fallback, so a corrupt package fails
+    /// loudly instead of silently degrading.
+    ///
+    /// Consumers with a labelled static fallback (e.g. `rad-version-26-3`'s
+    /// `minimal_fallback_update_tags`, RadLimbo's empty packet) should call
+    /// this instead of hand-rolling the match.
+    pub fn for_registries_with_provider_or_fallback<F>(
+        registries: &[RegistryData],
+        provider: &dyn RegistryProvider,
+        fallback: F,
+    ) -> std::result::Result<Self, RegistryProviderError>
+    where
+        F: FnOnce() -> Self,
+    {
+        match Self::for_registries_with_provider(registries, provider) {
+            Ok(tags) => Ok(tags),
+            Err(RegistryProviderError::MissingData(_)) => Ok(fallback()),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl Packet for ConfigUpdateTags {
@@ -1234,6 +1260,100 @@ mod tests {
         ) -> std::result::Result<Vec<RegistryTagSet>, RegistryProviderError> {
             Ok(Vec::new())
         }
+    }
+
+    struct NoTagsProvider;
+
+    impl RegistryProvider for NoTagsProvider {
+        fn metadata(&self) -> VersionMetadata {
+            VersionMetadata {
+                game_version: "0.0-synthetic".into(),
+                protocol_version: 0,
+                world_data_version: 0,
+                source: "synthetic-test".into(),
+                is_synthetic_fixture: true,
+            }
+        }
+        fn block_by_name(&self, _name: &str) -> Option<BlockRegistryEntry> {
+            None
+        }
+        fn block_by_state(&self, _state: u16) -> Option<BlockRegistryEntry> {
+            None
+        }
+        fn item_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+        fn item_name_by_id(&self, _id: i32) -> Option<&str> {
+            None
+        }
+        fn entity_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+        fn menu_by_name(&self, _name: &str) -> Option<i32> {
+            None
+        }
+        fn block_tags(&self) -> std::result::Result<Vec<TagDefinition>, RegistryProviderError> {
+            Err(
+                crate::registry_provider::RegistryProviderError::MissingData(
+                    "no packaged tags".into(),
+                ),
+            )
+        }
+        fn item_tags(&self) -> std::result::Result<Vec<TagDefinition>, RegistryProviderError> {
+            Ok(Vec::new())
+        }
+        fn core_registry_tags(
+            &self,
+        ) -> std::result::Result<Vec<RegistryTagSet>, RegistryProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn sentinel_fallback() -> ConfigUpdateTags {
+        ConfigUpdateTags {
+            registries: vec![TagRegistry {
+                registry: "fallback:labelled-static".into(),
+                tags: vec![TagEntry {
+                    name: "fallback:tag".into(),
+                    ids: Vec::new(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn packaged_tags_take_precedence_over_fallback() {
+        let regs = RegistryData::minimal_vanilla_26_3();
+
+        // Provider (package) tags present: fallback must not be used.
+        let provider = SyntheticFixtureRegistryProvider::minimal_valid();
+        let tags = ConfigUpdateTags::for_registries_with_provider_or_fallback(
+            &regs,
+            &provider,
+            sentinel_fallback,
+        )
+        .unwrap();
+        assert_ne!(tags, sentinel_fallback());
+        assert_eq!(tags.registries[0].registry, "minecraft:block");
+        assert_eq!(tags.registries[0].tags[0].name, "test:solid");
+
+        // MissingData (package has no tags): fallback wins.
+        let tags = ConfigUpdateTags::for_registries_with_provider_or_fallback(
+            &regs,
+            &NoTagsProvider,
+            sentinel_fallback,
+        )
+        .unwrap();
+        assert_eq!(tags, sentinel_fallback());
+
+        // ValidationError (packaged tags corrupt): propagated, never masked.
+        let err = ConfigUpdateTags::for_registries_with_provider_or_fallback(
+            &regs,
+            &UnknownMemberProvider,
+            sentinel_fallback,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RegistryProviderError::ValidationError(_)));
     }
 
     #[test]

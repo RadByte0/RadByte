@@ -516,3 +516,16 @@ consumers = ["rad-version-26-3"]
 fallback = "Built-in handwritten recipe logic (workstations.rs stonecutter/netherite-upgrade tables)"
 replacement_plan = "regenerate"
 notes = "If vanilla recipes are ever needed from --reports, the generated datapack (data/minecraft/recipe/** in 26.3 naming) from the same run is the clean source; do not vendor a snapshot."
+
+[[artifact]]
+path = "data/tags.json (generated in version package)"
+kind = "runtime-generated"
+origin = "Generated at install time by convert_mojang_reports_with_datapack (RadCore/src/version_package.rs) from the same Mojang --reports run's datapack tags; never committed. Wave 19."
+sha256 = ""
+size_bytes = -1
+status = "runtime-generated"
+risk = "low"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3"]
+fallback = "net/fallback_tags.rs minimal tags only when the package has no tags.json (MissingData)"
+replacement_plan = "runtime-reports"
+notes = "Closes the Wave 11 HIGH tags.json generation gap. Loader hardened: duplicate tag names and unknown entity/biome members rejected; present-but-unlisted tags.json loaded bounded but not hash-verified."
