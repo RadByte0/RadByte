@@ -213,6 +213,15 @@ jobs:
         run: |
           jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$jar" --clobber
+      - name: Build RadLauncherJar starter
+        env:
+          RADBYTE_VERSION: ${{ github.ref_name }}
+        run: bash RadLauncherJar/build.sh
+      - name: Upload RadLauncherJar to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" RadLauncherJar/dist/radbyte-launcher.jar --clobber
       - name: Publish RadBridge to Modrinth
         # Never block the GitHub release (draft -> publish) on Modrinth.
         continue-on-error: true
