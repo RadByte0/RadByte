@@ -1,4 +1,5 @@
 //! Cross-platform developer and release tooling for RadByte.
+mod audit;
 mod oracle;
 mod provenance;
 mod radon;
@@ -18,6 +19,8 @@ fn usage() -> &'static str {
      rad-tools release verify (--public-key <hex32>|--key-env <ENV_VAR>) <manifest> <sig>\n\
      rad-tools package-version <data-directory> <library-file> <versions-directory>\n\
      rad-tools audit-provenance [project-directory]\n\
+     rad-tools audit unsafe-baseline [--root <dir>] [--baseline <file>] [--update] [root-directory]\n\
+     rad-tools audit size-baseline <dir> [--baseline <file>]\n\
      rad-tools radon keygen <signer-id>\n\
      rad-tools radon pack <payload> --id <id> --version <v> --kind wasm|native --target-os <os> --target-arch <arch> [--signer-key-id <id> --key-hex|--key-file <key>] [--out <file.radon>]\n\
      rad-tools radon sign <file.radon> --signer-key-id <id> (--key-hex|--key-file <key>)\n\
@@ -90,6 +93,11 @@ fn run() -> Result<(), String> {
             &PathBuf::from(&args[2]),
             &PathBuf::from(&args[3]),
         ),
+        "audit" if args.len() >= 2 => match args[1].to_str() {
+            Some("unsafe-baseline") => audit::unsafe_baseline_command(&args[2..]),
+            Some("size-baseline") => audit::size_baseline_command(&args[2..]),
+            _ => Err(usage().into()),
+        },
         "audit-provenance" if args.len() <= 2 => {
             let root = args
                 .get(1)
@@ -134,6 +142,8 @@ mod tests {
             "release-notes",
             "package-version",
             "audit-provenance",
+            "audit unsafe-baseline",
+            "audit size-baseline",
             "oracle-worldgen",
             "convert-reports",
         ] {

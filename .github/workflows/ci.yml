@@ -69,7 +69,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Pinned channel (not floating `stable`): keep matrix in sync when bumping.
+      # Pinned channel (not floating `stable`): keep matrix in sync with
+      # rust-toolchain.toml at the repo root (the canonical pin) when bumping.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ matrix.rust_toolchain }}
@@ -82,6 +83,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Audit unsafe baseline
+        run: cargo run --locked -p rad-tools -- audit unsafe-baseline
       - name: Smoke-test dlopen of v26_3 cdylib
         shell: bash
         run: |

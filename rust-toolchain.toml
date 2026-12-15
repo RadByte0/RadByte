@@ -1,0 +1,14 @@
+# Canonical Rust toolchain pin for RadByte.
+#
+# This file must match the explicit pins in .github/workflows/ci.yml
+# (matrix.rust_toolchain: '1.100') and .github/workflows/release.yml
+# (toolchain: '1.100'). CI keeps the explicit dtolnay/rust-toolchain
+# values for its per-job targets/components; bump all three together.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
+# CI also installs per-job targets via the dtolnay action matrix
+# (x86_64-pc-windows-msvc on Windows in ci.yml; each release target in
+# release.yml). The widely used cross-compilation target is pinned here
+# so plain `cargo` invocations pick it up automatically.
+targets = ["wasm32-unknown-unknown"]

@@ -1,0 +1,19 @@
+# Per-binary release-artifact size caps (bytes), checked by:
+#   rad-tools audit size-baseline <dir> [--baseline size-baseline.toml]
+#
+# Keys are basename prefixes; the longest matching prefix wins. Files
+# with no matching prefix (licenses, SHA256S, RadBridge JAR) are ignored.
+#
+# Caps are ~1.5x the largest v0.17.3 release asset per binary (measured
+# via `gh release view v0.17.3 --json assets`): rad-server 6,196,736 B,
+# rad-limbo 6,664,704 B, rad-proxy 19,762,176 B, rad-version-26.3
+# cdylib 21,402,112 B. Tighten after a measured release if desired.
+# rad-tools is not currently a staged release asset (release.rs stages
+# server/proxy/limbo + the v26_3 cdylib); its cap is a generous
+# placeholder so a future staged rad-tools asset is still bounded.
+[limits]
+"rad-server" = 9437184
+"rad-limbo" = 9437184
+"rad-proxy" = 29360128
+"rad-tools" = 33554432
+"rad-version-26.3-" = 33554432

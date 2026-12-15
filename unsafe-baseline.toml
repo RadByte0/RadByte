@@ -1,0 +1,37 @@
+# Intentional keyword baseline: per-file allowed counts.
+# Regenerate with: cargo run -p rad-tools -- audit unsafe-baseline --update
+# Heuristic: standalone-word occurrences of the keyword, comments/strings included (see RadTools/src/audit.rs).
+# A new file or an increase over this baseline fails CI until reviewed and regenerated.
+
+[files]
+"RadCore/src/app/auto_update.rs" = 5
+"RadCore/src/app/cli.rs" = 4
+"RadCore/src/app/console_ui.rs" = 22
+"RadCore/src/lib.rs" = 1
+"RadCore/src/logic_abi.rs" = 20
+"RadCore/src/logic_reload.rs" = 61
+"RadCore/src/protocol/codec.rs" = 5
+"RadCore/src/security/crypto.rs" = 5
+"RadCore/src/version_package.rs" = 3
+"RadON/abi/src/host.rs" = 51
+"RadON/abi/src/lib.rs" = 8
+"RadON/abi/src/package.rs" = 2
+"RadON/abi/src/wasm.rs" = 10
+"RadON/sdk/src/lib.rs" = 2
+"RadProxy/src/config/mod.rs" = 2
+"RadProxy/src/main.rs" = 2
+"RadProxy/src/proxy/login/adopted.rs" = 4
+"RadProxy/src/proxy/upgrade.rs" = 10
+"RadServer/src/logic_watch.rs" = 3
+"RadServer/src/main.rs" = 5
+"RadServer/src/version_download.rs" = 1
+"RadTools/src/audit.rs" = 18
+"RadTools/src/main.rs" = 3
+"RadTools/src/release.rs" = 2
+"RadVersions/common/src/lib.rs" = 4
+"RadVersions/v26_3/src/abi.rs" = 126
+"RadVersions/v26_3/src/dll_gameplay.rs" = 26
+"RadVersions/v26_3/src/lib.rs" = 4
+"RadVersions/v26_3/src/net/tests/persistence.rs" = 19
+"RadVersions/v26_3/src/net/tick.rs" = 15
+"RadVersions/v26_3/src/radon/mod.rs" = 39
