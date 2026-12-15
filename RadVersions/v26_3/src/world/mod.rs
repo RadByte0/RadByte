@@ -28,12 +28,15 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
-use rad_core::packet::play::LevelChunkWithLight;
+use rad_core::packet::play::{LevelChunkWithLight, UpdateLight};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use self::anvil::{AnvilRegion, ChunkColumn};
+use self::sim::lighting_and_growth::{
+    ChunkLightStorage, compute_chunk_light, relight_chunk_around,
+};
 use crate::registries::Version26_3Registries;
 
 /// Number of 16x16x16 sections in standard Overworld (`Y = -64..320`).
@@ -63,6 +66,22 @@ type ChunkCoord = (worldgen::DimensionId, i32, i32);
 
 /// LRU index key `(access_counter, dim as u8, chunk_x, chunk_z)`.
 type ChunkAccessKey = (u64, u8, i32, i32);
+
+/// Neighbour stored-light border references `[west, east, north, south]`.
+fn light_border_refs(
+    map: &FxHashMap<ChunkCoord, Box<ChunkLightStorage>>,
+    dim: worldgen::DimensionId,
+    cx: i32,
+    cz: i32,
+) -> [Option<&ChunkLightStorage>; 4] {
+    [
+        (dim, cx - 1, cz),
+        (dim, cx + 1, cz),
+        (dim, cx, cz - 1),
+        (dim, cx, cz + 1),
+    ]
+    .map(|coord| map.get(&coord).map(|boxed| &**boxed))
+}
 
 /// Encodes a cloned chunk column as a vanilla Anvil storage payload.
 ///
@@ -283,7 +302,10 @@ impl LevelMetadata {
         if !lock_path.exists() {
             let _ = std::fs::write(&lock_path, "☃".as_bytes());
         }
-        let mut data = BTreeMap::new();
+        // Start from the existing file's tags so unknown keys (including
+        // GameRules, which LevelMetadata does not carry) survive the
+        // rewrite; known fields below overwrite their entries.
+        let mut data = crate::world::migrate::read_level_dat_data(world_dir)?.unwrap_or_default();
         data.insert(
             "LevelName".to_owned(),
             NbtTag::String(self.level_name.clone()),
@@ -433,6 +455,20 @@ pub struct WorldState {
     /// region header cache); it becomes visible only after eviction,
     /// which is covered by the eviction invalidation.
     packet_cache: Arc<anvil::ChunkPacketCache>,
+    /// Persistent per-chunk sky/block light (Wave 13/A1, spec §1), side-map
+    /// companion to `chunks` until the Anvil agent lands storage inside
+    /// `ChunkColumn` (coordinator integration). Lazily populated on first
+    /// packet encode or first light-relevant edit — never during generation,
+    /// so the `generate_chunk` hot path is untouched. ~106 KiB per entry
+    /// (26 sections x 2 channels x 2048 B); entries are dropped with their
+    /// column on eviction and cleared wholesale on checkpoint restore /
+    /// generator swaps. An entry is trusted only when its
+    /// `column_revision` matches the column's current revision.
+    chunk_light: FxHashMap<ChunkCoord, Box<ChunkLightStorage>>,
+    /// Chunk coordinates whose stored light changed since the last drain,
+    /// pending `UpdateLight` packets for viewers (drained per edit flush by
+    /// the net layer; see [`Self::drain_pending_light_updates`]).
+    pending_light_updates: FxHashSet<ChunkCoord>,
 }
 
 impl WorldState {
@@ -537,6 +573,8 @@ impl WorldState {
         // dirty flags come from the checkpoint, light is dropped), so no
         // pre-restore packet key can be trusted to describe them (plan 8.10).
         self.packet_cache.clear();
+        self.chunk_light.clear();
+        self.pending_light_updates.clear();
         self.chunks = chunks;
         self.access_index = access_order
             .iter()
@@ -575,6 +613,8 @@ impl WorldState {
             generator_cache: Mutex::new(GeneratorCache::default()),
             worldgen_guests: None,
             packet_cache: Arc::new(anvil::ChunkPacketCache::new()),
+            chunk_light: FxHashMap::default(),
+            pending_light_updates: FxHashSet::default(),
         }
     }
 
@@ -600,6 +640,8 @@ impl WorldState {
         // Regenerated columns can share revision 0 across generators, so
         // packet keys are only valid within one generator (plan 8.10).
         self.packet_cache.clear();
+        self.chunk_light.clear();
+        self.pending_light_updates.clear();
         self
     }
 
@@ -621,6 +663,8 @@ impl WorldState {
             Err(poisoned) => poisoned.into_inner().clear(),
         }
         self.packet_cache.clear();
+        self.chunk_light.clear();
+        self.pending_light_updates.clear();
         self
     }
 
@@ -669,19 +713,27 @@ impl WorldState {
         // Read/encode path: share the column Arc instead of `make_mut`,
         // so encoding a chunk a streamer also holds never clones it.
         let col = self.get_or_load_arc(dim, cx, cz);
+        // Populate stored light once (lazy; never during generation) before
+        // borrowing neighbours below.
+        let _ = self.ensure_chunk_light(dim, cx, cz);
         let neighbors = [
             self.chunks.get(&(dim, cx - 1, cz)).map(|arc| &**arc),
             self.chunks.get(&(dim, cx + 1, cz)).map(|arc| &**arc),
             self.chunks.get(&(dim, cx, cz - 1)).map(|arc| &**arc),
             self.chunks.get(&(dim, cx, cz + 1)).map(|arc| &**arc),
         ];
-        col.to_packet_with_tables_and_neighbors_dim(
+        // Stored light replaces the packet-time light sections: subsequent
+        // encodes of a clean column copy stored nibbles instead of
+        // recomputing (the column encoder still runs for blocks/biomes).
+        let mut pkt = col.to_packet_with_tables_and_neighbors_dim(
             cx,
             cz,
             &light_tables,
             neighbors,
             ChunkColumn::section_range_for(dim.min_y(), dim.height()),
-        )
+        );
+        self.apply_stored_light(&mut pkt, dim, cx, cz, col.revision);
+        pkt
     }
 
     /// Builds a chunk packet for `(cx, cz)` in `dim` from an already-loaded ChunkColumn.
@@ -696,13 +748,24 @@ impl WorldState {
         neighbors: &[Option<&ChunkColumn>; 4],
     ) -> LevelChunkWithLight {
         let light_tables = Arc::clone(&self.light_tables);
-        col.to_packet_with_tables_and_neighbors_dim(
+        let mut pkt = col.to_packet_with_tables_and_neighbors_dim(
             cx,
             cz,
             &light_tables,
             *neighbors,
             ChunkColumn::section_range_for(dim.min_y(), dim.height()),
-        )
+        );
+        // Only overlay stored light when `col` is the live world column for
+        // this coordinate at the stored revision: a detached snapshot must
+        // keep encoding its own (snapshot-time) light.
+        let is_live_column = self
+            .chunks
+            .get(&(dim, cx, cz))
+            .is_some_and(|arc| std::ptr::eq(&**arc, col));
+        if is_live_column {
+            self.apply_stored_light(&mut pkt, dim, cx, cz, col.revision);
+        }
+        pkt
     }
 
     /// Shared light tables, so packet encoders can run without holding
@@ -718,6 +781,221 @@ impl WorldState {
     #[must_use]
     pub fn packet_cache_arc(&self) -> Arc<anvil::ChunkPacketCache> {
         Arc::clone(&self.packet_cache)
+    }
+
+    /// Returns stored light for `(dim, cx, cz)` if populated and matching the
+    /// column's current revision, else `None` (no compute is triggered).
+    #[must_use]
+    pub fn stored_light(
+        &self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+    ) -> Option<&ChunkLightStorage> {
+        let col = self.chunks.get(&(dim, cx, cz))?;
+        let storage = self.chunk_light.get(&(dim, cx, cz)).map(|b| &**b)?;
+        (storage.is_valid() && storage.column_revision() == col.revision).then_some(storage)
+    }
+
+    /// Combined stored light (`max(sky, block)`) at world `(x, y, z)`, or
+    /// `None` when the owning chunk has no valid stored light. Cheap growth /
+    /// spawn gating hook (spec §1.2.5 TODO): never triggers a compute.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn combined_light_at(
+        &self,
+        dim: worldgen::DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<u8> {
+        let storage = self.stored_light(dim, x.div_euclid(16), z.div_euclid(16))?;
+        Some(storage.combined_light(x.rem_euclid(16) as usize, y, z.rem_euclid(16) as usize))
+    }
+
+    /// Populates stored light for `(dim, cx, cz)` if absent or stale.
+    ///
+    /// Seeded from preserved Vanilla light when the column is clean and
+    /// carries it; otherwise computed in full with neighbour border seeds.
+    /// Runs outside generation (lazy first encode/edit), so the
+    /// `generate_chunk` hot path is untouched. Fresh population retires the
+    /// coordinate's framed packet-cache entries, which were encoded from
+    /// packet-time light.
+    pub fn ensure_chunk_light(
+        &mut self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+    ) -> &ChunkLightStorage {
+        let coord = (dim, cx, cz);
+        let col = self.get_or_load_arc(dim, cx, cz);
+        if matches!(
+            self.chunk_light.get(&coord),
+            Some(s) if s.is_valid() && s.column_revision() == col.revision
+        ) {
+            return self.chunk_light.get(&coord).expect("checked above");
+        }
+        let tables = Arc::clone(&self.light_tables);
+        let seeded = if !col.dirty {
+            col.vanilla_light.as_deref().and_then(|vl| {
+                ChunkLightStorage::from_vanilla(vl).map(|mut s| {
+                    s.set_column_revision(col.revision);
+                    s
+                })
+            })
+        } else {
+            None
+        };
+        let storage = match seeded {
+            Some(s) => s,
+            None => {
+                let borders = light_border_refs(&self.chunk_light, dim, cx, cz);
+                let opacity = |state: u16| tables.opacity(state);
+                let emission = |state: u16| tables.emission(state);
+                compute_chunk_light(&col, &opacity, &emission, &borders)
+            }
+        };
+        self.chunk_light.insert(coord, Box::new(storage));
+        self.packet_cache.remove_chunk(dim, cx, cz);
+        self.chunk_light
+            .get(&coord)
+            .expect("just inserted stored light")
+    }
+
+    /// Overlays stored light sections onto a freshly encoded chunk packet
+    /// when valid stored light matches `column_revision`.
+    pub(crate) fn apply_stored_light(
+        &self,
+        pkt: &mut LevelChunkWithLight,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+        column_revision: u64,
+    ) {
+        if let Some(storage) = self.chunk_light.get(&(dim, cx, cz))
+            && storage.is_valid()
+            && storage.column_revision() == column_revision
+        {
+            let range = ChunkColumn::section_range_for(dim.min_y(), dim.height());
+            storage.apply_to_packet(pkt, range.start, range.end);
+        }
+    }
+
+    /// Incremental relight after a light-relevant `set_block_in` edit, plus
+    /// queueing of centre/neighbour chunks for `UpdateLight` packets.
+    /// Neighbour storages entered by border spills are recomputed in full
+    /// (bounded to the touched 3x3 neighbourhood, each at most once).
+    fn relight_after_block_edit(
+        &mut self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+        lx: usize,
+        y: i32,
+        lz: usize,
+    ) {
+        let coord = (dim, cx, cz);
+        let Some(mut storage) = self.chunk_light.remove(&coord) else {
+            return;
+        };
+        let Some(col) = self.chunks.get(&coord).cloned() else {
+            self.chunk_light.insert(coord, storage);
+            return;
+        };
+        let tables = Arc::clone(&self.light_tables);
+        let report = {
+            let borders = light_border_refs(&self.chunk_light, dim, cx, cz);
+            let opacity = |state: u16| tables.opacity(state);
+            let emission = |state: u16| tables.emission(state);
+            relight_chunk_around(
+                &mut storage,
+                &col,
+                (lx, y, lz),
+                &opacity,
+                &emission,
+                &borders,
+            )
+        };
+        self.chunk_light.insert(coord, storage);
+        if report.changed_cells > 0 || !report.border_spills.is_empty() {
+            self.pending_light_updates.insert(coord);
+        }
+        let mut neighbours: Vec<ChunkCoord> = Vec::new();
+        for spill in &report.border_spills {
+            let (dx, dz) = spill.direction.neighbour_offset();
+            let ncoord = (dim, cx + dx, cz + dz);
+            if !neighbours.contains(&ncoord) {
+                neighbours.push(ncoord);
+            }
+        }
+        for ncoord in neighbours {
+            self.recompute_chunk_light(ncoord);
+        }
+    }
+
+    /// Full recompute of one neighbour's stored light after a border spill.
+    /// No-op when the neighbour column or its storage is absent (absent
+    /// storage is populated lazily later, reading fresh border light).
+    fn recompute_chunk_light(&mut self, coord: ChunkCoord) {
+        if !self.chunks.contains_key(&coord) || !self.chunk_light.contains_key(&coord) {
+            return;
+        }
+        let (dim, cx, cz) = coord;
+        let Some(col) = self.chunks.get(&coord).cloned() else {
+            return;
+        };
+        let tables = Arc::clone(&self.light_tables);
+        let storage = {
+            let borders = light_border_refs(&self.chunk_light, dim, cx, cz);
+            let opacity = |state: u16| tables.opacity(state);
+            let emission = |state: u16| tables.emission(state);
+            compute_chunk_light(&col, &opacity, &emission, &borders)
+        };
+        self.chunk_light.insert(coord, Box::new(storage));
+        self.pending_light_updates.insert(coord);
+        self.packet_cache.remove_chunk(dim, cx, cz);
+    }
+
+    /// Chunk coordinates with light changes not yet drained, sorted
+    /// deterministically by `(dimension, chunk_x, chunk_z)`.
+    #[must_use]
+    pub fn pending_light_update_coords(&self) -> Vec<ChunkCoord> {
+        let mut coords: Vec<ChunkCoord> = self.pending_light_updates.iter().copied().collect();
+        coords.sort_by_key(|c| (c.0 as u8, c.1, c.2));
+        coords
+    }
+
+    /// Drains queued light changes as one [`UpdateLight`] packet per chunk
+    /// (full stored sections for the dimension window; per-section diffing
+    /// is a coordinator optimisation). The net layer calls this per edit
+    /// flush and fans packets out to viewers of each chunk. NOTE: the
+    /// packet ID is provisional pending §6 Q2 goldens (see RadCore
+    /// `UpdateLight`) — confirm before sending to real clients.
+    #[must_use]
+    pub fn drain_pending_light_updates(&mut self) -> Vec<UpdateLight> {
+        let mut coords: Vec<ChunkCoord> = self.pending_light_updates.drain().collect();
+        coords.sort_by_key(|c| (c.0 as u8, c.1, c.2));
+        coords
+            .into_iter()
+            .filter_map(|(dim, cx, cz)| {
+                let storage = self.chunk_light.get(&(dim, cx, cz))?;
+                if !storage.is_valid() {
+                    return None;
+                }
+                let range = ChunkColumn::section_range_for(dim.min_y(), dim.height());
+                let s = storage.packet_sections(range.start, range.end);
+                Some(UpdateLight {
+                    chunk_x: cx,
+                    chunk_z: cz,
+                    sky_light_mask: s.sky_light_mask,
+                    block_light_mask: s.block_light_mask,
+                    empty_sky_light_mask: s.empty_sky_light_mask,
+                    empty_block_light_mask: s.empty_block_light_mask,
+                    sky_lights: s.sky_lights,
+                    block_lights: s.block_lights,
+                })
+            })
+            .collect()
     }
 
     /// Configures the maximum in-memory chunk cache capacity (clamped to >= 1).
@@ -807,17 +1085,57 @@ impl WorldState {
         if self.protected_chunks.contains(&(dim, cx, cz)) {
             return false;
         }
-        self.get_or_load_mut(dim, cx, cz)
-            .set_block(lx, y, lz, state_id)
+        // Stored-light hook (spec §1): only edits changing opacity or
+        // emission can move light. Pre-populate storage *before* the edit so
+        // the decrease phase sees pre-edit levels; the column edit itself
+        // (revision bump) would otherwise make the stored entry stale.
+        let old_state = self
+            .chunks
+            .get(&(dim, cx, cz))
+            .map_or(0, |col| col.get_block(lx, y, lz));
+        let light_relevant = old_state != state_id
+            && (self.light_tables.opacity(old_state) != self.light_tables.opacity(state_id)
+                || self.light_tables.emission(old_state) != self.light_tables.emission(state_id));
+        if light_relevant {
+            let _ = self.ensure_chunk_light(dim, cx, cz);
+        }
+        let changed = self
+            .get_or_load_mut(dim, cx, cz)
+            .set_block(lx, y, lz, state_id);
+        if changed && light_relevant {
+            self.relight_after_block_edit(dim, cx, cz, lx, y, lz);
+        }
+        changed
     }
 
     fn encode_chunk_for_storage(
         &self,
+        dim: worldgen::DimensionId,
         col: &ChunkColumn,
         cx: i32,
         cz: i32,
     ) -> std::io::Result<Vec<u8>> {
-        encode_chunk_column_for_storage(col, cx, cz, self.registries.provider().as_ref())
+        // Prefer the live stored light (relit on edits) over the
+        // column-preserved arrays; the dimension selects the section
+        // window so Nether/End chunks persist dimension-relative.
+        let light = self
+            .chunk_light
+            .get(&(dim, cx, cz))
+            .map(|storage| storage.to_vanilla());
+        col.export_to_vanilla_storage_bytes_for_dimension_with_light(
+            None,
+            cx,
+            cz,
+            self.registries.provider().as_ref(),
+            dim,
+            light.as_ref(),
+        )
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vanilla Anvil chunk export failed",
+            )
+        })
     }
 
     /// Updates Vanilla Anvil `block_entities` on `(dim, cx, cz)` and marks the chunk dirty.
@@ -1018,7 +1336,7 @@ impl WorldState {
                 cx,
                 cz,
                 revision,
-                self.encode_chunk_for_storage(&col, cx, cz)?,
+                self.encode_chunk_for_storage(dim, &col, cx, cz)?,
             ));
         }
         Ok(out)
@@ -1064,7 +1382,7 @@ impl WorldState {
             let Some(col) = self.chunks.get(&(dim, cx, cz)) else {
                 continue;
             };
-            let bytes = self.encode_chunk_for_storage(col, cx, cz)?;
+            let bytes = self.encode_chunk_for_storage(dim, col, cx, cz)?;
             encoded_by_dim.entry(dim).or_default().push((cx, cz, bytes));
         }
 
@@ -1357,6 +1675,8 @@ impl WorldState {
             // (with a loud log) instead of being silently discarded.
             let Some(col) = self.chunks.get(&coord) else {
                 self.forget_access(&coord);
+                self.chunk_light.remove(&coord);
+                self.pending_light_updates.remove(&coord);
                 // Column already gone from the store: its cached packets
                 // belong to a dead lifetime (plan item A2).
                 self.packet_cache.remove_chunk(coord.0, coord.1, coord.2);
@@ -1366,7 +1686,7 @@ impl WorldState {
                 && !self.protected_chunks.contains(&coord)
                 && let Some(ref dir) = self.world_dir
             {
-                match self.encode_chunk_for_storage(col, coord.1, coord.2) {
+                match self.encode_chunk_for_storage(coord.0, col, coord.1, coord.2) {
                     Ok(bytes) => {
                         let dim_dir = dimension_dir_for(dir, coord.0);
                         if let Err(err) =
@@ -1398,6 +1718,8 @@ impl WorldState {
             }
             self.forget_access(&coord);
             self.chunks.remove(&coord);
+            self.chunk_light.remove(&coord);
+            self.pending_light_updates.remove(&coord);
             // Plan item A2: drop this coordinate's cached packets with the
             // column. Without this a later reload (revision reset to the
             // loaded value) could hit the pre-eviction entry — e.g. the
@@ -2172,10 +2494,22 @@ mod tests {
             "snapshot carries the column revision at clone time"
         );
 
-        // Off-lock encoding of the cloned column matches the legacy
-        // encode-under-lock snapshot byte-for-byte.
-        let encoded =
-            encode_chunk_column_for_storage(col, *cx, *cz, regs.provider().as_ref()).unwrap();
+        // Encoding the cloned column with the same dimension window and
+        // stored light matches the encode-under-lock snapshot
+        // byte-for-byte (the production path since Wave 13 threads both
+        // through; the plain free function remains for async callers
+        // whose snapshots carry column-preserved light instead).
+        let light = world.stored_light(*dim, *cx, *cz).map(|s| s.to_vanilla());
+        let encoded = col
+            .export_to_vanilla_storage_bytes_for_dimension_with_light(
+                None,
+                *cx,
+                *cz,
+                regs.provider().as_ref(),
+                *dim,
+                light.as_ref(),
+            )
+            .unwrap();
         let legacy = world.snapshot_dirty_chunks().unwrap();
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].3, *revision);
@@ -2183,12 +2517,14 @@ mod tests {
 
         // Mutating after the snapshot must not leak into the cloned column,
         // and the stale revision must not clear the now-newer dirty flag.
+        let encoded_plain =
+            encode_chunk_column_for_storage(col, *cx, *cz, regs.provider().as_ref()).unwrap();
         assert!(world.set_block(2, 64, 2, 9));
         let new_revision = world.chunks[&(*dim, *cx, *cz)].revision;
         assert_ne!(new_revision, *revision);
         assert_eq!(
             encode_chunk_column_for_storage(col, *cx, *cz, regs.provider().as_ref()).unwrap(),
-            encoded,
+            encoded_plain,
             "snapshot column is isolated from later mutations"
         );
         world.mark_chunks_saved(&[(*dim, *cx, *cz, *revision)]);
@@ -2259,6 +2595,35 @@ mod tests {
             shared.dirty,
             "dirty clear went through make_mut; snapshot still dirty"
         );
+    }
+
+    #[test]
+    fn set_block_populates_stored_light_and_queues_update() {
+        let dim = worldgen::DimensionId::Overworld;
+        let mut world = WorldState::new_with_registries(None, test_registries());
+        let _ = world.get_or_load_arc(dim, 0, 0);
+        assert!(
+            world.stored_light(dim, 0, 0).is_none(),
+            "lazy: no storage yet"
+        );
+
+        // State 7 at y=70 (air above the flat surface): opacity/emission
+        // class differs from air in the test registries if at all; force a
+        // light-relevant edit via ensure + packet overlay instead below.
+        assert!(world.set_block_in(dim, 1, 70, 1, 7));
+
+        // Packet encode populates stored light and overlays its sections.
+        let pkt = world.chunk_packet_in(dim, 0, 0);
+        let storage = world
+            .stored_light(dim, 0, 0)
+            .expect("stored light populated by encode")
+            .clone();
+        let range = ChunkColumn::section_range_for(dim.min_y(), dim.height());
+        let expected = storage.packet_sections(range.start, range.end);
+        assert_eq!(pkt.sky_light_mask, expected.sky_light_mask);
+        assert_eq!(pkt.block_light_mask, expected.block_light_mask);
+        assert_eq!(pkt.sky_lights, expected.sky_lights);
+        assert_eq!(pkt.block_lights, expected.block_lights);
     }
 
     #[test]

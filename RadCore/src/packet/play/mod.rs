@@ -1017,6 +1017,9 @@ mod registry_id_tests {
             HurtAnimation => 43, "minecraft:hurt_animation";
             KeepAliveClientbound => 45, "minecraft:keep_alive";
             LevelChunkWithLight => 46, "minecraft:level_chunk_with_light";
+            // TODO(clean-room §6 Q2): ID 47 provisional, unconfirmed against
+            // 26.3 goldens (see `UpdateLight` in world.rs).
+            UpdateLight => 47, "minecraft:level_light_update";
             PlayLogin => 50, "minecraft:login";
             MoveEntityPosRot => 55, "minecraft:move_entity_pos_rot";
             OpenScreen => 60, "minecraft:open_screen";

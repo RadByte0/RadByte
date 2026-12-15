@@ -176,6 +176,77 @@ impl Packet for LevelChunkWithLight {
     }
 }
 
+/// Clientbound `Update Light` packet (protocol 777, Play).
+///
+/// Field layout mirrors the light tail of [`LevelChunkWithLight`]: chunk
+/// coordinates, the four light-section `BitSet`s, then the non-empty sky and
+/// block nibble arrays in mask order.
+///
+/// TODO(clean-room §6 Q2): the numeric Play ID has not been confirmed against
+/// 26.3 `--reports` goldens (no golden output exists in this repo and no Java
+/// runtime is available to generate it). `0x2F` (47) is the first unassigned
+/// ID after `level_chunk_with_light` (46) in the registry table below and is
+/// provisional — coordinator must confirm from goldens before this packet is
+/// sent to real clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateLight {
+    /// Chunk X coordinate.
+    pub chunk_x: i32,
+    /// Chunk Z coordinate.
+    pub chunk_z: i32,
+    /// Sky light bitmask bytes (`BitSet` byte array in 777).
+    pub sky_light_mask: Vec<u8>,
+    /// Block light bitmask bytes (`BitSet` byte array in 777).
+    pub block_light_mask: Vec<u8>,
+    /// Empty sky light bitmask bytes (`BitSet` byte array in 777).
+    pub empty_sky_light_mask: Vec<u8>,
+    /// Empty block light bitmask bytes (`BitSet` byte array in 777).
+    pub empty_block_light_mask: Vec<u8>,
+    /// Sky light arrays (2048 bytes each), in mask order.
+    pub sky_lights: Vec<Vec<u8>>,
+    /// Block light arrays (2048 bytes each), in mask order.
+    pub block_lights: Vec<Vec<u8>>,
+}
+
+impl Packet for UpdateLight {
+    const ID: i32 = 0x2F;
+    const STATE: ConnectionState = ConnectionState::Play;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        let chunk_x = i32::decode(buf)?;
+        let chunk_z = i32::decode(buf)?;
+        let sky_light_mask = decode_byte_mask(buf)?;
+        let block_light_mask = decode_byte_mask(buf)?;
+        let empty_sky_light_mask = decode_byte_mask(buf)?;
+        let empty_block_light_mask = decode_byte_mask(buf)?;
+        let sky_lights = decode_light_arrays(buf)?;
+        let block_lights = decode_light_arrays(buf)?;
+        Ok(Self {
+            chunk_x,
+            chunk_z,
+            sky_light_mask,
+            block_light_mask,
+            empty_sky_light_mask,
+            empty_block_light_mask,
+            sky_lights,
+            block_lights,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        self.chunk_x.encode(buf)?;
+        self.chunk_z.encode(buf)?;
+        encode_byte_mask(&self.sky_light_mask, buf)?;
+        encode_byte_mask(&self.block_light_mask, buf)?;
+        encode_byte_mask(&self.empty_sky_light_mask, buf)?;
+        encode_byte_mask(&self.empty_block_light_mask, buf)?;
+        encode_light_arrays(&self.sky_lights, buf)?;
+        encode_light_arrays(&self.block_lights, buf)?;
+        Ok(())
+    }
+}
+
 fn decode_bounded_count(buf: &mut impl Buf, limit: usize, label: &str) -> Result<usize> {
     let raw = VarInt::decode(buf)?.0;
     let count = usize::try_from(raw).map_err(|_| {
@@ -544,6 +615,29 @@ mod world_time_tests {
         let frame = crate::codec::decode_frame(&mut buf, 1024).unwrap().unwrap();
         assert_eq!(frame.id, SetTime::ID);
         let decoded: SetTime = frame.decode_as().unwrap();
+        assert_eq!(decoded, pkt);
+    }
+
+    #[test]
+    fn update_light_roundtrip_26_3() {
+        let pkt = UpdateLight {
+            chunk_x: -3,
+            chunk_z: 7,
+            sky_light_mask: vec![0xFF, 0x03, 0, 0],
+            block_light_mask: vec![0b1010, 0, 0, 0],
+            empty_sky_light_mask: vec![0, 0xFC, 0xFF, 0x03],
+            empty_block_light_mask: vec![0x01, 0xFF, 0xFF, 0x03],
+            sky_lights: vec![vec![0x11; 2048], vec![0xFF; 2048]],
+            block_lights: vec![vec![0xEE; 2048]],
+        };
+        let mut buf = BytesMut::new();
+        crate::codec::encode_packet(&pkt, &mut buf).unwrap();
+        let frame = crate::codec::decode_frame(&mut buf, 65536)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.id, UpdateLight::ID);
+        assert_eq!(UpdateLight::ID, 47, "provisional pending §6 Q2 goldens");
+        let decoded: UpdateLight = frame.decode_as().unwrap();
         assert_eq!(decoded, pkt);
     }
 
