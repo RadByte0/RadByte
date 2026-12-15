@@ -1,4 +1,6 @@
-//! Vanilla redstone comparators, piston limits, hopper cooldowns, and `PrimedTnt`.
+//! Vanilla redstone comparators, piston limits, hopper cooldowns, redstone-torch
+//! burnout, and `PrimedTnt`. Consumed live by `super::redstone` / `super`:
+//! comparator evaluation, piston push limit, repeater delay, hopper cooldown.
 
 pub const PISTON_PUSH_LIMIT: usize = 12;
 pub const HOPPER_COOLDOWN_TICKS: u8 = 8;
@@ -59,6 +61,60 @@ impl HopperState {
         }
         self.cooldown_ticks = HOPPER_COOLDOWN_TICKS;
         true
+    }
+}
+
+/// Toggles within one window that burn a redstone torch out (vanilla: 60
+/// toggles inside 60 ticks).
+pub const TORCH_BURNOUT_TOGGLE_LIMIT: u8 = 60;
+/// Window (ticks) over which torch toggles are counted for burnout.
+pub const TORCH_BURNOUT_WINDOW_TICKS: u64 = 60;
+/// Ticks a burned-out torch stays unlit.
+pub const TORCH_BURNOUT_DURATION_TICKS: u64 = 60;
+
+/// Per-torch toggle bookkeeping for redstone-torch burnout (pure state
+/// machine; `WorldSim` owns one entry per torch position).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TorchBurnoutState {
+    /// Tick at which the current counting window started.
+    pub window_start_tick: u64,
+    /// Toggles counted inside the current window.
+    pub toggles_in_window: u8,
+    /// Tick until which the torch is burned out (forced unlit).
+    pub burned_out_until_tick: u64,
+}
+
+impl TorchBurnoutState {
+    /// Whether the torch is burned out at `tick`.
+    #[must_use]
+    pub const fn is_burned_out(&self, tick: u64) -> bool {
+        tick < self.burned_out_until_tick
+    }
+
+    /// Records one lit-state toggle at `tick`; returns `true` when this
+    /// toggle burns the torch out (it must stay unlit until
+    /// `burned_out_until_tick`). A toggle after the window expired starts a
+    /// fresh window.
+    pub fn record_toggle(&mut self, tick: u64) -> bool {
+        if self.is_burned_out(tick) {
+            return true;
+        }
+        if tick
+            >= self
+                .window_start_tick
+                .saturating_add(TORCH_BURNOUT_WINDOW_TICKS)
+        {
+            self.window_start_tick = tick;
+            self.toggles_in_window = 0;
+        }
+        self.toggles_in_window = self.toggles_in_window.saturating_add(1);
+        if self.toggles_in_window >= TORCH_BURNOUT_TOGGLE_LIMIT {
+            self.burned_out_until_tick = tick.saturating_add(TORCH_BURNOUT_DURATION_TICKS);
+            self.toggles_in_window = 0;
+            self.window_start_tick = self.burned_out_until_tick;
+            return true;
+        }
+        false
     }
 }
 
@@ -133,5 +189,28 @@ mod tests {
         assert!(tnt.step_tick());
         assert!(explosion_damage(0.0, 4.0) > 50.0);
         assert_eq!(explosion_damage(10.0, 4.0), 0.0);
+    }
+
+    #[test]
+    fn torch_burnout_after_sixty_toggles_in_window() {
+        let mut torch = TorchBurnoutState::default();
+        for tick in 0..59 {
+            assert!(
+                !torch.record_toggle(tick),
+                "toggle {tick} must not burn out"
+            );
+            assert!(!torch.is_burned_out(tick));
+        }
+        // 60th toggle inside the 60-tick window burns out.
+        assert!(torch.record_toggle(59));
+        assert!(torch.is_burned_out(59));
+        assert!(torch.is_burned_out(118));
+        assert!(!torch.is_burned_out(119));
+        // Toggles recorded while burned out do not extend the burnout.
+        assert!(torch.record_toggle(100));
+        assert!(!torch.is_burned_out(119));
+        // After the window expires counting restarts from zero.
+        assert!(!torch.record_toggle(200));
+        assert_eq!(torch.toggles_in_window, 1);
     }
 }

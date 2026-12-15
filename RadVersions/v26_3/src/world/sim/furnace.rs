@@ -97,6 +97,21 @@ impl FurnaceEntity {
         provider: &dyn rad_core::registry_provider::RegistryProvider,
     ) -> Option<i32> {
         let in_name = provider.item_name_by_id(input_item)?;
+        // Registry-first (Wave 14): the shared vanilla recipe registry
+        // (jar-loaded, seeded fallback) is authoritative for cooking
+        // results; the match arms below remain as the fallback table for
+        // inputs the registry does not cover.
+        {
+            use crate::gameplay::inventory::registry::{CookingMethod, RecipeRegistry};
+            let method = match kind {
+                FurnaceKind::Furnace => CookingMethod::Smelting,
+                FurnaceKind::BlastFurnace => CookingMethod::Blasting,
+                FurnaceKind::Smoker => CookingMethod::Smoking,
+            };
+            if let Some(def) = RecipeRegistry::load_best_cached().match_cooking(method, in_name) {
+                return provider.item_by_name(&def.result);
+            }
+        }
         let out_name = match kind {
             FurnaceKind::BlastFurnace => match in_name {
                 "minecraft:raw_iron" | "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" => {

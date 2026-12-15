@@ -47,6 +47,157 @@ pub const DEFAULT_MAX_CONCURRENT_LOGINS: usize = 64;
 /// Hard maximum for `max_concurrent_logins`.
 pub const HARD_MAX_CONCURRENT_LOGINS: usize = 1024;
 
+/// Simulation behaviour profile (`simulation_profile`).
+///
+/// Per spec R-A3 every non-Vanilla behaviour is one catalogue rule with a
+/// value per profile ([`SimulationRules`]):
+/// - `balanced` (default, backwards compatible): optimised ticking,
+///   security-sensitive exploits off, current RadByte fluid/fire subset.
+/// - `vanilla`: tick-exact rules including exploits (e.g. headless pistons)
+///   and the full fluid-interaction table; security caps stay on.
+///
+/// Precedence today: explicit config file value wins; omitted values fall
+/// back to `balanced`. (No `env > file` override exists in this loader yet.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SimulationProfile {
+    /// Optimised behaviour (default for existing configs).
+    #[default]
+    Balanced,
+    /// Tick-exact Vanilla behaviour.
+    Vanilla,
+}
+
+impl SimulationProfile {
+    /// Stable lowercase config spelling (`"balanced"` / `"vanilla"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Vanilla => "vanilla",
+        }
+    }
+
+    /// Parses `simulation_profile` (case-insensitive); the error names the
+    /// accepted values so startup failures are self-explanatory.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Ok(Self::Balanced),
+            "vanilla" => Ok(Self::Vanilla),
+            other => Err(format!(
+                "invalid simulation_profile '{other}'; expected \"balanced\" or \"vanilla\""
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for SimulationProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SimulationProfile {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Typed rule catalogue derived from a [`SimulationProfile`] (spec R-A3).
+///
+/// Every field is a single deviation/tuning knob with one value per profile.
+/// Fields marked *declared* are not yet consumed by the tick/sim loops
+/// (their consumers live outside `config/` + `world/sim/`); fields marked
+/// *consumed* are read by `WorldSim` today. Adding a rule here without a
+/// consumer must keep the TODO so readers do not mistake it for live gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulationRules {
+    /// CONSUMED (`WorldSim::step_in_area`): balanced stops processing
+    /// optional scheduled work once this many ms elapsed in the tick and
+    /// defers the rest (`0` = no cap, vanilla).
+    pub overload_tick_cap_ms: u32,
+    /// CONSUMED (`world/sim` fluid scheduling): water spread delay in ticks.
+    pub fluid_water_tick_delay_ticks: u64,
+    /// CONSUMED: lava spread delay outside the Nether in ticks.
+    pub fluid_lava_tick_delay_ticks: u64,
+    /// CONSUMED: lava spread delay in the Nether in ticks.
+    pub fluid_lava_nether_tick_delay_ticks: u64,
+    /// CONSUMED (`step_fluid_spread`): infinite-water source formation.
+    pub infinite_water_enabled: bool,
+    /// CONSUMED: full lava/water interaction table (falling-lava stone,
+    /// soul-soil/blue-ice basalt, downward lava-into-water) vs the balanced
+    /// subset (water-into-lava and horizontal obsidian/cobblestone only).
+    pub fluid_interactions_full: bool,
+    /// CONSUMED (`update_piston_at_in`): maximum pushed blocks (== 12,
+    /// `mechanics::PISTON_PUSH_LIMIT`).
+    pub piston_push_limit: usize,
+    /// CONSUMED: headless-piston retraction pull. Balanced requires the
+    /// piston head to be present to pull (security fix); vanilla keeps the
+    /// classic headless behaviour.
+    pub headless_piston_exploit: bool,
+    /// CONSUMED (`SimAction::FireExtinguish` handler): fire aging/spread/
+    /// burnout basics vs balanced extinguish-when-unsupported only.
+    pub fire_spread_enabled: bool,
+    /// DECLARED (TODO): parallel per-dimension ticking. The net tick loop
+    /// still ticks dimensions sequentially behind the single
+    /// `RwLock<WorldState>`; flipping this alone does not parallelise.
+    pub parallel_dimension_tick: bool,
+    /// DECLARED (TODO): mob activation range in blocks (`0` = no extra
+    /// gating). Consumer is the entity tick outside `world/sim/`.
+    pub activation_range_blocks: u32,
+    /// DECLARED (TODO): per-tick mob-tick budget for the entity tick.
+    pub mob_tick_budget_per_tick: u32,
+    /// DECLARED (TODO): natural-spawn interval scaling, permille
+    /// (`1000` = unscaled). Consumer is the spawn logic in `gameplay/`.
+    pub spawn_interval_scale_permille: u32,
+}
+
+impl Default for SimulationRules {
+    fn default() -> Self {
+        Self::for_profile(SimulationProfile::Balanced)
+    }
+}
+
+impl SimulationRules {
+    /// Rule values for `profile`.
+    #[must_use]
+    pub const fn for_profile(profile: SimulationProfile) -> Self {
+        match profile {
+            SimulationProfile::Balanced => Self {
+                overload_tick_cap_ms: 35,
+                fluid_water_tick_delay_ticks: 5,
+                fluid_lava_tick_delay_ticks: 30,
+                fluid_lava_nether_tick_delay_ticks: 10,
+                infinite_water_enabled: true,
+                fluid_interactions_full: false,
+                piston_push_limit: 12,
+                headless_piston_exploit: false,
+                fire_spread_enabled: false,
+                parallel_dimension_tick: true,
+                activation_range_blocks: 32,
+                mob_tick_budget_per_tick: 256,
+                spawn_interval_scale_permille: 1000,
+            },
+            SimulationProfile::Vanilla => Self {
+                overload_tick_cap_ms: 0,
+                fluid_water_tick_delay_ticks: 5,
+                fluid_lava_tick_delay_ticks: 30,
+                fluid_lava_nether_tick_delay_ticks: 10,
+                infinite_water_enabled: true,
+                fluid_interactions_full: true,
+                piston_push_limit: 12,
+                headless_piston_exploit: true,
+                fire_spread_enabled: true,
+                parallel_dimension_tick: false,
+                activation_range_blocks: 0,
+                mob_tick_budget_per_tick: u32::MAX,
+                spawn_interval_scale_permille: 1000,
+            },
+        }
+    }
+}
+
 /// Forwarding mode expected from the upstream proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -169,6 +320,11 @@ pub struct ServerConfigFile {
     /// Whether player-versus-player combat is enabled (default `true`).
     #[serde(default = "default_true")]
     pub pvp: bool,
+    /// Simulation behaviour profile (`"balanced"` default, or `"vanilla"`).
+    /// See [`SimulationProfile`] / [`SimulationRules`]; omitted in legacy
+    /// configs and deserialises to `balanced`.
+    #[serde(default)]
+    pub simulation_profile: SimulationProfile,
     /// Force players into the server default `game_mode` on every join (`force-gamemode`, default `false`).
     #[serde(default)]
     pub force_gamemode: bool,
@@ -404,6 +560,7 @@ impl Default for ServerConfigFile {
             level_name: default_level_name(),
             difficulty: default_difficulty(),
             pvp: true,
+            simulation_profile: SimulationProfile::Balanced,
             force_gamemode: false,
             white_list: Some(false),
             enforce_whitelist: false,
@@ -511,6 +668,8 @@ pub struct ServerConfig {
     pub difficulty: u8,
     /// Whether PvP combat is enabled.
     pub pvp: bool,
+    /// Simulation behaviour profile (see [`SimulationRules::for_profile`]).
+    pub simulation_profile: SimulationProfile,
     /// Force default `game_mode` on join.
     pub force_gamemode: bool,
     /// Optional startup whitelist override (`white-list`).
@@ -589,6 +748,12 @@ fn should_warn_direct_login(bind_addr: SocketAddr, mode: ServerForwardingMode) -
 }
 
 impl ServerConfig {
+    /// Rule catalogue derived from `simulation_profile` (spec R-A3).
+    #[must_use]
+    pub fn simulation_rules(&self) -> SimulationRules {
+        SimulationRules::for_profile(self.simulation_profile)
+    }
+
     /// Compression state for every login leg of this server, or `None`
     /// when `compression_threshold < 0` (disabled). The threshold is a
     /// single server-wide value (never negotiated per session), which is
@@ -820,6 +985,7 @@ impl ServerConfig {
             level_name,
             difficulty,
             pvp: file.pvp,
+            simulation_profile: file.simulation_profile,
             force_gamemode: file.force_gamemode,
             white_list: file.white_list,
             enforce_whitelist: file.enforce_whitelist,
@@ -1044,6 +1210,9 @@ difficulty = {difficulty:?}
 hardcore = {hardcore}
 # Allow player-versus-player combat.
 pvp = {pvp}
+# Simulation profile: "balanced" (default, optimised; exploits off) or
+# "vanilla" (tick-exact rules incl. full fluid table and headless pistons).
+simulation_profile = {simulation_profile:?}
 # Protected radius around spawn for non-operators in blocks (0 = disabled).
 spawn_protection = {spawn_protection}
 # Target server tick rate (vanilla default = 20).
@@ -1109,6 +1278,7 @@ play_read_timeout_secs = {play_timeout}
         difficulty = format_difficulty_name(file.difficulty),
         hardcore = file.hardcore,
         pvp = file.pvp,
+        simulation_profile = file.simulation_profile.as_str(),
         spawn_x = file.spawn_x,
         spawn_y = file.spawn_y,
         spawn_z = file.spawn_z,
@@ -1350,6 +1520,7 @@ fn write_properties_group(file: &ServerConfigFile, extra: bool) -> Result<String
                     "difficulty",
                     "hardcore",
                     "pvp",
+                    "simulation_profile",
                     "spawn_protection",
                     "player_idle_timeout",
                 ],
@@ -2291,5 +2462,64 @@ max-world-size=500
                 .unwrap_err()
                 .contains("duplicate")
         );
+    }
+
+    #[test]
+    fn simulation_profile_defaults_roundtrips_and_validates() {
+        // Default (and omitted legacy value) is balanced.
+        assert_eq!(
+            ServerConfigFile::default().simulation_profile,
+            SimulationProfile::Balanced
+        );
+        let legacy: ServerConfigFile = toml::from_str("motd = \"x\"\n").unwrap();
+        assert_eq!(legacy.simulation_profile, SimulationProfile::Balanced);
+        let cfg = ServerConfig::from_file_struct(ServerConfigFile::default()).unwrap();
+        assert_eq!(cfg.simulation_profile, SimulationProfile::Balanced);
+        assert_eq!(cfg.simulation_rules(), SimulationRules::default());
+        assert!(cfg.simulation_rules().overload_tick_cap_ms > 0);
+        assert!(!cfg.simulation_rules().headless_piston_exploit);
+        assert!(!cfg.simulation_rules().fire_spread_enabled);
+
+        // TOML roundtrip through the [gameplay] section + rejection.
+        let vanilla = ServerConfigFile {
+            simulation_profile: SimulationProfile::Vanilla,
+            ..Default::default()
+        };
+        let toml_text = write_server_toml(&vanilla);
+        assert!(toml_text.contains("simulation_profile = \"vanilla\""));
+        let parsed = parse_server_toml(&toml_text).unwrap();
+        assert_eq!(parsed.simulation_profile, SimulationProfile::Vanilla);
+        let rules = ServerConfig::from_file_struct(parsed)
+            .unwrap()
+            .simulation_rules();
+        assert_eq!(
+            rules,
+            SimulationRules::for_profile(SimulationProfile::Vanilla)
+        );
+        assert_eq!(rules.overload_tick_cap_ms, 0);
+        assert!(rules.headless_piston_exploit);
+        assert!(rules.fire_spread_enabled);
+        assert!(rules.fluid_interactions_full);
+        assert!(parse_server_toml("simulation_profile = \"bogus\"\n").is_err());
+
+        // Properties roundtrip (main file, Gameplay section) + rejection.
+        let props = write_properties(&vanilla).unwrap();
+        assert!(props.contains("simulation-profile=vanilla"), "{props}");
+        assert_eq!(
+            read_properties(&props).unwrap().simulation_profile,
+            SimulationProfile::Vanilla
+        );
+        assert_eq!(
+            read_properties("simulation_profile=balanced\n")
+                .unwrap()
+                .simulation_profile,
+            SimulationProfile::Balanced
+        );
+        assert!(read_properties("simulation-profile=bogus\n").is_err());
+        assert_eq!(
+            SimulationProfile::parse(" Vanilla ").unwrap(),
+            SimulationProfile::Vanilla
+        );
+        assert!(SimulationProfile::parse("fast").is_err());
     }
 }

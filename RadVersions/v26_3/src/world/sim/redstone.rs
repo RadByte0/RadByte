@@ -247,11 +247,27 @@ pub(super) fn is_block_strongly_powered_at(
     bz: i32,
     regs: &Version26_3Registries,
 ) -> bool {
+    is_block_strongly_powered_excluding(world, dim, bx, by, bz, None, regs)
+}
+
+/// As [`is_block_strongly_powered_at`], ignoring one neighbour cell. Used
+/// for redstone-torch inversion: a lit torch must not count as strongly
+/// powering its own support block (that feedback would stick it unlit).
+pub(super) fn is_block_strongly_powered_excluding(
+    world: &mut WorldState,
+    dim: DimensionId,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    exclude: Option<(i32, i32, i32)>,
+    regs: &Version26_3Registries,
+) -> bool {
     let blk = world.get_block_in(dim, bx, by, bz);
     if !is_solid_conductor_with(blk, regs) {
         return false;
     }
-    if by < MAX_WORLD_Y_MINUS_1
+    if exclude != Some((bx, by + 1, bz))
+        && by < MAX_WORLD_Y_MINUS_1
         && RedstoneWireState::from_state_id_with(world.get_block_in(dim, bx, by + 1, bz), regs)
             .is_some_and(|w| w.power > 0)
     {
@@ -267,6 +283,9 @@ pub(super) fn is_block_strongly_powered_at(
     ] {
         let ny = by + oy;
         if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&ny) {
+            continue;
+        }
+        if exclude == Some((bx + ox, ny, bz + oz)) {
             continue;
         }
         let ns = world.get_block_in(dim, bx + ox, ny, bz + oz);
@@ -815,6 +834,289 @@ pub(super) fn repeater_back_dir(facing: usize) -> (i32, i32) {
     (-fx, -fz)
 }
 
+/// Decoded comparator state: `(facing_nswe, subtract_mode, powered)`.
+/// Facing uses the repeater convention (`0`=north input side, output opposite).
+pub(super) fn comparator_info_with(
+    state: u16,
+    regs: &Version26_3Registries,
+) -> Option<(usize, bool, bool)> {
+    let comp = regs.block_by_name("minecraft:comparator")?;
+    if !(comp.min_state..=comp.max_state).contains(&state) {
+        return None;
+    }
+    if let (Some(facing), Some(mode), Some(powered)) = (
+        regs.state_property(state, "facing"),
+        regs.state_property(state, "mode"),
+        regs.state_property(state, "powered"),
+    ) {
+        let facing = match facing {
+            "north" => 0,
+            "south" => 1,
+            "west" => 2,
+            "east" => 3,
+            _ => return None,
+        };
+        return Some((facing, mode == "subtract", powered == "true"));
+    }
+    let rel = state - comp.min_state;
+    let facing = (rel / 4) as usize;
+    let subtract = (rel % 4) / 2 == 1;
+    let powered = rel.is_multiple_of(2);
+    Some((facing, subtract, powered))
+}
+
+fn comparator_with_powered(state: u16, regs: &Version26_3Registries, powered: bool) -> u16 {
+    if let Some(next) = regs.state_with_properties(
+        state,
+        &[("powered", if powered { "true" } else { "false" })],
+    ) {
+        return next;
+    }
+    let Some(comp) = regs.block_by_name("minecraft:comparator") else {
+        return state;
+    };
+    let rel = state - comp.min_state;
+    if rel.is_multiple_of(2) == powered {
+        state
+    } else {
+        comp.min_state + (rel ^ 1)
+    }
+}
+
+/// Decoded observer state: `(facing_sixway, powered)` (sixway index as in
+/// `piston_facing_offset`: north/east/south/west/up/down).
+pub(super) fn observer_info_with(
+    state: u16,
+    regs: &Version26_3Registries,
+) -> Option<(usize, bool)> {
+    let block = regs.block_by_name("minecraft:observer")?;
+    if !(block.min_state..=block.max_state).contains(&state) {
+        return None;
+    }
+    if let (Some(facing), Some(powered)) = (
+        regs.state_property(state, "facing"),
+        regs.state_property(state, "powered"),
+    ) {
+        let facing = match facing {
+            "north" => 0,
+            "east" => 1,
+            "south" => 2,
+            "west" => 3,
+            "up" => 4,
+            "down" => 5,
+            _ => return None,
+        };
+        return Some((facing, powered == "true"));
+    }
+    let rel = state - block.min_state;
+    Some(((rel / 2) as usize, rel.is_multiple_of(2)))
+}
+
+/// Offset of the cell an observer watches (its facing direction).
+pub(super) fn observer_front_offset(facing: usize) -> (i32, i32, i32) {
+    piston_facing_offset(facing)
+}
+
+fn observer_with_powered(state: u16, regs: &Version26_3Registries, powered: bool) -> u16 {
+    if let Some(next) = regs.state_with_properties(
+        state,
+        &[("powered", if powered { "true" } else { "false" })],
+    ) {
+        return next;
+    }
+    let Some(block) = regs.block_by_name("minecraft:observer") else {
+        return state;
+    };
+    let rel = state - block.min_state;
+    if rel.is_multiple_of(2) == powered {
+        state
+    } else {
+        block.min_state + (rel ^ 1)
+    }
+}
+
+/// Whether `state` is a (floor or wall) redstone torch.
+pub(super) fn is_redstone_torch_with(state: u16, regs: &Version26_3Registries) -> bool {
+    matches!(
+        regs.block_by_state(state).map(|b| b.name).as_deref(),
+        Some("minecraft:redstone_torch" | "minecraft:redstone_wall_torch")
+    )
+}
+
+/// Lit state of a redstone torch (`None` for non-torches).
+pub(super) fn redstone_torch_lit_with(state: u16, regs: &Version26_3Registries) -> Option<bool> {
+    let block = regs.block_by_state(state)?;
+    if !matches!(
+        block.name.as_str(),
+        "minecraft:redstone_torch" | "minecraft:redstone_wall_torch"
+    ) {
+        return None;
+    }
+    if let Some(lit) = regs.state_property(state, "lit") {
+        return Some(lit == "true");
+    }
+    Some((state - block.min_state).is_multiple_of(2))
+}
+
+fn redstone_torch_with_lit(state: u16, regs: &Version26_3Registries, lit: bool) -> u16 {
+    if let Some(next) =
+        regs.state_with_properties(state, &[("lit", if lit { "true" } else { "false" })])
+    {
+        return next;
+    }
+    let Some(block) = regs.block_by_state(state) else {
+        return state;
+    };
+    let rel = state - block.min_state;
+    block.min_state + ((rel & !1) | u16::from(!lit))
+}
+
+/// Signal a comparator reads at a back/side cell: wire power, a strongly
+/// powered solid block (15), or a direct power source (15). Container
+/// inventories are not reachable from `WorldSim` (they live in the
+/// `ContainerStore` owned by `ServerState`), so containers currently read
+/// as empty via `mechanics::container_comparator_signal` — TODO(plumbing).
+#[allow(clippy::too_many_arguments)]
+fn comparator_input_signal_at(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    toward_x: i32,
+    toward_z: i32,
+    regs: &Version26_3Registries,
+) -> u8 {
+    if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&y) {
+        return 0;
+    }
+    let state = world.get_block_in(dim, x, y, z);
+    if let Some(wire) = RedstoneWireState::from_state_id_with(state, regs) {
+        return wire.power;
+    }
+    let name = regs.block_by_state(state).map(|b| b.name);
+    if matches!(
+        name.as_deref(),
+        Some(
+            "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:barrel"
+                | "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:hopper"
+                | "minecraft:dropper"
+                | "minecraft:dispenser"
+                | "minecraft:brewing_stand"
+                | "minecraft:crafter"
+        )
+    ) {
+        return super::mechanics::container_comparator_signal(0.0, false);
+    }
+    if is_block_strongly_powered_at(world, dim, x, y, z, regs)
+        || powers_neighbor_with(state, toward_x, 0, toward_z, regs)
+    {
+        return 15;
+    }
+    0
+}
+
+/// Comparator output level (`0..=15`) at `(x, y, z)`: back input evaluated
+/// against the maximum side input in compare/subtract mode via the shared
+/// `mechanics::evaluate_comparator` helper.
+pub(super) fn comparator_output_at(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    regs: &Version26_3Registries,
+) -> u8 {
+    let state = world.get_block_in(dim, x, y, z);
+    let Some((facing, subtract, _)) = comparator_info_with(state, regs) else {
+        return 0;
+    };
+    let (bdx, bdz) = repeater_back_dir(facing);
+    let back = comparator_input_signal_at(world, dim, x + bdx, y, z + bdz, -bdx, -bdz, regs);
+    let (fdx, fdz) = repeater_front_dir(facing);
+    let side_max = [(fdz, -fdx), (-fdz, fdx)]
+        .iter()
+        .map(|&(sx, sz)| comparator_input_signal_at(world, dim, x + sx, y, z + sz, -sx, -sz, regs))
+        .max()
+        .unwrap_or(0);
+    super::mechanics::evaluate_comparator(
+        back,
+        side_max,
+        if subtract {
+            super::mechanics::ComparatorMode::Subtract
+        } else {
+            super::mechanics::ComparatorMode::Compare
+        },
+    )
+}
+
+/// Replaces the powered/locked bits of a repeater state (property-driven
+/// when available, legacy bit layout otherwise).
+pub(super) fn repeater_with_state(
+    state: u16,
+    regs: &Version26_3Registries,
+    powered: Option<bool>,
+    locked: Option<bool>,
+) -> u16 {
+    let mut props: Vec<(&str, &str)> = Vec::new();
+    if let Some(p) = powered {
+        props.push(("powered", if p { "true" } else { "false" }));
+    }
+    if let Some(l) = locked {
+        props.push(("locked", if l { "true" } else { "false" }));
+    }
+    if !props.is_empty()
+        && let Some(next) = regs.state_with_properties(state, &props)
+    {
+        return next;
+    }
+    let Some(repeater) = regs.block_by_name("minecraft:repeater") else {
+        return state;
+    };
+    let mut rel = state - repeater.min_state;
+    if let Some(p) = powered {
+        let digit = rel % 2;
+        let want = u16::from(!p);
+        rel = rel - digit + want;
+    }
+    if let Some(l) = locked {
+        let digit = (rel / 2) % 2;
+        let want = u16::from(!l);
+        rel = rel - digit * 2 + want * 2;
+    }
+    repeater.min_state + rel
+}
+
+/// Whether a repeater at `(x, y, z)` is side-locked right now (either side
+/// cell strongly powered / powered by a source / carrying wire power).
+pub(super) fn repeater_side_locked_at(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: i32,
+    y: i32,
+    z: i32,
+    facing: usize,
+    regs: &Version26_3Registries,
+) -> bool {
+    let (fx, fz) = repeater_front_dir(facing);
+    for (sx, sz) in [(fz, -fx), (-fz, fx)] {
+        let (px, pz) = (x + sx, z + sz);
+        let side_state = world.get_block_in(dim, px, y, pz);
+        if RedstoneWireState::from_state_id_with(side_state, regs).is_some_and(|w| w.power > 0)
+            || powers_neighbor_with(side_state, -sx, 0, -sz, regs)
+            || is_block_strongly_powered_at(world, dim, px, y, pz, regs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn powers_neighbor_with(
     state: u16,
     dx: i32,
@@ -828,19 +1130,29 @@ pub(super) fn powers_neighbor_with(
     if let Some((_, facing, _, powered)) = repeater_info_with(state, regs) {
         return powered && dy == 0 && repeater_front_dir(facing) == (dx, dz);
     }
+    if let Some((facing, powered)) = observer_info_with(state, regs) {
+        if !powered {
+            return false;
+        }
+        let (fx, fy, fz) = observer_front_offset(facing);
+        return (dx, dy, dz) == (-fx, -fy, -fz);
+    }
+    if let Some((facing, _, powered)) = comparator_info_with(state, regs) {
+        return powered && dy == 0 && repeater_front_dir(facing) == (dx, dz);
+    }
     false
 }
 
 fn is_power_source_with(state: u16, regs: &Version26_3Registries) -> bool {
     if lever_is_powered_with(state, regs) == Some(true)
         || button_is_powered_with(state, regs) == Some(true)
-        || state == regs.blocks.redstone_torch.default_state
+        || redstone_torch_lit_with(state, regs) == Some(true)
     {
         return true;
     }
     matches!(
         regs.block_by_state(state).map(|b| b.name).as_deref(),
-        Some("minecraft:redstone_block" | "minecraft:redstone_wall_torch")
+        Some("minecraft:redstone_block")
     )
 }
 
@@ -925,6 +1237,121 @@ fn compute_wire_connections(
 }
 
 impl WorldSim {
+    /// Recomputes a comparator's stored powered flag and propagates the
+    /// result to the wire/block in front of it.
+    pub fn refresh_comparator_in(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Vec<(i32, i32, i32, u16)> {
+        let regs = std::sync::Arc::clone(world.registries());
+        let state = world.get_block_in(dim, x, y, z);
+        let Some((facing, _, powered)) = comparator_info_with(state, &regs) else {
+            return Vec::new();
+        };
+        let want = comparator_output_at(world, dim, x, y, z, &regs) > 0;
+        let mut updates = Vec::new();
+        if want != powered {
+            let next = comparator_with_powered(state, &regs, want);
+            if next != state && world.set_block_in(dim, x, y, z, next) {
+                updates.push((x, y, z, next));
+            }
+        }
+        let (fx, fz) = repeater_front_dir(facing);
+        updates.extend(self.update_redstone_around_in(world, dim, x + fx, y, z + fz));
+        updates
+    }
+
+    /// Inverts a redstone torch based on the power of its support block and
+    /// applies burnout (60 toggles/60 ticks locks it unlit for 60 ticks).
+    /// With `propagate`, neighbours are recomputed after a state change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_redstone_torch_in(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+        cur_tick: u64,
+        propagate: bool,
+    ) -> Vec<(i32, i32, i32, u16)> {
+        let regs = std::sync::Arc::clone(world.registries());
+        let state = world.get_block_in(dim, x, y, z);
+        let Some(lit) = redstone_torch_lit_with(state, &regs) else {
+            return Vec::new();
+        };
+        let (sx, sy, sz) = match wall_torch_support_offset_and_item_with(state, &regs) {
+            Some(((dx, dy, dz), _)) => (x + dx, y + dy, z + dz),
+            None => (x, y - 1, z),
+        };
+        let strongly_powered = sy >= MIN_WORLD_Y
+            && is_block_strongly_powered_excluding(world, dim, sx, sy, sz, Some((x, y, z)), &regs);
+        let effective = {
+            let entry = self.torch_burnout.entry((dim, x, y, z)).or_default();
+            let mut desired = !strongly_powered;
+            if entry.is_burned_out(cur_tick) {
+                desired = false;
+            }
+            if desired == lit {
+                lit
+            } else if entry.record_toggle(cur_tick) {
+                false
+            } else {
+                desired
+            }
+        };
+        let mut updates = Vec::new();
+        if effective != lit {
+            let next = redstone_torch_with_lit(state, &regs, effective);
+            if next != state && world.set_block_in(dim, x, y, z, next) {
+                updates.push((x, y, z, next));
+            }
+        }
+        if propagate && !updates.is_empty() {
+            updates.extend(self.update_redstone_around_in(world, dim, x, y, z));
+        }
+        updates
+    }
+
+    /// One observer tick: toggles the powered flag, schedules the 2-tick
+    /// release after a pulse starts, and propagates power from the back.
+    pub fn tick_observer_in(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+        cur_tick: u64,
+    ) -> Vec<(i32, i32, i32, u16)> {
+        let regs = std::sync::Arc::clone(world.registries());
+        let state = world.get_block_in(dim, x, y, z);
+        let Some((_, powered)) = observer_info_with(state, &regs) else {
+            return Vec::new();
+        };
+        let next = observer_with_powered(state, &regs, !powered);
+        let mut updates = Vec::new();
+        if next != state && world.set_block_in(dim, x, y, z, next) {
+            updates.push((x, y, z, next));
+        }
+        if !powered {
+            self.push(ScheduledEntry {
+                due_tick: cur_tick.saturating_add(2),
+                dim,
+                x,
+                y,
+                z,
+                action: SimAction::ObserverTick,
+            });
+        }
+        updates.extend(self.update_redstone_around_in(world, dim, x, y, z));
+        updates
+    }
+
     /// Toggles an isolated redstone wire between small dot (`none` on all sides) and large cross (`side` on all sides).
     pub fn toggle_redstone_wire_dot_cross_in(
         &mut self,
@@ -1003,7 +1430,9 @@ impl WorldSim {
                 if is_piston_replaceable_with(cs, &regs) {
                     break;
                 }
-                if is_piston_immovable_with(cs, &regs) || chain.len() >= 12 {
+                if is_piston_immovable_with(cs, &regs)
+                    || chain.len() >= self.rules.piston_push_limit
+                {
                     return Vec::new();
                 }
                 chain.push((cx, cy, cz, cs));
@@ -1049,12 +1478,11 @@ impl WorldSim {
             let hx = x + dx;
             let hy = y + dy;
             let hz = z + dz;
-            if (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy)
+            let head_present = (MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&hy)
                 && regs
                     .block_by_state(world.get_block_in(dim, hx, hy, hz))
-                    .is_some_and(|b| b.name == "minecraft:piston_head")
-                && world.set_block_in(dim, hx, hy, hz, 0)
-            {
+                    .is_some_and(|b| b.name == "minecraft:piston_head");
+            if head_present && world.set_block_in(dim, hx, hy, hz, 0) {
                 updates.push((hx, hy, hz, 0));
             }
             let ret_state = regs
@@ -1063,7 +1491,9 @@ impl WorldSim {
             if world.set_block_in(dim, x, y, z, ret_state) {
                 updates.push((x, y, z, ret_state));
             }
-            if sticky {
+            // Balanced (security fix): a sticky piston only pulls when its
+            // head is present. Vanilla keeps the headless-piston behaviour.
+            if sticky && (head_present || self.rules.headless_piston_exploit) {
                 let px = x + dx * 2;
                 let py = y + dy * 2;
                 let pz = z + dz * 2;
@@ -1265,6 +1695,8 @@ impl WorldSim {
         let mut wires = std::collections::HashSet::new();
         let mut lamps = std::collections::HashSet::new();
         let mut repeaters = std::collections::HashSet::new();
+        let mut comparators = std::collections::HashSet::new();
+        let mut torches = std::collections::HashSet::new();
         let mut explore = VecDeque::new();
 
         for dx in -1..=1 {
@@ -1283,6 +1715,10 @@ impl WorldSim {
                         lamps.insert((bx, by, bz));
                     } else if repeater_info_with(blk, &regs).is_some() {
                         repeaters.insert((bx, by, bz));
+                    } else if comparator_info_with(blk, &regs).is_some() {
+                        comparators.insert((bx, by, bz));
+                    } else if is_redstone_torch_with(blk, &regs) {
+                        torches.insert((bx, by, bz));
                     }
                 }
             }
@@ -1308,6 +1744,10 @@ impl WorldSim {
                         lamps.insert((nx, ny, nz));
                     } else if dy == 0 && repeater_info_with(blk, &regs).is_some() {
                         repeaters.insert((nx, ny, nz));
+                    } else if dy == 0 && comparator_info_with(blk, &regs).is_some() {
+                        comparators.insert((nx, ny, nz));
+                    } else if dy == 0 && is_redstone_torch_with(blk, &regs) {
+                        torches.insert((nx, ny, nz));
                     }
                 }
             }
@@ -1317,6 +1757,33 @@ impl WorldSim {
                     lamps.insert((wx, wy + dy, wz));
                 }
             }
+        }
+
+        // Refresh comparators/torches before the power BFS so sources read
+        // fresh states (torch inversion can change wire power immediately).
+        let mut early_updates: Vec<(i32, i32, i32, u16)> = Vec::new();
+        for &(cx, cy, cz) in &comparators {
+            let st = world.get_block_in(dim, cx, cy, cz);
+            if let Some((_, _, powered)) = comparator_info_with(st, &regs) {
+                let want = comparator_output_at(world, dim, cx, cy, cz, &regs) > 0;
+                if want != powered {
+                    let next = comparator_with_powered(st, &regs, want);
+                    if next != st && world.set_block_in(dim, cx, cy, cz, next) {
+                        early_updates.push((cx, cy, cz, next));
+                    }
+                }
+            }
+        }
+        for &(tx, ty, tz) in &torches {
+            early_updates.extend(self.refresh_redstone_torch_in(
+                world,
+                dim,
+                tx,
+                ty,
+                tz,
+                self.last_tick,
+                false,
+            ));
         }
 
         // Multi-source BFS for signal power (0..=15)
@@ -1333,11 +1800,38 @@ impl WorldSim {
                 (0, -1, 0),
             ] {
                 let nb = world.get_block_in(dim, wx + dx, wy + dy, wz + dz);
+                // Comparators contribute their evaluated level (not a flat
+                // 15); handled after this loop.
+                if comparator_info_with(nb, &regs).is_some() {
+                    continue;
+                }
+                // Exclude this wire itself: the block below a wire reads
+                // "wire above with old power > 0" as strongly powered,
+                // which would make a powered wire sustain itself forever.
                 if powers_neighbor_with(nb, -dx, -dy, -dz, &regs)
-                    || is_block_strongly_powered_at(world, dim, wx + dx, wy + dy, wz + dz, &regs)
+                    || is_block_strongly_powered_excluding(
+                        world,
+                        dim,
+                        wx + dx,
+                        wy + dy,
+                        wz + dz,
+                        Some((wx, wy, wz)),
+                        &regs,
+                    )
                 {
                     max_src = 15;
                     break;
+                }
+            }
+            if max_src < 15 {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (cx, cy, cz) = (wx + dx, wy, wz + dz);
+                    let nb = world.get_block_in(dim, cx, cy, cz);
+                    if let Some((facing, _, _)) = comparator_info_with(nb, &regs)
+                        && repeater_front_dir(facing) == (-dx, -dz)
+                    {
+                        max_src = max_src.max(comparator_output_at(world, dim, cx, cy, cz, &regs));
+                    }
                 }
             }
             power_map.insert((wx, wy, wz), max_src);
@@ -1391,7 +1885,7 @@ impl WorldSim {
             }
         }
 
-        let mut updates = Vec::new();
+        let mut updates = early_updates;
         for &(wx, wy, wz) in &wires {
             let cur = world.get_block_in(dim, wx, wy, wz);
             let (mut east, mut north, mut south, mut west) =
@@ -1482,7 +1976,9 @@ impl WorldSim {
             let blk = world.get_block_in(dim, rx, ry, rz);
             if let Some((delay, _, _, _)) = repeater_info_with(blk, &regs) {
                 self.push(ScheduledEntry {
-                    due_tick: self.last_tick.saturating_add(u64::from(delay) * 2),
+                    due_tick: self.last_tick.saturating_add(
+                        u64::from(super::mechanics::repeater_delay_ticks(delay)) * 2,
+                    ),
                     dim,
                     x: rx,
                     y: ry,
@@ -1513,7 +2009,9 @@ impl WorldSim {
         let next = repeater.min_state + next_delay_idx * 16 + (rel % 16);
         if world.set_block_in(dim, x, y, z, next) {
             self.push(ScheduledEntry {
-                due_tick: self.last_tick.saturating_add(u64::from(delay % 4 + 1) * 2),
+                due_tick: self.last_tick.saturating_add(
+                    u64::from(super::mechanics::repeater_delay_ticks(delay % 4 + 1)) * 2,
+                ),
                 dim,
                 x,
                 y,
@@ -1665,6 +2163,10 @@ mod tests {
                 ("minecraft:piston_head", 24),
                 ("minecraft:sticky_piston", 12),
                 ("minecraft:cobblestone_wall", 324),
+                ("minecraft:comparator", 16),
+                ("minecraft:observer", 12),
+                ("minecraft:redstone_wall_torch", 8),
+                ("minecraft:hopper", 6),
             ];
             let mut idx = 0u16;
             while let Some(entry) = base.block_by_state(idx) {
@@ -2114,5 +2616,316 @@ mod tests {
             head_state >= head_min && head_state <= head_max,
             "piston head should be placed at x=6"
         );
+    }
+
+    fn legacy_test_world() -> (WorldState, std::sync::Arc<Version26_3Registries>) {
+        let regs = std::sync::Arc::new(
+            Version26_3Registries::from_provider(Arc::new(RedstoneTestProvider::legacy()), true)
+                .expect("legacy redstone test registries"),
+        );
+        (
+            WorldState::new_with_registries(None, Arc::clone(&regs)),
+            regs,
+        )
+    }
+
+    fn block(regs: &Version26_3Registries, name: &str) -> u16 {
+        regs.block_by_name(name)
+            .unwrap_or_else(|| panic!("missing test block {name}"))
+            .default_state
+    }
+
+    #[test]
+    fn comparator_compare_and_subtract_drive_front_wire() {
+        let (mut world, regs) = legacy_test_world();
+        let mut sim = WorldSim::default();
+        let stone = block(&regs, "minecraft:stone");
+        // Support only under the comparator: a solid under a wire would
+        // feedback through is_block_strongly_powered_at (pre-existing).
+        assert!(world.set_block(5, 63, 0, stone));
+        let wire = |power: u8| {
+            RedstoneWireState {
+                east: WireConnection::None,
+                north: WireConnection::None,
+                power,
+                south: WireConnection::None,
+                west: WireConnection::None,
+            }
+            .to_state_id_with(&regs)
+        };
+        // Comparator at x=5 facing west (input from x=4, output to x=6):
+        // legacy rel = facing(2)*4 + mode*2 + powered_digit(false=1) = 9.
+        let comp_min = regs
+            .block_by_name("minecraft:comparator")
+            .unwrap()
+            .min_state;
+        assert!(world.set_block(5, 64, 0, comp_min + 9));
+        assert!(world.set_block(4, 64, 0, wire(10))); // back signal 10
+        assert!(world.set_block(5, 64, -1, wire(4))); // side signal 4
+        assert!(world.set_block(6, 64, 0, wire(0))); // front wire
+
+        sim.refresh_comparator_in(&mut world, DimensionId::Overworld, 5, 64, 0);
+        let front = RedstoneWireState::from_state_id_with(world.get_block(6, 64, 0), &regs)
+            .expect("front wire");
+        assert_eq!(front.power, 10, "compare mode passes back >= side");
+
+        // Raise side above back: compare output drops to 0.
+        assert!(world.set_block(5, 64, -1, wire(12)));
+        sim.refresh_comparator_in(&mut world, DimensionId::Overworld, 5, 64, 0);
+        let front = RedstoneWireState::from_state_id_with(world.get_block(6, 64, 0), &regs)
+            .expect("front wire");
+        assert_eq!(front.power, 0, "compare mode zeroes when side > back");
+
+        // Subtract mode: back(10) - side(4) = 6.
+        assert!(world.set_block(5, 64, -1, wire(4)));
+        let toggled = sim
+            .comparator_toggle_mode_in(&mut world, DimensionId::Overworld, 5, 64, 0)
+            .expect("toggle comparator mode");
+        assert_eq!(comparator_info_with(toggled, &regs), Some((2, true, false)));
+        sim.refresh_comparator_in(&mut world, DimensionId::Overworld, 5, 64, 0);
+        let front = RedstoneWireState::from_state_id_with(world.get_block(6, 64, 0), &regs)
+            .expect("front wire");
+        assert_eq!(front.power, 6, "subtract mode outputs back - side");
+    }
+
+    #[test]
+    fn observer_pulses_for_two_ticks_on_front_block_change() {
+        let (mut world, regs) = legacy_test_world();
+        let mut sim = WorldSim::default();
+        let stone = block(&regs, "minecraft:stone");
+        // Support under observer + watched cell only (see comparator test).
+        assert!(world.set_block(5, 63, 0, stone));
+        assert!(world.set_block(6, 63, 0, stone));
+        let wire0 = RedstoneWireState {
+            east: WireConnection::None,
+            north: WireConnection::None,
+            power: 0,
+            south: WireConnection::None,
+            west: WireConnection::None,
+        }
+        .to_state_id_with(&regs);
+        // Observer at x=5 facing east (sixway 1): legacy rel = 1*2 + 1 = 3.
+        let obs_min = regs.block_by_name("minecraft:observer").unwrap().min_state;
+        assert!(world.set_block(5, 64, 0, obs_min + 3));
+        assert!(world.set_block(6, 64, 0, stone)); // watched cell
+        assert!(world.set_block(4, 64, 0, wire0)); // output wire behind
+
+        // Break the watched block and notify like the net play path does.
+        assert!(world.set_block(6, 64, 0, 0));
+        sim.on_block_changed_in(&mut world, DimensionId::Overworld, 6, 64, 0, 0);
+        sim.step(&mut world, 1);
+        let state = world.get_block(5, 64, 0);
+        assert_eq!(observer_info_with(state, &regs), Some((1, true)));
+        let wire = RedstoneWireState::from_state_id_with(world.get_block(4, 64, 0), &regs)
+            .expect("output wire");
+        assert_eq!(wire.power, 15, "observer pulse powers the wire behind it");
+
+        sim.step(&mut world, 3);
+        let state = world.get_block(5, 64, 0);
+        assert_eq!(observer_info_with(state, &regs), Some((1, false)));
+        let wire = RedstoneWireState::from_state_id_with(world.get_block(4, 64, 0), &regs)
+            .expect("output wire");
+        assert_eq!(wire.power, 0, "pulse ends after two ticks");
+    }
+
+    #[test]
+    fn redstone_torch_inverts_on_support_power_and_burns_out() {
+        let (mut world, regs) = legacy_test_world();
+        let mut sim = WorldSim::default();
+        let stone = block(&regs, "minecraft:stone");
+        let torch_min = regs
+            .block_by_name("minecraft:redstone_torch")
+            .unwrap()
+            .min_state;
+        let lever_min = regs.block_by_name("minecraft:lever").unwrap().min_state;
+        // Stone support at (1,64,0), torch on top; lever (legacy rel 0 =
+        // powered) beside the stone strongly powers it.
+        assert!(world.set_block(1, 64, 0, stone));
+        assert!(world.set_block(1, 65, 0, torch_min));
+        assert!(world.set_block(0, 64, 0, lever_min));
+        let updates =
+            sim.refresh_redstone_torch_in(&mut world, DimensionId::Overworld, 1, 65, 0, 0, true);
+        assert!(!updates.is_empty());
+        assert_eq!(
+            redstone_torch_lit_with(world.get_block(1, 65, 0), &regs),
+            Some(false),
+            "torch inverts off when its support is strongly powered"
+        );
+        // Lever off -> torch relights.
+        assert!(world.set_block(0, 64, 0, lever_min + 1));
+        sim.refresh_redstone_torch_in(&mut world, DimensionId::Overworld, 1, 65, 0, 0, true);
+        assert_eq!(
+            redstone_torch_lit_with(world.get_block(1, 65, 0), &regs),
+            Some(true)
+        );
+
+        // Burnout: flip the lever every tick; after 60 toggles inside the
+        // window the torch stays unlit even with the support unpowered.
+        // (Lever is currently off / torch lit; 62 flips leave it off again.)
+        for tick in 1..=62u64 {
+            sim.on_block_changed_in(&mut world, DimensionId::Overworld, 0, 64, 0, tick);
+            sim.toggle_lever_in(&mut world, DimensionId::Overworld, 0, 64, 0);
+        }
+        assert_eq!(
+            lever_is_powered_with(world.get_block(0, 64, 0), &regs),
+            Some(false),
+            "62 flips from off must end off"
+        );
+        assert_eq!(
+            redstone_torch_lit_with(world.get_block(1, 65, 0), &regs),
+            Some(false),
+            "burned-out torch stays unlit despite unpowered support"
+        );
+    }
+
+    #[test]
+    fn repeater_side_lock_holds_output_until_unlock() {
+        let (mut world, regs) = legacy_test_world();
+        let mut sim = WorldSim::default();
+        let stone = block(&regs, "minecraft:stone");
+        let redstone_block = block(&regs, "minecraft:redstone_block");
+        let wire0 = RedstoneWireState {
+            east: WireConnection::None,
+            north: WireConnection::None,
+            power: 0,
+            south: WireConnection::None,
+            west: WireConnection::None,
+        }
+        .to_state_id_with(&regs);
+        for x in 0..=4 {
+            assert!(world.set_block(x, 63, 0, stone));
+        }
+        assert!(world.set_block(2, 63, 1, stone));
+        assert!(world.set_block(2, 63, 2, stone));
+        // Repeater facing west: input from x=1 (west), output to x=3.
+        let rep_min = regs.block_by_name("minecraft:repeater").unwrap().min_state;
+        let repeater = rep_min + 11; // delay1, facing west(2), unlocked, unpowered
+        assert!(world.set_block(2, 64, 0, repeater));
+        assert!(world.set_block(1, 64, 0, redstone_block));
+        assert!(world.set_block(3, 64, 0, wire0));
+
+        sim.on_block_changed(&mut world, 2, 64, 0, 0);
+        sim.step(&mut world, 2);
+        assert_eq!(
+            repeater_info_with(world.get_block(2, 64, 0), &regs),
+            Some((1, 2, false, true)),
+            "repeater powers after its delay"
+        );
+
+        // Remove the back source but side-lock with a strongly powered
+        // stone at (2,64,1) (redstone block at (2,64,2) powers it).
+        assert!(world.set_block(1, 64, 0, 0));
+        assert!(world.set_block(2, 64, 1, stone));
+        assert!(world.set_block(2, 64, 2, redstone_block));
+        sim.on_block_changed(&mut world, 2, 64, 0, 10);
+        sim.step(&mut world, 12);
+        assert_eq!(
+            repeater_info_with(world.get_block(2, 64, 0), &regs),
+            Some((1, 2, true, true)),
+            "side-locked repeater holds its output"
+        );
+
+        // Unlock: output follows the (absent) back input again.
+        assert!(world.set_block(2, 64, 2, 0));
+        sim.on_block_changed(&mut world, 2, 64, 0, 20);
+        sim.step(&mut world, 22);
+        assert_eq!(
+            repeater_info_with(world.get_block(2, 64, 0), &regs),
+            Some((1, 2, false, false)),
+            "unlocked repeater follows its back input"
+        );
+    }
+
+    #[test]
+    fn piston_push_limit_and_headless_rule_by_profile() {
+        use crate::config::{SimulationProfile, SimulationRules};
+        // 12-block chain extends; 13-block chain does not move.
+        for (chain_len, should_extend) in [(12usize, true), (13usize, false)] {
+            let (mut world, regs) = legacy_test_world();
+            let mut sim = WorldSim::default();
+            let stone = block(&regs, "minecraft:stone");
+            let piston_min = regs.block_by_name("minecraft:piston").unwrap().min_state;
+            let lever_min = regs.block_by_name("minecraft:lever").unwrap().min_state;
+            assert!(world.set_block(0, 64, 0, piston_min + 7)); // east, retracted
+            assert!(world.set_block(-1, 64, 0, lever_min)); // legacy rel0 = powered
+            for i in 1..=chain_len {
+                assert!(world.set_block(i as i32, 64, 0, stone));
+            }
+            sim.update_piston_at_in(&mut world, DimensionId::Overworld, 0, 64, 0);
+            let extended = piston_info_with(world.get_block(0, 64, 0), &regs)
+                .map(|(_, ext, _)| ext)
+                .unwrap_or(false);
+            assert_eq!(extended, should_extend, "chain of {chain_len}");
+            if should_extend {
+                assert_eq!(world.get_block(chain_len as i32 + 1, 64, 0), stone);
+            }
+        }
+
+        // Headless sticky retract: balanced refuses the pull, vanilla pulls.
+        for (profile, should_pull) in [
+            (SimulationProfile::Balanced, false),
+            (SimulationProfile::Vanilla, true),
+        ] {
+            let (mut world, regs) = legacy_test_world();
+            let mut sim = WorldSim::default();
+            sim.set_rules(SimulationRules::for_profile(profile));
+            let stone = block(&regs, "minecraft:stone");
+            let sticky_min = regs
+                .block_by_name("minecraft:sticky_piston")
+                .unwrap()
+                .min_state;
+            let lever_min = regs.block_by_name("minecraft:lever").unwrap().min_state;
+            // Extended sticky piston facing east (legacy rel 1), head cell
+            // (1,64,0) empty (headless), stone pull target at x=2, lever
+            // OFF at x=-1 (legacy rel 1).
+            assert!(world.set_block(0, 64, 0, sticky_min + 1));
+            assert!(world.set_block(2, 64, 0, stone));
+            assert!(world.set_block(-1, 64, 0, lever_min + 1));
+            sim.update_piston_at_in(&mut world, DimensionId::Overworld, 0, 64, 0);
+            assert_eq!(
+                world.get_block(2, 64, 0),
+                if should_pull { 0 } else { stone },
+                "{profile} headless pull"
+            );
+            if should_pull {
+                assert_eq!(world.get_block(1, 64, 0), stone);
+            }
+        }
+    }
+
+    #[test]
+    fn hopper_transfers_one_item_per_cooldown_cycle() {
+        let (mut world, regs) = legacy_test_world();
+        let mut sim = WorldSim::default();
+        let mut containers = crate::world::containers::ContainerStore::default();
+        let hopper = block(&regs, "minecraft:hopper");
+        let dim = DimensionId::Overworld;
+        assert!(world.set_block(0, 64, 0, hopper));
+        sim.on_block_changed_in(&mut world, dim, 0, 64, 0, 0);
+        containers.ensure_chest_in(dim, 0, 65, 0);
+        containers.ensure_chest_in(dim, 0, 63, 0);
+        let mut src = vec![
+            rad_core::packet::play::SimpleSlot::default();
+            crate::world::containers::CHEST_SLOTS
+        ];
+        src[0] = rad_core::packet::play::SimpleSlot {
+            count: 3,
+            item_id: 1,
+        };
+        containers.set_chest_slots_in(dim, 0, 65, 0, src, Vec::new());
+
+        assert_eq!(sim.tick_hoppers(&mut world, &mut containers), 1);
+        let dst = containers.get_chest_mut_in(dim, 0, 63, 0).unwrap();
+        assert_eq!(dst[0].count, 1, "one item transferred");
+        // Cooldown: immediate retries transfer nothing.
+        assert_eq!(sim.tick_hoppers(&mut world, &mut containers), 0);
+        // 8 more ticks drain the cooldown; the next attempt transfers again.
+        let mut extra = 0;
+        for _ in 0..9 {
+            extra += sim.tick_hoppers(&mut world, &mut containers);
+        }
+        assert_eq!(extra, 1);
+        let dst = containers.get_chest_mut_in(dim, 0, 63, 0).unwrap();
+        assert_eq!(dst[0].count, 2);
     }
 }

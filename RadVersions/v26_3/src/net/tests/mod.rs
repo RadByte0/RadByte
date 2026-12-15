@@ -51,6 +51,7 @@ fn test_server_config(mode: ServerForwardingMode) -> ServerConfig {
         level_name: "world".into(),
         difficulty: 1,
         pvp: true,
+        simulation_profile: crate::config::SimulationProfile::Balanced,
         force_gamemode: false,
         white_list: None,
         enforce_whitelist: false,

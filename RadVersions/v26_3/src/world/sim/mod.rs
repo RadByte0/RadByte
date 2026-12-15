@@ -1,12 +1,12 @@
 //! World simulation: scheduled block ticks, gravity blocks, fluid spread, crops, redstone, and furnaces.
 
 mod block_shapes;
-#[allow(missing_docs, dead_code)]
+#[allow(missing_docs)]
 pub mod fluids_fire_gravity;
 mod furnace;
 #[allow(missing_docs, dead_code)]
 pub mod lighting_and_growth;
-#[allow(missing_docs, dead_code)]
+#[allow(missing_docs)]
 pub mod mechanics;
 mod redstone;
 #[cfg(test)]
@@ -16,9 +16,10 @@ pub(crate) use block_shapes::{chest_type_for_placement, door_hinge_at};
 pub use furnace::{FurnaceEntity, FurnaceKind, FurnaceStore};
 pub use redstone::{RedstoneWireState, WireConnection};
 use redstone::{
-    button_is_powered_with, button_toggle_state_with, is_block_strongly_powered_at,
-    powers_neighbor_with, repeater_back_dir, repeater_front_dir, repeater_info_with,
-    wall_torch_support_offset_and_item_with,
+    button_is_powered_with, button_toggle_state_with, comparator_info_with,
+    is_block_strongly_powered_at, is_redstone_torch_with, observer_front_offset,
+    observer_info_with, powers_neighbor_with, repeater_back_dir, repeater_front_dir,
+    repeater_info_with, wall_torch_support_offset_and_item_with,
 };
 pub(crate) use redstone::{
     floor_dependent_item_with, is_redstone_wire_with, orient_block_on_place_with,
@@ -32,19 +33,17 @@ use rad_core::packet::play::SimpleSlot;
 use rad_core::registry_provider::TagDefinition;
 use serde::{Deserialize, Serialize};
 
+use crate::config::SimulationRules;
 use crate::registries::Version26_3Registries;
 use crate::world::WorldState;
 use crate::world::anvil::{MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 use crate::world::worldgen::DimensionId;
 
 fn is_gravity_block(state: u16, regs: &Version26_3Registries) -> bool {
-    regs.block_by_state(state).is_some_and(|block| {
-        let name = block.name.strip_prefix("minecraft:").unwrap_or(&block.name);
-        matches!(
-            name,
-            "sand" | "red_sand" | "gravel" | "anvil" | "chipped_anvil" | "damaged_anvil"
-        ) || name.ends_with("_concrete_powder")
-    })
+    // Single live implementation (incl. pointed dripstone) via the shared
+    // name rule; the duplicate list that omitted dripstone is gone.
+    regs.block_by_state(state)
+        .is_some_and(|block| fluids_fire_gravity::is_gravity_block_name(&block.name))
 }
 
 fn is_fall_through(state: u16, regs: &Version26_3Registries) -> bool {
@@ -378,19 +377,22 @@ enum FluidKind {
 }
 
 impl FluidKind {
-    const fn tick_delay(self, dim: DimensionId) -> u64 {
+    /// Spread delay from the active [`SimulationRules`] (spec R-A3).
+    fn tick_delay(self, dim: DimensionId, rules: &SimulationRules) -> u64 {
         match (self, dim) {
-            (Self::Water, _) => 5,
-            (Self::Lava, DimensionId::Nether) => 10,
-            (Self::Lava, _) => 30,
+            (Self::Water, _) => rules.fluid_water_tick_delay_ticks,
+            (Self::Lava, DimensionId::Nether) => rules.fluid_lava_nether_tick_delay_ticks,
+            (Self::Lava, _) => rules.fluid_lava_tick_delay_ticks,
         }
     }
 
-    const fn level_step(self, dim: DimensionId) -> u8 {
-        match (self, dim) {
-            (Self::Water, _) | (Self::Lava, DimensionId::Nether) => 1,
-            (Self::Lava, _) => 2,
-        }
+    /// Horizontal level drop per block, via the shared fluid helper.
+    fn level_step(self, dim: DimensionId) -> u8 {
+        let helper = match self {
+            Self::Water => fluids_fire_gravity::FluidKind::Water,
+            Self::Lava => fluids_fire_gravity::FluidKind::Lava,
+        };
+        fluids_fire_gravity::flow_drop_per_block(helper, dim)
     }
 
     const fn max_flow_level(self, dim: DimensionId) -> u8 {
@@ -418,6 +420,20 @@ impl FluidKind {
     }
 }
 
+/// Block name produced by a fluid interaction, if any.
+fn fluid_interaction_block_name(
+    interaction: fluids_fire_gravity::FluidInteraction,
+) -> Option<&'static str> {
+    use fluids_fire_gravity::FluidInteraction;
+    match interaction {
+        FluidInteraction::Obsidian => Some("minecraft:obsidian"),
+        FluidInteraction::Cobblestone => Some("minecraft:cobblestone"),
+        FluidInteraction::Stone => Some("minecraft:stone"),
+        FluidInteraction::Basalt => Some("minecraft:basalt"),
+        FluidInteraction::None => None,
+    }
+}
+
 fn classify_fluid(state: u16, regs: &Version26_3Registries) -> Option<(FluidKind, u8)> {
     if state >= regs.blocks.water.min_state && state <= regs.blocks.water.max_state {
         return Some((
@@ -432,6 +448,12 @@ fn classify_fluid(state: u16, regs: &Version26_3Registries) -> Option<(FluidKind
         return Some((FluidKind::Lava, (state - lava.min_state).min(15) as u8));
     }
     None
+}
+
+/// Whether the balanced overload cap elapsed during this sim step.
+/// `cap_ms == 0` (vanilla profile) never defers work.
+fn sim_overload_exceeded(started: std::time::Instant, cap_ms: u32) -> bool {
+    cap_ms > 0 && started.elapsed().as_millis() >= u128::from(cap_ms)
 }
 
 const MAX_SCHEDULED_PER_TICK: usize = 256;
@@ -562,6 +584,9 @@ pub(crate) enum SimAction {
     PairUpdate,
     LeafDistanceUpdate,
     LeafDecay,
+    ObserverTick,
+    ComparatorTick,
+    TorchTick,
 }
 
 impl SimAction {
@@ -580,6 +605,9 @@ impl SimAction {
             Self::PairUpdate => 10,
             Self::LeafDistanceUpdate => 11,
             Self::LeafDecay => 12,
+            Self::ObserverTick => 13,
+            Self::ComparatorTick => 14,
+            Self::TorchTick => 15,
         }
     }
 
@@ -598,6 +626,9 @@ impl SimAction {
             Self::PairUpdate => "pair_update".to_owned(),
             Self::LeafDistanceUpdate => "leaf_distance_update".to_owned(),
             Self::LeafDecay => "leaf_decay".to_owned(),
+            Self::ObserverTick => "observer_tick".to_owned(),
+            Self::ComparatorTick => "comparator_tick".to_owned(),
+            Self::TorchTick => "torch_tick".to_owned(),
         }
     }
 
@@ -621,6 +652,9 @@ impl SimAction {
             "pair_update" => Some(Self::PairUpdate),
             "leaf_distance_update" => Some(Self::LeafDistanceUpdate),
             "leaf_decay" => Some(Self::LeafDecay),
+            "observer_tick" => Some(Self::ObserverTick),
+            "comparator_tick" => Some(Self::ComparatorTick),
+            "torch_tick" => Some(Self::TorchTick),
             _ => None,
         }
     }
@@ -711,6 +745,27 @@ pub struct WorldSim {
     next_falling_entity_id: i32,
     pending_block_drops: Vec<(DimensionId, i32, i32, i32, i32)>,
     last_tick: u64,
+    /// Active rule catalogue (from `simulation_profile`; balanced default).
+    rules: SimulationRules,
+    /// Registered hopper positions with their transfer cooldown state.
+    hopper_states: HashMap<(DimensionId, i32, i32, i32), mechanics::HopperState>,
+    /// Redstone-torch burnout bookkeeping per torch position.
+    torch_burnout: HashMap<(DimensionId, i32, i32, i32), mechanics::TorchBurnoutState>,
+}
+
+impl WorldSim {
+    /// Applies the rule catalogue for the configured `simulation_profile`.
+    /// Called once at startup (after `sim_queue.json` load) by `ServerState`;
+    /// tests use the balanced default via `WorldSim::default()`.
+    pub fn set_rules(&mut self, rules: SimulationRules) {
+        self.rules = rules;
+    }
+
+    /// Active rule catalogue.
+    #[must_use]
+    pub fn rules(&self) -> SimulationRules {
+        self.rules
+    }
 }
 
 impl WorldSim {
@@ -765,7 +820,7 @@ impl WorldSim {
             let wheat_max = regs.blocks.wheat.max_state;
             if let Some((fluid, level)) = classify_fluid(state, &regs) {
                 self.push(ScheduledEntry {
-                    due_tick: cur_tick.saturating_add(fluid.tick_delay(dim)),
+                    due_tick: cur_tick.saturating_add(fluid.tick_delay(dim, &self.rules)),
                     dim,
                     x: bx,
                     y: by,
@@ -819,9 +874,12 @@ impl WorldSim {
                         }
                     }
                     s if s == fire_state => {
-                        if by > MIN_WORLD_Y && world.get_block_in(dim, bx, by - 1, bz) == 0 {
+                        let below_air =
+                            by > MIN_WORLD_Y && world.get_block_in(dim, bx, by - 1, bz) == 0;
+                        if below_air || (by > MIN_WORLD_Y && self.rules.fire_spread_enabled) {
                             self.push(ScheduledEntry {
-                                due_tick: cur_tick + 3,
+                                due_tick: cur_tick
+                                    + if self.rules.fire_spread_enabled { 1 } else { 3 },
                                 dim,
                                 x: bx,
                                 y: by,
@@ -855,13 +913,57 @@ impl WorldSim {
             }
             if let Some((delay, _, _, _)) = repeater_info_with(state, &regs) {
                 self.push(ScheduledEntry {
-                    due_tick: cur_tick.saturating_add(u64::from(delay) * 2),
+                    due_tick: cur_tick
+                        .saturating_add(u64::from(mechanics::repeater_delay_ticks(delay)) * 2),
                     dim,
                     x: bx,
                     y: by,
                     z: bz,
                     action: SimAction::RepeaterTick,
                 });
+            }
+            // Observer pulses when the changed centre block is the cell it watches.
+            if (bx, by, bz) != (x, y, z)
+                && let Some((facing, _)) = observer_info_with(state, &regs)
+            {
+                let (dx, dy, dz) = observer_front_offset(facing);
+                if (bx + dx, by + dy, bz + dz) == (x, y, z) {
+                    self.push(ScheduledEntry {
+                        due_tick: cur_tick.saturating_add(1),
+                        dim,
+                        x: bx,
+                        y: by,
+                        z: bz,
+                        action: SimAction::ObserverTick,
+                    });
+                }
+            }
+            let manhattan = (bx - x).abs() + (by - y).abs() + (bz - z).abs();
+            if manhattan == 1 && comparator_info_with(state, &regs).is_some() {
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    action: SimAction::ComparatorTick,
+                });
+            }
+            if manhattan <= 1 && is_redstone_torch_with(state, &regs) {
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    action: SimAction::TorchTick,
+                });
+            }
+            if regs
+                .block_by_state(state)
+                .is_some_and(|b| b.name == "minecraft:hopper")
+            {
+                self.hopper_states.entry((dim, bx, by, bz)).or_default();
             }
         }
     }
@@ -1145,6 +1247,12 @@ impl WorldSim {
         let mut updates = Vec::new();
         let mut active_processed = 0usize;
         let mut scanned = 0usize;
+        // Balanced overload cap (SimulationRules::overload_tick_cap_ms):
+        // optional scheduled work past the cap is deferred to the next tick
+        // (tasks stay queued) instead of overrunning the tick budget.
+        let overload_started = std::time::Instant::now();
+        let overload_cap = self.rules.overload_tick_cap_ms;
+        let mut overloaded = false;
 
         while active_processed < MAX_SCHEDULED_PER_TICK && scanned < MAX_SCANNED_PER_TICK {
             let Some(&first_tick) = self.queue.keys().next() else {
@@ -1157,6 +1265,11 @@ impl WorldSim {
                 break;
             };
             while let Some((dim, x, y, z, action)) = bucket.pop_front() {
+                if sim_overload_exceeded(overload_started, overload_cap) {
+                    bucket.push_front((dim, x, y, z, action));
+                    overloaded = true;
+                    break;
+                }
                 scanned += 1;
                 if !area.contains_block(dim, x, z) {
                     let chunk_key = (dim, x.div_euclid(16), z.div_euclid(16));
@@ -1237,13 +1350,28 @@ impl WorldSim {
                         }
                     }
                     SimAction::FireExtinguish => {
-                        let fire_state = world.registries().blocks.fire.default_state;
-                        if world.get_block_in(dim, x, y, z) == fire_state
-                            && (y <= MIN_WORLD_Y || world.get_block_in(dim, x, y - 1, z) == 0)
-                            && world.set_block_in(dim, x, y, z, 0)
-                        {
-                            updates.push((dim, x, y, z, 0));
-                        }
+                        self.step_fire_tick(world, dim, x, y, z, cur_tick, &mut updates);
+                    }
+                    SimAction::ObserverTick => {
+                        updates.extend(
+                            self.tick_observer_in(world, dim, x, y, z, cur_tick)
+                                .into_iter()
+                                .map(|(bx, by, bz, s)| (dim, bx, by, bz, s)),
+                        );
+                    }
+                    SimAction::ComparatorTick => {
+                        updates.extend(
+                            self.refresh_comparator_in(world, dim, x, y, z)
+                                .into_iter()
+                                .map(|(bx, by, bz, s)| (dim, bx, by, bz, s)),
+                        );
+                    }
+                    SimAction::TorchTick => {
+                        updates.extend(
+                            self.refresh_redstone_torch_in(world, dim, x, y, z, cur_tick, true)
+                                .into_iter()
+                                .map(|(bx, by, bz, s)| (dim, bx, by, bz, s)),
+                        );
                     }
                     SimAction::WireSupportCheck => {
                         let regs = std::sync::Arc::clone(world.registries());
@@ -1309,19 +1437,29 @@ impl WorldSim {
                     SimAction::RepeaterTick => {
                         let regs = std::sync::Arc::clone(world.registries());
                         let state = world.get_block_in(dim, x, y, z);
-                        if let Some((_delay, facing, _locked, powered)) =
+                        if let Some((_delay, facing, locked, powered)) =
                             repeater_info_with(state, &regs)
                         {
+                            let side_locked = redstone::repeater_side_locked_at(
+                                world, dim, x, y, z, facing, &regs,
+                            );
                             let (bdx, bdz) = repeater_back_dir(facing);
                             let (bx, bz) = (x + bdx, z + bdz);
                             let back = world.get_block_in(dim, bx, y, bz);
-                            let should_power = powers_neighbor_with(back, -bdx, 0, -bdz, &regs)
+                            let back_powers = powers_neighbor_with(back, -bdx, 0, -bdz, &regs)
                                 || RedstoneWireState::from_state_id_with(back, &regs)
                                     .is_some_and(|w| w.power > 0)
                                 || is_block_strongly_powered_at(world, dim, bx, y, bz, &regs);
-                            if should_power != powered {
-                                let next = if should_power { state - 1 } else { state + 1 };
-                                if world.set_block_in(dim, x, y, z, next) {
+                            // Side-locked repeaters hold their output.
+                            let should_power = if side_locked { powered } else { back_powers };
+                            if should_power != powered || side_locked != locked {
+                                let next = redstone::repeater_with_state(
+                                    state,
+                                    &regs,
+                                    Some(should_power),
+                                    Some(side_locked),
+                                );
+                                if next != state && world.set_block_in(dim, x, y, z, next) {
                                     updates.push((dim, x, y, z, next));
                                     let (fdx, fdz) = repeater_front_dir(facing);
                                     updates.extend(
@@ -1446,6 +1584,9 @@ impl WorldSim {
             if !bucket.is_empty() {
                 self.queue.insert(first_tick, bucket);
             }
+            if overloaded {
+                break;
+            }
         }
         updates
     }
@@ -1453,6 +1594,92 @@ impl WorldSim {
     /// Takes item drops produced when support-dependent blocks break.
     pub fn take_support_drops(&mut self) -> Vec<(DimensionId, i32, i32, i32, i32)> {
         std::mem::take(&mut self.pending_block_drops)
+    }
+
+    /// Whether any hopper is currently registered for transfer ticking.
+    #[must_use]
+    pub fn has_hoppers(&self) -> bool {
+        !self.hopper_states.is_empty()
+    }
+
+    /// Advances every registered hopper (seen via `on_block_changed_in`) by
+    /// one tick against the chest-container store: moves one item from the
+    /// chest above into the chest below, honouring the 8-tick hopper
+    /// cooldown and redstone locking (strongly powered hoppers skip).
+    /// Returns the number of transfers.
+    ///
+    /// Called from the net tick loop (world -> sim -> containers lock
+    /// order). Item components are not carried (the chest store tracks
+    /// them separately); merges match on item id + free count only.
+    pub fn tick_hoppers(
+        &mut self,
+        world: &mut WorldState,
+        containers: &mut crate::world::containers::ContainerStore,
+    ) -> usize {
+        let regs = std::sync::Arc::clone(world.registries());
+        let mut transfers = 0usize;
+        let positions: Vec<(DimensionId, i32, i32, i32)> =
+            self.hopper_states.keys().copied().collect();
+        for (dim, x, y, z) in positions {
+            if !regs
+                .block_by_state(world.get_block_in(dim, x, y, z))
+                .is_some_and(|b| b.name == "minecraft:hopper")
+            {
+                self.hopper_states.remove(&(dim, x, y, z));
+                continue;
+            }
+            if is_block_strongly_powered_at(world, dim, x, y, z, &regs) {
+                continue;
+            }
+            let Some(item_id) = containers
+                .get_chest_mut_in(dim, x, y + 1, z)
+                .and_then(|slots| slots.iter().find(|s| s.count > 0).map(|s| s.item_id))
+            else {
+                continue;
+            };
+            let dest_has_room =
+                containers
+                    .get_chest_mut_in(dim, x, y - 1, z)
+                    .is_some_and(|slots| {
+                        slots
+                            .iter()
+                            .any(|s| s.count <= 0 || (s.item_id == item_id && s.count < 64))
+                    });
+            if !dest_has_room {
+                continue;
+            }
+            let Some(state) = self.hopper_states.get_mut(&(dim, x, y, z)) else {
+                continue;
+            };
+            if !state.tick_transfer() {
+                continue;
+            }
+            if let Some(slots) = containers.get_chest_mut_in(dim, x, y + 1, z) {
+                for slot in slots.iter_mut() {
+                    if slot.count > 0 {
+                        slot.count -= 1;
+                        break;
+                    }
+                }
+            }
+            if let Some(slots) = containers.get_chest_mut_in(dim, x, y - 1, z) {
+                let placed = slots
+                    .iter_mut()
+                    .find(|s| s.item_id == item_id && s.count > 0 && s.count < 64);
+                match placed {
+                    Some(slot) => slot.count += 1,
+                    None => {
+                        if let Some(slot) = slots.iter_mut().find(|s| s.count <= 0) {
+                            slot.item_id = item_id;
+                            slot.count = 1;
+                        }
+                    }
+                }
+            }
+            containers.mark_dirty();
+            transfers += 1;
+        }
+        transfers
     }
 
     /// Advances all active falling-block entities by one tick, handling gravity, water hardening, and landing.
@@ -1549,6 +1776,99 @@ impl WorldSim {
         (block_updates, removed_ids)
     }
 
+    /// One fire tick: extinguish when unsupported (both profiles); in the
+    /// vanilla profile (`fire_spread_enabled`) also age via the shared
+    /// `step_fire` helper, burn out at max age, and ignite one deterministic
+    /// flammable neighbour on spread. `doFireTick`/rain are not plumbed into
+    /// the sim scheduler yet, so the helper is called with them enabled/dry
+    /// (tracked gap).
+    #[allow(clippy::too_many_arguments)]
+    fn step_fire_tick(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+        cur_tick: u64,
+        updates: &mut Vec<(DimensionId, i32, i32, i32, u16)>,
+    ) {
+        let regs = std::sync::Arc::clone(world.registries());
+        let air = regs.blocks.air.default_state;
+        let cur = world.get_block_in(dim, x, y, z);
+        let is_fire = regs
+            .block_by_state(cur)
+            .is_some_and(|b| b.name == "minecraft:fire");
+        if !is_fire {
+            return;
+        }
+        let unsupported =
+            y <= MIN_WORLD_Y || regs.is_air_state(world.get_block_in(dim, x, y - 1, z));
+        if unsupported {
+            if world.set_block_in(dim, x, y, z, air) {
+                updates.push((dim, x, y, z, air));
+            }
+            return;
+        }
+        if !self.rules.fire_spread_enabled {
+            return;
+        }
+        let age: u8 = regs
+            .state_property(cur, "age")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let flammable_at = |world: &mut WorldState, nx: i32, ny: i32, nz: i32| {
+            regs.block_by_state(world.get_block_in(dim, nx, ny, nz))
+                .is_some_and(|b| fluids_fire_gravity::is_flammable_block_name(&b.name))
+        };
+        let has_flammable = NEIGHBOR_OFFSETS
+            .iter()
+            .any(|&(dx, dy, dz)| flammable_at(world, x + dx, y + dy, z + dz));
+        match fluids_fire_gravity::step_fire(age, true, has_flammable, false) {
+            fluids_fire_gravity::FireOutcome::BurnOut => {
+                if world.set_block_in(dim, x, y, z, air) {
+                    updates.push((dim, x, y, z, air));
+                    self.on_block_changed_in(world, dim, x, y, z, cur_tick);
+                }
+            }
+            outcome => {
+                let (new_age, spread) = match outcome {
+                    fluids_fire_gravity::FireOutcome::Keep(new_age) => (new_age, false),
+                    fluids_fire_gravity::FireOutcome::Spread(new_age) => (new_age, true),
+                    fluids_fire_gravity::FireOutcome::BurnOut => unreachable!(),
+                };
+                if let Some(next) =
+                    regs.state_with_properties(cur, &[("age", &new_age.to_string())])
+                    && next != cur
+                    && world.set_block_in(dim, x, y, z, next)
+                {
+                    updates.push((dim, x, y, z, next));
+                }
+                self.push(ScheduledEntry {
+                    due_tick: cur_tick.saturating_add(1),
+                    dim,
+                    x,
+                    y,
+                    z,
+                    action: SimAction::FireExtinguish,
+                });
+                if spread {
+                    for (dx, dy, dz) in NEIGHBOR_OFFSETS {
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        if flammable_at(world, nx, ny, nz) {
+                            let fire = regs.blocks.fire.default_state;
+                            if world.set_block_in(dim, nx, ny, nz, fire) {
+                                updates.push((dim, nx, ny, nz, fire));
+                                self.on_block_changed_in(world, dim, nx, ny, nz, cur_tick);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_fluid_spread(
         &mut self,
@@ -1566,7 +1886,7 @@ impl WorldSim {
             return;
         };
 
-        let delay = fluid.tick_delay(dim);
+        let delay = fluid.tick_delay(dim, &self.rules);
         let step = fluid.level_step(dim);
         let max_level = fluid.max_flow_level(dim);
         let horiz = [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)];
@@ -1589,12 +1909,16 @@ impl WorldSim {
                 }
             }
 
-            if fluid == FluidKind::Water && water_sources >= 2 {
+            if fluid == FluidKind::Water {
                 let below = world.get_block_in(dim, x, y - 1, z);
                 let below_supports_source = !regs.is_air_state(below)
                     && classify_fluid(below, &regs)
                         .is_none_or(|(k, l)| k == FluidKind::Water && l == 0);
-                if below_supports_source
+                if self.rules.infinite_water_enabled
+                    && fluids_fire_gravity::forms_infinite_water_source(
+                        water_sources,
+                        below_supports_source,
+                    )
                     && let Some(src) = fluid.state_for_level(0, &regs)
                     && world.set_block_in(dim, x, y, z, src)
                 {
@@ -1644,6 +1968,48 @@ impl WorldSim {
         // Flow downward.
         if y > MIN_WORLD_Y {
             let below = world.get_block_in(dim, x, y - 1, z);
+            if self.rules.fluid_interactions_full && fluid == FluidKind::Lava {
+                let name_at = |state: u16| regs.block_by_state(state).map(|b| b.name.clone());
+                // Basalt: lava flowing over soul soil next to blue ice.
+                if name_at(below).as_deref() == Some("minecraft:soul_soil") {
+                    let near_blue_ice = horiz.iter().any(|&(nx, nz)| {
+                        [y, y - 1].iter().any(|&ny| {
+                            name_at(world.get_block_in(dim, nx, ny, nz)).as_deref()
+                                == Some("minecraft:blue_ice")
+                        })
+                    });
+                    if fluids_fire_gravity::resolve_fluid_interaction(
+                        level == 0,
+                        false,
+                        false,
+                        near_blue_ice,
+                    ) == fluids_fire_gravity::FluidInteraction::Basalt
+                        && let Some(basalt) = regs.block_by_name("minecraft:basalt")
+                        && world.set_block_in(dim, x, y, z, basalt.default_state)
+                    {
+                        updates.push((dim, x, y, z, basalt.default_state));
+                        self.on_block_changed_in(world, dim, x, y, z, cur_tick);
+                        return;
+                    }
+                }
+                // Lava flowing/falling into water below (stone when falling).
+                if let Some((FluidKind::Water, _)) = classify_fluid(below, &regs) {
+                    let interaction = fluids_fire_gravity::resolve_fluid_interaction(
+                        level == 0,
+                        level >= 8,
+                        true,
+                        false,
+                    );
+                    if let Some(block) = fluid_interaction_block_name(interaction)
+                        .and_then(|name| regs.block_by_name(name))
+                        && world.set_block_in(dim, x, y - 1, z, block.default_state)
+                    {
+                        updates.push((dim, x, y - 1, z, block.default_state));
+                        self.on_block_changed_in(world, dim, x, y - 1, z, cur_tick);
+                    }
+                    return;
+                }
+            }
             if fluid == FluidKind::Water
                 && let Some((FluidKind::Lava, lava_lvl)) = classify_fluid(below, &regs)
             {
@@ -1692,11 +2058,14 @@ impl WorldSim {
                 if fluid == FluidKind::Water
                     && let Some((FluidKind::Lava, lava_lvl)) = classify_fluid(target, &regs)
                 {
-                    let hardened = if lava_lvl == 0 {
-                        regs.block_by_name("minecraft:obsidian")
-                    } else {
-                        regs.block_by_name("minecraft:cobblestone")
-                    };
+                    let interaction = fluids_fire_gravity::resolve_fluid_interaction(
+                        lava_lvl == 0,
+                        false,
+                        true,
+                        false,
+                    );
+                    let hardened = fluid_interaction_block_name(interaction)
+                        .and_then(|name| regs.block_by_name(name));
                     if let Some(b) = hardened
                         && world.set_block_in(dim, nx, y, nz, b.default_state)
                     {
@@ -1707,10 +2076,25 @@ impl WorldSim {
                 }
                 if fluid == FluidKind::Lava
                     && let Some((FluidKind::Water, _)) = classify_fluid(target, &regs)
-                    && let Some(cobble) = regs.block_by_name("minecraft:cobblestone")
                 {
-                    if world.set_block_in(dim, nx, y, nz, cobble.default_state) {
-                        updates.push((dim, nx, y, nz, cobble.default_state));
+                    // Vanilla: source lava meeting water forms obsidian;
+                    // balanced keeps the historical always-cobblestone subset.
+                    let hardened_name = if self.rules.fluid_interactions_full {
+                        fluid_interaction_block_name(
+                            fluids_fire_gravity::resolve_fluid_interaction(
+                                level == 0,
+                                false,
+                                true,
+                                false,
+                            ),
+                        )
+                    } else {
+                        Some("minecraft:cobblestone")
+                    };
+                    if let Some(block) = hardened_name.and_then(|name| regs.block_by_name(name))
+                        && world.set_block_in(dim, nx, y, nz, block.default_state)
+                    {
+                        updates.push((dim, nx, y, nz, block.default_state));
                         self.on_block_changed_in(world, dim, nx, y, nz, cur_tick);
                     }
                     continue;
@@ -1871,5 +2255,151 @@ mod tests {
             tag_contains(&tags, "minecraft:missing", "minecraft:dirt"),
             None
         );
+    }
+
+    fn synthetic_world() -> (WorldState, std::sync::Arc<Version26_3Registries>) {
+        let regs = std::sync::Arc::new(
+            Version26_3Registries::from_provider(
+                std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .expect("synthetic registries"),
+        );
+        (
+            WorldState::new_with_registries(None, std::sync::Arc::clone(&regs)),
+            regs,
+        )
+    }
+
+    fn synthetic_block(regs: &Version26_3Registries, name: &str) -> u16 {
+        regs.block_by_name(name)
+            .unwrap_or_else(|| panic!("missing synthetic block {name}"))
+            .default_state
+    }
+
+    #[test]
+    fn gravity_sand_falls_and_lands_on_bedrock() {
+        let (mut world, regs) = synthetic_world();
+        let mut sim = WorldSim::default();
+        let dim = DimensionId::Overworld;
+        let bedrock = synthetic_block(&regs, "minecraft:bedrock");
+        let sand = synthetic_block(&regs, "minecraft:sand");
+        assert!(world.set_block_in(dim, 2, 63, 2, bedrock));
+        assert!(world.set_block_in(dim, 2, 66, 2, sand));
+        sim.on_block_changed_in(&mut world, dim, 2, 66, 2, 0);
+        for tick in 1..=20u64 {
+            sim.step(&mut world, tick);
+            sim.tick_falling_blocks(&mut world, tick);
+        }
+        assert_eq!(
+            world.get_block_in(dim, 2, 64, 2),
+            sand,
+            "sand lands at y=64"
+        );
+        assert_eq!(world.get_block_in(dim, 2, 65, 2), 0);
+        assert_eq!(world.get_block_in(dim, 2, 66, 2), 0);
+        assert!(sim.falling_blocks.is_empty());
+    }
+
+    #[test]
+    fn fluid_spread_one_step_down_then_sideways() {
+        let (mut world, regs) = synthetic_world();
+        let mut sim = WorldSim::default();
+        let dim = DimensionId::Overworld;
+        let bedrock = synthetic_block(&regs, "minecraft:bedrock");
+        let water = regs.block_by_name("minecraft:water").unwrap();
+        for x in 3..=8 {
+            assert!(world.set_block_in(dim, x, 63, 5, bedrock));
+        }
+        assert!(world.set_block_in(dim, 5, 65, 5, water.min_state)); // source
+        sim.on_block_changed_in(&mut world, dim, 5, 65, 5, 0);
+        // Water delay is 5 ticks: falls to y=64 as a falling column (level 8).
+        for tick in 1..=5u64 {
+            sim.step(&mut world, tick);
+        }
+        assert_eq!(
+            world.get_block_in(dim, 5, 64, 5),
+            water.min_state + 8,
+            "falling water level 8 below the source"
+        );
+        // Level-1 spread to the east neighbour after another delay period.
+        for tick in 6..=10u64 {
+            sim.step(&mut world, tick);
+        }
+        assert_eq!(
+            world.get_block_in(dim, 6, 64, 5),
+            water.min_state + 1,
+            "one horizontal spread step is level 1"
+        );
+        assert_eq!(world.get_block_in(dim, 8, 64, 5), 0, "spread stays bounded");
+    }
+
+    #[test]
+    fn fire_supported_persists_in_vanilla_but_unsupported_extinguishes() {
+        use crate::config::{SimulationProfile, SimulationRules};
+        let fire = |regs: &Version26_3Registries| synthetic_block(regs, "minecraft:fire");
+        let planks = |regs: &Version26_3Registries| synthetic_block(regs, "minecraft:oak_planks");
+
+        // Vanilla profile, supported fire on planks: not extinguished.
+        let (mut world, regs) = synthetic_world();
+        let mut sim = WorldSim::default();
+        sim.set_rules(SimulationRules::for_profile(SimulationProfile::Vanilla));
+        let dim = DimensionId::Overworld;
+        assert!(world.set_block_in(dim, 0, 64, 0, planks(&regs)));
+        assert!(world.set_block_in(dim, 0, 65, 0, fire(&regs)));
+        sim.on_block_changed_in(&mut world, dim, 0, 65, 0, 0);
+        for tick in 1..=6u64 {
+            sim.step(&mut world, tick);
+        }
+        assert_eq!(
+            world.get_block_in(dim, 0, 65, 0),
+            fire(&regs),
+            "supported fire survives in vanilla profile"
+        );
+
+        // Balanced default: unsupported fire (air below) still extinguishes.
+        let (mut world, regs) = synthetic_world();
+        let mut sim = WorldSim::default();
+        assert!(world.set_block_in(dim, 0, 65, 0, fire(&regs)));
+        sim.on_block_changed_in(&mut world, dim, 0, 65, 0, 0);
+        for tick in 1..=6u64 {
+            sim.step(&mut world, tick);
+        }
+        assert_eq!(world.get_block_in(dim, 0, 65, 0), 0);
+    }
+
+    #[test]
+    fn overload_cap_and_rule_consistency() {
+        // cap 0 (vanilla) never defers; a huge cap does not defer instantly.
+        assert!(!sim_overload_exceeded(std::time::Instant::now(), 0));
+        assert!(!sim_overload_exceeded(std::time::Instant::now(), u32::MAX));
+        assert_eq!(
+            SimulationRules::default().piston_push_limit,
+            mechanics::PISTON_PUSH_LIMIT
+        );
+        assert_eq!(
+            SimulationRules::for_profile(crate::config::SimulationProfile::Vanilla)
+                .piston_push_limit,
+            mechanics::PISTON_PUSH_LIMIT
+        );
+        // Fluid delays consumed from rules match the historical defaults.
+        let rules = SimulationRules::default();
+        assert_eq!(
+            FluidKind::Water.tick_delay(DimensionId::Overworld, &rules),
+            5
+        );
+        assert_eq!(
+            FluidKind::Lava.tick_delay(DimensionId::Overworld, &rules),
+            30
+        );
+        assert_eq!(FluidKind::Lava.tick_delay(DimensionId::Nether, &rules), 10);
+        // New scheduled actions roundtrip through sim_queue persistence tags.
+        for action in [
+            SimAction::ObserverTick,
+            SimAction::ComparatorTick,
+            SimAction::TorchTick,
+        ] {
+            assert_eq!(SimAction::decode_tag(&action.encode_tag()), Some(action));
+        }
     }
 }

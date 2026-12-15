@@ -1,4 +1,8 @@
-//! Vanilla fluid flow/interactions, fire spread/burnout, and gravity-affected `FallingBlockEntity`.
+//! Vanilla fluid flow/interactions, fire spread/burnout, and gravity block
+//! recognition. Consumed live by `super::WorldSim` (`step_fluid_spread`,
+//! fire tick, `is_gravity_block`). The former duplicate
+//! `FallingBlockEntity` here was deleted: the live entity lives in
+//! `super::WorldSim::falling_blocks`.
 
 use crate::world::worldgen::DimensionId;
 
@@ -102,30 +106,22 @@ pub fn is_gravity_block_name(name: &str) -> bool {
     ) || bare.ends_with("_concrete_powder")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FallingBlockEntity {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub vy: f64,
-    pub block_id: u16,
-    pub fall_distance: f32,
-}
-
-impl FallingBlockEntity {
-    /// Advances 1 tick (20 TPS) of gravity; returns `true` when landing on a solid block.
-    pub fn step_tick(&mut self, is_solid_below: bool) -> bool {
-        if is_solid_below && self.vy <= 0.0 {
-            self.vy = 0.0;
-            return true;
-        }
-        self.vy = (self.vy - 0.04) * 0.98;
-        self.y += self.vy;
-        if self.vy < 0.0 {
-            self.fall_distance += (-self.vy) as f32;
-        }
-        false
-    }
+/// Returns `true` if `name` is a commonly flammable block for fire-spread
+/// basics. This is a deliberately small deterministic subset (wood, leaves,
+/// wool, carpets, paper/bookshelf/hay); vanilla uses a per-block
+/// flammability table plus random ignition odds, tracked as a gap.
+#[must_use]
+pub fn is_flammable_block_name(name: &str) -> bool {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        bare,
+        "bookshelf" | "hay_block" | "paper" | "scaffolding" | "dried_kelp_block" | "tnt"
+    ) || bare.ends_with("_planks")
+        || bare.ends_with("_log")
+        || bare.ends_with("_wood")
+        || bare.ends_with("_leaves")
+        || bare.ends_with("_wool")
+        || bare.ends_with("_carpet")
 }
 
 #[cfg(test)]
@@ -175,21 +171,16 @@ mod tests {
     }
 
     #[test]
-    fn falling_block_entity_gravity_and_landing() {
+    fn gravity_block_names_and_flammability() {
         assert!(is_gravity_block_name("minecraft:sand"));
         assert!(is_gravity_block_name("minecraft:red_concrete_powder"));
+        assert!(is_gravity_block_name("minecraft:pointed_dripstone"));
         assert!(!is_gravity_block_name("minecraft:stone"));
 
-        let mut sand = FallingBlockEntity {
-            x: 0.5,
-            y: 70.0,
-            z: 0.5,
-            vy: 0.0,
-            block_id: 6,
-            fall_distance: 0.0,
-        };
-        assert!(!sand.step_tick(false));
-        assert!(sand.y < 70.0);
-        assert!(sand.step_tick(true));
+        assert!(is_flammable_block_name("minecraft:oak_planks"));
+        assert!(is_flammable_block_name("oak_log"));
+        assert!(is_flammable_block_name("minecraft:white_wool"));
+        assert!(!is_flammable_block_name("minecraft:stone"));
+        assert!(!is_flammable_block_name("minecraft:fire"));
     }
 }
