@@ -375,3 +375,101 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release edit "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --draft=false
+
+  docker:
+    name: Docker images (${{ matrix.arch }})
+    needs: [build]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write # GHCR push with GITHUB_TOKEN
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners per architecture (no QEMU emulation of the Rust
+          # build): the Dockerfile builder stage compiles for TARGETARCH with
+          # static musl, and `docker-manifest` below merges the per-arch
+          # images into multi-arch tags. See ./Dockerfile.
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push radbyte-server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: server
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/radbyte0/radbyte-server:${{ github.ref_name }}-${{ matrix.arch }}
+      - name: Build and push radbyte-proxy image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: proxy
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/radbyte0/radbyte-proxy:${{ github.ref_name }}-${{ matrix.arch }}
+      - name: Build and push radbyte-limbo image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: limbo
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/radbyte0/radbyte-limbo:${{ github.ref_name }}-${{ matrix.arch }}
+
+  docker-manifest:
+    name: Docker multi-arch manifests (GHCR)
+    needs: [docker]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write # GHCR multi-arch manifest creation with GITHUB_TOKEN
+    timeout-minutes: 10
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch manifests for server, proxy and limbo
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          for image in radbyte-server radbyte-proxy radbyte-limbo; do
+            docker buildx imagetools create \
+              -t "ghcr.io/radbyte0/${image}:${tag}" \
+              "ghcr.io/radbyte0/${image}:${tag}-amd64" \
+              "ghcr.io/radbyte0/${image}:${tag}-arm64"
+            # `latest` moves only for non-prerelease tags (no '-' in the tag).
+            if [[ "${tag}" != *-* ]]; then
+              docker buildx imagetools create \
+                -t "ghcr.io/radbyte0/${image}:latest" \
+                "ghcr.io/radbyte0/${image}:${tag}-amd64" \
+                "ghcr.io/radbyte0/${image}:${tag}-arm64"
+            fi
+          done
