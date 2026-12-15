@@ -19,8 +19,8 @@ use flate2::write::ZlibEncoder;
 use rad_core::packet::play::{HeightmapEntry, LevelChunkWithLight};
 use rad_core::types::{Encode, VarInt};
 
-use crate::world::OVERWORLD_SECTIONS;
-use crate::world::worldgen::DimensionId;
+use crate::worldgen::DimensionId;
+use crate::worldgen::OVERWORLD_SECTIONS;
 
 /// Minimum world Y coordinate in standard Overworld.
 pub const MIN_WORLD_Y: i32 = -64;
@@ -707,7 +707,7 @@ impl ChunkColumn {
     /// the range checks and per-call revision bumps of [`Self::set_block`]
     /// (dirty is still marked; `vanilla_light` is already `None` on
     /// generated columns).
-    pub(crate) fn set_block_generated(&mut self, x: usize, y: i32, z: usize, state_id: u16) {
+    pub fn set_block_generated(&mut self, x: usize, y: i32, z: usize, state_id: u16) {
         let sec_idx = ((y - MIN_WORLD_Y) / 16) as usize;
         let local_y = ((y - MIN_WORLD_Y) % 16) as usize;
         if let Some(sec) = self.sections.get_mut(sec_idx) {
@@ -2227,7 +2227,7 @@ mod biome_tests {
 
     #[test]
     fn rad1_storage_roundtrips_biomes() {
-        let provider = crate::registries::synthetic_26_3_test_provider();
+        let provider = crate::test_support::synthetic_26_3_test_provider();
         let mut column = ChunkColumn::flat();
         column.set_biome_column(3, 4, 7);
         let compressed = column.encode_storage_bytes().unwrap();
@@ -2273,7 +2273,7 @@ mod biome_tests {
         assert_eq!(ChunkColumn::section_range_for(-64, 384), 0..24);
         assert_eq!(ChunkColumn::section_range_for(0, 256), 4..20);
 
-        let provider = crate::registries::synthetic_26_3_test_provider();
+        let provider = crate::test_support::synthetic_26_3_test_provider();
         let tables = LightTables::from_provider(&provider);
         // Boundary-distinct column: solid container section 3 (below the
         // 4..20 window), air elsewhere, plus marker blocks that pin the
@@ -2364,7 +2364,7 @@ mod packet_cache_tests {
     const TABLES_ID: usize = 0xCA11;
 
     fn tables() -> LightTables {
-        let provider = crate::registries::synthetic_26_3_test_provider();
+        let provider = crate::test_support::synthetic_26_3_test_provider();
         LightTables::from_provider(&provider)
     }
 
@@ -2816,7 +2816,7 @@ mod fuzz_regression_tests {
 
     #[test]
     fn fuzz_regression_decode_storage_bytes_checked_with_no_panic() {
-        let provider = crate::registries::synthetic_26_3_test_provider();
+        let provider = crate::test_support::synthetic_26_3_test_provider();
         let mut column = ChunkColumn::flat();
         assert!(column.set_block(3, 64, 4, 1));
         let valid_compressed = column.encode_storage_bytes().unwrap();

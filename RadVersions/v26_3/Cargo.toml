@@ -23,6 +23,7 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 radon-abi = { path = "../../RadON/abi" }
 rad-core = { path = "../../RadCore", default-features = false, features = ["updater"] }
+rad-world = { path = "../../RadWorld" }
 rad-version = { path = "../common", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }

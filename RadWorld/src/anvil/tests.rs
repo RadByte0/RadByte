@@ -18,7 +18,7 @@ fn anvil_mca_and_chunk_mutation_roundtrip() {
     assert_eq!(chunk.get_block(3, 64, 4), 1);
     assert!(chunk.dirty);
 
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let pkt = chunk.to_packet_with(0, 0, &provider);
     assert!(!pkt.data.is_empty());
 
@@ -42,7 +42,7 @@ fn direct_palette_encoding_handles_over_256_distinct_states() {
         assert!(chunk.set_block(x, y, z, i + 1));
     }
     // Verify storage roundtrip preserves all 300 states
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let encoded = chunk.encode_storage_bytes().unwrap();
     let decoded = ChunkColumn::decode_storage_bytes_checked_with(&encoded, &provider).unwrap();
     for i in 0..300u16 {
@@ -111,7 +111,7 @@ fn vanilla_mca_nbt_chunk_imports_sections_and_palette() {
     let _ = std::fs::remove_dir_all(&dir);
     AnvilRegion::write_chunk_payload(&dir, 0, 0, &compressed).unwrap();
 
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let payload = AnvilRegion::read_chunk_payload(&dir, 0, 0).unwrap();
     let decoded = ChunkColumn::decode_storage_bytes_checked_with(&payload, &provider).unwrap();
     assert_eq!(
@@ -166,7 +166,7 @@ fn vanilla_nbt_chunk_rejects_unknown_block_name_instead_of_stone() {
     enc.write_all(&nbt_buf).unwrap();
     let compressed = enc.finish().unwrap();
 
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     assert!(
         ChunkColumn::decode_storage_bytes_checked_with(&compressed, &provider).is_err(),
         "unknown vanilla block name must be rejected rather than silently mapped to stone"
@@ -224,7 +224,7 @@ fn vanilla_import_preserves_properties_metadata_biomes_and_separates_rad1() {
     assert_eq!(detect_storage_format(&nbt_buf), StorageFormat::VanillaAnvil);
     assert_eq!(detect_storage_format(b"RAD1\x00"), StorageFormat::Rad1);
 
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let imported =
         ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&nbt_buf, &provider)
             .unwrap();
@@ -248,7 +248,7 @@ fn dynamic_block_and_sky_lighting_propagate_from_torch() {
     // The synthetic provider has no torch block; fire emits 15 and is
     // transparent, so it stands in as the light source (levels shift
     // by +1 vs a 14-emission torch: 15/14/13).
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let fire = provider
         .block_by_name("minecraft:fire")
         .unwrap()
@@ -284,7 +284,7 @@ fn dynamic_block_and_sky_lighting_propagate_from_torch() {
 fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     // Synthetic-provider blocks stand in for the removed mc777
     // tables: bedrock (palette), wheat, redstone_wire, chest, lever.
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let bedrock_state = provider
         .block_by_name("minecraft:bedrock")
         .unwrap()
@@ -547,7 +547,7 @@ fn vanilla_import_tracks_unmapped_properties_without_panicking() {
     let mut nbt_buf = BytesMut::new();
     encode_named_nbt("", &NbtTag::Compound(root), &mut nbt_buf).unwrap();
 
-    let provider = crate::registries::synthetic_26_3_test_provider();
+    let provider = crate::test_support::synthetic_26_3_test_provider();
     let imported =
         ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&nbt_buf, &provider)
             .unwrap();

@@ -1811,6 +1811,7 @@ dependencies = [
  "parking_lot",
  "rad-core",
  "rad-version",
+ "rad-world",
  "radon-abi",
  "rayon",
  "reqwest",
@@ -1825,6 +1826,19 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasmtime",
+]
+
+[[package]]
+name = "rad-world"
+version = "0.17.3"
+dependencies = [
+ "bytes",
+ "flate2",
+ "rad-core",
+ "rad-version",
+ "rustc-hash",
+ "serde",
+ "tracing",
 ]
 
 [[package]]

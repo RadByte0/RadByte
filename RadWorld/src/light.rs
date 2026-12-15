@@ -20,8 +20,8 @@ use std::collections::{HashMap, VecDeque};
 
 use rad_core::packet::play::LevelChunkWithLight;
 
-use crate::world::anvil::{ChunkColumn, VanillaChunkLight};
-use crate::world::anvil::{MAX_WORLD_Y, MIN_WORLD_Y};
+use crate::anvil::{ChunkColumn, VanillaChunkLight};
+use crate::anvil::{MAX_WORLD_Y, MIN_WORLD_Y};
 
 pub const DEFAULT_RANDOM_TICK_SPEED: u32 = 3;
 
@@ -1135,7 +1135,7 @@ mod tests {
     // Synthetic states: 0 = air (opacity 0), 1 = opaque stone (opacity 15),
     // 2 = emitter (opacity 0, emission 15). No registries involved.
 
-    use crate::world::anvil::ChunkSection;
+    use crate::anvil::ChunkSection;
 
     fn test_opacity(state: u16) -> u8 {
         match state {
