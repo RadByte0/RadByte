@@ -187,6 +187,58 @@ pub fn craft_stonecutter(
     })
 }
 
+/// Grindstone: combines two damaged copies of the same item into one with
+/// summed remaining durability (+12% bonus, same rule as the anvil combine),
+/// and strips prior-work (`repair_cost`). Enchantment removal is not
+/// observable yet: `ItemComponentPatch` carries no enchantments component
+/// (RadCore-owned), so the XP reward is `0` until that lands.
+#[must_use]
+pub fn grindstone_combine(
+    left: SimpleSlot,
+    left_comp: &ItemComponentPatch,
+    right: SimpleSlot,
+    right_comp: &ItemComponentPatch,
+    max_durability: Option<i32>,
+) -> Option<(SimpleSlot, ItemComponentPatch)> {
+    if left.count <= 0 || right.count <= 0 || left.item_id != right.item_id || left.item_id <= 0 {
+        return None;
+    }
+    let max_dmg = max_durability.or(left_comp.max_damage).unwrap_or(0);
+    if max_dmg <= 0 {
+        return None;
+    }
+    let left_dmg = left_comp.damage.unwrap_or(0).max(0);
+    let right_dmg = right_comp.damage.unwrap_or(0).max(0);
+    if left_dmg == 0 && right_dmg == 0 {
+        return None;
+    }
+    let combined_rem =
+        ((max_dmg - left_dmg).max(0) + (max_dmg - right_dmg).max(0) + (max_dmg * 12) / 100)
+            .min(max_dmg);
+    let mut out_comp = left_comp.clone();
+    let new_dmg = (max_dmg - combined_rem).max(0);
+    out_comp.damage = if new_dmg == 0 { None } else { Some(new_dmg) };
+    out_comp.max_damage = Some(max_dmg);
+    out_comp.repair_cost = None;
+    Some((
+        SimpleSlot {
+            count: 1,
+            item_id: left.item_id,
+        },
+        out_comp,
+    ))
+}
+
+/// Grindstone disenchant of a single item: resets prior-work cost. Returns
+/// the updated components and XP levels awarded (`0` until enchantments are
+/// representable in `ItemComponentPatch`).
+#[must_use]
+pub fn grindstone_disenchant(comp: &ItemComponentPatch) -> (ItemComponentPatch, u32) {
+    let mut out = comp.clone();
+    out.repair_cost = None;
+    (out, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +263,52 @@ mod tests {
         assert_eq!(out_comp.custom_name.as_deref(), Some("Worldbreaker"));
         assert_eq!(out_comp.repair_cost, Some(3));
         assert_eq!(out_comp.max_damage, None);
+    }
+
+    #[test]
+    fn grindstone_combines_durability_and_resets_prior_work() {
+        let left = SimpleSlot {
+            count: 1,
+            item_id: 10,
+        };
+        let right = SimpleSlot {
+            count: 1,
+            item_id: 10,
+        };
+        let lc = ItemComponentPatch {
+            damage: Some(40),
+            max_damage: Some(59),
+            repair_cost: Some(3),
+            ..Default::default()
+        };
+        let rc = ItemComponentPatch {
+            damage: Some(40),
+            max_damage: Some(59),
+            ..Default::default()
+        };
+        let (out, comp) = grindstone_combine(left, &lc, right, &rc, Some(59)).unwrap();
+        assert_eq!(out.count, 1);
+        // rem 19+19+bonus 7 = 45 -> damage 14; prior work stripped.
+        assert_eq!(comp.damage, Some(14));
+        assert_eq!(comp.repair_cost, None);
+        // Different items / undamaged items refuse.
+        assert!(
+            grindstone_combine(
+                left,
+                &lc,
+                SimpleSlot {
+                    count: 1,
+                    item_id: 11
+                },
+                &rc,
+                Some(59)
+            )
+            .is_none()
+        );
+        let (stripped, xp) = grindstone_disenchant(&lc);
+        assert_eq!(stripped.repair_cost, None);
+        assert_eq!(stripped.damage, Some(40));
+        assert_eq!(xp, 0);
     }
 
     #[test]

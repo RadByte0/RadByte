@@ -5,12 +5,15 @@ pub mod brewing;
 pub mod enchanting;
 #[allow(missing_docs, dead_code)]
 pub mod loot_and_clicks;
-mod recipes;
+pub mod recipes;
+pub mod registry;
+pub mod shulker;
 #[allow(missing_docs, dead_code)]
 pub mod vanilla_recipes;
 pub mod workstations;
 
 pub use recipes::{DataPackRecipe, load_custom_recipes_from_dir, match_custom_recipe};
+pub use registry::RecipeRegistry;
 
 use std::sync::Arc;
 
@@ -44,6 +47,12 @@ pub struct PlayerInventory {
     /// Shared `Arc` (plan 8.16): assigning the server-wide recipe set is a
     /// refcount bump, not a deep clone of every recipe.
     pub custom_recipes: Arc<Vec<DataPackRecipe>>,
+    /// Vanilla recipe registry (seeded by default; replaced at startup via
+    /// [`PlayerInventory::set_recipes`] with datapack/jar-loaded data).
+    pub recipes: Arc<RecipeRegistry>,
+    /// Contents of closed shulker boxes, keyed by the inventory slot holding
+    /// the box item. See `shulker` module for the single-owner invariant.
+    pub shulker_boxes: std::collections::HashMap<usize, shulker::ShulkerBoxState>,
     /// Item currently carried on the cursor.
     pub carried: SimpleSlot,
     /// Data components on the carried cursor item.
@@ -87,6 +96,8 @@ impl PlayerInventory {
             slot_components: vec![ItemComponentPatch::default(); PLAYER_INVENTORY_SLOTS],
             craft3x3: [SimpleSlot::default(); 10],
             custom_recipes: Arc::new(Vec::new()),
+            recipes: Arc::new(RecipeRegistry::seeded()),
+            shulker_boxes: std::collections::HashMap::new(),
             carried: SimpleSlot::default(),
             carried_components: ItemComponentPatch::default(),
             selected_hotbar: 0,
@@ -97,6 +108,62 @@ impl PlayerInventory {
 }
 
 impl PlayerInventory {
+    /// Replaces the vanilla recipe registry (startup/datapack reload).
+    /// Bumps `state_id` so in-flight clicks holding the old id are rejected.
+    pub fn set_recipes(&mut self, recipes: Arc<RecipeRegistry>) {
+        self.recipes = recipes;
+        self.state_id = self.state_id.wrapping_add(1);
+        self.update_craft_result();
+        self.update_craft3x3_result();
+    }
+
+    fn check_state(&self, expected: Option<i32>) -> Result<(), ()> {
+        match expected {
+            Some(state_id) if state_id != self.state_id => Err(()),
+            _ => Ok(()),
+        }
+    }
+
+    fn grid_names(&self, slots: &[SimpleSlot], width: usize, height: usize) -> Vec<Option<String>> {
+        slots
+            .iter()
+            .take(width * height)
+            .map(|s| {
+                if is_empty(*s) {
+                    None
+                } else {
+                    self.registries
+                        .item_name_by_id(s.item_id)
+                        .map(ToOwned::to_owned)
+                }
+            })
+            .collect()
+    }
+
+    fn registry_craft_result(
+        &self,
+        slots: &[SimpleSlot],
+        width: usize,
+        height: usize,
+    ) -> SimpleSlot {
+        let names = self.grid_names(slots, width, height);
+        // Unresolvable item ids in a grid yield no vanilla match (never guess).
+        if names
+            .iter()
+            .zip(slots.iter())
+            .any(|(n, s)| n.is_none() && !is_empty(*s))
+        {
+            return SimpleSlot::default();
+        }
+        match self.recipes.match_crafting(&names, width, height) {
+            Some((result_name, count)) => match self.registries.item_by_name(&result_name) {
+                Some(item_id) if item_id > 0 && count > 0 => SimpleSlot { count, item_id },
+                _ => SimpleSlot::default(),
+            },
+            None => SimpleSlot::default(),
+        }
+    }
+
     /// Updates the selected hotbar slot (`0..=8`).
     pub fn set_selected_hotbar(&mut self, slot: i16) {
         if (0..=8).contains(&slot) {
@@ -153,6 +220,33 @@ impl PlayerInventory {
         xp: &mut crate::gameplay::xp::PlayerXpState,
         is_creative: bool,
     ) -> Result<i32, anvil::AnvilError> {
+        self.anvil_craft_slots_checked(
+            None,
+            left_idx,
+            right_idx,
+            out_idx,
+            rename_text,
+            xp,
+            is_creative,
+        )
+    }
+
+    /// Like [`Self::anvil_craft_slots`] but rejects a stale `expected_state_id`
+    /// (as [`anvil::AnvilError::InvalidInputs`], inputs untouched).
+    #[allow(clippy::too_many_arguments)]
+    pub fn anvil_craft_slots_checked(
+        &mut self,
+        expected_state_id: Option<i32>,
+        left_idx: usize,
+        right_idx: usize,
+        out_idx: usize,
+        rename_text: Option<&str>,
+        xp: &mut crate::gameplay::xp::PlayerXpState,
+        is_creative: bool,
+    ) -> Result<i32, anvil::AnvilError> {
+        if self.check_state(expected_state_id).is_err() {
+            return Err(anvil::AnvilError::InvalidInputs);
+        }
         if left_idx == right_idx
             || left_idx >= self.slots.len()
             || right_idx >= self.slots.len()
@@ -166,10 +260,13 @@ impl PlayerInventory {
         let mut right = self.slots[right_idx];
         let mut right_comp = self.slot_components[right_idx].clone();
 
+        let left_name = self.registries.item_name_by_id(left.item_id).unwrap_or("");
+        let right_name = self.registries.item_name_by_id(right.item_id).unwrap_or("");
         let max_dur = self
             .registries
             .item_name_by_id(left.item_id)
             .and_then(tool_max_durability);
+        let is_repair_material = anvil::is_repair_material(left_name, right_name);
 
         let (result, out_comp, cost) = anvil::apply_anvil_craft(
             &mut left,
@@ -178,7 +275,7 @@ impl PlayerInventory {
             &mut right_comp,
             rename_text,
             max_dur,
-            false,
+            is_repair_material,
             xp,
             is_creative,
         )?;
@@ -200,14 +297,67 @@ impl PlayerInventory {
         out_idx: usize,
         selected_output: &str,
     ) -> Option<SimpleSlot> {
+        self.stonecutter_craft_slots_inner(None, input_idx, out_idx, selected_output)
+            .ok()
+            .flatten()
+    }
+
+    /// Like [`Self::stonecutter_craft_slots`] but rejects a stale `expected_state_id`.
+    #[allow(clippy::result_unit_err)]
+    pub fn stonecutter_craft_slots_checked(
+        &mut self,
+        expected_state_id: i32,
+        input_idx: usize,
+        out_idx: usize,
+        selected_output: &str,
+    ) -> Result<Option<SimpleSlot>, ()> {
+        self.stonecutter_craft_slots_inner(
+            Some(expected_state_id),
+            input_idx,
+            out_idx,
+            selected_output,
+        )
+    }
+
+    fn stonecutter_craft_slots_inner(
+        &mut self,
+        expected_state_id: Option<i32>,
+        input_idx: usize,
+        out_idx: usize,
+        selected_output: &str,
+    ) -> Result<Option<SimpleSlot>, ()> {
+        self.check_state(expected_state_id)?;
         if input_idx == out_idx || input_idx >= self.slots.len() || out_idx >= self.slots.len() {
-            return None;
+            return Ok(None);
         }
         let mut input = self.slots[input_idx];
-        let input_name = self.registries.item_name_by_id(input.item_id)?.to_owned();
-        let out_id = self.registries.item_by_name(selected_output)?;
-        let out =
-            workstations::craft_stonecutter(&mut input, &input_name, selected_output, out_id)?;
+        let Some(input_name) = self.registries.item_name_by_id(input.item_id) else {
+            return Ok(None);
+        };
+        let input_name = input_name.to_owned();
+        let Some(def) = self
+            .recipes
+            .stonecutter_recipes(&input_name, Some(selected_output))
+            .into_iter()
+            .next()
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(out_id) = self.registries.item_by_name(&def.result) else {
+            return Ok(None);
+        };
+        if input.count <= 0 {
+            return Ok(None);
+        }
+        input.count -= 1;
+        if input.count == 0 {
+            input = SimpleSlot::default();
+        }
+        let out = SimpleSlot {
+            count: def.result_count,
+            item_id: out_id,
+        };
         self.slots[input_idx] = input;
         if input.count == 0 {
             self.slot_components[input_idx] = ItemComponentPatch::default();
@@ -215,10 +365,103 @@ impl PlayerInventory {
         self.slots[out_idx] = out;
         self.slot_components[out_idx] = ItemComponentPatch::default();
         self.state_id = self.state_id.wrapping_add(1);
-        Some(out)
+        Ok(Some(out))
+    }
+
+    /// Grindstone-combines the damaged items in `left_idx`/`right_idx` into
+    /// `out_idx` (same item, summed remaining durability, prior work reset).
+    pub fn grindstone_combine_slots(
+        &mut self,
+        left_idx: usize,
+        right_idx: usize,
+        out_idx: usize,
+    ) -> Option<SimpleSlot> {
+        self.grindstone_combine_slots_checked(None, left_idx, right_idx, out_idx)
+            .ok()
+            .flatten()
+    }
+
+    /// Like [`Self::grindstone_combine_slots`] but rejects a stale state id.
+    #[allow(clippy::result_unit_err)]
+    pub fn grindstone_combine_slots_checked(
+        &mut self,
+        expected_state_id: Option<i32>,
+        left_idx: usize,
+        right_idx: usize,
+        out_idx: usize,
+    ) -> Result<Option<SimpleSlot>, ()> {
+        self.check_state(expected_state_id)?;
+        if left_idx == right_idx
+            || [left_idx, right_idx, out_idx]
+                .iter()
+                .any(|&i| i >= self.slots.len())
+        {
+            return Ok(None);
+        }
+        let left = self.slots[left_idx];
+        let right = self.slots[right_idx];
+        let max_dur = self
+            .registries
+            .item_name_by_id(left.item_id)
+            .and_then(tool_max_durability);
+        let Some((out, out_comp)) = workstations::grindstone_combine(
+            left,
+            &self.slot_components[left_idx],
+            right,
+            &self.slot_components[right_idx],
+            max_dur,
+        ) else {
+            return Ok(None);
+        };
+        self.slots[left_idx] = SimpleSlot::default();
+        self.slot_components[left_idx] = ItemComponentPatch::default();
+        self.slots[right_idx] = SimpleSlot::default();
+        self.slot_components[right_idx] = ItemComponentPatch::default();
+        self.slots[out_idx] = out;
+        self.slot_components[out_idx] = out_comp;
+        self.state_id = self.state_id.wrapping_add(1);
+        Ok(Some(out))
+    }
+
+    /// Applies an enchanting-table offer to `item_idx`, consuming lapis from
+    /// `lapis_idx` and XP levels. Returns the application record (the
+    /// enchantment component itself is RadCore-owned; see `enchanting`).
+    #[allow(clippy::too_many_arguments, clippy::result_unit_err)]
+    pub fn enchant_slots_checked(
+        &mut self,
+        expected_state_id: i32,
+        item_idx: usize,
+        lapis_idx: usize,
+        offer: enchanting::EnchantOffer,
+        xp: &mut crate::gameplay::xp::PlayerXpState,
+        is_creative: bool,
+    ) -> Result<enchanting::EnchantApplication, enchanting::EnchantError> {
+        if expected_state_id != self.state_id
+            || item_idx >= self.slots.len()
+            || lapis_idx >= self.slots.len()
+            || is_empty(self.slots[item_idx])
+        {
+            return Err(enchanting::EnchantError::LevelTooLow {
+                required: offer.required_player_level,
+                current: xp.level,
+            });
+        }
+        let mut lapis = self.slots[lapis_idx].count;
+        enchanting::apply_enchant_offer(offer, xp, &mut lapis, is_creative)?;
+        if !is_creative {
+            self.slots[lapis_idx].count = lapis;
+            if lapis <= 0 {
+                self.slots[lapis_idx] = SimpleSlot::default();
+                self.slot_components[lapis_idx] = ItemComponentPatch::default();
+            }
+        }
+        self.state_id = self.state_id.wrapping_add(1);
+        Ok(enchanting::enchant_application(offer))
     }
 
     /// Upgrades a Diamond tool/armor in `base_idx` using `template_idx` and `addition_idx`, writing to `out_idx`.
+    /// Matching goes through the single [`RecipeRegistry`] (transform and
+    /// trim kinds; a trim keeps the base item and preserves its components).
     pub fn smithing_upgrade_slots(
         &mut self,
         template_idx: usize,
@@ -226,28 +469,81 @@ impl PlayerInventory {
         addition_idx: usize,
         out_idx: usize,
     ) -> Option<SimpleSlot> {
+        self.smithing_upgrade_slots_checked(None, template_idx, base_idx, addition_idx, out_idx)
+            .ok()
+            .flatten()
+    }
+
+    /// Like [`Self::smithing_upgrade_slots`] but rejects a stale state id.
+    #[allow(clippy::result_unit_err)]
+    pub fn smithing_upgrade_slots_checked(
+        &mut self,
+        expected_state_id: Option<i32>,
+        template_idx: usize,
+        base_idx: usize,
+        addition_idx: usize,
+        out_idx: usize,
+    ) -> Result<Option<SimpleSlot>, ()> {
+        self.check_state(expected_state_id)?;
         let indices = [template_idx, base_idx, addition_idx, out_idx];
         if indices.iter().any(|&i| i >= self.slots.len())
             || template_idx == base_idx
             || base_idx == addition_idx
             || template_idx == addition_idx
+            || out_idx == template_idx
+            || out_idx == base_idx
+            || out_idx == addition_idx
         {
-            return None;
+            return Ok(None);
         }
         let tmpl = self.slots[template_idx];
         let base = self.slots[base_idx];
         let add = self.slots[addition_idx];
         if tmpl.count <= 0 || base.count <= 0 || add.count <= 0 {
-            return None;
+            return Ok(None);
         }
-        let tmpl_name = self.registries.item_name_by_id(tmpl.item_id)?;
-        let base_name = self.registries.item_name_by_id(base.item_id)?;
-        let add_name = self.registries.item_name_by_id(add.item_id)?;
-        let base_comp = &self.slot_components[base_idx];
+        let Some(tmpl_name) = self
+            .registries
+            .item_name_by_id(tmpl.item_id)
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+        let Some(base_name) = self
+            .registries
+            .item_name_by_id(base.item_id)
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+        let Some(add_name) = self
+            .registries
+            .item_name_by_id(add.item_id)
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
 
-        let (result_name, out_comp) =
-            workstations::match_smithing_upgrade(tmpl_name, base_name, add_name, base_comp)?;
-        let result_id = self.registries.item_by_name(result_name)?;
+        let Some(def) = self
+            .recipes
+            .match_smithing(&tmpl_name, &base_name, &add_name)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let is_trim = def.kind == vanilla_recipes::VanillaRecipeKind::SmithingTrim;
+        let result_name = if is_trim {
+            base_name.clone()
+        } else {
+            def.result.clone()
+        };
+        let Some(result_id) = self.registries.item_by_name(&result_name) else {
+            return Ok(None);
+        };
+        let mut out_comp = self.slot_components[base_idx].clone();
+        if !is_trim {
+            out_comp.max_damage = None;
+        }
 
         self.slots[template_idx].count -= 1;
         if self.slots[template_idx].count == 0 {
@@ -268,7 +564,7 @@ impl PlayerInventory {
         self.slots[out_idx] = out_slot;
         self.slot_components[out_idx] = out_comp;
         self.state_id = self.state_id.wrapping_add(1);
-        Some(out_slot)
+        Ok(Some(out_slot))
     }
 
     /// Builds a [`ContainerSetContent`] packet for syncing the player inventory.
@@ -412,6 +708,32 @@ impl PlayerInventory {
         }
     }
 
+    /// Resolves one cooking step through the [`RecipeRegistry`]: returns the
+    /// output stack and awarded experience for `input` under `method`.
+    /// This is the inventory-side bridge; `world/sim/furnace.rs` adoption is
+    /// coordinator wiring (its current table is byte-identical in coverage to
+    /// the seeded registry — asserted in tests).
+    #[must_use]
+    pub fn cooking_result(
+        &self,
+        method: registry::CookingMethod,
+        input: SimpleSlot,
+    ) -> Option<(SimpleSlot, f32)> {
+        if is_empty(input) {
+            return None;
+        }
+        let name = self.registries.item_name_by_id(input.item_id)?;
+        let def = self.recipes.match_cooking(method, name)?;
+        let out_id = self.registries.item_by_name(&def.result)?;
+        Some((
+            SimpleSlot {
+                count: def.result_count,
+                item_id: out_id,
+            },
+            def.experience,
+        ))
+    }
+
     /// Processes a click on an open Furnace window (`0`=input, `1`=fuel, `2`=output, `3..=38`=player).
     /// Returns `Ok(true)` if the furnace slots were modified.
     #[allow(clippy::result_unit_err)]
@@ -536,451 +858,15 @@ impl PlayerInventory {
     }
 
     /// Recomputes 3x3 Crafting Table output (`craft3x3[0]`) from grid `craft3x3[1..=9]`.
+    ///
+    /// Vanilla recipes resolve through the single [`RecipeRegistry`] (seeded
+    /// fallback covers the former hard-coded oak-tier patterns, including
+    /// mirrored shaped recipes and sub-grid placement). The RadByte custom
+    /// datapack layer (`custom_recipes`) is consulted afterwards.
     pub fn update_craft3x3_result(&mut self) {
-        let items = &self.registries.items;
-        let g = &self.craft3x3[1..=9];
-        let has = |i: usize, id: i32| id > 0 && g[i].item_id == id && g[i].count > 0;
-        let emp = |i: usize| g[i].count <= 0 || g[i].item_id <= 0;
-        let ring =
-            |id: i32| id > 0 && [0, 1, 2, 3, 5, 6, 7, 8].iter().all(|&i| has(i, id)) && emp(4);
-        let non_empty_count = (0..9).filter(|&i| !emp(i)).count();
-
-        let match_3x3 = |pat: [i32; 9]| -> bool {
-            (0..9).all(|i| if pat[i] == 0 { emp(i) } else { has(i, pat[i]) })
-        };
-        let match_col = |a: i32, b: i32, c: i32| -> bool {
-            non_empty_count == 3
-                && (0..3).any(|col| has(col, a) && has(3 + col, b) && has(6 + col, c))
-        };
-        let match_vert2 = |top: i32, bot: i32| -> bool {
-            non_empty_count == 2 && (0..6).any(|i| has(i, top) && has(i + 3, bot))
-        };
-        let match_2x2 = |id: i32| -> bool {
-            non_empty_count == 4
-                && [0, 1, 3, 4]
-                    .iter()
-                    .any(|&tl| has(tl, id) && has(tl + 1, id) && has(tl + 3, id) && has(tl + 4, id))
-        };
-
-        let item_id = |name: &str| self.registries.item_by_name(name).unwrap_or(0);
-        let cobble = self
-            .registries
-            .item_by_name("minecraft:cobblestone")
-            .unwrap_or(62);
-        let iron = item_id("minecraft:iron_ingot");
-        let diamond = item_id("minecraft:diamond");
-        let stick = items.stick;
-
-        let mut result = if ring(items.oak_planks) {
-            SimpleSlot {
-                count: 1,
-                item_id: items.chest,
-            }
-        } else if ring(cobble) {
-            SimpleSlot {
-                count: 1,
-                item_id: items.furnace,
-            }
-        } else if non_empty_count == 1 && (0..9).any(|i| has(i, items.oak_log)) {
-            SimpleSlot {
-                count: 4,
-                item_id: items.oak_planks,
-            }
-        } else if non_empty_count == 1
-            && item_id("minecraft:bone") > 0
-            && item_id("minecraft:bone_meal") > 0
-            && (0..9).any(|i| has(i, item_id("minecraft:bone")))
-        {
-            SimpleSlot {
-                count: 3,
-                item_id: item_id("minecraft:bone_meal"),
-            }
-        } else if match_2x2(items.oak_planks) {
-            SimpleSlot {
-                count: 1,
-                item_id: items.crafting_table,
-            }
-        } else if match_vert2(items.oak_planks, items.oak_planks) {
-            SimpleSlot {
-                count: 4,
-                item_id: stick,
-            }
-        } else if match_vert2(items.coal, stick) {
-            SimpleSlot {
-                count: 4,
-                item_id: items.torch,
-            }
-        } else {
-            SimpleSlot::default()
-        };
-
-        if is_empty(result) {
-            let tiers = [
-                (
-                    items.oak_planks,
-                    items.wooden_pickaxe,
-                    item_id("minecraft:wooden_sword"),
-                    item_id("minecraft:wooden_shovel"),
-                    item_id("minecraft:wooden_axe"),
-                    item_id("minecraft:wooden_hoe"),
-                ),
-                (
-                    cobble,
-                    item_id("minecraft:stone_pickaxe"),
-                    item_id("minecraft:stone_sword"),
-                    item_id("minecraft:stone_shovel"),
-                    item_id("minecraft:stone_axe"),
-                    item_id("minecraft:stone_hoe"),
-                ),
-                (
-                    iron,
-                    item_id("minecraft:iron_pickaxe"),
-                    item_id("minecraft:iron_sword"),
-                    item_id("minecraft:iron_shovel"),
-                    item_id("minecraft:iron_axe"),
-                    item_id("minecraft:iron_hoe"),
-                ),
-                (
-                    diamond,
-                    item_id("minecraft:diamond_pickaxe"),
-                    item_id("minecraft:diamond_sword"),
-                    item_id("minecraft:diamond_shovel"),
-                    item_id("minecraft:diamond_axe"),
-                    item_id("minecraft:diamond_hoe"),
-                ),
-            ];
-            for (mat, pick, sword, shovel, axe, hoe) in tiers {
-                if mat <= 0 || stick <= 0 {
-                    continue;
-                }
-                if pick > 0 && match_3x3([mat, mat, mat, 0, stick, 0, 0, stick, 0]) {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: pick,
-                    };
-                    break;
-                }
-                if sword > 0 && match_col(mat, mat, stick) {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: sword,
-                    };
-                    break;
-                }
-                if shovel > 0 && match_col(mat, stick, stick) {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: shovel,
-                    };
-                    break;
-                }
-                if axe > 0
-                    && (match_3x3([mat, mat, 0, mat, stick, 0, 0, stick, 0])
-                        || match_3x3([0, mat, mat, 0, stick, mat, 0, stick, 0]))
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: axe,
-                    };
-                    break;
-                }
-                if hoe > 0
-                    && (match_3x3([mat, mat, 0, 0, stick, 0, 0, stick, 0])
-                        || match_3x3([0, mat, mat, 0, stick, 0, 0, stick, 0]))
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: hoe,
-                    };
-                    break;
-                }
-            }
-        }
-
-        if is_empty(result) {
-            let armor_tiers = [
-                (
-                    item_id("minecraft:leather"),
-                    item_id("minecraft:leather_helmet"),
-                    item_id("minecraft:leather_chestplate"),
-                    item_id("minecraft:leather_leggings"),
-                    item_id("minecraft:leather_boots"),
-                ),
-                (
-                    iron,
-                    item_id("minecraft:iron_helmet"),
-                    item_id("minecraft:iron_chestplate"),
-                    item_id("minecraft:iron_leggings"),
-                    item_id("minecraft:iron_boots"),
-                ),
-                (
-                    item_id("minecraft:gold_ingot"),
-                    item_id("minecraft:golden_helmet"),
-                    item_id("minecraft:golden_chestplate"),
-                    item_id("minecraft:golden_leggings"),
-                    item_id("minecraft:golden_boots"),
-                ),
-                (
-                    diamond,
-                    item_id("minecraft:diamond_helmet"),
-                    item_id("minecraft:diamond_chestplate"),
-                    item_id("minecraft:diamond_leggings"),
-                    item_id("minecraft:diamond_boots"),
-                ),
-            ];
-            for (mat, helm, chest, legs, boots) in armor_tiers {
-                if mat <= 0 {
-                    continue;
-                }
-                if helm > 0
-                    && (match_3x3([mat, mat, mat, mat, 0, mat, 0, 0, 0])
-                        || match_3x3([0, 0, 0, mat, mat, mat, mat, 0, mat]))
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: helm,
-                    };
-                    break;
-                }
-                if chest > 0 && match_3x3([mat, 0, mat, mat, mat, mat, mat, mat, mat]) {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: chest,
-                    };
-                    break;
-                }
-                if legs > 0 && match_3x3([mat, mat, mat, mat, 0, mat, mat, 0, mat]) {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: legs,
-                    };
-                    break;
-                }
-                if boots > 0
-                    && (match_3x3([mat, 0, mat, mat, 0, mat, 0, 0, 0])
-                        || match_3x3([0, 0, 0, mat, 0, mat, mat, 0, mat]))
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: boots,
-                    };
-                    break;
-                }
-            }
-        }
-
-        if is_empty(result) {
-            let string_id = item_id("minecraft:string");
-            let flint = item_id("minecraft:flint");
-            let feather = item_id("minecraft:feather");
-            let bucket = item_id("minecraft:bucket");
-            let ladder = item_id("minecraft:ladder");
-            let shield = item_id("minecraft:shield");
-            let shears = item_id("minecraft:shears");
-            if iron > 0
-                && bucket > 0
-                && (match_3x3([0, 0, 0, iron, 0, iron, 0, iron, 0])
-                    || match_3x3([iron, 0, iron, 0, iron, 0, 0, 0, 0]))
-            {
-                result = SimpleSlot {
-                    count: 1,
-                    item_id: bucket,
-                };
-            } else if iron > 0
-                && shears > 0
-                && (match_3x3([0, iron, 0, iron, 0, 0, 0, 0, 0])
-                    || match_3x3([0, 0, 0, 0, iron, 0, iron, 0, 0]))
-            {
-                result = SimpleSlot {
-                    count: 1,
-                    item_id: shears,
-                };
-            } else if string_id > 0
-                && stick > 0
-                && items.bow > 0
-                && (match_3x3([
-                    0, stick, string_id, stick, 0, string_id, 0, stick, string_id,
-                ]) || match_3x3([
-                    string_id, stick, 0, string_id, 0, stick, string_id, stick, 0,
-                ]))
-            {
-                result = SimpleSlot {
-                    count: 1,
-                    item_id: items.bow,
-                };
-            } else if flint > 0
-                && stick > 0
-                && feather > 0
-                && items.arrow > 0
-                && match_col(flint, stick, feather)
-            {
-                result = SimpleSlot {
-                    count: 4,
-                    item_id: items.arrow,
-                };
-            } else if stick > 0
-                && ladder > 0
-                && match_3x3([stick, 0, stick, stick, stick, stick, stick, 0, stick])
-            {
-                result = SimpleSlot {
-                    count: 3,
-                    item_id: ladder,
-                };
-            } else if iron > 0
-                && items.oak_planks > 0
-                && shield > 0
-                && match_3x3([
-                    items.oak_planks,
-                    iron,
-                    items.oak_planks,
-                    items.oak_planks,
-                    items.oak_planks,
-                    items.oak_planks,
-                    0,
-                    items.oak_planks,
-                    0,
-                ])
-            {
-                result = SimpleSlot {
-                    count: 1,
-                    item_id: shield,
-                };
-            } else {
-                let smooth_stone = item_id("minecraft:smooth_stone");
-                let blast_furnace = item_id("minecraft:blast_furnace");
-                let smoker = item_id("minecraft:smoker");
-                if iron > 0
-                    && items.furnace > 0
-                    && smooth_stone > 0
-                    && blast_furnace > 0
-                    && match_3x3([
-                        iron,
-                        iron,
-                        iron,
-                        iron,
-                        items.furnace,
-                        iron,
-                        smooth_stone,
-                        smooth_stone,
-                        smooth_stone,
-                    ])
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: blast_furnace,
-                    };
-                } else if items.oak_log > 0
-                    && items.furnace > 0
-                    && smoker > 0
-                    && match_3x3([
-                        0,
-                        items.oak_log,
-                        0,
-                        items.oak_log,
-                        items.furnace,
-                        items.oak_log,
-                        0,
-                        items.oak_log,
-                        0,
-                    ])
-                {
-                    result = SimpleSlot {
-                        count: 1,
-                        item_id: smoker,
-                    };
-                } else {
-                    let white_wool = item_id("minecraft:white_wool");
-                    let white_bed = item_id("minecraft:white_bed");
-                    let oak_door = item_id("minecraft:oak_door");
-                    let oak_trapdoor = item_id("minecraft:oak_trapdoor");
-                    let oak_fence_gate = item_id("minecraft:oak_fence_gate");
-                    let stone_item = item_id("minecraft:stone");
-                    let stone_plate = item_id("minecraft:stone_pressure_plate");
-                    let oak_plate = item_id("minecraft:oak_pressure_plate");
-                    let redstone = item_id("minecraft:redstone");
-                    let redstone_torch = item_id("minecraft:redstone_torch");
-                    let p = items.oak_planks;
-
-                    if white_wool > 0
-                        && p > 0
-                        && white_bed > 0
-                        && (match_3x3([white_wool, white_wool, white_wool, p, p, p, 0, 0, 0])
-                            || match_3x3([0, 0, 0, white_wool, white_wool, white_wool, p, p, p]))
-                    {
-                        result = SimpleSlot {
-                            count: 1,
-                            item_id: white_bed,
-                        };
-                    } else if p > 0
-                        && oak_door > 0
-                        && (match_3x3([p, p, 0, p, p, 0, p, p, 0])
-                            || match_3x3([0, p, p, 0, p, p, 0, p, p]))
-                    {
-                        result = SimpleSlot {
-                            count: 3,
-                            item_id: oak_door,
-                        };
-                    } else if p > 0
-                        && oak_trapdoor > 0
-                        && (match_3x3([p, p, p, p, p, p, 0, 0, 0])
-                            || match_3x3([0, 0, 0, p, p, p, p, p, p]))
-                    {
-                        result = SimpleSlot {
-                            count: 2,
-                            item_id: oak_trapdoor,
-                        };
-                    } else if p > 0
-                        && stick > 0
-                        && oak_fence_gate > 0
-                        && (match_3x3([stick, p, stick, stick, p, stick, 0, 0, 0])
-                            || match_3x3([0, 0, 0, stick, p, stick, stick, p, stick]))
-                    {
-                        result = SimpleSlot {
-                            count: 1,
-                            item_id: oak_fence_gate,
-                        };
-                    } else if stone_item > 0
-                        && stone_plate > 0
-                        && (match_3x3([stone_item, stone_item, 0, 0, 0, 0, 0, 0, 0])
-                            || match_3x3([0, stone_item, stone_item, 0, 0, 0, 0, 0, 0])
-                            || match_3x3([0, 0, 0, stone_item, stone_item, 0, 0, 0, 0])
-                            || match_3x3([0, 0, 0, 0, stone_item, stone_item, 0, 0, 0])
-                            || match_3x3([0, 0, 0, 0, 0, 0, stone_item, stone_item, 0])
-                            || match_3x3([0, 0, 0, 0, 0, 0, 0, stone_item, stone_item]))
-                    {
-                        result = SimpleSlot {
-                            count: 1,
-                            item_id: stone_plate,
-                        };
-                    } else if p > 0
-                        && oak_plate > 0
-                        && (match_3x3([p, p, 0, 0, 0, 0, 0, 0, 0])
-                            || match_3x3([0, p, p, 0, 0, 0, 0, 0, 0])
-                            || match_3x3([0, 0, 0, p, p, 0, 0, 0, 0])
-                            || match_3x3([0, 0, 0, 0, p, p, 0, 0, 0])
-                            || match_3x3([0, 0, 0, 0, 0, 0, p, p, 0])
-                            || match_3x3([0, 0, 0, 0, 0, 0, 0, p, p]))
-                    {
-                        result = SimpleSlot {
-                            count: 1,
-                            item_id: oak_plate,
-                        };
-                    } else if redstone > 0
-                        && stick > 0
-                        && redstone_torch > 0
-                        && match_vert2(redstone, stick)
-                    {
-                        result = SimpleSlot {
-                            count: 1,
-                            item_id: redstone_torch,
-                        };
-                    }
-                }
-            }
-        }
-
+        let mut result = self.registry_craft_result(&self.craft3x3[1..=9], 3, 3);
         if is_empty(result) && !self.custom_recipes.is_empty() {
-            let grid: [SimpleSlot; 9] = g.try_into().unwrap_or([SimpleSlot::default(); 9]);
+            let grid: [SimpleSlot; 9] = self.craft3x3[1..=9].try_into().unwrap_or_default();
             result = match_custom_recipe(&grid, &self.custom_recipes);
         }
         self.craft3x3[0] = result;
@@ -990,77 +876,10 @@ impl PlayerInventory {
         PlayerInventory::consume_craft_slice(&mut self.craft3x3[1..=9]);
     }
 
-    /// Recomputes 2x2 crafting output (slot `0`) from crafting grid slots `1..=4`.
+    /// Recomputes 2x2 crafting output (slot `0`) from crafting grid slots `1..=4`
+    /// through the single [`RecipeRegistry`].
     pub fn update_craft_result(&mut self) {
-        let g = [self.slots[1], self.slots[2], self.slots[3], self.slots[4]];
-        let non_empty: Vec<(usize, SimpleSlot)> = g
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, s)| !is_empty(*s))
-            .collect();
-        let items = &self.registries.items;
-        let result = if g
-            .iter()
-            .all(|s| s.item_id == items.oak_planks && s.count > 0)
-        {
-            SimpleSlot {
-                count: 1,
-                item_id: items.crafting_table,
-            }
-        } else if non_empty.len() == 1 && non_empty[0].1.item_id == items.oak_log {
-            SimpleSlot {
-                count: 4,
-                item_id: items.oak_planks,
-            }
-        } else if non_empty.len() == 1
-            && self
-                .registries
-                .item_by_name("minecraft:bone")
-                .is_some_and(|b| b == non_empty[0].1.item_id)
-            && let Some(bone_meal) = self.registries.item_by_name("minecraft:bone_meal")
-        {
-            SimpleSlot {
-                count: 3,
-                item_id: bone_meal,
-            }
-        } else if (g[0].item_id == items.oak_planks
-            && g[0].count > 0
-            && g[2].item_id == items.oak_planks
-            && g[2].count > 0
-            && g[1].count == 0
-            && g[3].count == 0)
-            || (g[1].item_id == items.oak_planks
-                && g[1].count > 0
-                && g[3].item_id == items.oak_planks
-                && g[3].count > 0
-                && g[0].count == 0
-                && g[2].count == 0)
-        {
-            SimpleSlot {
-                count: 4,
-                item_id: items.stick,
-            }
-        } else if (g[0].item_id == items.coal
-            && g[0].count > 0
-            && g[2].item_id == items.stick
-            && g[2].count > 0
-            && g[1].count == 0
-            && g[3].count == 0)
-            || (g[1].item_id == items.coal
-                && g[1].count > 0
-                && g[3].item_id == items.stick
-                && g[3].count > 0
-                && g[0].count == 0
-                && g[2].count == 0)
-        {
-            SimpleSlot {
-                count: 4,
-                item_id: items.torch,
-            }
-        } else {
-            SimpleSlot::default()
-        };
+        let result = self.registry_craft_result(&self.slots[1..=4], 2, 2);
         self.slots[0] = result;
     }
 
@@ -2446,6 +2265,93 @@ fn insert_into_range(
 mod crafting_tests {
     use super::*;
 
+    /// Synthetic provider plus the few items the synthetic fixture lacks.
+    struct ExtraItemsProvider(crate::registries::Synthetic26_3TestProvider);
+
+    const EXTRA_ITEMS: &[(&str, i32)] = &[
+        ("minecraft:shulker_box", 9001),
+        ("minecraft:diamond_pickaxe", 9002),
+        ("minecraft:netherite_ingot", 9003),
+        ("minecraft:netherite_upgrade_smithing_template", 9004),
+        ("minecraft:netherite_pickaxe", 9005),
+        ("minecraft:stone_slab", 9006),
+        ("minecraft:stone", 9007),
+    ];
+
+    impl rad_core::registry_provider::RegistryProvider for ExtraItemsProvider {
+        fn metadata(&self) -> rad_core::registry_provider::VersionMetadata {
+            self.0.metadata()
+        }
+        fn block_by_name(
+            &self,
+            name: &str,
+        ) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+            self.0.block_by_name(name)
+        }
+        fn block_by_state(
+            &self,
+            state: u16,
+        ) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+            self.0.block_by_state(state)
+        }
+        fn item_by_name(&self, name: &str) -> Option<i32> {
+            EXTRA_ITEMS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, id)| *id)
+                .or_else(|| self.0.item_by_name(name))
+        }
+        fn item_name_by_id(&self, id: i32) -> Option<&str> {
+            EXTRA_ITEMS
+                .iter()
+                .find(|(_, i)| *i == id)
+                .map(|(n, _)| *n)
+                .or_else(|| self.0.item_name_by_id(id))
+        }
+        fn entity_by_name(&self, name: &str) -> Option<i32> {
+            self.0.entity_by_name(name)
+        }
+        fn menu_by_name(&self, name: &str) -> Option<i32> {
+            self.0.menu_by_name(name)
+        }
+        fn block_tags(
+            &self,
+        ) -> Result<
+            Vec<rad_core::registry_provider::TagDefinition>,
+            rad_core::registry_provider::RegistryProviderError,
+        > {
+            self.0.block_tags()
+        }
+        fn item_tags(
+            &self,
+        ) -> Result<
+            Vec<rad_core::registry_provider::TagDefinition>,
+            rad_core::registry_provider::RegistryProviderError,
+        > {
+            self.0.item_tags()
+        }
+        fn core_registry_tags(
+            &self,
+        ) -> Result<
+            Vec<rad_core::registry_provider::RegistryTagSet>,
+            rad_core::registry_provider::RegistryProviderError,
+        > {
+            self.0.core_registry_tags()
+        }
+    }
+
+    fn extra_registries() -> Arc<Version26_3Registries> {
+        Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(ExtraItemsProvider(
+                    crate::registries::synthetic_26_3_test_provider(),
+                )),
+                true,
+            )
+            .unwrap(),
+        )
+    }
+
     #[test]
     fn craft3x3_supports_shifted_2x2_and_tools() {
         let registries = Arc::new(
@@ -2913,5 +2819,193 @@ mod crafting_tests {
         ));
         assert_eq!(slots, vec![slot(1)]);
         assert_eq!(comps[0], damaged);
+    }
+
+    #[test]
+    fn registry_craft_smelt_stonecutter_smithing_anvil_grindstone_end_to_end() {
+        let registries = extra_registries();
+        let id = |n: &str| registries.item_by_name(n).unwrap();
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        assert!(!inv.recipes.is_empty());
+        assert!(inv.recipes.counts_by_kind()["crafting_shaped"] > 0);
+        assert!(inv.recipes.counts_by_kind()["smelting"] > 0);
+
+        // Oak log -> 4 oak planks through the 2x2 menu handler.
+        inv.slots[1] = SimpleSlot {
+            count: 1,
+            item_id: id("minecraft:oak_log"),
+        };
+        inv.update_craft_result();
+        assert_eq!(
+            inv.slots[0],
+            SimpleSlot {
+                count: 4,
+                item_id: id("minecraft:oak_planks")
+            }
+        );
+
+        // Iron smelting through the registry, agreeing with FurnaceEntity.
+        let (out, xp) = inv
+            .cooking_result(
+                registry::CookingMethod::Smelting,
+                SimpleSlot {
+                    count: 1,
+                    item_id: id("minecraft:raw_iron"),
+                },
+            )
+            .unwrap();
+        assert_eq!(out.item_id, id("minecraft:iron_ingot"));
+        assert!(xp > 0.0);
+        assert_eq!(
+            crate::world::sim::FurnaceEntity::smelt_result_with(
+                id("minecraft:raw_iron"),
+                registries.provider().as_ref(),
+            ),
+            Some(out.item_id)
+        );
+
+        // Stonecutter conversion; stale state id rejected without mutation.
+        inv.slots[20] = SimpleSlot {
+            count: 2,
+            item_id: id("minecraft:stone"),
+        };
+        let before = inv.slots.clone();
+        assert!(
+            inv.stonecutter_craft_slots_checked(inv.state_id + 99, 20, 21, "minecraft:stone_slab")
+                .is_err()
+        );
+        assert_eq!(inv.slots, before);
+        let out = inv
+            .stonecutter_craft_slots_checked(inv.state_id, 20, 21, "minecraft:stone_slab")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out,
+            SimpleSlot {
+                count: 2,
+                item_id: id("minecraft:stone_slab")
+            }
+        );
+        assert_eq!(inv.slots[20].count, 1);
+
+        // Smithing upgrade consumes template + addition, clears base.
+        inv.slots[22] = SimpleSlot {
+            count: 1,
+            item_id: id("minecraft:netherite_upgrade_smithing_template"),
+        };
+        inv.slots[23] = SimpleSlot {
+            count: 1,
+            item_id: id("minecraft:diamond_pickaxe"),
+        };
+        inv.slots[24] = SimpleSlot {
+            count: 1,
+            item_id: id("minecraft:netherite_ingot"),
+        };
+        let upgraded = inv.smithing_upgrade_slots(22, 23, 24, 25).unwrap();
+        assert_eq!(upgraded.item_id, id("minecraft:netherite_pickaxe"));
+        assert_eq!(inv.slots[22].count, 0);
+        assert_eq!(inv.slots[23].count, 0);
+        assert_eq!(inv.slots[24].count, 0);
+
+        // Anvil material repair: damaged wooden pickaxe + 3 oak planks.
+        let mut xp = crate::gameplay::xp::PlayerXpState::default();
+        xp.add_levels(5);
+        inv.slots[26] = SimpleSlot {
+            count: 1,
+            item_id: id("minecraft:wooden_pickaxe"),
+        };
+        inv.slot_components[26] = ItemComponentPatch {
+            damage: Some(40),
+            max_damage: Some(59),
+            ..Default::default()
+        };
+        inv.slots[27] = SimpleSlot {
+            count: 3,
+            item_id: id("minecraft:oak_planks"),
+        };
+        let before27 = inv.slots[27];
+        assert!(matches!(
+            inv.anvil_craft_slots_checked(Some(inv.state_id + 7), 26, 27, 28, None, &mut xp, false),
+            Err(anvil::AnvilError::InvalidInputs)
+        ));
+        assert_eq!(inv.slots[27], before27);
+        let cost = inv
+            .anvil_craft_slots(26, 27, 28, None, &mut xp, false)
+            .unwrap();
+        assert_eq!(cost, 3);
+        assert_eq!(xp.level, 2);
+        assert_eq!(inv.slots[27].count, 0);
+        assert_eq!(inv.slot_components[28].damage, None);
+
+        // Grindstone combine of two damaged wooden pickaxes.
+        for idx in [29, 30] {
+            inv.slots[idx] = SimpleSlot {
+                count: 1,
+                item_id: id("minecraft:wooden_pickaxe"),
+            };
+            inv.slot_components[idx] = ItemComponentPatch {
+                damage: Some(40),
+                max_damage: Some(59),
+                ..Default::default()
+            };
+        }
+        let out = inv.grindstone_combine_slots(29, 30, 31).unwrap();
+        assert_eq!(out.count, 1);
+        assert_eq!(inv.slot_components[31].damage, Some(14));
+        assert_eq!(inv.slots[29].count, 0);
+        assert_eq!(inv.slots[30].count, 0);
+    }
+
+    #[test]
+    fn shulker_open_close_roundtrip_conserves_and_rejects_stale() {
+        let registries = extra_registries();
+        let box_id = registries.item_by_name("minecraft:shulker_box").unwrap();
+        let plank_id = registries.item_by_name("minecraft:oak_planks").unwrap();
+        let mut inv = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        inv.slots[20] = SimpleSlot {
+            count: 1,
+            item_id: box_id,
+        };
+
+        // Stale open rejected; slot untouched.
+        assert!(inv.open_shulker_box(inv.state_id + 1, 20).is_err());
+        assert_eq!(inv.slots[20].item_id, box_id);
+        // Stacked box rejected (shulker boxes do not stack).
+        inv.slots[20].count = 2;
+        assert!(inv.open_shulker_box(inv.state_id, 20).is_err());
+        inv.slots[20].count = 1;
+
+        let mut open = inv.open_shulker_box(inv.state_id, 20).unwrap();
+        assert_eq!(inv.slots[20].count, 0);
+        // Second open of the same (now empty) slot fails: no duplicate view.
+        assert!(inv.open_shulker_box(inv.state_id, 20).is_err());
+
+        open.contents.slots[0] = SimpleSlot {
+            count: 7,
+            item_id: plank_id,
+        };
+        open.contents.slots[26] = SimpleSlot {
+            count: 64,
+            item_id: plank_id,
+        };
+        // Close into an occupied slot fails and returns the open box intact.
+        inv.slots[20] = SimpleSlot {
+            count: 1,
+            item_id: plank_id,
+        };
+        let returned = inv.close_shulker_box(inv.state_id, 20, open).unwrap_err();
+        assert_eq!(returned.contents.slots[0].count, 7);
+        inv.slots[20] = SimpleSlot::default();
+        inv.close_shulker_box(inv.state_id, 20, returned).unwrap();
+        assert_eq!(inv.slots[20].item_id, box_id);
+
+        // Reopen: contents roundtrip exactly, box item preserved once.
+        let reopened = inv.open_shulker_box(inv.state_id, 20).unwrap();
+        assert_eq!(reopened.item.item_id, box_id);
+        assert_eq!(reopened.item.count, 1);
+        assert_eq!(reopened.contents.slots[0].count, 7);
+        assert_eq!(reopened.contents.slots[26].count, 64);
+        let total: i32 = reopened.contents.slots.iter().map(|s| s.count).sum();
+        assert_eq!(total, 71);
     }
 }

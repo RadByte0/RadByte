@@ -109,6 +109,46 @@ pub fn compute_enchant_offers(bookshelf_count: u8, seed: u64) -> [EnchantOffer; 
     ]
 }
 
+impl EnchantmentKind {
+    /// Vanilla registry name of this enchantment.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Protection => "minecraft:protection",
+            Self::Sharpness => "minecraft:sharpness",
+            Self::Efficiency => "minecraft:efficiency",
+            Self::Unbreaking => "minecraft:unbreaking",
+            Self::Fortune => "minecraft:fortune",
+            Self::FeatherFalling => "minecraft:feather_falling",
+            Self::Power => "minecraft:power",
+        }
+    }
+}
+
+/// Result of applying an offer to an item. The enchantment itself cannot be
+/// persisted yet (`ItemComponentPatch` has no enchantments component —
+/// RadCore-owned), so callers receive this record and the item is unchanged
+/// beyond costs; wiring the component is coordinator work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnchantApplication {
+    /// Enchantment granted.
+    pub enchantment: EnchantmentKind,
+    /// Enchantment registry name.
+    pub enchantment_name: &'static str,
+    /// Enchantment tier.
+    pub level: u8,
+}
+
+/// Builds the [`EnchantApplication`] record for an accepted offer.
+#[must_use]
+pub const fn enchant_application(offer: EnchantOffer) -> EnchantApplication {
+    EnchantApplication {
+        enchantment: offer.enchantment,
+        enchantment_name: offer.enchantment.name(),
+        level: offer.level,
+    }
+}
+
 /// Applies `offer`, consuming Lapis Lazuli and XP levels (bypassed in creative mode).
 pub fn apply_enchant_offer(
     offer: EnchantOffer,

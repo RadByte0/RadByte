@@ -113,6 +113,50 @@ pub enum BrewIngredient {
     DragonBreath,
 }
 
+impl BrewIngredient {
+    /// Vanilla item name of this ingredient.
+    #[must_use]
+    pub const fn item_name(self) -> &'static str {
+        match self {
+            Self::NetherWart => "minecraft:nether_wart",
+            Self::Sugar => "minecraft:sugar",
+            Self::MagmaCream => "minecraft:magma_cream",
+            Self::GlisteringMelon => "minecraft:glistering_melon_slice",
+            Self::GhastTear => "minecraft:ghast_tear",
+            Self::BlazePowder => "minecraft:blaze_powder",
+            Self::GoldenCarrot => "minecraft:golden_carrot",
+            Self::SpiderEye => "minecraft:spider_eye",
+            Self::FermentedSpiderEye => "minecraft:fermented_spider_eye",
+            Self::Redstone => "minecraft:redstone",
+            Self::GlowstoneDust => "minecraft:glowstone_dust",
+            Self::Gunpowder => "minecraft:gunpowder",
+            Self::DragonBreath => "minecraft:dragon_breath",
+        }
+    }
+
+    /// Resolves a vanilla item name to a brewing ingredient.
+    #[must_use]
+    pub fn from_item_name(name: &str) -> Option<Self> {
+        [
+            Self::NetherWart,
+            Self::Sugar,
+            Self::MagmaCream,
+            Self::GlisteringMelon,
+            Self::GhastTear,
+            Self::BlazePowder,
+            Self::GoldenCarrot,
+            Self::SpiderEye,
+            Self::FermentedSpiderEye,
+            Self::Redstone,
+            Self::GlowstoneDust,
+            Self::Gunpowder,
+            Self::DragonBreath,
+        ]
+        .into_iter()
+        .find(|i| i.item_name() == name)
+    }
+}
+
 /// Computes the brewed output of applying `ingredient` to `potion`.
 #[must_use]
 pub const fn brew_potion(potion: PotionStack, ingredient: BrewIngredient) -> Option<PotionStack> {
@@ -378,5 +422,42 @@ mod tests {
             }
         }
         assert_eq!(stand.bottles[0].unwrap().form, PotionForm::Splash);
+    }
+
+    #[test]
+    fn brewing_chain_by_item_names_water_to_swiftness() {
+        // One full name-driven chain: water -nether_wart-> awkward -sugar-> swiftness.
+        let mut stand = BrewingStandState {
+            blaze_powder_count: 1,
+            ingredient: Some((
+                BrewIngredient::from_item_name("minecraft:nether_wart").unwrap(),
+                1,
+            )),
+            bottles: [Some(PotionStack::water()), None, None],
+            ..Default::default()
+        };
+        assert_eq!(
+            BrewIngredient::BlazePowder.item_name(),
+            "minecraft:blaze_powder"
+        );
+        for _ in 0..=BREW_TICKS {
+            if stand.tick() {
+                break;
+            }
+        }
+        assert_eq!(stand.bottles[0].unwrap().kind, PotionKind::Awkward);
+        stand.ingredient = Some((
+            BrewIngredient::from_item_name("minecraft:sugar").unwrap(),
+            1,
+        ));
+        stand.blaze_powder_count = 1;
+        for _ in 0..=BREW_TICKS {
+            if stand.tick() {
+                break;
+            }
+        }
+        assert_eq!(stand.bottles[0].unwrap().kind, PotionKind::Swiftness);
+        assert!(stand.ingredient.is_none());
+        assert!(BrewIngredient::from_item_name("minecraft:dirt").is_none());
     }
 }

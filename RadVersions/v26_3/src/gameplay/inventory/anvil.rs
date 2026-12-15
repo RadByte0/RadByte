@@ -50,6 +50,45 @@ pub enum AnvilError {
     },
 }
 
+/// Returns `true` when `material_name` repairs `item_name` on an anvil
+/// (vanilla per-tier repair materials; wooden tier accepts any planks).
+#[must_use]
+pub fn is_repair_material(item_name: &str, material_name: &str) -> bool {
+    let required: &[&str] = if item_name.starts_with("minecraft:wooden_") {
+        &[
+            "minecraft:oak_planks",
+            "minecraft:spruce_planks",
+            "minecraft:birch_planks",
+            "minecraft:jungle_planks",
+            "minecraft:acacia_planks",
+            "minecraft:dark_oak_planks",
+            "minecraft:mangrove_planks",
+            "minecraft:cherry_planks",
+            "minecraft:pale_oak_planks",
+            "minecraft:bamboo_planks",
+        ]
+    } else if item_name.starts_with("minecraft:stone_") {
+        &["minecraft:cobblestone", "minecraft:blackstone"]
+    } else if item_name.starts_with("minecraft:iron_")
+        || item_name.starts_with("minecraft:chainmail_")
+    {
+        &["minecraft:iron_ingot"]
+    } else if item_name.starts_with("minecraft:golden_") {
+        &["minecraft:gold_ingot"]
+    } else if item_name.starts_with("minecraft:diamond_") {
+        &["minecraft:diamond"]
+    } else if item_name.starts_with("minecraft:netherite_") {
+        &["minecraft:netherite_ingot"]
+    } else if item_name.starts_with("minecraft:leather_") {
+        &["minecraft:leather"]
+    } else if item_name.starts_with("minecraft:turtle_") {
+        &["minecraft:scute"]
+    } else {
+        &[]
+    };
+    required.contains(&material_name)
+}
+
 /// Computes the Anvil preview result for `(left, right)` inputs and optional `rename_text`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
