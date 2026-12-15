@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Version-independent Minecraft world storage, lighting, and minimal worldgen types for RadByte"
+description = "Version-independent Minecraft world storage, lighting, and world generation for RadByte"
 
 [dependencies]
 bytes = { workspace = true }
@@ -13,4 +13,5 @@ rad-core = { path = "../RadCore", default-features = false }
 rad-version = { path = "../RadVersions/common", default-features = false }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }

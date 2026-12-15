@@ -10,8 +10,8 @@ use super::density_json::DensityResolver;
 use super::noise::NormalNoise;
 use super::random::Xoroshiro128PlusPlus;
 use super::surface::{SurfaceRule, SurfaceRuleParser};
-use crate::world::OVERWORLD_SECTIONS;
-use crate::world::anvil::{ChunkColumn, ChunkSection};
+use crate::anvil::{ChunkColumn, ChunkSection};
+use crate::worldgen::OVERWORLD_SECTIONS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndBiome {
@@ -122,7 +122,7 @@ impl Default for EndBlockPalette {
 
 impl EndBlockPalette {
     #[must_use]
-    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
         Self {
             air: pal.air,
             end_stone: pal.end_stone,
@@ -570,7 +570,7 @@ fn place_chorus(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &En
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registries::synthetic_26_3_test_provider;
+    use crate::test_support::synthetic_26_3_test_provider;
     use serde_json::json;
 
     fn synthetic_pack() -> VanillaDatapack {

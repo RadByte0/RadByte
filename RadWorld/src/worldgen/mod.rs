@@ -1,14 +1,205 @@
 //! Seeded terrain, resource veins, trees, and multi-dimension chunk generation (M6 & M7).
+//!
+//! Extracted from `rad-version-26-3` (Wave 19, spec Â§7 R-A1): this module and
+//! [`vanilla`] are version-independent generators driven by block-state
+//! palettes resolved from a `rad_core::registry_provider::RegistryProvider`.
+//! The 26.3 crate re-exports this module and its `vanilla` submodule behind
+//! its historical `crate::world::*` paths, so existing call sites are
+//! unchanged.
 
-use crate::world::OVERWORLD_SECTIONS;
-use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+use std::sync::Arc;
+
+use rad_core::registry_provider::{BlockRegistryEntry, RegistryProvider, RegistryProviderError};
+use serde::{Deserialize, Serialize};
+
+use crate::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+
+/// Vanilla Overworld/nether/end generators and their datapack machinery.
+#[allow(missing_docs)]
+pub mod vanilla;
 
 const SECTION_HEIGHT: usize = 16;
 
+/// Number of 16x16x16 sections in standard Overworld (`Y = -64..320`).
+pub const OVERWORLD_SECTIONS: usize = 24;
+
 /// Minecraft dimension identifier.
-/// (Moved verbatim to `rad_world::worldgen`; re-exported here so
-/// `crate::world::worldgen::DimensionId` keeps working.)
-pub use rad_world::worldgen::DimensionId;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DimensionId {
+    /// Standard Overworld (`minecraft:overworld`).
+    #[default]
+    Overworld = 0,
+    /// The Nether (`minecraft:the_nether`).
+    Nether = 1,
+    /// The End (`minecraft:the_end`).
+    End = 2,
+}
+
+impl DimensionId {
+    /// Parses a dimension name (`overworld`, `nether`, `end`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "overworld" | "minecraft:overworld" | "0" => Some(Self::Overworld),
+            "nether" | "the_nether" | "minecraft:the_nether" | "1" => Some(Self::Nether),
+            "end" | "the_end" | "minecraft:the_end" | "2" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    /// Returns the Minecraft resource location for this dimension.
+    #[must_use]
+    pub const fn resource_name(self) -> &'static str {
+        match self {
+            Self::Overworld => "minecraft:overworld",
+            Self::Nether => "minecraft:the_nether",
+            Self::End => "minecraft:the_end",
+        }
+    }
+
+    /// Returns the numeric `dimension_type` registry index matching `minimal_777_registries()`.
+    #[must_use]
+    pub const fn type_id(self) -> i32 {
+        match self {
+            Self::Overworld => 0,
+            Self::Nether => 1,
+            Self::End => 2,
+        }
+    }
+
+    /// Lowest Y of this dimension's section window (Overworld `-64`,
+    /// Nether/End `0`).
+    #[must_use]
+    pub const fn min_y(self) -> i32 {
+        match self {
+            Self::Overworld => -64,
+            Self::Nether | Self::End => 0,
+        }
+    }
+
+    /// Height in blocks of this dimension's section window (Overworld
+    /// `384`, Nether/End `256`).
+    #[must_use]
+    pub const fn height(self) -> i32 {
+        match self {
+            Self::Overworld => 384,
+            Self::Nether | Self::End => 256,
+        }
+    }
+
+    /// Returns the Anvil subdirectory relative to `world_dir` (`None` for Overworld).
+    #[must_use]
+    pub const fn anvil_subdir(self) -> Option<&'static str> {
+        match self {
+            Self::Overworld => None,
+            Self::Nether => Some("DIM-1"),
+            Self::End => Some("DIM1"),
+        }
+    }
+}
+
+/// Registry queries world generation needs beyond the block/item lookups on
+/// [`RegistryProvider`]: coarse state classification (`is_air_state` /
+/// `is_fluid_state`) and state-to-block resolution.
+///
+/// Implementations pre-resolve the state ranges they classify by, so these
+/// checks never re-run name lookups per voxel. [`ResolvedWorldgenRegistry`]
+/// is the provider-backed implementation; the 26.3 version crate adapts its
+/// `Version26_3Registries` (which pre-resolves the same ranges) to this
+/// trait. Semantics mirror the former `Version26_3Registries` wrappers
+/// exactly: air = `air`/`cave_air`/`void_air` (latter two optional), fluid =
+/// `water` (required) / `lava` / `bubble_column` (optional) state ranges.
+pub trait WorldgenRegistry: Send + Sync {
+    /// Returns the underlying [`RegistryProvider`] for palette/anvil queries.
+    fn provider(&self) -> &dyn RegistryProvider;
+
+    /// Returns `true` if `state` represents air (`air`, `cave_air`, or `void_air`).
+    fn is_air_state(&self, state: u16) -> bool;
+
+    /// Returns `true` if `state` represents a fluid (`water`, `lava`, or `bubble_column`).
+    fn is_fluid_state(&self, state: u16) -> bool;
+
+    /// Looks up a block entry by global block state ID.
+    fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry>;
+}
+
+/// [`WorldgenRegistry`] resolved once from a [`RegistryProvider`]: the air
+/// and fluid state ranges are captured at construction (required `air` and
+/// `water`; optional `cave_air`/`void_air`/`lava`/`bubble_column`), matching
+/// the range resolution the version crates perform for their block tables.
+pub struct ResolvedWorldgenRegistry {
+    provider: Arc<dyn RegistryProvider>,
+    air_ranges: Vec<(u16, u16)>,
+    fluid_ranges: Vec<(u16, u16)>,
+}
+
+impl std::fmt::Debug for ResolvedWorldgenRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedWorldgenRegistry")
+            .field("metadata", &self.provider.metadata())
+            .field("air_ranges", &self.air_ranges)
+            .field("fluid_ranges", &self.fluid_ranges)
+            .finish()
+    }
+}
+
+impl ResolvedWorldgenRegistry {
+    /// Resolves the air/fluid state ranges from `provider`.
+    ///
+    /// Fails when the required `minecraft:air` or `minecraft:water` block is
+    /// missing; the optional blocks contribute their ranges only when present.
+    pub fn from_provider(
+        provider: Arc<dyn RegistryProvider>,
+    ) -> Result<Self, RegistryProviderError> {
+        let required = |name: &str| -> Result<BlockRegistryEntry, RegistryProviderError> {
+            provider.block_by_name(name).ok_or_else(|| {
+                RegistryProviderError::MissingData(format!(
+                    "missing worldgen registry block '{name}'"
+                ))
+            })
+        };
+        let range = |entry: &BlockRegistryEntry| (entry.min_state, entry.max_state);
+        let mut air_ranges = vec![range(&required("minecraft:air")?)];
+        for name in ["minecraft:cave_air", "minecraft:void_air"] {
+            if let Some(entry) = provider.block_by_name(name) {
+                air_ranges.push(range(&entry));
+            }
+        }
+        let mut fluid_ranges = vec![range(&required("minecraft:water")?)];
+        for name in ["minecraft:lava", "minecraft:bubble_column"] {
+            if let Some(entry) = provider.block_by_name(name) {
+                fluid_ranges.push(range(&entry));
+            }
+        }
+        Ok(Self {
+            provider,
+            air_ranges,
+            fluid_ranges,
+        })
+    }
+}
+
+impl WorldgenRegistry for ResolvedWorldgenRegistry {
+    fn provider(&self) -> &dyn RegistryProvider {
+        self.provider.as_ref()
+    }
+
+    fn is_air_state(&self, state: u16) -> bool {
+        self.air_ranges
+            .iter()
+            .any(|&(min, max)| state >= min && state <= max)
+    }
+
+    fn is_fluid_state(&self, state: u16) -> bool {
+        self.fluid_ranges
+            .iter()
+            .any(|&(min, max)| state >= min && state <= max)
+    }
+
+    fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+        self.provider.block_by_state(state)
+    }
+}
 
 /// World chunk generation strategy.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -102,8 +293,9 @@ fn value_noise_3d(seed: i64, x: f64, y: f64, z: f64, scale: f64) -> f64 {
 ///
 /// Grouped into one palette entry so [`WorldgenPalette`] stays compact: the
 /// states are resolved together from the block registry by
-/// [`Self::from_provider`].
-#[derive(Debug, Clone, Copy)]
+/// [`Self::from_provider`]. The derived `Default` is all air (`0`) for
+/// hand-written palettes; see [`Self::fallback`] for best-effort states.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GroundCoverPalette {
     /// Lower half of a tall grass plant.
     pub tall_grass_lower: u16,
@@ -441,13 +633,12 @@ pub struct WorldgenPalette {
     pub sculk: u16,
     /// Ground-cover states used by the vegetation decorators.
     ///
-    /// Only present outside `cfg(test)` so hand-written `WorldgenPalette`
-    /// literals in tests keep compiling; test builds derive the same states
-    /// through [`GroundCoverPalette::fallback`].
-    #[cfg(not(test))]
+    /// Resolved from the provider by [`Self::from_provider`]; hand-written
+    /// palettes may use [`GroundCoverPalette::default`] (all air) or derive
+    /// best-effort states through [`GroundCoverPalette::fallback`].
     pub ground_cover: GroundCoverPalette,
     /// Biome registry IDs for every generated dimension.
-    pub biomes: crate::world::vanilla::biome_ids::BiomeIds,
+    pub biomes: crate::worldgen::vanilla::biome_ids::BiomeIds,
 }
 
 impl WorldgenPalette {
@@ -613,11 +804,10 @@ impl WorldgenPalette {
             moss_block: opt("minecraft:moss_block", grass_block),
             pointed_dripstone: opt("minecraft:pointed_dripstone", stone),
             sculk: opt("minecraft:sculk", opt("minecraft:deepslate", stone)),
-            #[cfg(not(test))]
             ground_cover: GroundCoverPalette::from_provider(provider),
             netherrack,
             end_stone,
-            biomes: crate::world::vanilla::biome_ids::BiomeIds::resolve(provider),
+            biomes: crate::worldgen::vanilla::biome_ids::BiomeIds::resolve(provider),
         })
     }
 }
@@ -626,10 +816,10 @@ impl WorldgenPalette {
 ///
 /// Dimension dispatch lives here and nowhere else in this module: the
 /// Overworld arm keeps the hand-written fallback above (the production
-/// path uses the cached [`crate::world::vanilla::VanillaOverworldGenerator`]
+/// path uses the cached [`crate::worldgen::vanilla::VanillaOverworldGenerator`]
 /// from `world/mod.rs`), while Nether/End delegate to the vanilla
-/// generators in `world/vanilla/{nether,end}.rs` — the same generators
-/// the cached production path uses — instead of duplicating simplistic
+/// generators in `world/vanilla/{nether,end}.rs` â€” the same generators
+/// the cached production path uses â€” instead of duplicating simplistic
 /// terrain here. No Nether/End work runs on the Overworld arm, so the
 /// seeded-overworld perf path is unchanged.
 #[must_use]
@@ -651,15 +841,15 @@ pub fn generate_seeded_chunk_with(
             col
         }
         DimensionId::Nether => {
-            let npal = crate::world::vanilla::nether::NetherBlockPalette::from_worldgen(palette);
-            let mut col = crate::world::vanilla::nether::VanillaNetherGenerator::new(seed)
+            let npal = crate::worldgen::vanilla::nether::NetherBlockPalette::from_worldgen(palette);
+            let mut col = crate::worldgen::vanilla::nether::VanillaNetherGenerator::new(seed)
                 .generate_chunk(cx, cz, &npal);
             col.clear_dirty();
             col
         }
         DimensionId::End => {
-            let epal = crate::world::vanilla::end::EndBlockPalette::from_worldgen(palette);
-            let mut col = crate::world::vanilla::end::VanillaEndGenerator::new(seed)
+            let epal = crate::worldgen::vanilla::end::EndBlockPalette::from_worldgen(palette);
+            let mut col = crate::worldgen::vanilla::end::VanillaEndGenerator::new(seed)
                 .generate_chunk(cx, cz, &epal);
             col.clear_dirty();
             col
@@ -939,7 +1129,7 @@ pub fn structure_chest_loot_with(
     x: i32,
     y: i32,
     z: i32,
-    regs: &crate::registries::Version26_3Registries,
+    regs: &dyn RegistryProvider,
 ) -> Vec<rad_core::packet::play::SimpleSlot> {
     let mut slots = vec![rad_core::packet::play::SimpleSlot::default(); 27];
     let loot_names = [
@@ -1280,7 +1470,8 @@ mod tests {
             moss_block: 12,
             pointed_dripstone: 12,
             sculk: 12,
-            biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
+            ground_cover: GroundCoverPalette::default(),
+            biomes: crate::worldgen::vanilla::biome_ids::BiomeIds::default(),
         };
         let nether = generate_seeded_chunk_with(42, DimensionId::Nether, 0, 0, &palette);
         assert_eq!(nether.get_block(0, 0, 0), palette.bedrock);
@@ -1291,199 +1482,5 @@ mod tests {
 
         let overworld = generate_seeded_chunk_with(42, DimensionId::Overworld, 0, 0, &palette);
         assert_eq!(overworld.get_block(0, MIN_WORLD_Y, 0), palette.bedrock);
-    }
-
-    #[test]
-    #[ignore = "performance baseline benchmark"]
-    fn performance_baseline_chunkgen() {
-        let provider = std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
-        let registries = std::sync::Arc::new(
-            crate::registries::Version26_3Registries::from_provider(provider, true).unwrap(),
-        );
-        let palette = WorldgenPalette {
-            air: 0,
-            bedrock: 1,
-            stone: 2,
-            deepslate: 3,
-            dirt: 4,
-            grass_block: 5,
-            sand: 6,
-            sandstone: 7,
-            chiseled_sandstone: 7,
-            gravel: 7,
-            packed_ice: 7,
-            dark_oak_planks: 7,
-            snow_block: 7,
-            terracotta: 7,
-            emerald_ore: 9,
-            end_portal_frame: 2,
-            water: 8,
-            lava: 8,
-            coal_ore: 9,
-            iron_ore: 9,
-            copper_ore: 9,
-            gold_ore: 9,
-            redstone_ore: 9,
-            lapis_ore: 9,
-            diamond_ore: 9,
-            deepslate_diamond_ore: 9,
-            deepslate_coal_ore: 7,
-            deepslate_iron_ore: 8,
-            deepslate_copper_ore: 8,
-            deepslate_gold_ore: 8,
-            deepslate_redstone_ore: 7,
-            deepslate_emerald_ore: 9,
-            deepslate_lapis_ore: 7,
-            oak_log: 10,
-            oak_leaves: 11,
-            birch_log: 10,
-            birch_leaves: 11,
-            spruce_log: 10,
-            spruce_leaves: 11,
-            jungle_log: 10,
-            jungle_leaves: 11,
-            acacia_log: 10,
-            acacia_leaves: 11,
-            dark_oak_log: 10,
-            dark_oak_leaves: 11,
-            cherry_log: 10,
-            cherry_leaves: 11,
-            mangrove_log: 10,
-            mangrove_leaves: 11,
-            pale_oak_log: 10,
-            pale_oak_leaves: 11,
-            oak_planks: 10,
-            cobblestone: 2,
-            mossy_cobblestone: 2,
-            obsidian: 2,
-            crying_obsidian: 2,
-            gold_block: 2,
-            chest: 10,
-            spawner: 2,
-            short_grass: 0,
-            dandelion: 0,
-            poppy: 0,
-            cactus: 0,
-            tnt: 2,
-            orange_terracotta: 2,
-            blue_terracotta: 2,
-            crafting_table: 10,
-            furnace: 2,
-            glass: 0,
-            nether_bricks: 12,
-            stone_bricks: 2,
-            purpur_block: 13,
-            chorus_plant: 13,
-            nether_quartz_ore: 12,
-            nether_gold_ore: 12,
-            ancient_debris: 12,
-            soul_sand: 12,
-            basalt: 12,
-            blackstone: 12,
-            crimson_nylium: 12,
-            warped_nylium: 12,
-            glowstone: 12,
-            prismarine: 12,
-            prismarine_bricks: 12,
-            dark_prismarine: 12,
-            sea_lantern: 12,
-            netherrack: 12,
-            end_stone: 13,
-            sugar_cane: 12,
-            kelp: 12,
-            moss_block: 12,
-            pointed_dripstone: 12,
-            sculk: 12,
-            biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
-        };
-        let t0 = std::time::Instant::now();
-        for cx in -2..=2 {
-            for cz in -2..=2 {
-                let _ = generate_seeded_chunk_with(42, DimensionId::Overworld, cx, cz, &palette);
-            }
-        }
-        let gen_elapsed = t0.elapsed();
-
-        let mut world = crate::world::WorldState::new_with_registries(None, registries.clone());
-        let t1 = std::time::Instant::now();
-        let mut total_bytes = 0usize;
-        for cx in -2..=2 {
-            for cz in -2..=2 {
-                let pkt = world.chunk_packet(cx, cz);
-                let mut out = bytes::BytesMut::new();
-                rad_core::codec::encode_packet(&pkt, &mut out).unwrap();
-                total_bytes += out.len();
-            }
-        }
-        let enc_elapsed = t1.elapsed();
-
-        let sim_dir = std::env::temp_dir().join(format!("rad_perf_save_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sim_dir);
-        let mut save_world = crate::world::WorldState::new_with_registries(
-            Some(sim_dir.clone()),
-            registries.clone(),
-        );
-        for cx in -2..=2 {
-            for cz in -2..=2 {
-                let _ = save_world.set_block(cx * 16, 64, cz * 16, 1);
-            }
-        }
-        let t_save = std::time::Instant::now();
-        let saved_count = save_world.save_dirty_chunks().unwrap();
-        let save_elapsed = t_save.elapsed();
-        let _ = std::fs::remove_dir_all(&sim_dir);
-
-        let mut sim = crate::world::sim::WorldSim::default();
-        let area = crate::world::sim::SimulationArea::new(2, [(DimensionId::Overworld, 0.0, 0.0)]);
-        let t_sim = std::time::Instant::now();
-        for tick in 1..=100u64 {
-            let _ = sim.step_in_area(&mut world, tick, &area);
-        }
-        let sim_elapsed = t_sim.elapsed();
-
-        println!(
-            "PERF_BASELINE: seeded_25_chunks={:.2}ms ({:.3}ms/chunk), flat_plus_encode_25_chunks={:.2}ms ({total_bytes} bytes), sim_100_ticks={:.2}ms ({:.3}ms/tick), save_{saved_count}_chunks={:.2}ms",
-            gen_elapsed.as_secs_f64() * 1000.0,
-            gen_elapsed.as_secs_f64() * 1000.0 / 25.0,
-            enc_elapsed.as_secs_f64() * 1000.0,
-            sim_elapsed.as_secs_f64() * 1000.0,
-            sim_elapsed.as_secs_f64() * 1000.0 / 100.0,
-            save_elapsed.as_secs_f64() * 1000.0,
-        );
-    }
-
-    #[test]
-    #[ignore = "soak benchmark"]
-    fn soak_baseline_entities_and_chunks() {
-        let provider = std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
-        let registries = std::sync::Arc::new(
-            crate::registries::Version26_3Registries::from_provider(provider, true).unwrap(),
-        );
-        let mut world = crate::world::WorldState::new_with_registries(None, registries.clone());
-        let mut sim = crate::world::sim::WorldSim::default();
-        let mut entities = crate::gameplay::entity::EntityManager::new();
-        for i in 0..100i32 {
-            let x = f64::from(i % 10) * 2.0 - 10.0;
-            let z = f64::from(i / 10) * 2.0 - 10.0;
-            let _ = entities.spawn_mob(
-                1000 + i,
-                crate::gameplay::entity::MobKind::Zombie,
-                x,
-                64.0,
-                z,
-            );
-        }
-        let area = crate::world::sim::SimulationArea::new(2, [(DimensionId::Overworld, 0.0, 0.0)]);
-        let t0 = std::time::Instant::now();
-        for tick in 1..=200u64 {
-            let _ = sim.step_in_area(&mut world, tick, &area);
-            let _ = entities.tick_in_area(&mut world, &[], &area);
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "SOAK_BASELINE: 200_ticks_100_mobs={:.2}ms ({:.3}ms/tick)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1000.0 / 200.0
-        );
     }
 }

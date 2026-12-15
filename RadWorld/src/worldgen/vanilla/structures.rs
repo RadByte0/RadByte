@@ -6,7 +6,7 @@ use rad_core::registry_provider::RegistryProvider;
 
 use super::datapack::VanillaDatapack;
 use super::random::Xoroshiro128PlusPlus;
-use crate::world::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
+use crate::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 
 #[derive(Debug, Clone, Copy)]
 pub struct StructurePalette {
@@ -38,7 +38,7 @@ pub struct StructurePalette {
 impl StructurePalette {
     /// Builds the structure palette from the resolved worldgen palette.
     #[must_use]
-    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
         Self {
             air: pal.air,
             cobblestone: pal.cobblestone,
@@ -1522,16 +1522,14 @@ pub fn place_structures_in_chunk(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use rad_core::registry_provider::{
         BlockRegistryEntry, RegistryProvider, RegistryProviderError, RegistryTagSet, TagDefinition,
         VersionMetadata,
     };
 
     use super::*;
-    use crate::registries::{Version26_3Registries, synthetic_26_3_test_provider};
-    use crate::world::vanilla::datapack::StructureTemplate;
+    use crate::test_support::synthetic_26_3_test_provider;
+    use crate::worldgen::vanilla::datapack::StructureTemplate;
 
     #[test]
     fn template_placement_clips_to_chunk_and_world_bounds() {
@@ -2331,7 +2329,7 @@ mod tests {
 
     /// Synthetic provider extended with one property-carrying block.
     struct PropertyProvider {
-        base: crate::registries::Synthetic26_3TestProvider,
+        base: crate::test_support::Synthetic26_3TestProvider,
     }
 
     fn prop_block_entry() -> BlockRegistryEntry {
@@ -2409,8 +2407,7 @@ mod tests {
             .block_by_name("minecraft:oak_planks")
             .expect("synthetic oak planks")
             .default_state;
-        let regs = Version26_3Registries::from_provider(Arc::new(PropertyProvider { base }), true)
-            .expect("synthetic registries resolve");
+        let provider = PropertyProvider { base };
 
         let mut pack = VanillaDatapack::fallback();
         pack.structures.insert(
@@ -2439,7 +2436,7 @@ mod tests {
             },
         );
 
-        let resolved = resolve_structure_templates(&pack, regs.provider().as_ref());
+        let resolved = resolve_structure_templates(&pack, &provider);
         let template = resolved.get("test:props").expect("resolved template");
         assert_eq!(template.size, [4, 1, 1]);
         assert_eq!(

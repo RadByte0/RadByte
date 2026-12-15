@@ -22,8 +22,8 @@ use density::{CubicSpline, DensityFunction, NoiseChunk};
 use noise::{BlendedNoise, NormalNoise};
 use random::Xoroshiro128PlusPlus;
 
-use crate::world::OVERWORLD_SECTIONS;
-use crate::world::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+use crate::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+use crate::worldgen::OVERWORLD_SECTIONS;
 
 /// Vanilla Overworld sea level for Minecraft 26.3.
 pub const SEA_LEVEL: i32 = 63;
@@ -222,7 +222,7 @@ impl Default for VanillaBlockPalette {
 
 impl VanillaBlockPalette {
     #[must_use]
-    pub fn from_worldgen(pal: &crate::world::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
         Self {
             air: pal.air,
             bedrock: pal.bedrock,

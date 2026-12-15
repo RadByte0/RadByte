@@ -643,7 +643,7 @@ pub struct VanillaDatapack {
     pub features: BTreeMap<String, serde_json::Value>,
     /// `worldgen/carver/**/*.json` keyed by `minecraft:<path>`.
     ///
-    /// Kept as raw JSON; [`crate::world::vanilla::carver::parse_configured_carver`]
+    /// Kept as raw JSON; [`crate::worldgen::vanilla::carver::parse_configured_carver`]
     /// turns each entry into a typed carver configuration.
     pub configured_carvers: BTreeMap<String, serde_json::Value>,
     /// `tags/block/**/*.json` keyed by `minecraft:<path>`.

@@ -5,10 +5,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::{VanillaBlockPalette, VanillaOverworldGenerator};
-use crate::registries::Version26_3Registries;
-use crate::world::OVERWORLD_SECTIONS;
-use crate::world::anvil::{AnvilDecodeError, AnvilRegion, BIOME_CELLS, ChunkColumn, MIN_WORLD_Y};
-use crate::world::worldgen::WorldgenPalette;
+use crate::anvil::{AnvilDecodeError, AnvilRegion, BIOME_CELLS, ChunkColumn, MIN_WORLD_Y};
+use crate::worldgen::{OVERWORLD_SECTIONS, WorldgenPalette, WorldgenRegistry};
 
 const WORLD_HEIGHT: i32 = (OVERWORLD_SECTIONS as i32) * 16;
 const MAX_WORLD_Y_EXCLUSIVE: i32 = MIN_WORLD_Y + WORLD_HEIGHT;
@@ -20,7 +18,7 @@ enum VoxelClass {
     Solid,
 }
 
-fn classify_voxel(state: u16, regs: &Version26_3Registries) -> VoxelClass {
+fn classify_voxel(state: u16, regs: &dyn WorldgenRegistry) -> VoxelClass {
     if regs.is_air_state(state) {
         VoxelClass::Air
     } else if regs.is_fluid_state(state) {
@@ -38,14 +36,14 @@ fn pct(matched: usize, total: usize) -> f64 {
     }
 }
 
-fn resolve_block_name(state: u16, regs: &Version26_3Registries) -> String {
+fn resolve_block_name(state: u16, regs: &dyn WorldgenRegistry) -> String {
     regs.block_by_state(state)
         .map_or_else(|| format!("state:{state}"), |b| b.name)
 }
 
 fn top_mismatches_from_counts(
     counts: &HashMap<(u16, u16), usize>,
-    regs: &Version26_3Registries,
+    regs: &dyn WorldgenRegistry,
 ) -> Vec<BlockMismatchSummary> {
     let mut entries: Vec<((u16, u16), usize)> =
         counts.iter().map(|(&pair, &count)| (pair, count)).collect();
@@ -187,7 +185,7 @@ fn median_i32(values: &mut [i32]) -> i32 {
 fn compare_chunks_with_counts(
     expected: &ChunkColumn,
     actual: &ChunkColumn,
-    regs: &Version26_3Registries,
+    regs: &dyn WorldgenRegistry,
     mismatch_counts: &mut HashMap<(u16, u16), usize>,
     total_abs_dy: &mut u64,
     all_signed_dy: &mut Vec<i32>,
@@ -283,7 +281,7 @@ fn compare_chunks_with_counts(
 pub fn compare_chunks(
     expected: &ChunkColumn,
     actual: &ChunkColumn,
-    regs: &Version26_3Registries,
+    regs: &dyn WorldgenRegistry,
 ) -> ChunkDiffReport {
     let mut mismatch_counts = HashMap::new();
     let mut total_abs_dy = 0_u64;
@@ -304,7 +302,7 @@ pub fn compare_vanilla_region_dir(
     world_dir: &Path,
     seed: i64,
     chunks: &[(i32, i32)],
-    regs: &Version26_3Registries,
+    regs: &dyn WorldgenRegistry,
 ) -> Result<RegionDiffReport, AnvilDecodeError> {
     let generator = VanillaOverworldGenerator::new(seed);
     compare_vanilla_region_dir_with_generator(world_dir, &generator, chunks, regs)
@@ -317,9 +315,9 @@ pub fn compare_vanilla_region_dir_with_generator(
     world_dir: &Path,
     generator: &VanillaOverworldGenerator,
     chunks: &[(i32, i32)],
-    regs: &Version26_3Registries,
+    regs: &dyn WorldgenRegistry,
 ) -> Result<RegionDiffReport, AnvilDecodeError> {
-    let wg_palette = WorldgenPalette::from_provider(regs.provider().as_ref())
+    let wg_palette = WorldgenPalette::from_provider(regs.provider())
         .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
     let palette = VanillaBlockPalette::from_worldgen(&wg_palette);
 
@@ -341,8 +339,7 @@ pub fn compare_vanilla_region_dir_with_generator(
             chunks_missing += 1;
             continue;
         };
-        let expected =
-            ChunkColumn::decode_storage_bytes_checked_with(&payload, regs.provider().as_ref())?;
+        let expected = ChunkColumn::decode_storage_bytes_checked_with(&payload, regs.provider())?;
         let actual = generator.generate_chunk(cx, cz, &palette);
 
         let mut chunk_abs_dy = 0_u64;
@@ -405,10 +402,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::registries::synthetic_26_3_test_provider;
+    use crate::test_support::synthetic_26_3_test_provider;
+    use crate::worldgen::ResolvedWorldgenRegistry;
 
-    fn test_regs() -> Version26_3Registries {
-        Version26_3Registries::from_provider(Arc::new(synthetic_26_3_test_provider()), true)
+    fn test_regs() -> ResolvedWorldgenRegistry {
+        ResolvedWorldgenRegistry::from_provider(Arc::new(synthetic_26_3_test_provider()))
             .expect("synthetic registries")
     }
 
@@ -437,7 +435,11 @@ mod tests {
         let mut actual = ChunkColumn::flat();
 
         // Raise one column from Y=63 to Y=66 (+3 height) and flip its biome column.
-        let bedrock = regs.blocks.bedrock.default_state;
+        let bedrock = regs
+            .provider()
+            .block_by_name("minecraft:bedrock")
+            .expect("synthetic bedrock")
+            .default_state;
         actual.set_block(0, 64, 0, bedrock);
         actual.set_block(0, 65, 0, bedrock);
         actual.set_block(0, 66, 0, bedrock);

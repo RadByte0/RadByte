@@ -1845,6 +1845,7 @@ dependencies = [
  "rad-version",
  "rustc-hash",
  "serde",
+ "serde_json",
  "tracing",
 ]
 
