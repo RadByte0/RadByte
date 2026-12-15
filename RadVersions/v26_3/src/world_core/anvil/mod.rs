@@ -19,8 +19,8 @@ use flate2::write::ZlibEncoder;
 use rad_core::packet::play::{HeightmapEntry, LevelChunkWithLight};
 use rad_core::types::{Encode, VarInt};
 
-use crate::worldgen::DimensionId;
-use crate::worldgen::OVERWORLD_SECTIONS;
+use crate::world_core::worldgen::DimensionId;
+use crate::world_core::worldgen::OVERWORLD_SECTIONS;
 
 /// Minimum world Y coordinate in standard Overworld.
 pub const MIN_WORLD_Y: i32 = -64;
@@ -2227,7 +2227,7 @@ mod biome_tests {
 
     #[test]
     fn rad1_storage_roundtrips_biomes() {
-        let provider = crate::test_support::synthetic_26_3_test_provider();
+        let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
         let mut column = ChunkColumn::flat();
         column.set_biome_column(3, 4, 7);
         let compressed = column.encode_storage_bytes().unwrap();
@@ -2273,7 +2273,7 @@ mod biome_tests {
         assert_eq!(ChunkColumn::section_range_for(-64, 384), 0..24);
         assert_eq!(ChunkColumn::section_range_for(0, 256), 4..20);
 
-        let provider = crate::test_support::synthetic_26_3_test_provider();
+        let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
         let tables = LightTables::from_provider(&provider);
         // Boundary-distinct column: solid container section 3 (below the
         // 4..20 window), air elsewhere, plus marker blocks that pin the
@@ -2364,7 +2364,7 @@ mod packet_cache_tests {
     const TABLES_ID: usize = 0xCA11;
 
     fn tables() -> LightTables {
-        let provider = crate::test_support::synthetic_26_3_test_provider();
+        let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
         LightTables::from_provider(&provider)
     }
 
@@ -2816,7 +2816,7 @@ mod fuzz_regression_tests {
 
     #[test]
     fn fuzz_regression_decode_storage_bytes_checked_with_no_panic() {
-        let provider = crate::test_support::synthetic_26_3_test_provider();
+        let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
         let mut column = ChunkColumn::flat();
         assert!(column.set_block(3, 64, 4, 1));
         let valid_compressed = column.encode_storage_bytes().unwrap();

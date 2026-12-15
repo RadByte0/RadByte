@@ -5,8 +5,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::{VanillaBlockPalette, VanillaOverworldGenerator};
-use crate::anvil::{AnvilDecodeError, AnvilRegion, BIOME_CELLS, ChunkColumn, MIN_WORLD_Y};
-use crate::worldgen::{OVERWORLD_SECTIONS, WorldgenPalette, WorldgenRegistry};
+use crate::world_core::anvil::{
+    AnvilDecodeError, AnvilRegion, BIOME_CELLS, ChunkColumn, MIN_WORLD_Y,
+};
+use crate::world_core::worldgen::{OVERWORLD_SECTIONS, WorldgenPalette, WorldgenRegistry};
 
 const WORLD_HEIGHT: i32 = (OVERWORLD_SECTIONS as i32) * 16;
 const MAX_WORLD_Y_EXCLUSIVE: i32 = MIN_WORLD_Y + WORLD_HEIGHT;
@@ -402,8 +404,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_support::synthetic_26_3_test_provider;
-    use crate::worldgen::ResolvedWorldgenRegistry;
+    use crate::world_core::test_support::synthetic_26_3_test_provider;
+    use crate::world_core::worldgen::ResolvedWorldgenRegistry;
 
     fn test_regs() -> ResolvedWorldgenRegistry {
         ResolvedWorldgenRegistry::from_provider(Arc::new(synthetic_26_3_test_provider()))

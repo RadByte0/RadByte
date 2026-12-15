@@ -5,9 +5,9 @@ mod block_shapes;
 pub mod fluids_fire_gravity;
 mod furnace;
 /// Stored-light relight engine and growth helpers (moved to
-/// `rad_world::light`; re-exported here so `sim::lighting_and_growth::*`
+/// `crate::world_core::light`; re-exported here so `sim::lighting_and_growth::*`
 /// paths keep working).
-pub use rad_world::light as lighting_and_growth;
+pub use crate::world_core::light as lighting_and_growth;
 #[allow(missing_docs)]
 pub mod mechanics;
 mod redstone;

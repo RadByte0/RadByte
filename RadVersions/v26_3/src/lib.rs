@@ -11,6 +11,7 @@ pub mod net;
 pub mod radon;
 pub mod registries;
 pub mod world;
+pub mod world_core;
 
 // Plan 9.8: miMalloc as this cdylib's global allocator (same pattern as
 // the RadServer/RadProxy host binaries). FFI-safety audit of `abi.rs`:

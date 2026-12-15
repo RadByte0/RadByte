@@ -11,8 +11,8 @@ use super::noise::NormalNoise;
 use super::random::Xoroshiro128PlusPlus;
 use super::structures::region_structure_chunk;
 use super::surface::{SurfaceRule, SurfaceRuleParser};
-use crate::anvil::{ChunkColumn, ChunkSection};
-use crate::worldgen::OVERWORLD_SECTIONS;
+use crate::world_core::anvil::{ChunkColumn, ChunkSection};
+use crate::world_core::worldgen::OVERWORLD_SECTIONS;
 
 pub const NETHER_LAVA_LEVEL: i32 = 31;
 
@@ -79,7 +79,7 @@ impl Default for NetherBlockPalette {
 
 impl NetherBlockPalette {
     #[must_use]
-    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::world_core::worldgen::WorldgenPalette) -> Self {
         Self {
             air: pal.air,
             bedrock: pal.bedrock,
@@ -773,7 +773,7 @@ fn place_glowstone_clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::synthetic_26_3_test_provider;
+    use crate::world_core::test_support::synthetic_26_3_test_provider;
     use serde_json::json;
 
     /// Constant-density nether pack whose material rule paints every solid

@@ -12,7 +12,7 @@ per-topic detail see the linked documents (`RADPROXY.md`, `RADON_API.md`,
 | `RadProxy/` (`rad-proxy`) | `RadProxy` binary: multi-version L7 proxy / traffic filter in front of backend servers. See below. |
 | `RadLimbo/` (`rad-limbo`) | `RadLimbo` binary: ultra-lightweight limbo/waiting-room server (protocol 777). |
 | `RadServer/` (`rad-server`) | `RadServer` host launcher: verifies and dynamically loads the native Minecraft version library (DLL) and hands it `RadServerStartOptions`. |
-| `RadVersions/` | Version packages: `common/` (`rad-version` descriptors/capabilities), `rad-world/` (`rad-world` crate: version-independent anvil/light/worldgen), `v26_3/` (the 26.3 version implementation loaded by `RadServer`), and `v26_4/` (26.4 skeleton over `rad-world`). |
+| `RadVersions/` | Version packages: `common/` (`rad-version` descriptors/capabilities), `v26_3/` (the 26.3 version implementation loaded by `RadServer`; self-contained, with its anvil/light/worldgen code inlined under `src/world_core/`), and `v26_4/` (26.4 skeleton). Every version package in `RadVersions/` is fully self-contained and isolated — there is no shared `rad-world` crate. |
 | `RadON/` | RadON plugin system: `abi/`, `sdk/`, `compat-horizon/` (see RadON section). |
 | `RadTools/` | `rad-tools` CLI (oracle/build tooling). |
 | `RadBridge/` | Bridge helpers between components. |

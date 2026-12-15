@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::biome::VanillaBiome;
 use super::datapack::{BlockStateRef, PlacedFeatureDef, VanillaDatapack};
 use super::random::Xoroshiro128PlusPlus;
-use crate::anvil::{ChunkColumn, MAX_WORLD_Y, MIN_WORLD_Y};
+use crate::world_core::anvil::{ChunkColumn, MAX_WORLD_Y, MIN_WORLD_Y};
 
 /// Exclusive upper bound for placeable feature blocks (matching the world height).
 const MAX_FEATURE_Y: i32 = 320;
@@ -161,7 +161,7 @@ pub struct FeaturePalette {
 impl FeaturePalette {
     /// Builds the decoration palette from the resolved worldgen palette.
     #[must_use]
-    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::world_core::worldgen::WorldgenPalette) -> Self {
         let ground = pal.ground_cover;
         Self {
             air: pal.air,
@@ -3303,9 +3303,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::anvil::ChunkSection;
-    use crate::worldgen::OVERWORLD_SECTIONS;
-    use crate::worldgen::vanilla::datapack::BiomeDef;
+    use crate::world_core::anvil::ChunkSection;
+    use crate::world_core::worldgen::OVERWORLD_SECTIONS;
+    use crate::world_core::worldgen::vanilla::datapack::BiomeDef;
 
     fn test_column(ground_y: i32) -> ChunkColumn {
         let palette = FeaturePalette::default();

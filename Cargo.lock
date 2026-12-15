@@ -1811,7 +1811,6 @@ dependencies = [
  "parking_lot",
  "rad-core",
  "rad-version",
- "rad-world",
  "radon-abi",
  "rayon",
  "reqwest",
@@ -1831,23 +1830,6 @@ dependencies = [
 [[package]]
 name = "rad-version-26-4"
 version = "0.17.3"
-dependencies = [
- "rad-world",
-]
-
-[[package]]
-name = "rad-world"
-version = "0.17.3"
-dependencies = [
- "bytes",
- "flate2",
- "rad-core",
- "rad-version",
- "rustc-hash",
- "serde",
- "serde_json",
- "tracing",
-]
 
 [[package]]
 name = "radon"

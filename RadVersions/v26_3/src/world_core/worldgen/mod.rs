@@ -12,7 +12,7 @@ use std::sync::Arc;
 use rad_core::registry_provider::{BlockRegistryEntry, RegistryProvider, RegistryProviderError};
 use serde::{Deserialize, Serialize};
 
-use crate::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
+use crate::world_core::anvil::{ChunkColumn, ChunkSection, MIN_WORLD_Y};
 
 /// Vanilla Overworld/nether/end generators and their datapack machinery.
 #[allow(missing_docs)]
@@ -638,7 +638,7 @@ pub struct WorldgenPalette {
     /// best-effort states through [`GroundCoverPalette::fallback`].
     pub ground_cover: GroundCoverPalette,
     /// Biome registry IDs for every generated dimension.
-    pub biomes: crate::worldgen::vanilla::biome_ids::BiomeIds,
+    pub biomes: crate::world_core::worldgen::vanilla::biome_ids::BiomeIds,
 }
 
 impl WorldgenPalette {
@@ -807,7 +807,7 @@ impl WorldgenPalette {
             ground_cover: GroundCoverPalette::from_provider(provider),
             netherrack,
             end_stone,
-            biomes: crate::worldgen::vanilla::biome_ids::BiomeIds::resolve(provider),
+            biomes: crate::world_core::worldgen::vanilla::biome_ids::BiomeIds::resolve(provider),
         })
     }
 }
@@ -816,7 +816,7 @@ impl WorldgenPalette {
 ///
 /// Dimension dispatch lives here and nowhere else in this module: the
 /// Overworld arm keeps the hand-written fallback above (the production
-/// path uses the cached [`crate::worldgen::vanilla::VanillaOverworldGenerator`]
+/// path uses the cached [`crate::world_core::worldgen::vanilla::VanillaOverworldGenerator`]
 /// from `world/mod.rs`), while Nether/End delegate to the vanilla
 /// generators in `world/vanilla/{nether,end}.rs` â€” the same generators
 /// the cached production path uses â€” instead of duplicating simplistic
@@ -841,15 +841,20 @@ pub fn generate_seeded_chunk_with(
             col
         }
         DimensionId::Nether => {
-            let npal = crate::worldgen::vanilla::nether::NetherBlockPalette::from_worldgen(palette);
-            let mut col = crate::worldgen::vanilla::nether::VanillaNetherGenerator::new(seed)
-                .generate_chunk(cx, cz, &npal);
+            let npal =
+                crate::world_core::worldgen::vanilla::nether::NetherBlockPalette::from_worldgen(
+                    palette,
+                );
+            let mut col =
+                crate::world_core::worldgen::vanilla::nether::VanillaNetherGenerator::new(seed)
+                    .generate_chunk(cx, cz, &npal);
             col.clear_dirty();
             col
         }
         DimensionId::End => {
-            let epal = crate::worldgen::vanilla::end::EndBlockPalette::from_worldgen(palette);
-            let mut col = crate::worldgen::vanilla::end::VanillaEndGenerator::new(seed)
+            let epal =
+                crate::world_core::worldgen::vanilla::end::EndBlockPalette::from_worldgen(palette);
+            let mut col = crate::world_core::worldgen::vanilla::end::VanillaEndGenerator::new(seed)
                 .generate_chunk(cx, cz, &epal);
             col.clear_dirty();
             col
@@ -1471,7 +1476,7 @@ mod tests {
             pointed_dripstone: 12,
             sculk: 12,
             ground_cover: GroundCoverPalette::default(),
-            biomes: crate::worldgen::vanilla::biome_ids::BiomeIds::default(),
+            biomes: crate::world_core::worldgen::vanilla::biome_ids::BiomeIds::default(),
         };
         let nether = generate_seeded_chunk_with(42, DimensionId::Nether, 0, 0, &palette);
         assert_eq!(nether.get_block(0, 0, 0), palette.bedrock);

@@ -6,7 +6,7 @@ use rad_core::registry_provider::RegistryProvider;
 
 use super::datapack::VanillaDatapack;
 use super::random::Xoroshiro128PlusPlus;
-use crate::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
+use crate::world_core::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 
 #[derive(Debug, Clone, Copy)]
 pub struct StructurePalette {
@@ -38,7 +38,7 @@ pub struct StructurePalette {
 impl StructurePalette {
     /// Builds the structure palette from the resolved worldgen palette.
     #[must_use]
-    pub fn from_worldgen(pal: &crate::worldgen::WorldgenPalette) -> Self {
+    pub fn from_worldgen(pal: &crate::world_core::worldgen::WorldgenPalette) -> Self {
         Self {
             air: pal.air,
             cobblestone: pal.cobblestone,
@@ -1528,8 +1528,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_support::synthetic_26_3_test_provider;
-    use crate::worldgen::vanilla::datapack::StructureTemplate;
+    use crate::world_core::test_support::synthetic_26_3_test_provider;
+    use crate::world_core::worldgen::vanilla::datapack::StructureTemplate;
 
     #[test]
     fn template_placement_clips_to_chunk_and_world_bounds() {
@@ -2329,7 +2329,7 @@ mod tests {
 
     /// Synthetic provider extended with one property-carrying block.
     struct PropertyProvider {
-        base: crate::test_support::Synthetic26_3TestProvider,
+        base: crate::world_core::test_support::Synthetic26_3TestProvider,
     }
 
     fn prop_block_entry() -> BlockRegistryEntry {

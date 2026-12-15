@@ -527,11 +527,11 @@ impl Version26_3Registries {
     }
 }
 
-/// `rad_world::worldgen::WorldgenRegistry` adapter (Wave 19): lets the
+/// `crate::world_core::worldgen::WorldgenRegistry` adapter (Wave 19): lets the
 /// version-independent worldgen/oracle code query this crate's pre-resolved
 /// registry through the trait instead of the concrete type. The range logic
 /// mirrors the inherent `is_air_state`/`is_fluid_state` wrappers exactly.
-impl rad_world::worldgen::WorldgenRegistry for Version26_3Registries {
+impl crate::world_core::worldgen::WorldgenRegistry for Version26_3Registries {
     fn provider(&self) -> &dyn RegistryProvider {
         self.provider().as_ref()
     }

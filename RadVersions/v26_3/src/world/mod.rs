@@ -2,8 +2,8 @@
 
 #[allow(missing_docs, dead_code)]
 pub mod ai;
-/// Anvil `.mca` region/chunk codec (moved to `rad_world::anvil`; re-exported here).
-pub use rad_world::anvil;
+/// Anvil `.mca` region/chunk codec (moved to `crate::world_core::anvil`; re-exported here).
+pub use crate::world_core::anvil;
 pub mod async_chunks;
 pub mod containers;
 #[allow(missing_docs, dead_code)]
@@ -12,12 +12,12 @@ pub mod migrate;
 pub mod physics;
 pub mod portals;
 pub mod sim;
-/// Vanilla world generation (moved to `rad_world::worldgen::vanilla`; re-exported here).
-pub use rad_world::worldgen::vanilla;
+/// Vanilla world generation (moved to `crate::world_core::worldgen::vanilla`; re-exported here).
+pub use crate::world_core::worldgen::vanilla;
 #[allow(missing_docs, dead_code)]
 pub mod villagers;
-/// World generation (moved to `rad_world::worldgen`; re-exported here).
-pub use rad_world::worldgen;
+/// World generation (moved to `crate::world_core::worldgen`; re-exported here).
+pub use crate::world_core::worldgen;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -42,8 +42,8 @@ use self::sim::lighting_and_growth::{
 use crate::registries::Version26_3Registries;
 
 /// Number of 16x16x16 sections in standard Overworld (`Y = -64..320`).
-/// (Moved to `rad_world::worldgen`; re-exported here.)
-pub use rad_world::worldgen::OVERWORLD_SECTIONS;
+/// (Moved to `crate::world_core::worldgen`; re-exported here.)
+pub use crate::world_core::worldgen::OVERWORLD_SECTIONS;
 /// Default maximum number of chunk columns held in memory before LRU eviction (~180 MiB cap).
 ///
 /// A view-distance-10 player alone needs a 21x21 = 441 chunk column
