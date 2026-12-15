@@ -126,3 +126,253 @@ What this does not change:
 
 Status: the specific data files named in the earlier audit are gone from the
 tracked tree; the legal and provenance review remains open.
+
+## Addendum 2026-12-15 (Wave 11): full data-dependency audit
+
+This addendum supersedes neither the 2026-11-15 audit nor the 2026-12-09
+status above; it re-verifies them against the working tree and inventories
+**every** current data dependency. Machine-readable companion:
+[`provenance.toml`](../provenance.toml) (repo root, 35 `[[artifact]]` entries;
+SHA-256 computed from disk 2026-12-15 where a file exists; historical values
+for absent files are flagged as recorded-not-recomputed).
+
+### Did the paths named in the task exist as named?
+
+| Named path | On disk 2026-12-15 | In git (`git ls-files`, `git log --all`) |
+|---|---|---|
+| `RadCore/data/mc777/*.json` | **No** (directory absent) | Never tracked; log empty |
+| `RadCore/src/mc777_data.rs` | **No** | Never tracked; log empty |
+| `RadCore/src/packet/configuration_static_tags.rs` | **No** | Never tracked; log empty |
+| `RadCore/src/packet/configuration_core_tags.rs` (found by audit, not named) | **No** | Never tracked; log empty |
+
+All four paths survive only as `.gitignore` lines 10-13 guards and
+hardcoded `NEEDS_REVIEW` markers in `RadTools/src/provenance.rs:141-147`.
+Stale docs still referencing them as present (e.g.
+`docs/RELEASE_INVENTORY.md:26`, `docs/legal/STAGING_EXCLUSIONS.md`,
+`docs/legal/DATA_DEPENDENCY_GRAPH.md`'s `bundled-mc777` feature column)
+describe a feature/file set that no longer exists — `bundled-mc777` appears
+in zero `Cargo.toml` files today. Those docs need correction (separate task;
+not edited here).
+
+Also verified negatively: a repo-wide grep for `include_str!` /
+`include_bytes!` / `include!` in Rust sources returns **no hits** (only a
+docs/plans mention). Nothing is embedded at compile time anymore. The old
+`RadCore/data/mc777/PROVENANCE.json` copy is preserved as
+`docs/legal/evidence/PROVENANCE.json` (tracked, 1905 B,
+sha256 `7926db2b…c41`), which records: byte-identity with MCCTeam/UMPK
+commit `a1e743b4…` `data/java/777` (verified 2026-11-15), upstream-declared
+origin "extracted Minecraft reports, `vineflower-direct`", counts
+(items 1658, blocks 1286, entities 161, menus 25) and historical SHA-256s:
+blocks `b9b75e68…458f` · items `cb463d8e…da23` · entities `f8d7d9ed…7d81` ·
+menus `24143070…2864`; `redistribution_rights: NOT_DETERMINED`. That is a
+record of similarity, not of who copied what from whom, and the upstream
+repo's MIT licence does not by itself license the underlying Mojang data.
+
+### Where data lives now (all consumers traced by grep of path/`RegistryProvider` refs)
+
+1. **Runtime version package** `versions/<ver>/` (gitignored; on this host
+   only `versions/26.3/server-26.3.jar`, 62,294,556 B,
+   sha256 `d052f14d…be64`, exists — no `version.json`, no `data/`).
+   `LoadedVersionPackage` (`RadCore/src/version_package.rs`) loads + SHA-256
+   verifies + bounds-checks every file listed in `version.json`.
+   Required ids: `items`, `blocks`, `entities`, `menus`; optional:
+   `biomes`, `tags`. Consumers: `rad-server` (host, fails closed before
+   opening a port if missing/corrupt — tested), `rad-limbo`
+   (`RadLimbo/src/main.rs:197-222`), `rad-version-26-3` via
+   `Version26_3Registries` (`RadVersions/v26_3/src/registries.rs`), and
+   `rad-tools` (`convert-reports`, `package-version`).
+   **RadProxy loads no version package at all**: it consumes only packet
+   types/IDs from `rad-core` (`RadProxy/src/proxy/reconnect/protocol_ids.rs`
+   uses `RegistryData::ID`/`ConfigUpdateTags::ID` for silent-reconnect
+   config-hash comparison) and relays backend configuration packets.
+2. **Installer pipeline** (`RadServer/src/version_install.rs:1030-1192`):
+   download Mojang `server.jar` (SHA-1 verified vs Mojang metadata) → run
+   `java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar
+   --reports --output gen` → `convert_mojang_reports(
+   gen/reports, data)` (`RadCore/src/version_package.rs:1440-1645`) writes
+   `items.json`, `entities.json`, `menus.json`, `biomes.json` (if the
+   registry exists) and `blocks.json` (registry ids ⋈ report states,
+   mixed-radix property order derived). `install_with_source()` then
+   writes `version.json` (per-file size/sha256/count + native library
+   entry), copying `tags.json`/`biomes.json` **only if** the source data
+   dir already contains them.
+3. **Operator jar datapack**: `VanillaDatapack`
+   (`RadVersions/v26_3/src/world/vanilla/datapack.rs`) reads
+   `data/minecraft/worldgen/**` + `structure/*.nbt` straight from the
+   operator's own `server-26.3.jar` at runtime (bundler-jar aware, zip-
+   bomb capped), with heuristic/synthetic fallback. Nothing from the jar
+   is tracked or redistributed.
+4. **Handwritten Rust tables** (tracked; inventoried per-file in
+   `provenance.toml`): hardcoded synchronized registries in
+   `RegistryData::minimal_vanilla_26_3()` (`RadCore/src/packet/
+   configuration.rs:265-787` — ~25 registries incl. damage_type (52
+   entries), trim/instrument/painting variants, plains-only biome);
+   tag **name** inventory with empty members in
+   `RadVersions/v26_3/src/net/fallback_tags.rs` (851 lines, ~300 block +
+   ~240 item tag names); resolved-by-name requirements in
+   `RadVersions/v26_3/src/registries.rs`; biome name list in
+   `world/vanilla/biome_ids.rs`; worldgen noise constants duplicated in
+   `world/vanilla/mod.rs:373-448`; and the 777 packet-ID table across
+   `RadCore/src/packet/**` (test-locked by
+   `play_packet_ids_match_26_3_registry`).
+5. **Synthetic test providers** (tracked, explicitly labelled `test:*` /
+   `is_synthetic_fixture`): `SyntheticFixtureRegistryProvider`
+   (`RadCore/src/registry_provider.rs`), `Synthetic26_3TestProvider`
+   (`RadVersions/v26_3/src/registries.rs:530-734` — note: carries real
+   26.3/777 metadata but `is_synthetic_fixture=true`, rejected in
+   production), and the 13 handwritten scenario fixtures in
+   `RadVersions/v26_3/tests/fixtures/block_state_oracle/` (8393 B total;
+   per-file SHA-256 in `provenance.toml` notes' companion table below).
+6. **Tracked vendored JSON**: `RadVersions/v26_3/data/worldgen.json`
+   (2112 B, sha256 `d27a09a3…fe60`) — **orphan**: no code reads it; the
+   same constants live as literals in `vanilla/mod.rs`. And
+   `docs/BLOCKS_ITEMS_COVERAGE.json` (9762 B, sha256 `602d717a…8e4f`) —
+   docs-only derived summary declaring `vineflower-direct` /
+   `reports/blocks.json` provenance, no code consumer.
+7. **Recipes**: no vendored recipe JSON exists. `vanilla_recipes.rs` holds
+   kind types + handwritten enchanting/anvil/brewing rules; runtime
+   recipes are operator datapack files
+   (`<world>/datapacks/recipes/*.json`) or built-in handwritten tables.
+
+Per-file SHA-256 for the oracle fixtures (2026-12-15):
+bed_two_block_place_and_break `2bca64fe…a3d52cbca4` ·
+chest_pair `08bb84eb…595` · chest_split_after_break `68911766…325` ·
+chest_third_in_row_stays_single `ca6f2065…e9e` · door_hinge `0fd984bf…a8d3da` ·
+fence_gate_in_wall `36a71517…8068` · leaves_distance_from_log `28dd97e3…046` ·
+leaves_non_persistent_decay `17f097ee…b24f4` · leaves_persistent_on_place
+`ff29fce8…51e` · snowy_grass `cd1d2b5d…a44` · stairs_outer_left `de5fe1b3…1a3b7f0f4bd389fd` ·
+tall_plant_two_block `732bd022…c53` · wall_and_fence_connections `d06cf2b9…5ae37`
+(truncated here only for line width; the fixtures are inventoried as one
+directory artifact in `provenance.toml`).
+
+### Fallback behaviour if each input is removed (verified in code, not assumed)
+
+| Input removed | rad-core / rad-version-26-3 | rad-limbo | rad-proxy |
+|---|---|---|---|
+| `versions/26.3/` package entirely | Server refuses to start (fail-closed, pre-bind) | Starts, but `run_configuration` refuses every handshake (`net/mod.rs:543-546`: no provider ⇒ return false) | Unaffected (no package dependency) |
+| Package present, `tags.json` absent (the **default install path today**) | Login sends `minimal_fallback_update_tags()` — tag names with empty members (only `damage_type:is_fire=[0]`, `bypasses_invulnerability=[2]`) | Sends **empty** `ConfigUpdateTags` (degraded, `net/mod.rs:552-560`) | Unaffected |
+| Package present, `biomes.json` absent | Plains-only biome registry + `BiomeIds` all-0 fallback | Same plains-only registries | Unaffected |
+| Operator `server-26.3.jar` absent | Heuristic worldgen; no datapack structures/features | Unaffected (no worldgen) | Unaffected |
+| Handwritten 777 tables | No fallback exists by design — these *are* the protocol | | |
+
+### Highest-risk items
+
+1. **`tags.json` has no generator (HIGH).** The `--reports` installer path
+   produces a package that can never contain tags: the converter reads only
+   `gen/reports/{registries,blocks}.json` and discards the generated
+   datapack (`gen/data/**`) from the same run, which is where vanilla tags
+   (`data/minecraft/tags/**`) and recipes actually live. Every fresh install
+   therefore ships degraded configuration tags forever, masked by two
+   different silent fallbacks (empty packet in Limbo, empty-member names in
+   v26_3). Any `tags.json` dropped in by hand has unverifiable provenance —
+   this is the exact shape of the former `configuration_static_tags.rs`
+   problem, one level removed.
+2. **`fallback_tags.rs` name inventory (HIGH).** ~540 tag names with no
+   extraction header and no stated source. The names plausibly come from
+   the vanilla tag registries; until regenerated from a stated source they
+   are an unprovenanced transcription, and their empty members silently
+   change client-visible semantics (`mineable/*`, `needs_*_tool`, …).
+3. **Historical mc777 set (HIGH, but absent).** Rights `NOT_DETERMINED`,
+   UMPK byte-match, Mojang-derived. Contained today (absent + untracked +
+   gitignored + never in this repo's history), but any reintroduction —
+   including via `docs/BLOCKS_ITEMS_COVERAGE.json`'s declared
+   `vineflower-direct` extraction — reopens it. The coverage JSON is the
+   only tracked remnant carrying that claim.
+4. **Handwritten 777 registries + packet IDs (MEDIUM).** No extraction
+   header; established from 26.3 observation. Identifier/order facts are
+   interoperability requirements, but order is normative (config-phase
+   indices feed tag resolution) and there is no public spec to cite.
+   Mitigation is process (record source per table in `provenance.toml`),
+   not removal — the 777 table must stay intact.
+5. **`worldgen.json` orphan + duplicated constants (MEDIUM).** Two copies
+   of one transcription, neither generated from a stated source; the JSON
+   copy is dead weight that looks like a source of truth.
+6. **Runtime `--reports` generation itself (MEDIUM, legal not technical).**
+   Technically sound and offline-capable after install, but auto-fetching
+   Mojang's jar and running its data generator raises EULA/Usage-Guidelines
+   questions for the *operator* that code provenance cannot answer. Needs
+   counsel; do not market it as cleared.
+
+### Migration plan: complete the runtime-generation design (no code changed by this audit)
+
+Principle: keep the current architecture (runtime package, fail-closed,
+offline after install, 777 tables untouched); close the generation gaps so
+no tracked or hand-dropped data file is ever needed.
+
+**Option A — extend the existing runtime pipeline (recommended).**
+In `convert_mojang_reports` (or the installer), also consume the generated
+datapack from the *same* `--reports --output gen` run
+(`gen/data/minecraft/tags/**`, `recipe/**`) and emit `data/tags.json` in
+the loader's shape (`block_tags`/`item_tags`/`core_registry_tags`),
+resolving `#tag` references with cycle detection and validating members
+against the generated registries (loader already validates membership).
+Optionally emit recipe data the same way later. Trade-offs: (+)
+one-command install yields a complete package; offline forever after;
+fresh-checkout builds/tests untouched; Limbo's empty-tags degradation
+disappears on the default path. (−) Tag generation code is new surface to
+test (reference cycles, cross-namespace refs, optional-tag files);
+installer must keep the generated datapack instead of discarding it.
+Sequencing constraint: do **not** make Limbo stricter (refuse on missing
+tags) until the generator ships — current degraded-empty behaviour is the
+only thing keeping default installs login-able.
+
+**Option B — generated-at-build from an operator-supplied jar.**
+`build.rs` gated by an explicit opt-in (env var pointing at the operator's
+jar/datapack) generating Rust tables via `include!`. Trade-offs: (+)
+single-binary deployment, compile-time checking. (−) Breaks fresh-checkout
+and CI builds unless strictly opt-in; bakes Mojang-derived tables into
+every binary produced that way (redistribution question returns in full);
+contradicts the deliberate `RegistryProvider` decoupling; stale tables
+pinned per build. Only acceptable behind a non-default feature with the
+same manifest/hash discipline as Option A.
+
+**Option C — runtime-load from the jar datapack directly (tags).**
+Have `RegistryProvider` implementations read tags from the operator jar's
+datapack at startup, like `VanillaDatapack` already does for worldgen.
+Trade-offs: (+) no new intermediate format; single Mojang source.
+(−) Couples Limbo/Proxy-adjacent config serving to jar presence + zip
+parsing at startup; Limbo currently needs only the small package files;
+offline operation still holds (local jar) but first-run UX worsens.
+Useful as a fallback source, inferior as the primary path vs A.
+
+Recommended path: **A now** (tags generation + manifest entry), then
+regenerate/verify or delete `worldgen.json` against the operator datapack
+(single-source the constants in `vanilla/mod.rs`), regenerate
+`BLOCKS_ITEMS_COVERAGE.json` counts from a runtime package or keep it
+explicitly labelled historical, and shrink `fallback_tags.rs` to a
+labelled degraded mode (or generate its names from the same tags source
+and keep empty members only where vanilla tags are genuinely empty).
+RadProxy needs no change in any option: it never serves registries/tags,
+and the 777 packet-ID table it shares with RadCore stays byte-identical.
+
+### Per-artifact checklist (summary; full detail in `provenance.toml`)
+
+- [ ] Historical mc777 JSON ×4, `mc777_data.rs`, `configuration_static_tags.rs`,
+      `configuration_core_tags.rs`: stay absent; keep gitignore guards;
+      correct stale docs (`bundled-mc777`, RELEASE_INVENTORY) in a docs task.
+- [ ] `versions/26.3/data/{items,blocks,entities,menus,biomes}.json`: keep
+      runtime-generated only; never commit; EULA question for counsel.
+- [ ] `versions/26.3/data/tags.json`: **implement generator (Option A)**,
+      add manifest entry in installer, test `#tag` cycles/unknown members,
+      then remove Limbo/v26_3 silent degradation or label it loudly.
+- [ ] `versions/26.3/version.json` + `server-26.3.jar`: operator-local only;
+      keep SHA-1/SHA-256 verification; never redistribute.
+- [ ] `RadVersions/v26_3/data/worldgen.json`: generate from datapack or
+      delete orphan; single-source with `vanilla/mod.rs` constants.
+- [ ] `RadVersions/v26_3/src/net/fallback_tags.rs`: regenerate names from
+      tags source; document degraded semantics until then.
+- [ ] `docs/BLOCKS_ITEMS_COVERAGE.json`: keep-with-provenance caveat or
+      regenerate from runtime package.
+- [ ] `RadCore/src/packet/**` (777 IDs) + `configuration.rs` minimal
+      registries + `biome_ids.rs`: keep intact; record observational
+      provenance per table; lock with existing drift tests.
+- [ ] Synthetic providers + oracle fixtures: keep, clearly labelled,
+      never usable as production data (already enforced by
+      `validate(require_real_data)`).
+- [ ] Recipes: keep operator-datapack-only; if generated from `--reports`
+      datapack later, follow Option A manifest discipline.
+
+Status remains: **not a clean-room implementation** and not legally
+cleared. What changed since 2026-12-09 is completeness of the inventory
+and identification of the one structural gap (tags) that blocks the
+runtime-generation story from being true end-to-end.

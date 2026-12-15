@@ -1,0 +1,518 @@
+# Machine-readable data provenance manifest for RadByte.
+#
+# Wave 11 audit, 2026-12-15. Evidence-based: every entry below was checked
+# against the working tree and `git ls-files` on that date. This manifest is
+# an inventory, not a legal opinion and not proof of rights (see
+# docs/PROVENANCE_CLEAN_ROOM.md).
+#
+# Field conventions:
+#   kind              mojang-reports | vendored-json | generated-rust | handwritten
+#   replacement_plan  runtime-reports | regenerate | keep-with-provenance | handwritten-ok
+#   sha256            lowercase hex SHA-256 computed from the file on disk at
+#                     audit time when the file exists. Empty string means the
+#                     file does not exist on this host (absent / runtime-only);
+#                     for the four historical mc777 JSON files the recorded
+#                     digest from docs/legal/evidence/PROVENANCE.json is kept
+#                     and flagged in `notes` -- it was NOT recomputed.
+#   size_bytes        exact byte size when present; -1 when the file is absent
+#                     and its size is not recorded anywhere in the repo.
+#   status            present-tracked | present-untracked-gitignored |
+#                     absent-not-tracked | absent-runtime-generated
+#   risk              clean-room / redistribution risk judgement of the auditor
+#                     (high | medium | low), not a legal conclusion.
+#
+# Zero compile-time embeddings found: a repo-wide grep for
+# include_str! / include_bytes! / include! in Rust sources returned no hits
+# (only a docs/plans mention). All registry/tag data is either absent,
+# runtime-loaded from versions/26.3/, or handwritten Rust tables.
+
+schema_version = 1
+audit_date = "2026-12-15"
+scope_note = "Data dependencies only: vendored JSON, Mojang --reports outputs, generated/handwritten Rust tables, test fixtures. Code logic itself is out of scope."
+
+# ---------------------------------------------------------------------------
+# Historical mc777 snapshot (named in older docs/.gitignore; NOT on disk,
+# NOT tracked in git, `git log --all -- <paths>` is empty for this repo).
+# Byte-identical to MCCTeam/UMPK commit a1e743b48d526f5a7645b47ec48c10b65237edf9
+# data/java/777 per docs/legal/evidence/PROVENANCE.json (verified 2026-11-15);
+# upstream JSON declares extracted Minecraft reports, mapping_source
+# vineflower-direct. redistribution_rights there: NOT_DETERMINED.
+# ---------------------------------------------------------------------------
+
+[[artifact]]
+path = "RadCore/data/mc777/blocks.json"
+kind = "vendored-json"
+origin = "Historical local snapshot; _provenance declared vineflower-direct from Minecraft reports/registries.json#minecraft:block; byte-identical to UMPK 777 blocks.json at commit a1e743b"
+sha256 = "b9b75e68479a3ea6e85f4d4899ed8e4e0a7bcd0afedfabc15c92e9d029455b8f"
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "None needed today: no Rust source reads this path; runtime data comes from versions/26.3/data/blocks.json via LoadedVersionPackage"
+replacement_plan = "runtime-reports"
+notes = "sha256 is the historical recorded value from docs/legal/evidence/PROVENANCE.json, not recomputed (file absent). 1286 blocks / 35723 states per evidence+coverage docs. Path still listed in .gitignore lines 10-13 as a guard."
+
+[[artifact]]
+path = "RadCore/data/mc777/items.json"
+kind = "vendored-json"
+origin = "Historical local snapshot; _provenance declared vineflower-direct from Minecraft reports; byte-identical to UMPK 777 items.json at commit a1e743b"
+sha256 = "cb463d8e0c1311a32e7f08cd32af4b05148a62261a5187c6ab0fad516d9fda23"
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "versions/26.3/data/items.json loaded at runtime by LoadedVersionPackage"
+replacement_plan = "runtime-reports"
+notes = "sha256 historical recorded value, not recomputed (file absent). 1658 items per evidence docs."
+
+[[artifact]]
+path = "RadCore/data/mc777/entities.json"
+kind = "vendored-json"
+origin = "Historical local snapshot; _provenance declared vineflower-direct from Minecraft reports; byte-identical to UMPK 777 entities.json at commit a1e743b"
+sha256 = "f8d7d9ed05aeca249fbd63133fa39c6aed8f798b56e4628df11b572377d81f67"
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "versions/26.3/data/entities.json loaded at runtime"
+replacement_plan = "runtime-reports"
+notes = "sha256 historical recorded value, not recomputed (file absent). 161 entities per evidence docs."
+
+[[artifact]]
+path = "RadCore/data/mc777/menus.json"
+kind = "vendored-json"
+origin = "Historical local snapshot; _provenance declared vineflower-direct from Minecraft reports; byte-identical to UMPK 777 menus.json at commit a1e743b"
+sha256 = "24143070852eea187ae0ea90c98de66f509e76d9a46411baac681f1bc9002864"
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "versions/26.3/data/menus.json loaded at runtime"
+replacement_plan = "runtime-reports"
+notes = "sha256 historical recorded value, not recomputed (file absent). 25 menus per evidence docs."
+
+[[artifact]]
+path = "RadCore/data/mc777/PROVENANCE.json"
+kind = "vendored-json"
+origin = "Provenance record shipped with the historical mc777 snapshot; preserved copy now lives at docs/legal/evidence/PROVENANCE.json"
+sha256 = ""
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "medium"
+consumers = []
+fallback = "docs/legal/evidence/PROVENANCE.json (tracked evidence copy)"
+replacement_plan = "keep-with-provenance"
+notes = "Original file absent and untracked; evidence copy is inventoried separately below. Do not resurrect without a rights decision."
+
+[[artifact]]
+path = "RadCore/src/mc777_data.rs"
+kind = "generated-rust"
+origin = "Rust tables formerly generated from RadCore/data/mc777/*.json (per its former header and generator, as recorded in docs/PROVENANCE_CLEAN_ROOM.md 2026-11-15 audit)"
+sha256 = ""
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-version-26-3"]
+fallback = "RegistryProvider abstraction (RadCore/src/registry_provider.rs) over runtime LoadedVersionPackage; synthetic test providers for unit tests"
+replacement_plan = "runtime-reports"
+notes = "Absent from disk and git; still named in .gitignore line 11 and in RadTools/src/provenance.rs lines 141-147 as a NEEDS_REVIEW marker. Some stale docs still reference rad_core::mc777_data in test-shim comments (RadVersions/v26_3/src/net/tests/mod.rs) -- those are handwritten shims, not this file."
+
+[[artifact]]
+path = "RadCore/src/packet/configuration_static_tags.rs"
+kind = "generated-rust"
+origin = "Former header stated auto-extracted from Minecraft Java 26.3 vanilla data tags (per docs/legal/evidence records)"
+sha256 = ""
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3"]
+fallback = "ConfigUpdateTags::for_registries_with_provider over RegistryProvider tags (runtime tags.json); empty-tags degradation in RadLimbo, name-only fallback_tags in rad-version-26-3"
+replacement_plan = "regenerate"
+notes = "Absent from disk and git; .gitignore line 12. Regeneration route: extract data/minecraft/tags/** from the operator-generated --reports datapack output (see narrative plan) -- the current converter does NOT do this."
+
+[[artifact]]
+path = "RadCore/src/packet/configuration_core_tags.rs"
+kind = "generated-rust"
+origin = "Former header stated extracted from client data (per docs/legal/FILE_BY_FILE_AUDIT_AND_REMEDIATION.md); sibling of configuration_static_tags.rs, not named in the Wave 11 task but found via .gitignore"
+sha256 = ""
+size_bytes = -1
+status = "absent-not-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3"]
+fallback = "core_registry_tags() on RegistryProvider, fed by runtime tags.json core_registry_tags sets"
+replacement_plan = "regenerate"
+notes = "Absent from disk and git; .gitignore line 13, RadTools/src/provenance.rs line 144."
+
+# ---------------------------------------------------------------------------
+# Runtime version package: versions/26.3/ (gitignored, operator-generated).
+# On this host only versions/26.3/server-26.3.jar exists; no version.json
+# and no data/ directory are present. Loader: RadCore/src/version_package.rs
+# LoadedVersionPackage (required ids: items, blocks, entities, menus;
+# optional: biomes, tags). Converter: convert_mojang_reports() writes
+# items/blocks/entities/menus (+biomes when present) -- NOT tags, NOT mining.
+# ---------------------------------------------------------------------------
+
+[[artifact]]
+path = "versions/26.3/data/items.json"
+kind = "mojang-reports"
+origin = "Generated at install time by RadServer version_install.rs: downloads Mojang server.jar (SHA-1 verified), runs --reports, convert_mojang_reports() extracts minecraft:item protocol_ids from reports/registries.json"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "medium"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3", "rad-server", "rad-tools"]
+fallback = "Load fails closed (VersionPackageError) if missing/corrupt; unit tests use synthetic providers instead"
+replacement_plan = "runtime-reports"
+notes = "Absent on this host. Operator-side EULA/Usage-Guideline question remains open; repo redistributes nothing. Entry shape: {entries:[{name,id}]}."
+
+[[artifact]]
+path = "versions/26.3/data/blocks.json"
+kind = "mojang-reports"
+origin = "Same --reports pipeline; block_ids from minecraft:block registry joined with reports/blocks.json states+properties, mixed-radix order derived by derive_property_order()"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "medium"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3", "rad-server", "rad-tools"]
+fallback = "Load fails closed if missing; legacy packages without per-block property tables still load (state ranges trusted as-is)"
+replacement_plan = "runtime-reports"
+notes = "Absent on this host. Optional mining{} properties are parsed by the loader but never emitted by the converter."
+
+[[artifact]]
+path = "versions/26.3/data/entities.json"
+kind = "mojang-reports"
+origin = "Same --reports pipeline; minecraft:entity_type protocol_ids from reports/registries.json"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "medium"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "Load fails closed if missing"
+replacement_plan = "runtime-reports"
+notes = "Absent on this host. Required file id in LoadedVersionPackage."
+
+[[artifact]]
+path = "versions/26.3/data/menus.json"
+kind = "mojang-reports"
+origin = "Same --reports pipeline; minecraft:menu protocol_ids from reports/registries.json"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "medium"
+consumers = ["rad-core", "rad-version-26-3", "rad-server"]
+fallback = "Load fails closed if missing"
+replacement_plan = "runtime-reports"
+notes = "Absent on this host. Required file id in LoadedVersionPackage."
+
+[[artifact]]
+path = "versions/26.3/data/biomes.json"
+kind = "mojang-reports"
+origin = "Same --reports pipeline; minecraft:worldgen/biome protocol_ids, written only when that registry is present in registries.json"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "medium"
+consumers = ["rad-core", "rad-version-26-3"]
+fallback = "Optional: biome lookups return None; BiomeIds resolves everything to plains/0; configuration biome registry stays plains-only (RegistryData::vanilla_26_3_with_biomes)"
+replacement_plan = "runtime-reports"
+notes = "Absent on this host; installer copies it only if present in the source data dir (RadServer/src/version_install.rs lines 344-364)."
+
+[[artifact]]
+path = "versions/26.3/data/tags.json"
+kind = "vendored-json"
+origin = "UNKNOWN on the Mojang install path: convert_mojang_reports() never writes tags.json; install_with_source() copies it only if a user-supplied data dir already contains one (RadServer/src/version_install.rs lines 318-343). No in-repo generator exists"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "high"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3"]
+fallback = "RadLimbo: provider present but tags missing -> empty ConfigUpdateTags sent (degraded); provider absent -> configuration refused. rad-version-26-3 login: hand-written minimal_fallback_update_tags() (names, mostly empty members)"
+replacement_plan = "regenerate"
+notes = "HIGHEST-RISK GAP. Shape expected by loader: {block_tags, item_tags, core_registry_tags:[{registry_id,tags}]}. Feasible source: tags live in the generated datapack (data/minecraft/tags/**) of the same --reports run, which the installer currently discards. Until a generator exists, any tags.json an operator drops in has unverifiable provenance."
+
+[[artifact]]
+path = "versions/26.3/version.json"
+kind = "handwritten"
+origin = "Installer-generated manifest (VersionManifest): written by install_with_source() with per-file size+sha256+entry_count, game_version 26.3, protocol 777, world_data_version 5023, source label; also creatable via rad-tools package-version"
+sha256 = ""
+size_bytes = -1
+status = "absent-runtime-generated"
+risk = "low"
+consumers = ["rad-core", "rad-server", "rad-tools", "rad-limbo"]
+fallback = "No manifest -> package load fails closed before any port is opened (tested in RadServer/tests/headless_wire_e2e.rs)"
+replacement_plan = "regenerate"
+notes = "Absent on this host (only the jar is present under versions/). Code that writes it is project-owned; content is project metadata (hashes of operator-generated files), not Mojang data."
+
+[[artifact]]
+path = "versions/26.3/server-26.3.jar"
+kind = "mojang-reports"
+origin = "Mojang official Minecraft 26.3 server jar, downloaded by the operator/installer (SHA-1 verified against Mojang version metadata in RadServer/src/version_install.rs lines 1097-1120); present on this host, untracked/gitignored"
+sha256 = "d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64"
+size_bytes = 62294556
+status = "present-untracked-gitignored"
+risk = "medium"
+consumers = ["rad-server", "rad-version-26-3"]
+fallback = "Without the jar: no --reports install; VanillaDatapack::load_from_jar_or_fallback falls back to synthetic/heuristic worldgen"
+replacement_plan = "keep-with-provenance"
+notes = "Never redistribute with RadByte. Also consumed at runtime as a datapack source: RadVersions/v26_3/src/world/vanilla/datapack.rs reads data/minecraft/worldgen/** and structure/*.nbt directly from the operator jar (bundler/nested-jar aware)."
+
+# ---------------------------------------------------------------------------
+# Tracked vendored data in the repo today.
+# ---------------------------------------------------------------------------
+
+[[artifact]]
+path = "RadVersions/v26_3/data/worldgen.json"
+kind = "vendored-json"
+origin = "Handwritten transcription of vanilla overworld noise parameters (sea_level 64, per-noise firstOctave+amplitudes, splines/scales). No _provenance field and no loader: grep finds no include_str!/include! or file read of this path in Rust code; the same constants are duplicated as literals in RadVersions/v26_3/src/world/vanilla/mod.rs lines 373-448 (comment there cites worldgen.json)"
+sha256 = "d27a09a34dc24a998358c99033cfa0490a76d879de89d2ac5b3ffe6283f1fe60"
+size_bytes = 2112
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-version-26-3"]
+fallback = "Deleting it changes nothing at runtime today (unused file); the duplicated literals in vanilla/mod.rs are the live copy"
+replacement_plan = "regenerate"
+notes = "Tracked since initial commit (git log: 6079acd/b1677c5). Values purport to match the 26.3 datapack noise settings; verify against the operator jar datapack and either generate this file from it, load it, or delete it as an orphan. Do not treat the duplication as two independent sources."
+
+[[artifact]]
+path = "docs/BLOCKS_ITEMS_COVERAGE.json"
+kind = "vendored-json"
+origin = "Derived coverage summary of the historical mc777 snapshot: internal provenance block declares mapping_source vineflower-direct, sources reports/blocks.json + reports/registries.json#minecraft:block, kind extracted (1286 blocks/35723 states, 1658 items, family counts, sample names)"
+sha256 = "602d717a5fe3ada8943edbbc1369f4a84a8d3a4c73d90bc8c7861768e4fc1a20"
+size_bytes = 9762
+status = "present-tracked"
+risk = "medium"
+consumers = []
+fallback = "Documentation only; no code consumer found (docs/BLOCKS_ITEMS_COVERAGE.md is its human-readable sibling)"
+replacement_plan = "keep-with-provenance"
+notes = "Counts and sample identifier names only -- no full tables -- but its declared extraction provenance is unverified. Keep only with the provenance caveat attached, or regenerate counts from a runtime package."
+
+[[artifact]]
+path = "docs/legal/evidence/PROVENANCE.json"
+kind = "handwritten"
+origin = "Project-authored evidence record (2026-11-14/15 audit): UMPK byte-identity check, historical sha256 values, counts, redistribution_rights NOT_DETERMINED"
+sha256 = "7926db2bbc16bde4b3d605f94d101699810e442fcebc965976f462a84762cc41"
+size_bytes = 1905
+status = "present-tracked"
+risk = "low"
+consumers = ["rad-tools"]
+fallback = "RadTools/src/provenance.rs hardcodes the same historical paths as NEEDS_REVIEW markers independently of this file"
+replacement_plan = "keep-with-provenance"
+notes = "This evidence file is the source of the historical sha256 values used above for the absent mc777 files."
+
+# ---------------------------------------------------------------------------
+# Handwritten Rust tables (tracked). These are the live 777 data surface.
+# ---------------------------------------------------------------------------
+
+[[artifact]]
+path = "RadCore/src/packet/configuration.rs"
+kind = "handwritten"
+origin = "Hand-maintained in Rust: RegistryData::minimal_vanilla_26_3() hardcoded synchronized-registry entry lists (dimension_type, worldgen/biome=[plains], chat_type, damage_type, world_clock, timeline, trim_*, enchantment, banner_pattern, variants, dialog, predicate providers, etc., lines 265-787) plus Configuration packet IDs (RegistryData 0x07, ConfigUpdateTags 0x0E, KnownPacks, Transfer...). No extraction header found in file"
+sha256 = "a0dc54173ddefedebf79649cb7948b60e29c0f4d170e4c2e6a96579bc718f028"
+size_bytes = 47239
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3", "rad-proxy"]
+fallback = "minimal_fallback_nbt_26_3() adds empty inline NBT for clients without minecraft:core; vanilla_26_3_with_biomes() swaps in package biomes when available"
+replacement_plan = "handwritten-ok"
+notes = "Identifier names are protocol facts any independent implementation needs; entry ORDER defines configuration-phase indices that tag resolution depends on, so treat as normative, test-locked data. Risk is provenance-of-knowledge (derived from observing 26.3), not bulk copying. RadProxy consumes only the packet IDs/types (reconnect/protocol_ids.rs), never builds registries."
+
+[[artifact]]
+path = "RadVersions/v26_3/src/net/fallback_tags.rs"
+kind = "handwritten"
+origin = "Hand-written (no extraction header) list of 26.3 tag NAMES per registry (timeline, damage_type, enchantment, block ~300 names, item ~240 names, fluid, entity_type, banner_pattern, instrument, painting_variant, worldgen/biome, dialog) with almost all member lists EMPTY; only damage_type is_fire=[0] and bypasses_invulnerability=[2] are populated (indices into the hardcoded minimal registry)"
+sha256 = "43b516c3be6db0d15c7a11aa9392da7211d47ac04d16f31c9fc6401a40262a55"
+size_bytes = 39344
+status = "present-tracked"
+risk = "high"
+consumers = ["rad-version-26-3"]
+fallback = "This file IS the fallback: used by net/login.rs when provider tags are MissingData; invalid (non-MissingData) tag errors still refuse configuration"
+replacement_plan = "regenerate"
+notes = "Name inventory matches vanilla tag registries closely enough that extraction-from-datapack is the plausible origin; unproven either way. It silently degrades gameplay semantics (empty mineable/* etc. sent to clients) whenever tags.json is absent -- which is the current default install path. Replace by generating real tags; keep only as an explicitly-labelled degraded mode if at all."
+
+[[artifact]]
+path = "RadVersions/v26_3/src/registries.rs"
+kind = "handwritten"
+origin = "Project resolver code (Version26_3Registries::from_provider) over a RegistryProvider; requires specific minecraft:* block/item/entity/menu names. Contains a handwritten synthetic test provider (Synthetic26_3TestProvider, lines 530-734) with invented small state ranges, explicitly tagged synthetic-26-3-test with real 26.3 version/protocol markers but is_synthetic_fixture=true"
+sha256 = "f4eaa6ba311a22ff4a085761e40bcbee5d21ec19a6e6ed52672db3e1b2e88081"
+size_bytes = 28946
+status = "present-tracked"
+risk = "low"
+consumers = ["rad-version-26-3", "rad-core"]
+fallback = "Production path passes allow_synthetic=false (fail-closed); tests pass true"
+replacement_plan = "handwritten-ok"
+notes = "The synthetic provider tables are project-invented test data, clearly labelled; production entries are resolved by name at runtime, not baked IDs (except stale test shims in src/net/tests/ that hardcode early synthetic IDs)."
+
+[[artifact]]
+path = "RadCore/src/registry_provider.rs"
+kind = "handwritten"
+origin = "Project abstraction code; SyntheticFixtureRegistryProvider::minimal_valid() is explicitly handwritten synthetic test:* fixtures (lines 300-371), documented not-extracted and invalid for real logins"
+sha256 = "2bbc8065a64c8d9d7cf8c24f60f4df2efe07a6d5b0d95365dca7579a44e29f8d"
+size_bytes = 18992
+status = "present-tracked"
+risk = "low"
+consumers = ["rad-core", "rad-limbo", "rad-version-26-3", "rad-proxy"]
+fallback = "LoadedPackageRegistryProvider backed by LoadedVersionPackage is the production implementation; synthetic provider is rejected by validate(require_real_data=true)"
+replacement_plan = "handwritten-ok"
+notes = "Clean-room posture here is good: synthetic data is namespaced test:* and cannot pass as real 26.3 data."
+
+[[artifact]]
+path = "RadVersions/v26_3/src/world/vanilla/biome_ids.rs"
+kind = "handwritten"
+origin = "Handwritten macro table of 65 biome resource names (plains..small_end_islands) resolved by name through RegistryProvider at startup; no numeric IDs baked in, missing biomes fall back to plains"
+sha256 = "ece5163dd4fc476fec4f9f8be8dc93f2877dfd5cad05e8f361eca6cbfdae5d68"
+size_bytes = 10648
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-version-26-3"]
+fallback = "No biome registry in package -> all IDs 0 (plains-only), matching the hardcoded configuration registry"
+replacement_plan = "handwritten-ok"
+notes = "Name list is a protocol fact set; numeric order comes from the runtime package, which is the correct direction. Confirm list completeness against runtime biomes.json rather than trusting it as a registry substitute."
+
+[[artifact]]
+path = "RadVersions/v26_3/src/world/vanilla/mod.rs"
+kind = "handwritten"
+origin = "Hardcoded worldgen noise constants (lines 373-448: firstOctave/amplitudes for temperature, humidity, continentalness, erosion, weirdness, cave_*, aquifer_*, ore noise; Y-gradient -64..320) presented as transcribed from worldgen.json / the 26.3 datapack; datapack-driven path (from_datapack_checked) overrides from the operator jar when available"
+sha256 = "db632e3fb8ac2e7a10256570cab678e270ffbe91ab3094fdb384a5edc1e6ff58"
+size_bytes = 78855
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-version-26-3"]
+fallback = "VanillaDatapack from operator server jar when present; heuristic generator otherwise"
+replacement_plan = "regenerate"
+notes = "Inventoried for its data constants only (file is mostly code). Same provenance question as RadVersions/v26_3/data/worldgen.json -- they are one transcription duplicated in two forms. Long term: read from datapack or generate+verify, keep one source of truth."
+
+[[artifact]]
+path = "RadCore/src/packet/handshake.rs"
+kind = "handwritten"
+origin = "Handwritten 777 packet definitions; Handshake ID 0x00. Packet ID constants across RadCore/src/packet/** are the 777 wire table, hand-maintained and test-locked (e.g. play_packet_ids_match_26_3_registry in play/mod.rs)"
+sha256 = "e1d81e0b0ee18297653150c138ef9accde6afd8358f3c0d74aaa637f1d521afb"
+size_bytes = 4236
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-limbo", "rad-version-26-3"]
+fallback = "None: wrong IDs break interop; this table must stay intact for protocol 777"
+replacement_plan = "handwritten-ok"
+notes = "Numeric protocol IDs/order are interoperability facts; the audit concern is only recording that they were established from 26.3 observation, not independently derived from a public spec (none exists)."
+
+[[artifact]]
+path = "RadCore/src/packet/login.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Login-state packet definitions and IDs (0x00..0x04 range, incl. 26.3 login_finished changes)"
+sha256 = "c29532f5fe2e2cc73dcf8c47599b817a779803485342322ccbe8e18d74b51ae6"
+size_bytes = 13125
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-limbo", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadCore/src/packet/status.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Status-state packet definitions and IDs (0x00/0x01 both directions)"
+sha256 = "603d235fca567279670af309d8e552cceb9aee96fbf366ad5b608f8b3de7161e"
+size_bytes = 6031
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-limbo", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadCore/src/packet/play/mod.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Play-state packet definitions/IDs plus play_packet_ids_match_26_3_registry drift test (line 997) pinning IDs+directions"
+sha256 = "0e9188693120d7e05393bdee101febb74b6102b6d48a25d431cdee2541fd0988"
+size_bytes = 45150
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-limbo", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadCore/src/packet/play/gameplay.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Play gameplay packet definitions/IDs and 777 ItemStack slot/component wire format"
+sha256 = "67b7c669cf8c41cff7da0fed8fd3230e3700cf32b3cdc2675525344b7a13f0fa"
+size_bytes = 48200
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadCore/src/packet/play/entity.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Play entity packet definitions/IDs, EntityDataSerializers ordering, stepped-delta movement format"
+sha256 = "6669e309baa18d5a7fe675906658ff35c197410655c970514f0476c35ac5ef48"
+size_bytes = 32856
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadCore/src/packet/play/world.rs"
+kind = "handwritten"
+origin = "Handwritten 777 Play world/chunk packet definitions/IDs, light bitmask formats, world_clock entry"
+sha256 = "c603f244dee6ee8898871716777fd9d020220e4db944963da01038dae7b34df2"
+size_bytes = 21528
+status = "present-tracked"
+risk = "medium"
+consumers = ["rad-core", "rad-proxy", "rad-version-26-3"]
+fallback = "None; part of the intact-777 table"
+replacement_plan = "handwritten-ok"
+notes = "See configuration.rs note on packet-ID provenance."
+
+[[artifact]]
+path = "RadVersions/v26_3/tests/fixtures/block_state_oracle/"
+kind = "handwritten"
+origin = "13 small handwritten scenario fixtures (bed/chest/door/fence_gate/leaves/snowy_grass/stairs/tall_plant/wall connections) in StateScenario JSON format; consumed by golden_block_state_fixtures_match in src/world/sim/state_oracle.rs via CARGO_MANIFEST_DIR path read (no include_str!)"
+sha256 = ""
+size_bytes = 8393
+status = "present-tracked"
+risk = "low"
+consumers = ["rad-version-26-3"]
+fallback = "Test-only; removing the directory fails that one test (asserts >=4 ran), no runtime effect"
+replacement_plan = "handwritten-ok"
+notes = "Directory artifact: size_bytes is the sum of the 13 files. Per-file SHA-256 (computed 2026-12-15) are listed in docs/PROVENANCE_CLEAN_ROOM.md Wave 11 section. Expected states encode observed vanilla block behaviour -- behavioural facts, handwritten scenarios, no bulk tables."
+
+# ---------------------------------------------------------------------------
+# Negative findings (searched, not present -- recorded so the absence is
+# auditable rather than assumed). These are not files; they document that
+# the audit looked for them.
+# ---------------------------------------------------------------------------
+
+[[artifact]]
+path = "RadCore/src/version_package.rs (converter behaviour)"
+kind = "handwritten"
+origin = "Project code audit point: convert_mojang_reports() reads reports/registries.json + reports/blocks.json and writes items/entities/menus/biomes/blocks package JSON. It does NOT emit tags.json, mining properties, or recipes, and does NOT read the generated datapack dir produced by the same --reports run"
+sha256 = "a3c13f697ee3d994fb4e3713aa7122caa8c8dfedbe478d249341107f12d23aec"
+size_bytes = 73677
+status = "present-tracked"
+risk = "high"
+consumers = ["rad-core", "rad-server", "rad-tools"]
+fallback = "install_with_source() copies an operator-supplied tags.json/biomes.json if present; otherwise consumers degrade as documented per-artifact"
+replacement_plan = "regenerate"
+notes = "Inventoried as the human-readable record of the generation gap. Fix belongs here (or in RadServer installer): also consume the generated datapack tags (data/minecraft/tags/**), resolve #tag references and cycles, and emit data/tags.json for the manifest."
+
+[[artifact]]
+path = "(no vendored recipe JSON in repo)"
+kind = "handwritten"
+origin = "Negative finding: no vanilla recipe data files are tracked. RadVersions/v26_3/src/gameplay/inventory/vanilla_recipes.rs holds only recipe-kind types plus handwritten enchanting/anvil/brewing rules; runtime recipes come from operator datapacks (<world>/datapacks/recipes/*.json via load_custom_recipes_from_dir) and/or the operator jar datapack; shaped/shapeless matching is project code in gameplay/crafting.rs"
+sha256 = ""
+size_bytes = 0
+status = "absent-not-tracked"
+risk = "low"
+consumers = ["rad-version-26-3"]
+fallback = "Built-in handwritten recipe logic (workstations.rs stonecutter/netherite-upgrade tables)"
+replacement_plan = "regenerate"
+notes = "If vanilla recipes are ever needed from --reports, the generated datapack (data/minecraft/recipe/** in 26.3 naming) from the same run is the clean source; do not vendor a snapshot."
