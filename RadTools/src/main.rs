@@ -1,5 +1,6 @@
 //! Cross-platform developer and release tooling for RadByte.
 mod audit;
+mod bench;
 mod oracle;
 mod provenance;
 mod radon;
@@ -26,6 +27,7 @@ fn usage() -> &'static str {
      rad-tools radon sign <file.radon> --signer-key-id <id> (--key-hex|--key-file <key>)\n\
      rad-tools radon verify <file.radon> [--trusted-key <id:hex> ...]\n\
      rad-tools oracle-worldgen --world-dir <path> --seed <i64> --package <version_pkg_dir> [--radius <i32>] [--datapack <jar-or-dir>] [--biome-parameters <report.json>] [--data-driven-features]\n\
+     rad-tools bench loadbot --target <host:port> [--bots N] [--duration secs] [--mode idle|walk] [--measure-start] [--start-timeout-secs secs] [--server-pid pid] [--out file.json] [--username-prefix LB] [--proxy-restart-hint]\n\
      rad-tools convert-reports <reports-directory> <data-output-directory>"
 }
 
@@ -118,6 +120,9 @@ fn run() -> Result<(), String> {
             Some("verify") => radon::verify(&args[2..]),
             _ => Err(usage().into()),
         },
+        "bench" if args.len() >= 2 && args[1].to_str() == Some("loadbot") => {
+            bench::command(&args[2..])
+        }
         "oracle-worldgen" => oracle::command(&args[1..]),
         "convert-reports" if args.len() == 3 => rad_core::version_package::convert_mojang_reports(
             &PathBuf::from(&args[1]),
@@ -145,6 +150,7 @@ mod tests {
             "audit unsafe-baseline",
             "audit size-baseline",
             "oracle-worldgen",
+            "bench loadbot",
             "convert-reports",
         ] {
             assert!(usage.contains(command), "missing {command}");
