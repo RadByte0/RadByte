@@ -6,7 +6,7 @@ license.workspace = true
 description = "RadByte Minecraft 26.4 (protocol 778) version package — skeleton over rad-world (Wave 18)"
 
 [dependencies]
-rad-world = { path = "../../RadWorld" }
+rad-world = { path = "../rad-world" }
 
 [lib]
 path = "src/lib.rs"

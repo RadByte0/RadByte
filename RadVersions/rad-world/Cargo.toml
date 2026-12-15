@@ -9,8 +9,8 @@ description = "Version-independent Minecraft world storage, lighting, and world 
 [dependencies]
 bytes = { workspace = true }
 flate2 = { workspace = true }
-rad-core = { path = "../RadCore", default-features = false }
-rad-version = { path = "../RadVersions/common", default-features = false }
+rad-core = { path = "../../RadCore", default-features = false }
+rad-version = { path = "../common", default-features = false }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

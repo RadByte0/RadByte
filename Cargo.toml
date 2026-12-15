@@ -8,7 +8,7 @@ members = [
     "RadProxy",
     "RadServer",
     "RadTools",
-    "RadWorld",
+    "RadVersions/rad-world",
     "RadVersions/common",
     "RadVersions/v26_3",
     "RadVersions/v26_4",
