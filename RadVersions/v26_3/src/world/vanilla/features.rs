@@ -3956,6 +3956,34 @@ mod tests {
     }
 
     #[test]
+    fn oak_tree_feature_places_trunk_and_canopy_at_seed() {
+        let palette = FeaturePalette::default();
+        let mut rng = Xoroshiro128PlusPlus::from_seed(42);
+        let mut col = test_column(64);
+        assert!(place_tree(
+            &mut col,
+            8,
+            65,
+            8,
+            TreeKind::Oak,
+            false,
+            &palette,
+            &mut rng
+        ));
+        // Trunk: oak logs stacked directly above the grass at base Y 65.
+        assert_eq!(col.get_block(8, 64, 8), palette.grass_block);
+        assert_eq!(col.get_block(8, 65, 8), palette.oak_log);
+        assert_eq!(col.get_block(8, 66, 8), palette.oak_log);
+        // Canopy: oak leaves exist somewhere above the trunk base.
+        let leaf_count = (0..16usize)
+            .flat_map(|x| (0..16usize).map(move |z| (x, z)))
+            .flat_map(|(x, z)| (65..100).map(move |y| (x, y, z)))
+            .filter(|&(x, y, z)| col.get_block(x, y, z) == palette.oak_leaves)
+            .count();
+        assert!(leaf_count > 0, "oak tree placed no leaves");
+    }
+
+    #[test]
     fn tree_with_trunk_crossing_chunk_border_is_skipped() {
         let palette = FeaturePalette::default();
         let mut rng = Xoroshiro128PlusPlus::from_seed(11);

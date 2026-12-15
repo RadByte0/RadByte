@@ -695,6 +695,15 @@ impl WorldgenPalette {
 }
 
 /// Generates a deterministic seeded [`ChunkColumn`] for `(cx, cz)` in `dim` using `palette`.
+///
+/// Dimension dispatch lives here and nowhere else in this module: the
+/// Overworld arm keeps the hand-written fallback above (the production
+/// path uses the cached [`crate::world::vanilla::VanillaOverworldGenerator`]
+/// from `world/mod.rs`), while Nether/End delegate to the vanilla
+/// generators in `world/vanilla/{nether,end}.rs` — the same generators
+/// the cached production path uses — instead of duplicating simplistic
+/// terrain here. No Nether/End work runs on the Overworld arm, so the
+/// seeded-overworld perf path is unchanged.
 #[must_use]
 pub fn generate_seeded_chunk_with(
     seed: i64,
@@ -703,15 +712,31 @@ pub fn generate_seeded_chunk_with(
     cz: i32,
     palette: &WorldgenPalette,
 ) -> ChunkColumn {
-    let mut col =
-        ChunkColumn::from_sections(vec![ChunkSection::Uniform(palette.air); OVERWORLD_SECTIONS]);
     match dim {
-        DimensionId::Overworld => generate_overworld(&mut col, seed, cx, cz, palette),
-        DimensionId::Nether => generate_nether(&mut col, seed, cx, cz, palette),
-        DimensionId::End => generate_end(&mut col, seed, cx, cz, palette),
+        DimensionId::Overworld => {
+            let mut col = ChunkColumn::from_sections(vec![
+                ChunkSection::Uniform(palette.air);
+                OVERWORLD_SECTIONS
+            ]);
+            generate_overworld(&mut col, seed, cx, cz, palette);
+            col.clear_dirty();
+            col
+        }
+        DimensionId::Nether => {
+            let npal = crate::world::vanilla::nether::NetherBlockPalette::from_worldgen(palette);
+            let mut col = crate::world::vanilla::nether::VanillaNetherGenerator::new(seed)
+                .generate_chunk(cx, cz, &npal);
+            col.clear_dirty();
+            col
+        }
+        DimensionId::End => {
+            let epal = crate::world::vanilla::end::EndBlockPalette::from_worldgen(palette);
+            let mut col = crate::world::vanilla::end::VanillaEndGenerator::new(seed)
+                .generate_chunk(cx, cz, &epal);
+            col.clear_dirty();
+            col
+        }
     }
-    col.clear_dirty();
-    col
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1218,98 +1243,6 @@ fn generate_overworld(
     if (chunk_h >> 8).is_multiple_of(48) {
         let dy = 12 + ((chunk_h >> 16) % 24) as i32;
         generate_dungeon_room(col, palette, 4, dy, 4, chunk_h);
-    }
-}
-
-fn generate_nether(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &WorldgenPalette) {
-    let chunk_h = splitmix64(
-        (seed as u64)
-            ^ ((cx as u64).wrapping_mul(0x9E37_79B9))
-            ^ ((cz as u64).wrapping_mul(0xBF58_476D)),
-    );
-    for lz in 0..16usize {
-        for lx in 0..16usize {
-            let wx = cx * 16 + lx as i32;
-            let wz = cz * 16 + lz as i32;
-            let floor_h = 30
-                + (value_noise_2d(seed ^ 0x4E45_5448, f64::from(wx), f64::from(wz), 24.0) * 14.0)
-                    .round() as i32;
-            col.set_block(lx, 0, lz, palette.bedrock);
-            for y in 1..=floor_h {
-                let h = splitmix64(
-                    (seed as u64)
-                        ^ ((wx as u64).wrapping_mul(73856093))
-                        ^ ((y as u64).wrapping_mul(19349663))
-                        ^ ((wz as u64).wrapping_mul(83492791)),
-                );
-                let block = if (h & 0x3F) == 1 {
-                    palette.nether_quartz_ore
-                } else if (h & 0x7F) == 2 {
-                    palette.nether_gold_ore
-                } else {
-                    palette.netherrack
-                };
-                col.set_block(lx, y, lz, block);
-            }
-            for y in 118..127 {
-                col.set_block(lx, y, lz, palette.netherrack);
-            }
-            if ((wx + wz) & 7) == 0 && (chunk_h & 3) == 0 {
-                col.set_block(lx, 117, lz, palette.glowstone);
-                col.set_block(lx, 116, lz, palette.glowstone);
-            }
-            col.set_block(lx, 127, lz, palette.bedrock);
-        }
-    }
-    // Nether fortress bridge segment
-    if chunk_h.is_multiple_of(48) {
-        for lx in 0..16usize {
-            for lz in 5..=10usize {
-                let is_rail = lz == 5 || lz == 10;
-                col.set_block(lx, 56, lz, palette.nether_bricks);
-                if is_rail && lx.is_multiple_of(2) {
-                    col.set_block(lx, 57, lz, palette.nether_bricks);
-                }
-            }
-        }
-        for y in 30..56 {
-            col.set_block(4, y, 5, palette.nether_bricks);
-            col.set_block(4, y, 10, palette.nether_bricks);
-            col.set_block(11, y, 5, palette.nether_bricks);
-            col.set_block(11, y, 10, palette.nether_bricks);
-        }
-    }
-}
-
-fn generate_end(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &WorldgenPalette) {
-    for lz in 0..16usize {
-        for lx in 0..16usize {
-            let wx = f64::from(cx * 16 + lx as i32);
-            let wz = f64::from(cz * 16 + lz as i32);
-            let dist = (wx * wx + wz * wz).sqrt();
-            let island_noise = value_noise_2d(seed ^ 0x454E_4400, wx, wz, 32.0);
-            if dist < 48.0 || island_noise > 0.62 {
-                let top = 56 + ((island_noise * 6.0).round() as i32);
-                for y in 46..=top {
-                    col.set_block(lx, y, lz, palette.end_stone);
-                }
-            }
-            // Obsidian pillars arranged in a ring around the main island
-            for idx in 0..10 {
-                let angle = f64::from(idx) * (std::f64::consts::TAU / 10.0);
-                let px = (angle.cos() * 34.0).round();
-                let pz = (angle.sin() * 34.0).round();
-                let dx = wx - px;
-                let dz = wz - pz;
-                let radius = 1.5 + f64::from(idx % 3) * 0.6;
-                if dx * dx + dz * dz <= radius * radius {
-                    let top_y = 76 + (idx * 3);
-                    for y in 52..=top_y {
-                        col.set_block(lx, y, lz, palette.obsidian);
-                    }
-                }
-            }
-        }
     }
 }
 

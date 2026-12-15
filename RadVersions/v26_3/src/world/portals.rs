@@ -12,6 +12,60 @@ const MAX_PORTAL_WIDTH: i32 = 21;
 const MIN_PORTAL_HEIGHT: i32 = 3;
 const MAX_PORTAL_HEIGHT: i32 = 21;
 
+/// Horizontal blocks an Overworld block maps to in the Nether (vanilla
+/// 1:8 portal compression; Y is never scaled).
+pub const OVERWORLD_TO_NETHER_DIVISOR: i32 = 8;
+/// Half-width (in target-dimension blocks) of the existing-portal search
+/// box around the scaled arrival point. Vanilla searches a ~128-block
+/// POI radius; this server has no portal POI index, so the search stays
+/// bounded at ±16 blocks (≈70k cell probes worst case) — widen only
+/// with an index or a measured budget.
+pub const PORTAL_SEARCH_RADIUS: i32 = 16;
+/// Vertical half-window (blocks) of the existing-portal search around
+/// the scaled arrival Y, clamped to the target dimension's window.
+pub const PORTAL_SEARCH_Y_WINDOW: i32 = 32;
+
+/// Maps Overworld `(x, z)` to Nether `(x, z)` with euclidean division
+/// so negative coordinates round toward −∞ like vanilla block coords
+/// (768 overworld → 96 nether; −768 → −96).
+#[must_use]
+pub const fn overworld_to_nether_coords(x: i32, z: i32) -> (i32, i32) {
+    (
+        x.div_euclid(OVERWORLD_TO_NETHER_DIVISOR),
+        z.div_euclid(OVERWORLD_TO_NETHER_DIVISOR),
+    )
+}
+
+/// Maps Nether `(x, z)` back to Overworld `(x, z)`, saturating at the
+/// `i32` bounds instead of overflowing (the 1:8 inverse of
+/// [`overworld_to_nether_coords`]).
+#[must_use]
+pub const fn nether_to_overworld_coords(x: i32, z: i32) -> (i32, i32) {
+    (
+        x.saturating_mul(OVERWORLD_TO_NETHER_DIVISOR),
+        z.saturating_mul(OVERWORLD_TO_NETHER_DIVISOR),
+    )
+}
+
+/// Scaled arrival `(dimension, x, z)` for a player entering a Nether
+/// portal at `(x, *, z)` in `from`. Overworld↔Nether only; anything
+/// involving the End maps to itself (End travel uses the dedicated
+/// portal/platform logic, never 1:8 scaling).
+#[must_use]
+pub const fn portal_arrival(from: DimensionId, x: i32, z: i32) -> (DimensionId, i32, i32) {
+    match from {
+        DimensionId::Overworld => {
+            let (nx, nz) = overworld_to_nether_coords(x, z);
+            (DimensionId::Nether, nx, nz)
+        }
+        DimensionId::Nether => {
+            let (ox, oz) = nether_to_overworld_coords(x, z);
+            (DimensionId::Overworld, ox, oz)
+        }
+        DimensionId::End => (DimensionId::End, x, z),
+    }
+}
+
 /// List of `(x, y, z, block_state)` updates produced by portal operations.
 pub type PortalBlockUpdates = Vec<(i32, i32, i32, u16)>;
 
@@ -298,13 +352,21 @@ pub fn find_or_create_nether_portal(
         );
     };
 
-    // Search nearby for an existing portal.
+    // Search nearby for an existing portal. The Y band is clamped to
+    // the target dimension's own window (±[`PORTAL_SEARCH_Y_WINDOW`]
+    // around the arrival Y, further capped at Y 120 for the Overworld
+    // to keep the probe count bounded) so Nether searches never probe
+    // below Y 0 or above the bedrock ceiling.
+    let dim_min_y = target_dim.min_y();
+    let dim_max_y = dim_min_y + target_dim.height() - 1;
+    let search_y_lo = (target_y - PORTAL_SEARCH_Y_WINDOW).max(dim_min_y + 4);
+    let search_y_hi = (target_y + PORTAL_SEARCH_Y_WINDOW).min(dim_max_y).min(120);
     let mut best: Option<(i64, i32, i32, i32)> = None;
-    for dx in -16..=16 {
-        for dz in -16..=16 {
+    for dx in -PORTAL_SEARCH_RADIUS..=PORTAL_SEARCH_RADIUS {
+        for dz in -PORTAL_SEARCH_RADIUS..=PORTAL_SEARCH_RADIUS {
             let x = target_x + dx;
             let z = target_z + dz;
-            for y in (MIN_WORLD_Y + 4)..=120 {
+            for y in search_y_lo..=search_y_hi {
                 if state_in_entry(&portal, world.get_block_in(target_dim, x, y, z)) {
                     let dist_sq = i64::from(dx) * i64::from(dx)
                         + i64::from(dz) * i64::from(dz)
@@ -317,7 +379,7 @@ pub fn find_or_create_nether_portal(
         }
     }
     if let Some((_, px, mut py, pz)) = best {
-        while py > MIN_WORLD_Y + 1
+        while py > dim_min_y + 1
             && state_in_entry(&portal, world.get_block_in(target_dim, px, py - 1, pz))
         {
             py -= 1;
@@ -339,7 +401,12 @@ pub fn find_or_create_nether_portal(
         );
     };
     let air = regs.blocks.air.default_state;
-    let base_y = target_y.clamp(MIN_WORLD_Y + 8, 110);
+    // Clamp into the target dimension's window (Nether arrivals from a
+    // deep Overworld portal must not land at negative Y); the 110 cap
+    // keeps created portals below the Nether bedrock ceiling. The
+    // creation pass below overwrites a 4x3x4 volume with obsidian/air,
+    // which also guarantees a lava/water-free platform in the Nether.
+    let base_y = target_y.clamp(dim_min_y + 8, 110.min(dim_max_y - 8));
     let mut updates = Vec::new();
 
     // Clear 3x4x3 interior around the new portal and ensure obsidian floor/frame.
@@ -391,11 +458,22 @@ pub fn find_or_create_nether_portal(
 }
 
 /// Ensures the Vanilla 5x5 obsidian spawn platform at `(100, 48, 0)` exists in The End.
+///
+/// Idempotent: when the complete platform is already present this is a
+/// no-op returning no updates, so repeat transits never clear blocks a
+/// player placed on the platform (vanilla builds the platform once, on
+/// first arrival in a freshly generated chunk).
 pub fn ensure_end_spawn_platform(world: &mut WorldState) -> Vec<(i32, i32, i32, u16)> {
     let regs = std::sync::Arc::clone(world.registries());
     let Some(obsidian) = regs.block_by_name("minecraft:obsidian") else {
         return Vec::new();
     };
+    let platform_complete = (98..=102).all(|x| {
+        (-2..=2).all(|z| state_in_entry(&obsidian, world.get_block_in(DimensionId::End, x, 48, z)))
+    });
+    if platform_complete {
+        return Vec::new();
+    }
     let air = regs.blocks.air.default_state;
     let mut updates = Vec::new();
     for x in 98..=102 {
@@ -417,6 +495,35 @@ pub fn ensure_end_spawn_platform(world: &mut WorldState) -> Vec<(i32, i32, i32, 
 mod tests {
     use super::*;
     use crate::gameplay::entity::MobKind;
+
+    #[test]
+    fn portal_coordinate_scaling_both_directions() {
+        // The canonical 1:8 example, both directions.
+        assert_eq!(overworld_to_nether_coords(768, -768), (96, -96));
+        assert_eq!(nether_to_overworld_coords(96, -96), (768, -768));
+        // Euclidean division: partial blocks round toward −∞, matching
+        // vanilla block-coordinate floors on negative axes.
+        assert_eq!(overworld_to_nether_coords(7, -7), (0, -1));
+        assert_eq!(overworld_to_nether_coords(-1, 8), (-1, 1));
+        // Saturation instead of overflow at the extremes.
+        assert_eq!(
+            nether_to_overworld_coords(i32::MAX, i32::MIN),
+            (i32::MAX, i32::MIN)
+        );
+        // Direction dispatch, including the End pass-through.
+        assert_eq!(
+            portal_arrival(DimensionId::Overworld, 768, 16),
+            (DimensionId::Nether, 96, 2)
+        );
+        assert_eq!(
+            portal_arrival(DimensionId::Nether, 96, 2),
+            (DimensionId::Overworld, 768, 16)
+        );
+        assert_eq!(
+            portal_arrival(DimensionId::End, 5, -5),
+            (DimensionId::End, 5, -5)
+        );
+    }
 
     #[test]
     fn vanilla_mob_roster_parses_all_common_entities() {
@@ -494,6 +601,101 @@ mod tests {
         assert!(!platform.is_empty());
         assert_eq!(world.get_block_in(DimensionId::End, 100, 48, 0), obsidian);
         assert_eq!(world.get_block_in(DimensionId::End, 100, 49, 0), 0);
+    }
+
+    /// Registries for frame-rule tests: the synthetic provider when it
+    /// carries the portal blocks, else the packaged 26.3 data when
+    /// present. `None` (test skips) only when neither is available.
+    fn portal_test_registries() -> Option<std::sync::Arc<crate::registries::Version26_3Registries>>
+    {
+        let has_portal_blocks = |regs: &crate::registries::Version26_3Registries| {
+            regs.block_by_name("minecraft:obsidian").is_some()
+                && regs.block_by_name("minecraft:nether_portal").is_some()
+                && regs.block_by_name("minecraft:crying_obsidian").is_some()
+                && regs.block_by_name("minecraft:stone").is_some()
+        };
+        if let Ok(regs) = crate::registries::Version26_3Registries::from_provider(
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider()),
+            true,
+        ) {
+            let regs = std::sync::Arc::new(regs);
+            if has_portal_blocks(&regs) {
+                return Some(regs);
+            }
+        }
+        let pkg_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/package-check/versions/26.3");
+        if !pkg_dir.is_dir() {
+            return None;
+        }
+        let pkg = rad_core::version_package::LoadedVersionPackage::load_from_package_dir(&pkg_dir)
+            .ok()?;
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::ArcPackageRegistryProvider(
+                std::sync::Arc::new(pkg),
+            ));
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true).ok()?;
+        let regs = std::sync::Arc::new(regs);
+        has_portal_blocks(&regs).then_some(regs)
+    }
+
+    #[test]
+    fn portal_frame_corners_may_be_non_obsidian_and_crying_obsidian_is_rejected() {
+        let Some(regs) = portal_test_registries() else {
+            return;
+        };
+        let mut world = WorldState::new_with_registries(None, regs.clone());
+        let obsidian = regs
+            .block_by_name("minecraft:obsidian")
+            .unwrap()
+            .default_state;
+        let crying = regs
+            .block_by_name("minecraft:crying_obsidian")
+            .unwrap()
+            .default_state;
+        let stone = regs.block_by_name("minecraft:stone").unwrap().default_state;
+        let portal = regs.block_by_name("minecraft:nether_portal").unwrap();
+
+        // 4x5 frame along X at z=0 with stone corners (vanilla allows
+        // any solid block in the corners) must light.
+        for x in 0..=3 {
+            for y in 64..=68 {
+                let corner = (x == 0 || x == 3) && (y == 64 || y == 68);
+                if x == 0 || x == 3 || y == 64 || y == 68 {
+                    let block = if corner { stone } else { obsidian };
+                    assert!(world.set_block_in(DimensionId::Overworld, x, y, 0, block));
+                }
+            }
+        }
+        let lit = try_light_nether_portal(&mut world, DimensionId::Overworld, 1, 65, 0);
+        assert_eq!(lit.len(), 6);
+
+        // Rebuild with crying obsidian in a frame edge (a real frame
+        // block, not a corner): lighting must fail.
+        let cleared = invalidate_broken_nether_portal(&mut world, DimensionId::Overworld, 1, 65, 0);
+        assert_eq!(cleared.len(), 6);
+        assert!(world.set_block_in(DimensionId::Overworld, 0, 66, 0, crying));
+        let relit = try_light_nether_portal(&mut world, DimensionId::Overworld, 1, 65, 0);
+        assert!(relit.is_empty(), "crying obsidian must not form a frame");
+        assert!(!state_in_entry(
+            &portal,
+            world.get_block_in(DimensionId::Overworld, 1, 65, 0)
+        ));
+    }
+
+    #[test]
+    fn end_spawn_platform_ensure_is_idempotent() {
+        let Some(regs) = portal_test_registries() else {
+            return;
+        };
+        let mut world = WorldState::new_with_registries(None, regs.clone());
+        let first = ensure_end_spawn_platform(&mut world);
+        assert!(!first.is_empty());
+        let stone = regs.block_by_name("minecraft:stone").unwrap().default_state;
+        assert!(world.set_block_in(DimensionId::End, 100, 50, 0, stone));
+        let second = ensure_end_spawn_platform(&mut world);
+        assert!(second.is_empty(), "second ensure must be a no-op");
+        assert_eq!(world.get_block_in(DimensionId::End, 100, 50, 0), stone);
     }
 
     #[test]

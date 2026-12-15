@@ -16,6 +16,12 @@ use crate::world::anvil::{ChunkColumn, ChunkSection};
 
 pub const NETHER_LAVA_LEVEL: i32 = 31;
 
+/// Highest Y a glowstone cluster anchor may sit at (below the bedrock
+/// ceiling band, which starts at Y 123 in the heuristic path).
+const GLOWSTONE_MAX_Y: i32 = 122;
+/// Lowest Y a glowstone cluster anchor may sit at.
+const GLOWSTONE_MIN_Y: i32 = 86;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetherBiome {
     NetherWastes,
@@ -40,6 +46,10 @@ pub struct NetherBlockPalette {
     pub nether_gold_ore: u16,
     pub ancient_debris: u16,
     pub nether_bricks: u16,
+    /// Glowstone state ID (ceiling clusters placed by the decoration pass).
+    pub glowstone: u16,
+    /// Gravel state ID (nether-wastes surface patches).
+    pub gravel: u16,
     /// Biome registry IDs for the Nether dimension.
     pub biomes: super::biome_ids::BiomeIds,
 }
@@ -60,6 +70,8 @@ impl Default for NetherBlockPalette {
             nether_gold_ore: 46,
             ancient_debris: 47,
             nether_bricks: 48,
+            glowstone: 52,
+            gravel: 53,
             biomes: super::biome_ids::BiomeIds::default(),
         }
     }
@@ -82,6 +94,8 @@ impl NetherBlockPalette {
             nether_gold_ore: pal.nether_gold_ore,
             ancient_debris: pal.ancient_debris,
             nether_bricks: pal.nether_bricks,
+            glowstone: pal.glowstone,
+            gravel: pal.gravel,
             biomes: pal.biomes,
         }
     }
@@ -329,23 +343,12 @@ impl VanillaNetherGenerator {
                                     palette.nether_gold_ore
                                 }
                             } else {
-                                match biome {
-                                    NetherBiome::SoulSandValley => palette.soul_sand,
-                                    NetherBiome::BasaltDeltas => {
-                                        if (wy & 1) == 0 {
-                                            palette.basalt
-                                        } else {
-                                            palette.blackstone
-                                        }
-                                    }
-                                    NetherBiome::CrimsonForest if wy > 32 && d < 0.0 => {
-                                        palette.crimson_nylium
-                                    }
-                                    NetherBiome::WarpedForest if wy > 32 && d < 0.0 => {
-                                        palette.warped_nylium
-                                    }
-                                    _ => palette.netherrack,
-                                }
+                                // Bulk fill is plain netherrack; the
+                                // biome surface pass
+                                // (`decorate_biome_surfaces`) paints the
+                                // top blocks (nylium / soul sand / basalt
+                                // & blackstone) like vanilla surface rules.
+                                palette.netherrack
                             }
                         }
                     };
@@ -353,6 +356,11 @@ impl VanillaNetherGenerator {
                 }
             }
         }
+
+        ensure_lava_baseline(&mut col, self.seed, cx, cz, palette);
+        place_nether_ore_veins(&mut col, self.seed, cx, cz, palette);
+        self.decorate_biome_surfaces(&mut col, cx, cz, palette);
+        place_glowstone_clusters(&mut col, self.seed, cx, cz, palette);
 
         let (fcx, fcz) = region_structure_chunk(
             self.seed,
@@ -371,6 +379,76 @@ impl VanillaNetherGenerator {
         }
 
         col
+    }
+
+    /// Heuristic-path surface pass: paints the top solid block of every
+    /// column (and a few blocks below it) with the biome surface block —
+    /// nylium in the forests, soul sand in the valley, basalt/blackstone
+    /// in the deltas, occasional gravel patches in the wastes — and grows
+    /// short basalt columns in basalt deltas. Deterministic per seed:
+    /// every choice comes from a chunk-positional stream.
+    fn decorate_biome_surfaces(
+        &self,
+        col: &mut ChunkColumn,
+        cx: i32,
+        cz: i32,
+        palette: &NetherBlockPalette,
+    ) {
+        let base_x = cx * 16;
+        let base_z = cz * 16;
+        let mut rng = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional(cx, 7919, cz);
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                let wx = base_x + lx as i32;
+                let wz = base_z + lz as i32;
+                let Some(surface_y) = surface_y_of(col, lx, lz, palette) else {
+                    continue;
+                };
+                // Only paint truly exposed ground (air above), never cave
+                // floors under lava lakes or the underside of ceilings.
+                if col.get_block(lx, surface_y + 1, lz) != palette.air {
+                    continue;
+                }
+                let biome = self.biome_at(wx, wz);
+                let paint = |col: &mut ChunkColumn, y: i32, block: u16| {
+                    if y > 4 {
+                        col.set_block_generated(lx, y, lz, block);
+                    }
+                };
+                match biome {
+                    NetherBiome::CrimsonForest => paint(col, surface_y, palette.crimson_nylium),
+                    NetherBiome::WarpedForest => paint(col, surface_y, palette.warped_nylium),
+                    NetherBiome::SoulSandValley => {
+                        paint(col, surface_y, palette.soul_sand);
+                        paint(col, surface_y - 1, palette.soul_sand);
+                        paint(col, surface_y - 2, palette.soul_sand);
+                    }
+                    NetherBiome::BasaltDeltas => {
+                        paint(col, surface_y, palette.basalt);
+                        paint(col, surface_y - 1, palette.blackstone);
+                        paint(col, surface_y - 2, palette.basalt);
+                        // Basalt columns rising from the delta floor
+                        // (vanilla `basalt_columns` flavour, 1x1 subset).
+                        if rng.next_int_bounded(96) == 0 {
+                            let height = 3 + rng.next_int_bounded(5) as i32;
+                            for dy in 1..=height {
+                                let block = if dy % 2 == 0 {
+                                    palette.blackstone
+                                } else {
+                                    palette.basalt
+                                };
+                                paint(col, surface_y + dy, block);
+                            }
+                        }
+                    }
+                    NetherBiome::NetherWastes => {
+                        if rng.next_int_bounded(24) == 0 {
+                            paint(col, surface_y, palette.gravel);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Datapack terrain: `final_density` over `min_y..min_y+height` with the
@@ -500,7 +578,195 @@ impl VanillaNetherGenerator {
                 }
             }
         }
+        // Glowstone clusters embed into the ceiling rock on both paths;
+        // the replaceable-set guard leaves bedrock/ores (and synthetic
+        // all-bedrock datapack fixtures) untouched.
+        place_glowstone_clusters(&mut col, self.seed, cx, cz, palette);
+        place_nether_ore_veins(&mut col, self.seed, cx, cz, palette);
         col
+    }
+}
+
+/// Highest exposed terrain block in a column: the topmost non-air,
+/// non-lava, non-bedrock block with air directly above it, searching
+/// below the ceiling band. `None` for lava-lake / void columns.
+fn surface_y_of(
+    col: &ChunkColumn,
+    lx: usize,
+    lz: usize,
+    palette: &NetherBlockPalette,
+) -> Option<i32> {
+    (5..=117).rev().find(|&y| {
+        let block = col.get_block(lx, y, lz);
+        block != palette.air
+            && block != palette.lava
+            && block != palette.bedrock
+            && col.get_block(lx, y + 1, lz) == palette.air
+    })
+}
+
+/// Guarantees the lava-ocean baseline: the density field only opens
+/// below [`NETHER_LAVA_LEVEL`] in some regions, so a chunk with no
+/// lava at/below that level deterministically gains a small 3x3 lake
+/// (floor at Y 28, surface at Y 31) at a chunk-seeded position.
+/// Chunks that already have lava are untouched.
+fn ensure_lava_baseline(
+    col: &mut ChunkColumn,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    palette: &NetherBlockPalette,
+) {
+    if palette.lava == palette.air {
+        return;
+    }
+    let has_lava = (6..=NETHER_LAVA_LEVEL).any(|y| {
+        (0..16usize)
+            .flat_map(|z| (0..16usize).map(move |x| (x, z)))
+            .any(|(x, z)| col.get_block(x, y, z) == palette.lava)
+    });
+    if has_lava {
+        return;
+    }
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_positional(cx, 31_317, cz);
+    let center_lx = 4 + rng.next_int_bounded(8) as i32;
+    let center_lz = 4 + rng.next_int_bounded(8) as i32;
+    for dx in -1..=1i32 {
+        for dz in -1..=1i32 {
+            if dx != 0 && dz != 0 && rng.next_int_bounded(2) == 0 {
+                continue;
+            }
+            let (lx, lz) = ((center_lx + dx) as usize, (center_lz + dz) as usize);
+            if col.get_block(lx, 28, lz) != palette.bedrock {
+                col.set_block_generated(lx, 28, lz, palette.netherrack);
+            }
+            for y in 29..=NETHER_LAVA_LEVEL {
+                if col.get_block(lx, y, lz) != palette.bedrock {
+                    col.set_block_generated(lx, y, lz, palette.lava);
+                }
+            }
+        }
+    }
+}
+
+/// Scatters deterministic nether ore veins (quartz, gold, ancient
+/// debris) through existing netherrack. The in-loop noise thresholds
+/// rarely fire (the sampled range seldom reaches them), so veins are
+/// placed explicitly: per chunk, a positional stream picks vein
+/// anchors and short random-walk blobs, replacing netherrack only —
+/// bedrock, fluids and previously placed blocks are never touched.
+fn place_nether_ore_veins(
+    col: &mut ChunkColumn,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    palette: &NetherBlockPalette,
+) {
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_positional(cx, 57_011, cz);
+    // (ore block, vein count, min Y, max Y, max vein size)
+    let veins: [(u16, u32, i32, i32, u32); 3] = [
+        (palette.nether_quartz_ore, 12, 10, 110, 5),
+        (palette.nether_gold_ore, 6, 10, 110, 4),
+        (palette.ancient_debris, 2, 8, 22, 2),
+    ];
+    for (ore, count, min_y, max_y, max_size) in veins {
+        if ore == palette.air {
+            continue;
+        }
+        for _ in 0..count {
+            let Some((mut x, mut y, mut z)) = (0..40).find_map(|_| {
+                let lx = rng.next_int_bounded(16) as usize;
+                let lz = rng.next_int_bounded(16) as usize;
+                let wy = min_y + rng.next_int_bounded((max_y - min_y + 1) as u32) as i32;
+                (col.get_block(lx, wy, lz) == palette.netherrack).then_some((lx, wy, lz))
+            }) else {
+                continue;
+            };
+            let size = 1 + rng.next_int_bounded(max_size);
+            for _ in 0..size {
+                if col.get_block(x, y, z) == palette.netherrack {
+                    col.set_block_generated(x, y, z, ore);
+                }
+                // Random-walk step inside the chunk.
+                match rng.next_int_bounded(6) {
+                    0 if x > 0 => x -= 1,
+                    1 if x < 15 => x += 1,
+                    2 if y > min_y => y -= 1,
+                    3 if y < max_y => y += 1,
+                    4 if z > 0 => z -= 1,
+                    5 if z < 15 => z += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Whether `block` is plain nether terrain a glowstone cluster may
+/// replace (never bedrock, ores, or fluids).
+fn is_cluster_replaceable(block: u16, palette: &NetherBlockPalette) -> bool {
+    block == palette.netherrack
+        || block == palette.basalt
+        || block == palette.blackstone
+        || block == palette.soul_sand
+        || block == palette.crimson_nylium
+        || block == palette.warped_nylium
+}
+
+/// Places 2–4 deterministic glowstone clusters per chunk, anchored on
+/// ceiling rock between [`GLOWSTONE_MIN_Y`] and [`GLOWSTONE_MAX_Y`]:
+/// each cluster replaces a small blob of existing terrain and always
+/// protrudes one block into the air below its anchor, so clusters are
+/// visible even when the ceiling is thin.
+fn place_glowstone_clusters(
+    col: &mut ChunkColumn,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    palette: &NetherBlockPalette,
+) {
+    if palette.glowstone == palette.air {
+        return;
+    }
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_positional(cx, 104_729, cz);
+    let clusters = 2 + rng.next_int_bounded(3);
+    for _ in 0..clusters {
+        let lx = 2 + rng.next_int_bounded(12) as usize;
+        let lz = 2 + rng.next_int_bounded(12) as usize;
+        let Some(anchor_y) = (GLOWSTONE_MIN_Y..=GLOWSTONE_MAX_Y)
+            .rev()
+            .find(|&y| is_cluster_replaceable(col.get_block(lx, y, lz), palette))
+        else {
+            continue;
+        };
+        // Blob: anchor plus orthogonal neighbours at the anchor level and
+        // one block below, kept only where terrain already exists.
+        let blob = [
+            (0, 0, 0),
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+            (0, -1, 0),
+            (1, -1, 0),
+            (0, -1, 1),
+        ];
+        for (dx, dy, dz) in blob {
+            let (tx, tz) = (lx as i32 + dx, lz as i32 + dz);
+            if !(0..16).contains(&tx) || !(0..16).contains(&tz) {
+                continue;
+            }
+            let ty = anchor_y + dy;
+            let current = col.get_block(tx as usize, ty, tz as usize);
+            if is_cluster_replaceable(current, palette) {
+                col.set_block_generated(tx as usize, ty, tz as usize, palette.glowstone);
+            }
+        }
+        // Guaranteed protruding tip under the anchor.
+        let below = col.get_block(lx, anchor_y - 1, lz);
+        if below == palette.air {
+            col.set_block_generated(lx, anchor_y - 1, lz, palette.glowstone);
+        }
     }
 }
 
@@ -558,6 +824,56 @@ mod tests {
             .noise
             .height = 4;
         assert!(VanillaNetherGenerator::from_datapack_checked(5, &pack, &provider).is_err());
+    }
+
+    fn chunk_hash(col: &ChunkColumn) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for y in -64..320 {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    h ^= u64::from(col.get_block(x, y, z));
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+
+    fn count_block(col: &ChunkColumn, want: u16) -> usize {
+        (0..128)
+            .flat_map(|y| (0..16usize).flat_map(move |z| (0..16usize).map(move |x| (x, y, z))))
+            .filter(|&(x, y, z)| col.get_block(x, y, z) == want)
+            .count()
+    }
+
+    #[test]
+    fn nether_generation_is_deterministic_per_seed() {
+        let palette = NetherBlockPalette::default();
+        let a = VanillaNetherGenerator::new(42).generate_chunk(3, -2, &palette);
+        let b = VanillaNetherGenerator::new(42).generate_chunk(3, -2, &palette);
+        let c = VanillaNetherGenerator::new(43).generate_chunk(3, -2, &palette);
+        assert_eq!(chunk_hash(&a), chunk_hash(&b));
+        assert_ne!(chunk_hash(&a), chunk_hash(&c));
+    }
+
+    #[test]
+    fn nether_generation_has_lava_ocean_glowstone_and_ores() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let (mut lava, mut glow, mut quartz, mut debris) = (0, 0, 0, 0);
+        for cx in -2..2 {
+            for cz in -2..2 {
+                let col = generator.generate_chunk(cx, cz, &palette);
+                lava += count_block(&col, palette.lava);
+                glow += count_block(&col, palette.glowstone);
+                quartz += count_block(&col, palette.nether_quartz_ore);
+                debris += count_block(&col, palette.ancient_debris);
+            }
+        }
+        assert!(lava > 0, "no lava ocean blocks generated");
+        assert!(glow > 0, "no glowstone clusters generated");
+        assert!(quartz > 0, "no nether quartz ore generated");
+        assert!(debris > 0, "no ancient debris generated");
     }
 
     #[test]

@@ -30,8 +30,79 @@ pub struct EndBlockPalette {
     pub bedrock: u16,
     pub purpur_block: u16,
     pub chorus_plant: u16,
+    /// End portal frame state ID (return-portal ring on the main island).
+    pub end_portal_frame: u16,
     /// Biome registry IDs for the End dimension.
     pub biomes: super::biome_ids::BiomeIds,
+}
+
+/// World Y of the flat return-portal frame ring on the main island.
+pub const END_PORTAL_FRAME_Y: i32 = 64;
+/// Half-size of the return-portal frame ring: the ring is the perimeter
+/// of the `(2*END_PORTAL_FRAME_HALF+1)^2` square centred on `(0, 0)`.
+pub const END_PORTAL_FRAME_HALF: i32 = 2;
+
+/// The 12 `(x, z)` cells of the return-portal frame ring centred on the
+/// world origin, in scan order. Like the vanilla stronghold portal,
+/// the four corners of the 5x5 square are *not* frame blocks.
+#[must_use]
+pub const fn end_portal_frame_cells() -> [(i32, i32); 12] {
+    let mut cells = [(0, 0); 12];
+    let mut i = 0;
+    let mut dx = -END_PORTAL_FRAME_HALF;
+    while dx <= END_PORTAL_FRAME_HALF {
+        let mut dz = -END_PORTAL_FRAME_HALF;
+        while dz <= END_PORTAL_FRAME_HALF {
+            let on_perimeter = dx == -END_PORTAL_FRAME_HALF
+                || dx == END_PORTAL_FRAME_HALF
+                || dz == -END_PORTAL_FRAME_HALF
+                || dz == END_PORTAL_FRAME_HALF;
+            let corner = (dx == -END_PORTAL_FRAME_HALF || dx == END_PORTAL_FRAME_HALF)
+                && (dz == -END_PORTAL_FRAME_HALF || dz == END_PORTAL_FRAME_HALF);
+            if on_perimeter && !corner {
+                cells[i] = (dx, dz);
+                i += 1;
+            }
+            dz += 1;
+        }
+        dx += 1;
+    }
+    cells
+}
+
+/// Obsidian pillar layout shared by terrain placement and crystal
+/// bookkeeping: `(x, z, top_y)` for the 10 pillars on the radius-43 ring.
+#[must_use]
+pub fn obsidian_pillars() -> [(i32, i32, i32); 10] {
+    let mut pillars = [(0, 0, 0); 10];
+    for (i, slot) in pillars.iter_mut().enumerate() {
+        let angle = (i as f64 / 10.0) * std::f64::consts::TAU;
+        *slot = (
+            (43.0 * angle.cos()).round() as i32,
+            (43.0 * angle.sin()).round() as i32,
+            90,
+        );
+    }
+    pillars
+}
+
+/// Block-only end-crystal pedestal positions: one cell above each pillar
+/// whose bedrock cap carries a crystal.
+///
+/// Crystal *entities* cannot be spawned from chunk generation (the
+/// generator returns a [`ChunkColumn`] only and entity spawning belongs
+/// to the dragon/boss layer), so the bedrock cap at each pillar top is
+/// the documented placeholder and this list is the deterministic
+/// hand-off for whichever layer materialises the entities. Vanilla
+/// puts crystals on all but the two tallest pillars; this subset marks
+/// every pillar — refine when the dragon fight lands.
+#[must_use]
+pub fn pillar_crystal_positions() -> [(i32, i32, i32); 10] {
+    let mut positions = [(0, 0, 0); 10];
+    for (slot, &(x, z, top_y)) in positions.iter_mut().zip(obsidian_pillars().iter()) {
+        *slot = (x, top_y + 2, z);
+    }
+    positions
 }
 
 impl Default for EndBlockPalette {
@@ -43,6 +114,7 @@ impl Default for EndBlockPalette {
             bedrock: 1,
             purpur_block: 50,
             chorus_plant: 51,
+            end_portal_frame: 54,
             biomes: super::biome_ids::BiomeIds::default(),
         }
     }
@@ -58,6 +130,7 @@ impl EndBlockPalette {
             bedrock: pal.bedrock,
             purpur_block: pal.purpur_block,
             chorus_plant: pal.chorus_plant,
+            end_portal_frame: pal.end_portal_frame,
             biomes: pal.biomes,
         }
     }
@@ -264,6 +337,8 @@ impl VanillaEndGenerator {
         }
 
         place_obsidian_pillars(&mut col, cx, cz, palette);
+        place_end_portal_frame(&mut col, cx, cz, palette);
+        place_chorus(&mut col, self.seed, cx, cz, palette);
 
         col
     }
@@ -391,25 +466,102 @@ impl VanillaEndGenerator {
             }
         }
         place_obsidian_pillars(&mut col, cx, cz, palette);
+        place_end_portal_frame(&mut col, cx, cz, palette);
+        place_chorus(&mut col, self.seed, cx, cz, palette);
         col
     }
 }
 
 /// Places the 10 obsidian pillars in a radius-43 ring around (0, 0) where
-/// they overlap this chunk. Heights are the heuristic fixed range; vanilla
-/// heights vary per pillar.
+/// they overlap this chunk, each capped with the bedrock crystal
+/// pedestal (see [`pillar_crystal_positions`]). Heights are the
+/// heuristic fixed range; vanilla heights vary per pillar.
 fn place_obsidian_pillars(col: &mut ChunkColumn, cx: i32, cz: i32, palette: &EndBlockPalette) {
     let base_x = cx * 16;
     let base_z = cz * 16;
-    for i in 0..10 {
-        let angle = (f64::from(i) / 10.0) * std::f64::consts::TAU;
-        let px = (43.0 * angle.cos()).round() as i32;
-        let pz = (43.0 * angle.sin()).round() as i32;
+    for &(px, pz, top_y) in &obsidian_pillars() {
         if px >= base_x && px < base_x + 16 && pz >= base_z && pz < base_z + 16 {
             let lx = (px - base_x) as usize;
             let lz = (pz - base_z) as usize;
-            for wy in 60..90 {
+            for wy in 60..top_y {
                 col.set_block(lx, wy, lz, palette.obsidian);
+            }
+            col.set_block(lx, top_y, lz, palette.bedrock);
+        }
+    }
+}
+
+/// Places the flat 5x5 return-portal frame ring centred on world
+/// `(0, 0)` at [`END_PORTAL_FRAME_Y`], grounding any floating cells
+/// with end stone first.
+///
+/// Vanilla places the filled End portal in Overworld strongholds and
+/// builds the exit fountain in the End only after the dragon dies;
+/// this simplified server instead worldgen-places the (inert, eyeless)
+/// frame ring on the main island so the return trip has a visible
+/// anchor from first generation. The interior stays island terrain —
+/// stepping on frames does nothing; filling the ring with eyes via
+/// `try_activate_end_portal` is the supported activation path.
+fn place_end_portal_frame(col: &mut ChunkColumn, cx: i32, cz: i32, palette: &EndBlockPalette) {
+    if palette.end_portal_frame == palette.air {
+        return;
+    }
+    let base_x = cx * 16;
+    let base_z = cz * 16;
+    for &(wx, wz) in &end_portal_frame_cells() {
+        if wx < base_x || wx >= base_x + 16 || wz < base_z || wz >= base_z + 16 {
+            continue;
+        }
+        let lx = (wx - base_x) as usize;
+        let lz = (wz - base_z) as usize;
+        // Ground floating cells (datapack island tops sit below the
+        // frame plane) without overwriting existing solid terrain.
+        for y in (END_PORTAL_FRAME_Y - 4)..END_PORTAL_FRAME_Y {
+            if col.get_block(lx, y, lz) == palette.air {
+                col.set_block(lx, y, lz, palette.end_stone);
+            }
+        }
+        col.set_block(lx, END_PORTAL_FRAME_Y, lz, palette.end_portal_frame);
+    }
+}
+
+/// Scatters short chorus stalks on outer-island columns (world
+/// distance ≥ 900 from origin, beyond the main-island void ring).
+/// Deterministic per seed via a chunk-positional stream; only grows
+/// where the block above the surface is air.
+fn place_chorus(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &EndBlockPalette) {
+    if palette.chorus_plant == palette.air {
+        return;
+    }
+    let base_x = cx * 16;
+    let base_z = cz * 16;
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed).fork_positional(cx, 31_007, cz);
+    for lx in 0..16usize {
+        for lz in 0..16usize {
+            let wx = base_x + lx as i32;
+            let wz = base_z + lz as i32;
+            let dist_sq = i64::from(wx) * i64::from(wx) + i64::from(wz) * i64::from(wz);
+            if dist_sq < 900 * 900 || rng.next_int_bounded(128) != 0 {
+                continue;
+            }
+            let Some(surface_y) = (8..120).rev().find(|&y| {
+                col.get_block(lx, y, lz) == palette.end_stone
+                    && col.get_block(lx, y + 1, lz) == palette.air
+            }) else {
+                continue;
+            };
+            let height = 2 + rng.next_int_bounded(3) as i32;
+            for dy in 1..=height {
+                col.set_block_generated(lx, surface_y + dy, lz, palette.chorus_plant);
+            }
+            // One horizontal branch near the top, where it fits.
+            let branch = if rng.next_int_bounded(2) == 0 { 1 } else { -1 };
+            let bx = lx as i32 + branch;
+            if (0..16).contains(&bx) {
+                let by = surface_y + height;
+                if col.get_block(bx as usize, by, lz) == palette.air {
+                    col.set_block_generated(bx as usize, by, lz, palette.chorus_plant);
+                }
             }
         }
     }
@@ -462,6 +614,71 @@ mod tests {
             .noise
             .height = 6;
         assert!(VanillaEndGenerator::from_datapack_checked(5, &pack, &provider).is_err());
+    }
+
+    fn chunk_hash(col: &ChunkColumn) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for y in -64..320 {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    h ^= u64::from(col.get_block(x, y, z));
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn end_generation_is_deterministic_per_seed() {
+        let palette = EndBlockPalette::default();
+        let a = VanillaEndGenerator::new(42).generate_chunk(70, 0, &palette);
+        let b = VanillaEndGenerator::new(42).generate_chunk(70, 0, &palette);
+        assert_eq!(chunk_hash(&a), chunk_hash(&b));
+    }
+
+    #[test]
+    fn end_island_contains_portal_frame_at_expected_offsets() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        // The 5x5 frame ring centred on (0, 0) spans chunks -1..=0 in
+        // both axes; every ring cell must land at END_PORTAL_FRAME_Y.
+        let mut found = 0usize;
+        for &(wx, wz) in &end_portal_frame_cells() {
+            let cx = wx.div_euclid(16);
+            let cz = wz.div_euclid(16);
+            let col = generator.generate_chunk(cx, cz, &palette);
+            let lx = wx.rem_euclid(16) as usize;
+            let lz = wz.rem_euclid(16) as usize;
+            assert_eq!(
+                col.get_block(lx, END_PORTAL_FRAME_Y, lz),
+                palette.end_portal_frame,
+                "missing frame block at world ({wx}, {wz})"
+            );
+            found += 1;
+        }
+        assert_eq!(found, 12);
+    }
+
+    #[test]
+    fn end_pillars_have_bedrock_crystal_caps() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(7);
+        for &(px, pz, top_y) in &obsidian_pillars() {
+            let col = generator.generate_chunk(px.div_euclid(16), pz.div_euclid(16), &palette);
+            let lx = px.rem_euclid(16) as usize;
+            let lz = pz.rem_euclid(16) as usize;
+            assert_eq!(col.get_block(lx, top_y, lz), palette.bedrock);
+            assert_eq!(col.get_block(lx, top_y - 1, lz), palette.obsidian);
+        }
+        // Crystal hand-off positions sit two blocks above each cap.
+        for (&(x, y, z), &(_, _, top_y)) in pillar_crystal_positions()
+            .iter()
+            .zip(obsidian_pillars().iter())
+        {
+            assert_eq!(y, top_y + 2);
+            assert!(x.abs() <= 43 && z.abs() <= 43);
+        }
     }
 
     #[test]
