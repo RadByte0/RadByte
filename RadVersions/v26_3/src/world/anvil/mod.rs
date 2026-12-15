@@ -5,7 +5,7 @@ mod region;
 pub use region::{
     AnvilRegion, LightTables, StorageFormat, VanillaImportChunk, detect_storage_format,
 };
-use region::{get_nibble, set_nibble, vanilla_block_entry_to_state_with};
+use region::{get_nibble, set_nibble, vanilla_block_entry_to_state_tracked};
 
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -1533,6 +1533,29 @@ impl ChunkColumn {
             Some(NbtTag::Int(v)) => Some(*v),
             _ => None,
         };
+        let status = match root.get("Status") {
+            Some(NbtTag::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(status_name) = status.as_deref()
+            && status_name != "minecraft:full"
+        {
+            tracing::warn!(
+                status = status_name,
+                "importing Anvil chunk whose Status is not minecraft:full; decoding its sections as stored"
+            );
+        }
+        let heightmaps = match root.get("Heightmaps") {
+            Some(NbtTag::Compound(map)) => Some(map.clone()),
+            _ => None,
+        };
+        // `isLightOn=false` marks chunks whose stored light must be discarded
+        // and recomputed (vanilla relights on load); honour it instead of
+        // trusting the placeholder arrays a light-less export writes.
+        let light_on = match root.get("isLightOn") {
+            Some(NbtTag::Byte(v)) => Some(*v != 0),
+            _ => None,
+        };
         let block_entities = match root.get("block_entities") {
             Some(NbtTag::List(list)) => list
                 .iter()
@@ -1555,6 +1578,7 @@ impl ChunkColumn {
         };
 
         let mut section_biomes = Vec::new();
+        let mut unmapped_properties: Vec<String> = Vec::new();
         let mut biomes = vec![SectionBiomes::default(); OVERWORLD_SECTIONS];
         let mut sections = vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS];
         let total_light_sections = OVERWORLD_SECTIONS + 2;
@@ -1614,6 +1638,11 @@ impl ChunkColumn {
                         vec![palette[0]; BIOME_CELLS]
                     } else {
                         let bits = ((palette.len() - 1).ilog2() as usize + 1).max(1);
+                        // 64 biome cells can reference at most 64 palette
+                        // entries; anything wider is malformed input.
+                        if bits >= 64 {
+                            return Err(AnvilDecodeError::ForeignOrCorrupt);
+                        }
                         let per_long = 64 / bits;
                         let mask = (1u64 << bits) - 1;
                         let mut cells = Vec::with_capacity(BIOME_CELLS);
@@ -1645,11 +1674,28 @@ impl ChunkColumn {
             if palette_tags.is_empty() {
                 continue;
             }
+            // A section has 4,096 cells, so an indirect palette can never
+            // legitimately exceed that; larger palettes are malformed input
+            // (budgeted decode, R-A6) and must fail without panicking.
+            if palette_tags.len() > 4096 {
+                return Err(AnvilDecodeError::ForeignOrCorrupt);
+            }
             let mut palette = Vec::with_capacity(palette_tags.len());
             for entry in palette_tags {
                 let state = match entry {
-                    NbtTag::String(name) => vanilla_block_entry_to_state_with(name, None, provider)
-                        .ok_or(AnvilDecodeError::ForeignOrCorrupt)?,
+                    NbtTag::String(name) => vanilla_block_entry_to_state_tracked(
+                        name,
+                        None,
+                        provider,
+                        &mut unmapped_properties,
+                    )
+                    .ok_or_else(|| {
+                        tracing::warn!(
+                            block = name,
+                            "Anvil palette references unknown block; quarantining chunk"
+                        );
+                        AnvilDecodeError::ForeignOrCorrupt
+                    })?,
                     NbtTag::Compound(map) => {
                         let name = match map
                             .get("Name")
@@ -1663,8 +1709,19 @@ impl ChunkColumn {
                             Some(NbtTag::Compound(p)) => Some(p),
                             _ => None,
                         };
-                        vanilla_block_entry_to_state_with(name, props, provider)
-                            .ok_or(AnvilDecodeError::ForeignOrCorrupt)?
+                        vanilla_block_entry_to_state_tracked(
+                            name,
+                            props,
+                            provider,
+                            &mut unmapped_properties,
+                        )
+                        .ok_or_else(|| {
+                            tracing::warn!(
+                                block = name,
+                                "Anvil palette references unknown block; quarantining chunk"
+                            );
+                            AnvilDecodeError::ForeignOrCorrupt
+                        })?
                     }
                     _ => return Err(AnvilDecodeError::ForeignOrCorrupt),
                 };
@@ -1696,7 +1753,14 @@ impl ChunkColumn {
             sections[sec_pos as usize] = ChunkSection::Blocks(arr);
         }
 
-        let vanilla_light = if has_vanilla_light {
+        if !unmapped_properties.is_empty() {
+            tracing::warn!(
+                count = unmapped_properties.len(),
+                first = %unmapped_properties[0],
+                "Anvil import dropped unmapped block-state properties (reported, not silent)"
+            );
+        }
+        let vanilla_light = if has_vanilla_light && light_on != Some(false) {
             Some(Box::new(VanillaChunkLight {
                 sky_sections: vanilla_sky,
                 block_sections: vanilla_block,
@@ -1718,6 +1782,9 @@ impl ChunkColumn {
             data_version,
             block_entities,
             section_biomes,
+            unmapped_properties,
+            heightmaps,
+            status,
         })
     }
 
@@ -1730,6 +1797,51 @@ impl ChunkColumn {
         chunk_x: i32,
         chunk_z: i32,
         provider: &dyn rad_core::registry_provider::RegistryProvider,
+    ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+        self.export_to_vanilla_nbt_window_with(
+            template_raw_nbt,
+            chunk_x,
+            chunk_z,
+            provider,
+            0..OVERWORLD_SECTIONS,
+            None,
+        )
+    }
+
+    /// Like [`Self::export_to_vanilla_nbt_with`] but restricted to the
+    /// section window of `dim` (Nether/End: container sections `4..20`,
+    /// `yPos = 0`), matching how vanilla lays out dimension chunks.
+    /// Production saving goes through
+    /// [`Self::export_to_vanilla_storage_bytes_for_dimension_with_light`]
+    /// (world/mod.rs threads the dimension and stored light through it).
+    #[allow(dead_code)]
+    pub fn export_to_vanilla_nbt_for_dimension(
+        &self,
+        template_raw_nbt: Option<&[u8]>,
+        chunk_x: i32,
+        chunk_z: i32,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+        dim: DimensionId,
+    ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+        self.export_to_vanilla_nbt_window_with(
+            template_raw_nbt,
+            chunk_x,
+            chunk_z,
+            provider,
+            Self::section_range_for(dim.min_y(), dim.height()),
+            None,
+        )
+    }
+
+    #[allow(dead_code)]
+    fn export_to_vanilla_nbt_window_with(
+        &self,
+        template_raw_nbt: Option<&[u8]>,
+        chunk_x: i32,
+        chunk_z: i32,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+        section_range: std::ops::Range<usize>,
+        light_override: Option<&VanillaChunkLight>,
     ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
         use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
         use std::collections::BTreeMap;
@@ -1744,7 +1856,10 @@ impl ChunkColumn {
             let mut map = BTreeMap::new();
             map.insert("DataVersion".to_owned(), NbtTag::Int(5023));
             map.insert("xPos".to_owned(), NbtTag::Int(chunk_x));
-            map.insert("yPos".to_owned(), NbtTag::Int(-4));
+            map.insert(
+                "yPos".to_owned(),
+                NbtTag::Int(section_range.start as i32 - 4),
+            );
             map.insert("zPos".to_owned(), NbtTag::Int(chunk_z));
             map.insert("LastUpdate".to_owned(), NbtTag::Long(0));
             map.insert("InhabitedTime".to_owned(), NbtTag::Long(0));
@@ -1768,12 +1883,36 @@ impl ChunkColumn {
             }
         }
 
+        // Light sources, in priority order: `light_override` (the live
+        // `ChunkLightStorage` threaded from `WorldState`'s save path),
+        // then `ChunkColumn::vanilla_light` (preserved on import,
+        // cleared on any block edit by `set_block`), then template
+        // section arrays.
+        // Stored light wins over the column-preserved arrays: the
+        // production save path (world/mod.rs) passes the live
+        // `ChunkLightStorage::to_vanilla()` here; other callers fall
+        // back to `vanilla_light`/template arrays below.
+        let stored_light = light_override.or(self.vanilla_light.as_deref());
+        let mut light_valid = stored_light.is_some();
+
         let mut out_sections = Vec::new();
-        for (sec_idx, section) in self.sections.iter().enumerate().take(OVERWORLD_SECTIONS) {
+        for sec_idx in section_range.clone() {
+            let Some(section) = self.sections.get(sec_idx) else {
+                continue;
+            };
             let y_idx = (sec_idx as i32 - 4) as i8;
             let has_existing = by_y.contains_key(&y_idx);
             let is_empty_air = matches!(section, ChunkSection::Uniform(0));
-            if !has_existing && is_empty_air {
+            let stored_nonzero = stored_light.is_some_and(|vl| {
+                vl.sky_sections
+                    .get(sec_idx + 1)
+                    .is_some_and(|arr| arr.iter().any(|&b| b != 0))
+                    || vl
+                        .block_sections
+                        .get(sec_idx + 1)
+                        .is_some_and(|arr| arr.iter().any(|&b| b != 0))
+            });
+            if !has_existing && is_empty_air && !stored_nonzero {
                 continue;
             }
             let bs = region::encode_section_block_states_with(section, provider)?;
@@ -1838,6 +1977,36 @@ impl ChunkColumn {
                 );
                 sec_map.insert("biomes".to_owned(), NbtTag::Compound(biomes));
             }
+            // SkyLight/BlockLight: stored light when present, else keep a
+            // valid template array (marked stale via `isLightOn` below),
+            // else zero placeholder arrays so the section is vanilla-shaped
+            // and relit on load instead of trusted as-is.
+            let stored_sky = stored_light.and_then(|vl| vl.sky_sections.get(sec_idx + 1));
+            let stored_block = stored_light.and_then(|vl| vl.block_sections.get(sec_idx + 1));
+            if let (Some(sky), Some(block)) = (stored_sky, stored_block) {
+                sec_map.insert(
+                    "SkyLight".to_owned(),
+                    NbtTag::ByteArray(sky.iter().map(|&b| b as i8).collect()),
+                );
+                sec_map.insert(
+                    "BlockLight".to_owned(),
+                    NbtTag::ByteArray(block.iter().map(|&b| b as i8).collect()),
+                );
+            } else {
+                light_valid = false;
+                if !matches!(
+                    sec_map.get("SkyLight"),
+                    Some(NbtTag::ByteArray(arr)) if arr.len() == 2048
+                ) {
+                    sec_map.insert("SkyLight".to_owned(), NbtTag::ByteArray(vec![0i8; 2048]));
+                }
+                if !matches!(
+                    sec_map.get("BlockLight"),
+                    Some(NbtTag::ByteArray(arr)) if arr.len() == 2048
+                ) {
+                    sec_map.insert("BlockLight".to_owned(), NbtTag::ByteArray(vec![0i8; 2048]));
+                }
+            }
             out_sections.push(NbtTag::Compound(sec_map));
         }
 
@@ -1845,6 +2014,24 @@ impl ChunkColumn {
         for (_, extra_sec) in by_y {
             out_sections.push(NbtTag::Compound(extra_sec));
         }
+
+        // Heightmaps: always recompute MOTION_BLOCKING for the written
+        // window (other template heightmap types are preserved untouched).
+        let dim_min_y = MIN_WORLD_Y + section_range.start as i32 * 16;
+        let dim_max_y = MIN_WORLD_Y + section_range.end as i32 * 16;
+        let mut heightmaps = match root.remove("Heightmaps") {
+            Some(NbtTag::Compound(map)) => map,
+            _ => BTreeMap::new(),
+        };
+        heightmaps.insert(
+            "MOTION_BLOCKING".to_owned(),
+            NbtTag::LongArray(self.packed_motion_blocking_heightmap_for(dim_min_y, dim_max_y)),
+        );
+        root.insert("Heightmaps".to_owned(), NbtTag::Compound(heightmaps));
+        root.insert(
+            "isLightOn".to_owned(),
+            NbtTag::Byte(if light_valid { 1 } else { 0 }),
+        );
 
         root.insert("sections".to_owned(), NbtTag::List(out_sections));
         if !self.block_entities.is_empty() {
@@ -1893,6 +2080,58 @@ impl ChunkColumn {
     ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
         let raw_nbt =
             self.export_to_vanilla_nbt_with(template_raw_nbt, chunk_x, chunk_z, provider)?;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_nbt)
+            .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+        enc.finish().map_err(|_| AnvilDecodeError::ForeignOrCorrupt)
+    }
+
+    /// Dimension-window variant of [`Self::export_to_vanilla_storage_bytes_with`].
+    #[allow(dead_code)]
+    pub fn export_to_vanilla_storage_bytes_for_dimension(
+        &self,
+        template_raw_nbt: Option<&[u8]>,
+        chunk_x: i32,
+        chunk_z: i32,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+        dim: DimensionId,
+    ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+        let raw_nbt = self.export_to_vanilla_nbt_for_dimension(
+            template_raw_nbt,
+            chunk_x,
+            chunk_z,
+            provider,
+            dim,
+        )?;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_nbt)
+            .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+        enc.finish().map_err(|_| AnvilDecodeError::ForeignOrCorrupt)
+    }
+
+    /// Production-save entry point: dimension window plus an explicit
+    /// light override (the live stored light from `WorldState`, already
+    /// converted via `ChunkLightStorage::to_vanilla`). `None` light
+    /// falls back to the column/template behaviour of
+    /// [`Self::export_to_vanilla_storage_bytes_for_dimension`].
+    #[allow(dead_code)]
+    pub fn export_to_vanilla_storage_bytes_for_dimension_with_light(
+        &self,
+        template_raw_nbt: Option<&[u8]>,
+        chunk_x: i32,
+        chunk_z: i32,
+        provider: &dyn rad_core::registry_provider::RegistryProvider,
+        dim: DimensionId,
+        light: Option<&VanillaChunkLight>,
+    ) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+        let raw_nbt = self.export_to_vanilla_nbt_window_with(
+            template_raw_nbt,
+            chunk_x,
+            chunk_z,
+            provider,
+            Self::section_range_for(dim.min_y(), dim.height()),
+            light,
+        )?;
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&raw_nbt)
             .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;

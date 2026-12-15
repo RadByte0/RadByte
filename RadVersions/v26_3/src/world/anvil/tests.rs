@@ -448,10 +448,23 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     assert_eq!(dst_root.get("DataVersion"), Some(&NbtTag::Int(5023)));
     assert_eq!(dst_root.get("InhabitedTime"), Some(&NbtTag::Long(42_000)));
     assert_eq!(dst_root.get("LastUpdate"), Some(&NbtTag::Long(99_999)));
+    // MOTION_BLOCKING is recomputed from the mutated column on export
+    // (every column tops out at y=79, i.e. height value 79 - (-64) + 1 = 144);
+    // the stale template longs must not survive a dirty save.
+    let mut expected_mb = vec![0i64; 37];
+    for col_idx in 0..256usize {
+        expected_mb[col_idx / 7] |= 144i64 << ((col_idx % 7) * 9);
+    }
     assert_eq!(
         dst_root.get("Heightmaps"),
-        Some(&NbtTag::Compound(heightmaps))
+        Some(&NbtTag::Compound(BTreeMap::from([(
+            "MOTION_BLOCKING".to_owned(),
+            NbtTag::LongArray(expected_mb),
+        )])))
     );
+    // Template light survived as bytes, but the column was edited after
+    // import, so the export must mark the light stale for relighting.
+    assert_eq!(dst_root.get("isLightOn"), Some(&NbtTag::Byte(0)));
     assert_eq!(
         dst_root.get("structures"),
         Some(&NbtTag::Compound(structures))
@@ -501,4 +514,56 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
     assert_eq!(reimported.column.get_block(4, 64, 4), lever_state);
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn vanilla_import_tracks_unmapped_properties_without_panicking() {
+    use rad_core::nbt::{NbtTag, encode_named_nbt};
+    use std::collections::BTreeMap;
+
+    // Wheat with a recognised property (age) plus one the provider cannot
+    // honour: age must still map, the bogus property must be reported in
+    // `unmapped_properties` instead of vanishing silently.
+    let mut props = BTreeMap::new();
+    props.insert("age".into(), NbtTag::String("3".into()));
+    props.insert("bogus".into(), NbtTag::String("x".into()));
+    let mut p_wheat = BTreeMap::new();
+    p_wheat.insert("Name".into(), NbtTag::String("minecraft:wheat".into()));
+    p_wheat.insert("Properties".to_owned(), NbtTag::Compound(props));
+
+    let mut bs = BTreeMap::new();
+    bs.insert(
+        "palette".into(),
+        NbtTag::List(vec![NbtTag::Compound(p_wheat)]),
+    );
+    let mut sec4 = BTreeMap::new();
+    sec4.insert("Y".into(), NbtTag::Byte(4));
+    sec4.insert("block_states".into(), NbtTag::Compound(bs));
+    let mut root = BTreeMap::new();
+    root.insert(
+        "sections".into(),
+        NbtTag::List(vec![NbtTag::Compound(sec4)]),
+    );
+    let mut nbt_buf = BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(root), &mut nbt_buf).unwrap();
+
+    let provider = crate::registries::synthetic_26_3_test_provider();
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&nbt_buf, &provider)
+            .unwrap();
+    assert_eq!(
+        imported.column.get_block(0, 64, 0),
+        provider.block_by_name("minecraft:wheat").unwrap().min_state + 3
+    );
+    assert_eq!(
+        imported.unmapped_properties,
+        vec!["minecraft:wheat[bogus=x]".to_owned()]
+    );
+
+    // Malformed payloads are errors, never panics.
+    assert!(
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&[0x0A, 0x00], &provider)
+            .is_err()
+    );
+    assert!(ChunkColumn::decode_storage_bytes_checked_with(b"not zlib", &provider).is_err());
 }

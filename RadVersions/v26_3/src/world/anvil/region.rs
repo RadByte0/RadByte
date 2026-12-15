@@ -39,12 +39,37 @@ pub struct VanillaImportChunk {
     pub block_entities: Vec<std::collections::BTreeMap<String, rad_core::nbt::NbtTag>>,
     /// Preserved biome palette names per section `(section_y, palette_names)`.
     pub section_biomes: Vec<(i8, Vec<String>)>,
+    /// Block-state properties that could not be mapped onto a registry state
+    /// (unknown property name, unknown value, or a property the provider has
+    /// no table for), one entry per affected palette entry, formatted
+    /// `block_name[property=value]`. Import never loses these silently: the
+    /// affected palette entry falls back to its default state (plus any
+    /// recognised properties) and is reported here and logged.
+    pub unmapped_properties: Vec<String>,
+    /// Preserved vanilla `Heightmaps` compound, when present. Heightmaps are
+    /// recomputed on export, so this is informational on import.
+    pub heightmaps: Option<std::collections::BTreeMap<String, rad_core::nbt::NbtTag>>,
+    /// Chunk `Status` tag (e.g. `minecraft:full`), when present.
+    pub status: Option<String>,
 }
 
-pub(super) fn vanilla_block_entry_to_state_with(
+/// Resolves a vanilla palette entry `(Name, Properties)` to a block state.
+///
+/// The provider's property table is authoritative when present: every
+/// recognised `(property, value)` pair is applied to the block's default
+/// state with [`RegistryProvider::state_with_properties`](rad_core::registry_provider::RegistryProvider::state_with_properties),
+/// which covers stairs/doors/beds/repeaters/pistons/etc. generically.
+/// Providers without a property table (synthetic fixtures) fall back to the
+/// historical hand-written arithmetic for the few blocks they model.
+/// Properties that cannot be honoured are appended to `unmapped` in
+/// `block_name[property=value]` form instead of being dropped silently;
+/// `None` is returned only for unknown block names (the caller quarantines
+/// the chunk rather than guessing a state).
+pub(super) fn vanilla_block_entry_to_state_tracked(
     name: &str,
     props: Option<&std::collections::BTreeMap<String, rad_core::nbt::NbtTag>>,
     provider: &dyn rad_core::registry_provider::RegistryProvider,
+    unmapped: &mut Vec<String>,
 ) -> Option<u16> {
     use rad_core::nbt::NbtTag;
 
@@ -61,52 +86,118 @@ pub(super) fn vanilla_block_entry_to_state_with(
                 format!("minecraft:{name}")
             };
             let def = provider.block_by_name(&full_name)?;
-            let Some(props) = props else {
+            let Some(props) = props.filter(|p| !p.is_empty()) else {
                 return Some(def.default_state);
             };
-            let prop_str = |k: &str| match props.get(k) {
-                Some(NbtTag::String(s)) => Some(s.as_str()),
-                _ => None,
+            // String-valued properties only; anything else is unmapped.
+            let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(props.len());
+            for (k, v) in props {
+                match v {
+                    NbtTag::String(s) => pairs.push((k, s)),
+                    _ => unmapped.push(format!("{full_name}[{k}=<non-string>]")),
+                }
+            }
+            // Generic provider-driven resolution.
+            if let Some(declared) = provider.block_properties(&full_name)
+                && !declared.is_empty()
+            {
+                let mut known: Vec<(&str, &str)> = Vec::with_capacity(pairs.len());
+                for &(k, v) in &pairs {
+                    let valid = declared
+                        .iter()
+                        .find(|p| p.name == k)
+                        .is_some_and(|p| p.values.iter().any(|allowed| allowed == v));
+                    if valid {
+                        known.push((k, v));
+                    } else {
+                        unmapped.push(format!("{full_name}[{k}={v}]"));
+                    }
+                }
+                if let Some(state) = provider.state_with_properties(def.default_state, &known)
+                    && state >= def.min_state
+                    && state <= def.max_state
+                {
+                    return Some(state);
+                }
+                // Provider table exists but could not resolve: fall through
+                // to the legacy arithmetic with the known pairs only.
+                // (Unknown pairs are already recorded above.)
+            }
+            let prop_str = |k: &str| pairs.iter().find(|&&(pk, _)| pk == k).map(|&(_, v)| v);
+            let (candidate, handled_key): (Option<u16>, Option<&str>) = match key {
+                "wheat" => (
+                    prop_str("age")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .map(|age| def.min_state + age.min(7)),
+                    Some("age"),
+                ),
+                "water" => (
+                    prop_str("level")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .map(|lvl| def.min_state + lvl.min(15)),
+                    Some("level"),
+                ),
+                "redstone_lamp" => (
+                    match prop_str("lit") {
+                        Some("true") => Some(def.min_state),
+                        Some("false") => Some(def.max_state),
+                        _ => None,
+                    },
+                    Some("lit"),
+                ),
+                "redstone_wire" => (
+                    prop_str("power")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .map(|p| {
+                            if p > 0 {
+                                def.max_state
+                            } else {
+                                def.default_state
+                            }
+                        }),
+                    Some("power"),
+                ),
+                "oak_log" | "spruce_log" | "birch_log" => (
+                    match prop_str("axis") {
+                        Some("x") => Some(def.min_state),
+                        Some("y") => Some(def.default_state),
+                        Some("z") => Some(def.max_state),
+                        _ => None,
+                    },
+                    Some("axis"),
+                ),
+                "lever" => (
+                    match prop_str("powered") {
+                        Some("true") => Some(def.default_state + 1),
+                        Some("false") => Some(def.default_state),
+                        _ => None,
+                    },
+                    Some("powered"),
+                ),
+                _ => (None, None),
             };
-            let candidate = match key {
-                "wheat" => prop_str("age")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .map(|age| def.min_state + age.min(7)),
-                "water" => prop_str("level")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .map(|lvl| def.min_state + lvl.min(15)),
-                "redstone_lamp" => match prop_str("lit") {
-                    Some("true") => Some(def.min_state),
-                    Some("false") => Some(def.max_state),
-                    _ => None,
-                },
-                "redstone_wire" => prop_str("power")
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .map(|p| {
-                        if p > 0 {
-                            def.max_state
-                        } else {
-                            def.default_state
-                        }
-                    }),
-                "oak_log" | "spruce_log" | "birch_log" => match prop_str("axis") {
-                    Some("x") => Some(def.min_state),
-                    Some("y") => Some(def.default_state),
-                    Some("z") => Some(def.max_state),
-                    _ => None,
-                },
-                "lever" => match prop_str("powered") {
-                    Some("true") => Some(def.default_state + 1),
-                    Some("false") => Some(def.default_state),
-                    _ => None,
-                },
-                _ => None,
+            let in_range = candidate.filter(|&st| st >= def.min_state && st <= def.max_state);
+            // Pairs the generic branch already reported stay reported once.
+            let report = |unmapped: &mut Vec<String>, k: &str, v: &str| {
+                let entry = format!("{full_name}[{k}={v}]");
+                if !unmapped.contains(&entry) {
+                    unmapped.push(entry);
+                }
             };
-            Some(
-                candidate
-                    .filter(|&st| st >= def.min_state && st <= def.max_state)
-                    .unwrap_or(def.default_state),
-            )
+            if in_range.is_none() || handled_key.is_none() {
+                // Nothing (valid) was honoured: report every property.
+                for &(k, v) in &pairs {
+                    report(unmapped, k, v);
+                }
+            } else if let Some(handled) = handled_key {
+                // The handled property mapped; report any extras.
+                for &(k, v) in &pairs {
+                    if k != handled {
+                        report(unmapped, k, v);
+                    }
+                }
+            }
+            Some(in_range.unwrap_or(def.default_state))
         }
     }
 }
@@ -128,6 +219,25 @@ fn state_to_vanilla_block_entry_with(
     entry.insert("Name".to_owned(), NbtTag::String(def.name.clone()));
 
     let mut props = BTreeMap::new();
+    // Generic provider-driven properties win when the provider carries a
+    // property table for this block (the real 26.3 package does); the
+    // hand-written arithmetic below is only a fallback for providers
+    // without one (synthetic fixtures).
+    let has_table = provider
+        .block_properties(&def.name)
+        .is_some_and(|declared| !declared.is_empty());
+    if has_table && let Some(declared) = provider.block_properties(&def.name) {
+        for property in declared {
+            if let Some(value) = provider.state_property(state_id, &property.name) {
+                props.insert(property.name.clone(), NbtTag::String(value.to_owned()));
+            }
+        }
+    }
+    if has_table && !props.is_empty() {
+        entry.insert("Properties".to_owned(), NbtTag::Compound(props));
+        return Ok(entry);
+    }
+    props.clear();
     match key {
         "wheat" => {
             let age = state_id.saturating_sub(def.min_state).min(7);

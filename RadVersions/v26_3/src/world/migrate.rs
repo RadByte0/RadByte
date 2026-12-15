@@ -322,6 +322,193 @@ pub fn rollback_migration(world_dir: &Path, backup_dir: &Path) -> std::io::Resul
     Ok(())
 }
 
+/// Every gamerule name understood by [`crate::world::gamerules::GameRules`],
+/// mirroring its `get`/`set` tables so `level.dat` writing cannot drift.
+const LEVEL_DAT_GAMERULES: [&str; 19] = [
+    "keepInventory",
+    "doDaylightCycle",
+    "doWeatherCycle",
+    "mobGriefing",
+    "doMobSpawning",
+    "doFireTick",
+    "doTileDrops",
+    "doMobLoot",
+    "doImmediateRespawn",
+    "fallDamage",
+    "drowningDamage",
+    "fireDamage",
+    "freezeDamage",
+    "naturalRegeneration",
+    "randomTickSpeed",
+    "spawnRadius",
+    "playersSleepingPercentage",
+    "maxEntityCramming",
+    "commandBlockOutput",
+];
+
+/// Reads `<world_dir>/level.dat` and returns its raw `Data` compound.
+///
+/// Returns `Ok(None)` when the file is missing. Decompression is budgeted
+/// (4 MiB compressed and decompressed, matching
+/// [`crate::world::LevelMetadata::try_load_from_dir`]); malformed input is an
+/// `InvalidData` error, never a panic.
+pub fn read_level_dat_data(
+    world_dir: &Path,
+) -> std::io::Result<Option<std::collections::BTreeMap<String, rad_core::nbt::NbtTag>>> {
+    use rad_core::nbt::{NbtTag, decode_named_nbt};
+    use std::io::Read;
+
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let path = world_dir.join("level.dat");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut compressed = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut compressed)?;
+    if compressed.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "level.dat exceeds the 4 MiB size cap",
+        ));
+    }
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .take(MAX_BYTES)
+        .read_to_end(&mut raw)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "level.dat gzip decode failed",
+            )
+        })?;
+    let mut cursor = raw.as_slice();
+    let Ok((_, NbtTag::Compound(root))) = decode_named_nbt(&mut cursor) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "level.dat NBT decode failed",
+        ));
+    };
+    match root.get("Data") {
+        Some(NbtTag::Compound(data)) => Ok(Some(data.clone())),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "level.dat has no Data compound",
+        )),
+    }
+}
+
+/// Writes `level.dat` from `meta` (and optionally `rules`) while preserving
+/// every tag this server does not own.
+///
+/// The existing `Data` compound is loaded first: unknown tags, unknown
+/// `GameRules` entries, and unrelated `WorldGenSettings`/`spawn` keys are
+/// kept verbatim, and only the fields carried by [`crate::world::LevelMetadata`]
+/// (name, seed, time/day-time, spawn, game type, data version) plus the
+/// supported gamerules are overlaid. The write is atomic (temp file +
+/// rename, previous file rotated to `level.dat_old`) like
+/// `LevelMetadata::write_atomic`.
+///
+/// TODO(coordinator): `LevelMetadata::write_atomic` in `world/mod.rs` still
+/// rewrites the file from scratch and drops unknown tags; route it through
+/// this helper (and teach `LevelMetadata` to carry the gamerules) so the
+/// preservation applies to production saves, not just migration/test paths.
+pub fn write_level_dat_preserving_unknown(
+    world_dir: &Path,
+    meta: &crate::world::LevelMetadata,
+    rules: Option<&crate::world::gamerules::GameRules>,
+) -> std::io::Result<()> {
+    use rad_core::nbt::{NbtTag, encode_named_nbt};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    let mut data = read_level_dat_data(world_dir)?.unwrap_or_default();
+
+    data.insert(
+        "LevelName".to_owned(),
+        NbtTag::String(meta.level_name.clone()),
+    );
+    data.insert("RandomSeed".to_owned(), NbtTag::Long(meta.random_seed));
+    data.insert("Time".to_owned(), NbtTag::Long(meta.time));
+    data.insert("DayTime".to_owned(), NbtTag::Long(meta.day_time));
+    data.insert("SpawnX".to_owned(), NbtTag::Int(meta.spawn_x));
+    data.insert("SpawnY".to_owned(), NbtTag::Int(meta.spawn_y));
+    data.insert("SpawnZ".to_owned(), NbtTag::Int(meta.spawn_z));
+    data.insert("GameType".to_owned(), NbtTag::Int(meta.game_type));
+    data.insert("DataVersion".to_owned(), NbtTag::Int(meta.data_version));
+    data.entry("version".to_owned())
+        .or_insert_with(|| NbtTag::Int(19133));
+    data.entry("Difficulty".to_owned())
+        .or_insert_with(|| NbtTag::Byte(2));
+    data.entry("initialized".to_owned())
+        .or_insert_with(|| NbtTag::Byte(1));
+
+    // Modern `spawn.pos` mirrors SpawnX/Y/Z; other spawn keys are preserved.
+    let mut spawn = match data.remove("spawn") {
+        Some(NbtTag::Compound(map)) => map,
+        _ => BTreeMap::new(),
+    };
+    spawn.insert(
+        "pos".to_owned(),
+        NbtTag::IntArray(vec![meta.spawn_x, meta.spawn_y, meta.spawn_z]),
+    );
+    data.insert("spawn".to_owned(), NbtTag::Compound(spawn));
+
+    if let Some(rules) = rules {
+        let mut game_rules = match data.remove("GameRules") {
+            Some(NbtTag::Compound(map)) => map,
+            _ => BTreeMap::new(),
+        };
+        for name in LEVEL_DAT_GAMERULES {
+            if let Some(value) = rules.get(name) {
+                let text = match value {
+                    crate::world::gamerules::GameRuleValue::Bool(b) => b.to_string(),
+                    crate::world::gamerules::GameRuleValue::Int(i) => i.to_string(),
+                };
+                game_rules.insert(name.to_owned(), NbtTag::String(text));
+            }
+        }
+        data.insert("GameRules".to_owned(), NbtTag::Compound(game_rules));
+    }
+
+    let mut world_gen = match data.remove("WorldGenSettings") {
+        Some(NbtTag::Compound(map)) => map,
+        _ => BTreeMap::new(),
+    };
+    world_gen.insert("seed".to_owned(), NbtTag::Long(meta.random_seed));
+    world_gen
+        .entry("generate_features".to_owned())
+        .or_insert_with(|| NbtTag::Byte(1));
+    data.insert("WorldGenSettings".to_owned(), NbtTag::Compound(world_gen));
+
+    let mut root = BTreeMap::new();
+    root.insert("Data".to_owned(), NbtTag::Compound(data));
+    let mut nbt_bytes = bytes::BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(root), &mut nbt_bytes)
+        .map_err(|e| std::io::Error::other(format!("level.dat NBT encode failed: {e}")))?;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&nbt_bytes)?;
+    let gz = enc.finish()?;
+
+    std::fs::create_dir_all(world_dir)?;
+    let path = world_dir.join("level.dat");
+    if path.exists() {
+        let _ = std::fs::copy(&path, world_dir.join("level.dat_old"));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = world_dir.join(format!("level.dat.{}.{}.tmp", std::process::id(), nanos));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&gz)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
