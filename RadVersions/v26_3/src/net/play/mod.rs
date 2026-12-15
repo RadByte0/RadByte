@@ -274,6 +274,25 @@ pub(super) async fn run_play(
             .write()
             .entry(player_uuid)
             .or_insert(s.stats);
+        if let Some(bed) = s.bed_spawn
+            && bed.dimension == crate::world::worldgen::DimensionId::Overworld
+        {
+            state
+                .bed_spawns
+                .write()
+                .entry(player_uuid)
+                .or_insert((bed.x, bed.y, bed.z));
+        }
+        state
+            .advancements
+            .write()
+            .entry(player_uuid)
+            .or_insert_with(|| {
+                crate::gameplay::advancements::AdvancementTracker::from_persisted(
+                    &s.advancements,
+                    &s.advancement_progress,
+                )
+            });
     }
     let mut init_x = saved.as_ref().map_or(cfg.spawn_x, |s| s.x);
     let mut init_y = saved.as_ref().map_or(cfg.spawn_y, |s| s.y);
@@ -406,6 +425,7 @@ pub(super) async fn run_play(
     );
 
     let mut inventory = PlayerInventory::new_with_registries(Arc::clone(&state.registries));
+    inventory.set_recipes(crate::gameplay::inventory::registry::RecipeRegistry::load_best_cached());
     let mut open_chest_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
     let mut open_furnace_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
     let mut _anvil_rename: Option<String> = None;
@@ -1295,6 +1315,63 @@ pub(super) async fn run_play(
                 // stays feet-relative as before.
                 let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
                 let look = look_direction(cur_yaw, cur_pitch);
+                // Boss branch (authoritative BossState in state.bosses):
+                // melee damage within 8 blocks, tick loop handles the rest.
+                let mut boss_handled = false;
+                {
+                    let boss_snapshot = state
+                        .bosses
+                        .read()
+                        .get(&target_id)
+                        .filter(|b| b.dimension == cur_dim)
+                        .map(|b| (b.x, b.y, b.z));
+                    if let Some((bx, by, bz)) = boss_snapshot {
+                        let dist2 = (bx - cur_x).powi(2)
+                            + (by - cur_y).powi(2)
+                            + (bz - cur_z).powi(2);
+                        if dist2 <= 64.0 {
+                            let death: Option<crate::gameplay::vehicles_bosses::BossState> = {
+                                let mut bosses = state.bosses.write();
+                                match bosses.get_mut(&target_id) {
+                                    Some(boss) => {
+                                        boss_handled = true;
+                                        if boss.apply_damage(attack_dmg) {
+                                            Some(boss.clone())
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => None,
+                                }
+                            };
+                            if boss_handled {
+                                match death {
+                                    Some(boss_clone) => {
+                                        handle_boss_death(
+                                            &state,
+                                            target_id,
+                                            &boss_clone,
+                                            Some(player_uuid),
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        state
+                                            .broadcast_in_dimension_except(
+                                                cur_dim,
+                                                &HurtAnimation {
+                                                    entity_id: VarInt(target_id),
+                                                    yaw: cur_yaw,
+                                                },
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mob_snapshot = {
                     let entities = state.entities.read();
                     entities
@@ -1332,7 +1409,9 @@ pub(super) async fn run_play(
                         (None, None)
                     }
                 };
-                if let Some(outcome) = mob_hit {
+                if boss_handled {
+                    // Boss damage/death handled above.
+                } else if let Some(outcome) = mob_hit {
                     let attacker_gm = state
                         .players
                         .read()
@@ -1371,6 +1450,14 @@ pub(super) async fn run_play(
                             if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {
                                 let _ = tx.try_send(bytes);
                             }
+                        }
+                        if let Some(kind) = mob_kind {
+                            state.apply_advancement_event(
+                                player_uuid,
+                                &crate::gameplay::advancements::AdvancementEvent::KillEntity(
+                                    kind.resource_name().to_owned(),
+                                ),
+                            );
                         }
                         state.scoreboard.write().increment_criteria(
                             "totalKillCount",
@@ -1855,6 +1942,16 @@ pub(super) async fn run_play(
                                             .entry(player_uuid)
                                             .or_default()
                                             .blocks_broken += 1;
+                                        if let Some(name) = state
+                                            .registries
+                                            .block_by_state(prev_state)
+                                            .map(|b| b.name.clone())
+                                        {
+                                            state.apply_advancement_event(
+                                                player_uuid,
+                                                &crate::gameplay::advancements::AdvancementEvent::BlockBroken(name),
+                                            );
+                                        }
                                         let miner_gm = state
                                             .players
                                             .read()
@@ -2596,6 +2693,22 @@ pub(super) async fn run_play(
             .write()
             .remove(&player_uuid)
             .unwrap_or_default();
+        state.sleeping.write().remove(player_uuid);
+        let bed_spawn = state
+            .bed_spawns
+            .read()
+            .get(&player_uuid)
+            .map(|&(x, y, z)| BedSpawn {
+                x,
+                y,
+                z,
+                dimension: crate::world::worldgen::DimensionId::Overworld,
+            });
+        let (advancements, advancement_progress) =
+            state.advancements.read().get(&player_uuid).map_or_else(
+                || (Vec::new(), Vec::new()),
+                |t| (t.granted_ids(), t.progress_pairs()),
+            );
         if let Err(e) = state
             .save_player_data(
                 player_uuid,
@@ -2616,6 +2729,9 @@ pub(super) async fn run_play(
                     selected_hotbar: p.selected_hotbar,
                     dimension: dim,
                     stats,
+                    bed_spawn,
+                    advancements,
+                    advancement_progress,
                 },
             )
             .await

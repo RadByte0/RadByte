@@ -76,6 +76,8 @@ pub enum BedUseOutcome {
     NoSleepDaytime,
     NotSafeMonstersNearby,
     ExplodePower5,
+    /// Just woke / skipped night: cannot sleep again yet (cooldown).
+    TooTired,
 }
 
 #[must_use]
@@ -103,6 +105,184 @@ pub fn should_skip_night(sleeping: usize, total: usize, pct: u32, sleep_ticks: u
     }
     let needed = (total * (pct.min(100) as usize)).div_ceil(100).max(1);
     sleeping >= needed
+}
+
+/// `true` when `day_time` is in the bed-usable night window
+/// (12,500..23,500 of the 24,000-tick day) or a thunderstorm is active.
+#[must_use]
+pub fn is_night_or_thunder(day_time: i64, thundering: bool) -> bool {
+    if thundering {
+        return true;
+    }
+    let t = day_time.rem_euclid(24_000);
+    (12_500..23_500).contains(&t)
+}
+
+/// `true` if any hostile mob `(x, y, z, hostile)` is within `radius`
+/// blocks (3D) of the bed position — vanilla prevents sleeping then.
+#[must_use]
+pub fn monsters_nearby(bed: (f64, f64, f64), mobs: &[(f64, f64, f64, bool)], radius: f64) -> bool {
+    if radius <= 0.0 {
+        return false;
+    }
+    let r2 = radius * radius;
+    mobs.iter().any(|&(x, y, z, hostile)| {
+        hostile && (x - bed.0).powi(2) + (y - bed.1).powi(2) + (z - bed.2).powi(2) <= r2
+    })
+}
+
+/// Next daybreak (`0` of the following day) strictly after `day_time`.
+#[must_use]
+pub const fn daybreak_after(day_time: i64) -> i64 {
+    (day_time.div_euclid(24_000) + 1) * 24_000
+}
+
+/// Per-player sleep state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SleepState {
+    /// Currently sleeping in a bed.
+    pub sleeping: bool,
+    /// Ticks spent asleep in the current sleep.
+    pub sleep_ticks: u32,
+    /// Remaining tiredness cooldown before sleeping again.
+    pub cooldown_ticks: u32,
+}
+
+/// Outcome of one [`SleepManager::tick_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepTickOutcome {
+    /// Enough players slept: night skipped to `daybreak_after(day_time)`.
+    SkipNight {
+        /// New `day_time` the caller must install.
+        day_time: i64,
+    },
+    /// No skip this tick.
+    None,
+}
+
+/// Tracks sleeping players server-side (deterministic tick counts only).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SleepManager {
+    states: std::collections::BTreeMap<uuid::Uuid, SleepState>,
+}
+
+impl SleepManager {
+    /// Cooldown applied after waking (tiredness), in ticks.
+    pub const WAKE_COOLDOWN_TICKS: u32 = 20;
+    /// Ticks a player must sleep before a night skip can trigger.
+    pub const MIN_SLEEP_TICKS: u32 = 100;
+
+    /// Attempts to put `uuid` to sleep in a bed at `bed`.
+    /// On [`BedUseOutcome::SleepAndSetSpawn`] the caller must persist
+    /// `bed` as the player's respawn point.
+    pub fn try_sleep(
+        &mut self,
+        uuid: uuid::Uuid,
+        dim: DimensionId,
+        night_or_thunder: bool,
+        monsters: bool,
+        _bed: (f64, f64, f64),
+    ) -> BedUseOutcome {
+        let state = self.states.entry(uuid).or_default();
+        if state.cooldown_ticks > 0 {
+            return BedUseOutcome::TooTired;
+        }
+        let outcome = evaluate_bed_use(dim, night_or_thunder, monsters);
+        if outcome == BedUseOutcome::SleepAndSetSpawn {
+            state.sleeping = true;
+            state.sleep_ticks = 0;
+        }
+        outcome
+    }
+
+    /// Wakes one player with a tiredness cooldown; `true` if they were asleep.
+    pub fn wake(&mut self, uuid: uuid::Uuid) -> bool {
+        match self.states.get_mut(&uuid) {
+            Some(s) if s.sleeping => {
+                s.sleeping = false;
+                s.sleep_ticks = 0;
+                s.cooldown_ticks = Self::WAKE_COOLDOWN_TICKS;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Wakes a damaged player (sleep is interrupted by damage).
+    pub fn on_player_damaged(&mut self, uuid: uuid::Uuid) -> bool {
+        self.wake(uuid)
+    }
+
+    /// Removes a disconnected player's sleep state.
+    pub fn remove(&mut self, uuid: uuid::Uuid) {
+        self.states.remove(&uuid);
+    }
+
+    /// `true` if `uuid` is currently sleeping.
+    #[must_use]
+    pub fn is_sleeping(&self, uuid: uuid::Uuid) -> bool {
+        self.states.get(&uuid).is_some_and(|s| s.sleeping)
+    }
+
+    /// Number of currently sleeping players.
+    #[must_use]
+    pub fn sleeping_count(&self) -> usize {
+        self.states.values().filter(|s| s.sleeping).count()
+    }
+
+    /// Advances every tracked player one tick. When the sleeping
+    /// percentage ([`should_skip_night`], gated on the *minimum* sleep
+    /// duration among sleepers) is met, everyone is woken with a
+    /// cooldown and [`SleepTickOutcome::SkipNight`] is returned.
+    ///
+    /// `total_overworld` = online Overworld players (the percentage base).
+    pub fn tick_all(
+        &mut self,
+        total_overworld: usize,
+        sleeping_percentage: u32,
+        day_time: i64,
+    ) -> SleepTickOutcome {
+        for s in self.states.values_mut() {
+            if s.cooldown_ticks > 0 {
+                s.cooldown_ticks -= 1;
+            }
+            if s.sleeping {
+                s.sleep_ticks = s.sleep_ticks.saturating_add(1);
+            }
+        }
+        let sleeping = self.sleeping_count();
+        if sleeping == 0 || total_overworld == 0 {
+            return SleepTickOutcome::None;
+        }
+        let min_sleep_ticks = self
+            .states
+            .values()
+            .filter(|s| s.sleeping)
+            .map(|s| s.sleep_ticks)
+            .min()
+            .unwrap_or(0);
+        if !should_skip_night(
+            sleeping,
+            total_overworld,
+            sleeping_percentage,
+            min_sleep_ticks,
+        ) {
+            return SleepTickOutcome::None;
+        }
+        // Wake everyone (sleepers get the tiredness cooldown).
+        let sleepers: Vec<uuid::Uuid> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.sleeping)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in sleepers {
+            self.wake(id);
+        }
+        SleepTickOutcome::SkipNight {
+            day_time: daybreak_after(day_time),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

@@ -695,6 +695,9 @@ pub fn synthetic_26_3_test_provider() -> Synthetic26_3TestProvider {
         "minecraft:rotten_flesh",
         "minecraft:string",
         "minecraft:white_wool",
+        // Appended (Wave 14-15 Agent 4): boss death drops.
+        "minecraft:nether_star",
+        "minecraft:dragon_egg",
     ];
     let mut items = FxHashMap::default();
     let mut item_names = FxHashMap::default();

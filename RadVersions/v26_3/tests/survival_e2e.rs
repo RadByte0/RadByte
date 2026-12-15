@@ -943,7 +943,6 @@ async fn survival_e2e_live_play_place_eat_smelt_combat_and_pickup() {
 fn survival_e2e_phase15_full_progression_and_20tps_load() {
     use rad_version_26_3::world::async_chunks::prioritized_chunk_queue;
     use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
-    use std::time::Instant;
 
     let dir = std::env::temp_dir().join(format!("radserver-phase15-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -961,12 +960,13 @@ fn survival_e2e_phase15_full_progression_and_20tps_load() {
         Ok(GameRuleValue::Bool(true))
     );
 
-    // 3. 40 simulated ticks of queue building stay well under the 50ms budget.
-    let start = Instant::now();
+    // 3. Deterministic work counter: 40 queue builds each cover the full
+    // 5x5 view area (wall-clock assert removed per spec Â§5.2).
+    let mut covered = 0_usize;
     for _ in 0..40 {
-        let _ = prioritized_chunk_queue((0, 0), 2);
+        covered += prioritized_chunk_queue((0, 0), 2).len();
     }
-    assert!(start.elapsed().as_secs_f64() * 1000.0 < 50.0 * 40.0);
+    assert_eq!(covered, 40 * 25);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -976,7 +976,6 @@ fn survival_e2e_smooth_subblock_mob_ai_and_staggered_pathing() {
     use rad_version_26_3::world::ai::{
         AiGoal, GoalSelector, MobArchetype, SmoothMobBody, should_recalc_path,
     };
-    use std::time::Instant;
 
     let mut body = SmoothMobBody::new(0.0, 64.0, 0.0);
     let prev = (body.x, body.y, body.z);
@@ -1000,7 +999,8 @@ fn survival_e2e_smooth_subblock_mob_ai_and_staggered_pathing() {
         Some(AiGoal::CreeperSwell)
     );
 
-    let start = Instant::now();
+    // Deterministic counter only (wall-clock assert removed per Â§5.2):
+    // exactly 1 in 10 ids recalculates at tick 5.
     let mut recalc_count = 0usize;
     for id in 0..120 {
         if should_recalc_path(id, 5, false) {
@@ -1008,7 +1008,6 @@ fn survival_e2e_smooth_subblock_mob_ai_and_staggered_pathing() {
         }
     }
     assert_eq!(recalc_count, 12);
-    assert!(start.elapsed().as_secs_f64() * 1000.0 < 2.0);
 }
 
 #[test]
@@ -1479,16 +1478,14 @@ fn survival_e2e_phase1_v12_40_seed_determinism_and_structures() {
 fn survival_e2e_phase2_v12_41_spectator_noclip_and_radial_streaming() {
     use rad_core::packet::play::PlayerAbilities;
     use rad_version_26_3::world::async_chunks::prioritized_chunk_queue;
-    use std::time::Instant;
 
     assert_eq!(PlayerAbilities::for_game_mode(3).flags, 0x07);
     let queue = prioritized_chunk_queue((10, -5), 3);
     assert_eq!(queue[0], (10, -5));
     assert_eq!(queue.len(), 49);
 
-    let start = Instant::now();
-    let _ = prioritized_chunk_queue((11, -5), 4);
-    assert!(start.elapsed().as_secs_f64() * 1000.0 < 20.0);
+    // Deterministic coverage counter (wall-clock assert removed per Â§5.2).
+    assert_eq!(prioritized_chunk_queue((11, -5), 4).len(), 81);
 }
 
 #[test]
@@ -1604,7 +1601,6 @@ fn survival_e2e_phase5_v12_44_crafting_smelting_and_combat_loop() {
 #[test]
 fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
     use rad_version_26_3::world::gamerules::{GameRuleValue, GameRules};
-    use std::time::Instant;
 
     let dims = [
         DimensionId::Overworld,
@@ -1619,12 +1615,19 @@ fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
         Ok(GameRuleValue::Bool(false))
     );
 
-    // 200 simulated ticks stay well under the 25ms-per-tick budget.
-    let start = Instant::now();
+    // 200 simulated gamerule writes: deterministic success counter
+    // (wall-clock assert removed per Â§5.2).
+    let mut applied = 0_usize;
     for _ in 0..200 {
-        let _ = rules.set("doDaylightCycle", "false");
+        if rules.set("doDaylightCycle", "false").is_ok() {
+            applied += 1;
+        }
     }
-    assert!(start.elapsed().as_secs_f64() * 1000.0 < 25.0 * 200.0);
+    assert_eq!(applied, 200);
+    assert_eq!(
+        rules.set("doDaylightCycle", "false"),
+        Ok(GameRuleValue::Bool(false))
+    );
 }
 
 /// Benchmark test: 256 chunks generation must complete in < 1500ms with MSPT < 15ms.
@@ -1632,7 +1635,6 @@ fn survival_e2e_phase6_v12_45_multidim_commands_and_200tick_20tps() {
 #[test]
 fn survival_e2e_parallel_chunk_benchmark_256_chunks_v0_13_2() {
     use rad_version_26_3::world::WorldState;
-    use std::time::Instant;
 
     let provider = rad_version_26_3::registries::synthetic_26_3_test_provider();
     let registries = Arc::new(
@@ -1657,31 +1659,28 @@ fn survival_e2e_parallel_chunk_benchmark_256_chunks_v0_13_2() {
 
     assert_eq!(coords.len(), 256);
 
-    // Measure time for parallel chunk generation
-    let start = Instant::now();
+    // Deterministic coverage counters only (wall-clock benchmark asserts
+    // removed per spec Â§5.2; timing belongs in chunk_bench Criterion).
     let chunks = world.generate_chunks_parallel(
         rad_version_26_3::world::worldgen::DimensionId::Overworld,
         coords,
     );
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-    // Verify all 256 chunks were generated
     assert_eq!(chunks.len(), 256);
-
-    // Benchmark assertion: 256 chunks must complete in < 1500ms
-    assert!(
-        elapsed_ms < 1500.0,
-        "256 chunk generation took {:.2}ms, expected < 1500ms",
-        elapsed_ms
-    );
-
-    // MSPT (milliseconds per tick) assertion: average chunk generation should be < 15ms
-    let mspt = elapsed_ms / 256.0;
-    assert!(
-        mspt < 15.0,
-        "Average MSPT is {:.2}ms, expected < 15ms",
-        mspt
-    );
+    let generated_cells: usize = chunks
+        .iter()
+        .map(|(_, _, col)| {
+            let mut n = 0_usize;
+            for y in -64..320 {
+                for lx in (0..16).step_by(8) {
+                    if col.get_block(lx, y, lx) != 0 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        })
+        .sum();
+    assert!(generated_cells > 0, "generated chunks must contain terrain");
 
     // Verify chunks are loaded into world state
     assert!(world.cached_chunk_count() >= 256);
@@ -1778,6 +1777,7 @@ async fn survival_e2e_wave10_player_persistence_roundtrip_across_restart() {
             blocks_placed: 22,
             mobs_killed: 33,
         },
+        ..Default::default()
     };
     state.save_player_data(uuid, &data).await.unwrap();
 
@@ -2341,4 +2341,278 @@ fn survival_e2e_wave10_furnace_smelts_and_consumes_fuel() {
         store.get_in(DimensionId::Overworld, 1, 64, 1)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 14-15 Agent 4: bosses (authoritative vehicles_bosses), advancements,
+// bed/sleep. All deterministic tick counts — no sleeps, no wall-clock.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn survival_e2e_wave1415_wither_spawn_charge_barrage_armour_and_star_drop() {
+    use rad_version_26_3::gameplay::vehicles_bosses::{
+        BossKind, BossState, is_wither_spawn_structure,
+    };
+
+    // Spawn structure detection: soul-sand T + 3 skulls, and a broken one.
+    let block = |x: i32, y: i32, _z: i32| -> Option<String> {
+        let name = if (0..=2).contains(&y) && x == 0 {
+            "minecraft:soul_sand"
+        } else if y == 3 && (-1..=1).contains(&x) {
+            "minecraft:wither_skeleton_skull"
+        } else {
+            "minecraft:air"
+        };
+        Some(name.to_owned())
+    };
+    assert!(is_wither_spawn_structure(block, 0, 1, 0));
+    let broken = |x: i32, y: i32, z: i32| {
+        if x == 1 && y == 3 {
+            Some("minecraft:air".to_owned())
+        } else {
+            block(x, y, z)
+        }
+    };
+    assert!(!is_wither_spawn_structure(broken, 0, 1, 0));
+
+    // Spawn -> charge (220 invulnerable ticks) -> barrage -> armour -> death.
+    let mut wither = BossState::spawn_at(BossKind::Wither, DimensionId::Overworld, 0.0, 66.0, 0.0);
+    assert!(!wither.apply_damage(50.0), "invulnerable during charge");
+    let mut charged = false;
+    let mut barrage_projectiles = 0_usize;
+    for _ in 0..400 {
+        let outcome = wither.tick(Some((6.0, 64.0, 0.0)));
+        charged |= outcome.charge_complete;
+        barrage_projectiles += outcome.projectiles.len();
+    }
+    assert!(charged, "charge must complete deterministically");
+    assert!(
+        barrage_projectiles >= 3,
+        "wither must fire a skull barrage, got {barrage_projectiles}"
+    );
+    assert!(
+        !wither.apply_damage(150.0),
+        "non-lethal hit does not report death"
+    );
+    assert!((wither.hp - 150.0).abs() < 1e-6);
+    assert!(wither.is_wither_armored());
+    assert!(
+        !wither.apply_damage_projectile(10.0),
+        "armour resists projectiles"
+    );
+    assert!(wither.apply_damage(200.0), "lethal hit reports death");
+    assert_eq!(
+        wither.death_drops(),
+        &[("minecraft:nether_star", 1)],
+        "wither death drops exactly one nether star"
+    );
+    assert!((wither.boss_bar_progress()).abs() < 1e-6);
+}
+
+#[test]
+fn survival_e2e_wave1415_dragon_crystal_heal_phases_and_egg_drop() {
+    use rad_version_26_3::gameplay::vehicles_bosses::{BossKind, BossState, EnderDragonPhase};
+
+    let mut dragon = BossState::spawn_at(BossKind::EnderDragon, DimensionId::End, 32.0, 76.0, 0.0);
+    assert_eq!(dragon.active_crystals, 10);
+    assert_eq!(dragon.defeat_xp(), 12_000);
+    // Damage, then crystal healing restores 1 HP / 10 ticks.
+    dragon.invulnerable_ticks = 0;
+    assert!(!dragon.apply_damage(50.0));
+    for _ in 0..10 {
+        let _ = dragon.tick(None);
+    }
+    assert!(
+        (dragon.hp - 151.0).abs() < 1e-6,
+        "crystal heal: {}",
+        dragon.hp
+    );
+    dragon.on_crystal_destroyed();
+    assert_eq!(dragon.active_crystals, 9);
+    // Phase cycle is tick-deterministic: Circling (300) -> Strafing.
+    let mut phases_seen = Vec::new();
+    for _ in 0..900 {
+        let _ = dragon.tick(Some((0.5, 50.0, 0.5)));
+        if phases_seen.last() != Some(&dragon.phase) {
+            phases_seen.push(dragon.phase);
+        }
+    }
+    assert!(phases_seen.contains(&EnderDragonPhase::Perching));
+    assert!(phases_seen.contains(&EnderDragonPhase::Takeoff));
+    assert!(BossState::can_respawn_dragon(4));
+    assert!(!BossState::can_respawn_dragon(3));
+    assert!(dragon.apply_damage(10_000.0));
+    assert_eq!(dragon.death_drops(), &[("minecraft:dragon_egg", 1)]);
+}
+
+#[test]
+fn survival_e2e_wave1415_advancement_grants_survive_playerdata_relogin() {
+    use rad_version_26_3::gameplay::advancements::{
+        AdvancementEvent, AdvancementRegistry, AdvancementTracker,
+    };
+    use rad_version_26_3::net::{BedSpawn, SavedPlayerData};
+
+    let registry = AdvancementRegistry::built_in();
+    let mut tracker = AdvancementTracker::default();
+    for event in [
+        AdvancementEvent::InventoryItem("minecraft:oak_log".into()),
+        AdvancementEvent::BlockBroken("minecraft:stone".into()),
+        AdvancementEvent::DimensionTravel(DimensionId::Nether),
+        AdvancementEvent::Slept,
+    ] {
+        tracker.evaluate(&event, &registry);
+    }
+    assert!(tracker.is_granted("minecraft:story/root"));
+    assert!(tracker.is_granted("minecraft:story/mine_stone"));
+    assert!(tracker.is_granted("minecraft:story/enter_the_nether"));
+    assert!(tracker.is_granted("minecraft:husbandry/sleep_in_bed"));
+
+    // Persist through SavedPlayerData NBT (the relogin path) incl. bed spawn.
+    let registries = wave10_test_registries();
+    let data = SavedPlayerData {
+        bed_spawn: Some(BedSpawn {
+            x: 12.5,
+            y: 64.5625,
+            z: -4.5,
+            dimension: DimensionId::Overworld,
+        }),
+        advancements: tracker.granted_ids(),
+        advancement_progress: tracker.progress_pairs(),
+        ..SavedPlayerData::default()
+    };
+    let decoded = SavedPlayerData::from_nbt(&data.to_nbt(&registries), &registries)
+        .expect("playerdata NBT roundtrip");
+    let restored =
+        AdvancementTracker::from_persisted(&decoded.advancements, &decoded.advancement_progress);
+    assert_eq!(restored, tracker);
+    let bed = decoded.bed_spawn.expect("bed spawn persisted");
+    assert!(
+        (bed.x - 12.5).abs() < 1e-9 && (bed.y - 64.5625).abs() < 1e-9 && (bed.z + 4.5).abs() < 1e-9
+    );
+    assert_eq!(bed.dimension, DimensionId::Overworld);
+}
+
+#[test]
+fn survival_e2e_wave1415_two_player_sleep_skips_night_and_respawns_at_bed() {
+    use rad_version_26_3::gameplay::player_lifecycle::{
+        BedUseOutcome, SleepManager, SleepTickOutcome, daybreak_after, is_night_or_thunder,
+        monsters_nearby,
+    };
+
+    let alice = Uuid::from_u128(0xA11CE);
+    let bob = Uuid::from_u128(0xB0B);
+    let bed = (12.5, 64.5625, -4.5);
+    let mut sleep = SleepManager::default();
+
+    // Daytime: refused. Night + monsters within 8: refused.
+    assert_eq!(
+        sleep.try_sleep(alice, DimensionId::Overworld, false, false, bed),
+        BedUseOutcome::NoSleepDaytime
+    );
+    assert!(is_night_or_thunder(18_000, false));
+    assert!(!is_night_or_thunder(1_000, false));
+    assert!(monsters_nearby(bed, &[(15.0, 64.0, -4.5, true)], 8.0));
+    assert_eq!(
+        sleep.try_sleep(alice, DimensionId::Overworld, true, true, bed),
+        BedUseOutcome::NotSafeMonstersNearby
+    );
+    // Nether bed explodes instead of sleeping.
+    assert_eq!(
+        sleep.try_sleep(alice, DimensionId::Nether, true, false, bed),
+        BedUseOutcome::ExplodePower5
+    );
+
+    // Both players sleep at night in the Overworld.
+    assert_eq!(
+        sleep.try_sleep(alice, DimensionId::Overworld, true, false, bed),
+        BedUseOutcome::SleepAndSetSpawn
+    );
+    assert_eq!(
+        sleep.try_sleep(bob, DimensionId::Overworld, true, false, bed),
+        BedUseOutcome::SleepAndSetSpawn
+    );
+    // 50% gamerule, 2 players online: skip only after 100 sleep ticks.
+    let mut outcome = SleepTickOutcome::None;
+    for _ in 0..100 {
+        outcome = sleep.tick_all(2, 50, 18_000);
+    }
+    assert_eq!(
+        outcome,
+        SleepTickOutcome::SkipNight {
+            day_time: daybreak_after(18_000)
+        }
+    );
+    assert_eq!(daybreak_after(18_000), 24_000);
+    assert!(
+        !sleep.is_sleeping(alice) && !sleep.is_sleeping(bob),
+        "all woken after skip"
+    );
+    // Tiredness cooldown blocks immediate re-sleep.
+    assert_eq!(
+        sleep.try_sleep(alice, DimensionId::Overworld, true, false, bed),
+        BedUseOutcome::TooTired
+    );
+    // Damage wakes a sleeper.
+    let mut sleep2 = SleepManager::default();
+    assert_eq!(
+        sleep2.try_sleep(bob, DimensionId::Overworld, true, false, bed),
+        BedUseOutcome::SleepAndSetSpawn
+    );
+    assert!(sleep2.on_player_damaged(bob));
+    assert!(!sleep2.is_sleeping(bob));
+}
+
+#[tokio::test]
+async fn survival_e2e_wave1415_boss_tick_step_drops_on_death() {
+    use rad_version_26_3::gameplay::vehicles_bosses::{BossKind, BossState};
+    use rad_version_26_3::net::step_boss_tick;
+
+    let registries = wave10_test_registries();
+    let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+        view_distance: 2,
+        compression_threshold: -1,
+        ..Default::default()
+    })
+    .unwrap();
+    let state = Arc::new(ServerState::new_with_world_dir_and_registries(
+        cfg,
+        None,
+        Arc::new(LoadedVersionPackage::minimal_synthetic_for_tests(&[])),
+        registries,
+    ));
+
+    // Wither: charge completes via the server tick step, then lethal
+    // damage removes it and drops the nether star into the entity store.
+    let eid = state
+        .next_entity_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut wither = BossState::spawn_at(BossKind::Wither, DimensionId::Overworld, 0.5, 66.0, 0.5);
+    for _ in 0..220 {
+        let _ = wither.tick(None);
+    }
+    state.bosses.write().insert(eid, wither);
+    {
+        let mut bosses = state.bosses.write();
+        let boss = bosses.get_mut(&eid).expect("boss present");
+        assert!(boss.apply_damage(10_000.0));
+    }
+    step_boss_tick(&state).await;
+    assert!(
+        state.bosses.read().get(&eid).is_none(),
+        "dead boss removed by tick step"
+    );
+    let star_id = state
+        .registries
+        .item_by_name("minecraft:nether_star")
+        .expect("synthetic registries carry nether_star");
+    let dropped_star = {
+        let entities = state.entities.read();
+        entities
+            .all_dropped_items()
+            .any(|i| i.stack.item_id == star_id && i.stack.count == 1)
+    };
+    assert!(
+        dropped_star,
+        "nether star drop must exist after boss death tick"
+    );
 }

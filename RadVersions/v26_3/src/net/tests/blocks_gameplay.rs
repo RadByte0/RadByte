@@ -1281,6 +1281,7 @@ async fn e2e_authoritative_bow_projectile_hits_mob_damages_and_despawns() {
                 selected_hotbar: 0,
                 dimension: crate::world::worldgen::DimensionId::Overworld,
                 stats: PlayerStats::default(),
+                ..Default::default()
             },
         )
         .await

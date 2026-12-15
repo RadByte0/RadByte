@@ -25,7 +25,7 @@ pub use outbound::{
     outbound_channel_with_global, set_default_global_outbound_budget,
 };
 pub(crate) use persistence::unique_tmp_suffix;
-pub use persistence::{PlayerStats, SavedPlayerData, SavedSlot};
+pub use persistence::{BedSpawn, PlayerStats, SavedPlayerData, SavedSlot};
 use persistence::{
     decode_client_view_distance, format_vanilla_player_stats, parse_vanilla_player_stats,
 };
@@ -33,9 +33,9 @@ use play::*;
 use play_helpers::handle_player_move;
 use tick::apply_player_damage;
 pub use tick::{
-    spawn_and_broadcast_dropped_item, spawn_mob_death_loot, spawn_tick_loop,
-    spawn_tick_loop_with_shutdown, step_player_survival_tick, step_world_tick,
-    step_world_tick_in_area,
+    handle_boss_death, spawn_and_broadcast_dropped_item, spawn_mob_death_loot, spawn_tick_loop,
+    spawn_tick_loop_with_shutdown, step_boss_and_sleep_tick, step_boss_tick,
+    step_player_survival_tick, step_sleep_tick, step_world_tick, step_world_tick_in_area,
 };
 
 use std::collections::HashSet;
@@ -574,6 +574,10 @@ pub struct ServerState {
     pub profile_cache: rad_core::profile_cache::ProfileCache,
     /// Per-player advancement progress keyed by player UUID.
     pub advancements: RwLock<FxHashMap<Uuid, crate::gameplay::advancements::AdvancementTracker>>,
+    /// Advancement definitions (datapack-loaded, built-in fallback).
+    pub advancement_registry: Arc<crate::gameplay::advancements::AdvancementRegistry>,
+    /// Per-player sleep state (beds / night skip).
+    pub sleeping: RwLock<crate::gameplay::player_lifecycle::SleepManager>,
     /// Dimension-keyed Brewing Stand states.
     pub brewing_stands: RwLock<crate::gameplay::inventory::brewing::BrewingStandStore>,
     /// Live villager merchant states keyed by entity ID.
@@ -686,6 +690,7 @@ impl ServerState {
             .as_deref()
             .map(crate::world::sim::WorldSim::load_from_dir)
             .unwrap_or_default();
+        world_sim.set_rules(config.simulation_rules());
         let mut entity_mgr = EntityManager::new();
         let mut loaded_extra_chunks = FxHashSet::default();
         let mut next_eid = 10_000_i32;
@@ -758,6 +763,14 @@ impl ServerState {
             &crate::radon::RadonLoadPolicy::from_config(&config),
         );
         let worldgen_guests = radon_manager.worldgen_registry();
+        let advancement_registry = Arc::new(world_dir.as_deref().map_or_else(
+            crate::gameplay::advancements::AdvancementRegistry::built_in,
+            |dir| {
+                crate::gameplay::advancements::AdvancementRegistry::load_from_dir(
+                    &dir.join("datapacks"),
+                )
+            },
+        ));
         let (play_dispatch, play_inputs) = tokio::sync::mpsc::channel(1024);
         Self {
             play_dispatch,
@@ -796,6 +809,8 @@ impl ServerState {
             scoreboard: RwLock::new(crate::gameplay::scoreboard::ScoreboardState::default()),
             profile_cache,
             advancements: RwLock::new(FxHashMap::default()),
+            advancement_registry,
+            sleeping: RwLock::new(crate::gameplay::player_lifecycle::SleepManager::default()),
             brewing_stands: RwLock::new(
                 crate::gameplay::inventory::brewing::BrewingStandStore::default(),
             ),
@@ -1408,6 +1423,39 @@ impl ServerState {
         .await;
     }
 
+    /// Evaluates an advancement event for `uuid`; on new grants awards
+    /// reward XP, sends the XP packet, and chats the advancement title.
+    /// Returns the new grants.
+    pub fn apply_advancement_event(
+        &self,
+        uuid: Uuid,
+        event: &crate::gameplay::advancements::AdvancementEvent,
+    ) -> Vec<crate::gameplay::advancements::AdvancementGrant> {
+        let grants = {
+            let mut map = self.advancements.write();
+            map.entry(uuid)
+                .or_default()
+                .evaluate(event, &self.advancement_registry)
+        };
+        if grants.is_empty() {
+            return grants;
+        }
+        let total_xp: i32 = grants.iter().map(|g| g.reward_xp as i32).sum();
+        let mut players = self.players.write();
+        if let Some(p) = players.values_mut().find(|p| p.uuid == uuid) {
+            if total_xp > 0 {
+                p.xp.add_points(total_xp);
+                if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {
+                    let _ = p.tx.try_send(bytes);
+                }
+            }
+            for grant in &grants {
+                send_chat_to(&p.tx, format!("Advancement made! [{}]", grant.id));
+            }
+        }
+        grants
+    }
+
     /// Loads persisted player data from `<world_dir>/players/<uuid>.dat` (Vanilla 26.3 gzipped NBT),
     /// falling back to legacy `playerdata/<uuid>.dat` or `playerdata/<uuid>.json` if present,
     /// and merges `players/stats/<uuid>.json` when available.
@@ -1615,6 +1663,8 @@ impl ServerState {
         let snapshots: Vec<(Uuid, SavedPlayerData)> = {
             let dims = self.player_dimensions.read();
             let stats_map = self.player_stats.read();
+            let bed_map = self.bed_spawns.read();
+            let adv_map = self.advancements.read();
             let players = self.players.read();
             players
                 .values()
@@ -1638,6 +1688,18 @@ impl ServerState {
                             selected_hotbar: p.selected_hotbar,
                             dimension: dims.get(&p.uuid).copied().unwrap_or_default(),
                             stats: stats_map.get(&p.uuid).copied().unwrap_or_default(),
+                            bed_spawn: bed_map.get(&p.uuid).map(|&(x, y, z)| BedSpawn {
+                                x,
+                                y,
+                                z,
+                                dimension: crate::world::worldgen::DimensionId::Overworld,
+                            }),
+                            advancements: adv_map
+                                .get(&p.uuid)
+                                .map_or_else(Vec::new, |t| t.granted_ids()),
+                            advancement_progress: adv_map
+                                .get(&p.uuid)
+                                .map_or_else(Vec::new, |t| t.progress_pairs()),
                         },
                     )
                 })
@@ -2777,6 +2839,7 @@ mod playerdata_nbt_tests {
                 blocks_placed: 7,
                 mobs_killed: 3,
             },
+            ..Default::default()
         };
 
         let nbt = original.to_nbt(&regs);

@@ -518,14 +518,9 @@ pub(crate) fn spawn_tick_loop_with_hook(
                     };
                     if let Some((dim, px, pz)) = first_overworld {
                         let is_night = (day_time.rem_euclid(24_000)) >= 13_000;
-                        let _villager_schedule =
-                            crate::world::villagers::VillagerSchedule::for_day_time(day_time);
-                        let _ = crate::world::ai::can_natural_spawn(
-                            crate::world::ai::MobCategory::Monster,
-                            0,
-                            32.0,
-                            0,
-                        );
+                        // Canonical spawn evaluation (distance/light/caps,
+                        // stored-light based) lives in
+                        // `EntityManager::try_natural_spawn` below.
                         let spawned = {
                             let mut world = state.world.write();
                             let mut entities = state.entities.write();
@@ -622,6 +617,14 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 let support_drops = sim.take_support_drops();
                 (updates, fb_spawns, fb_moves, fb_removed, support_drops)
             };
+            // Hopper transfers (Wave 14): only when hoppers are registered;
+            // lock order world -> sim -> containers matches the sim block.
+            if state.world_sim.read().has_hoppers() {
+                let mut world = state.world.write();
+                let mut sim = state.world_sim.write();
+                let mut containers = state.containers.write();
+                sim.tick_hoppers(&mut world, &mut containers);
+            }
             for (dim, entity_id, uuid, x, y, z, block_state) in fb_spawns {
                 {
                     let bytes = encode_to_bytes(&rad_core::packet::play::SpawnEntity {
@@ -706,6 +709,7 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 for vehicle in state.vehicles.write().values_mut() {
                     vehicle.step_tick(true);
                 }
+                step_boss_and_sleep_tick(&state).await;
             }
             let regen_interval = tps.saturating_mul(4).max(1);
             if tick_num.is_multiple_of(regen_interval) {
@@ -1341,6 +1345,7 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
     // Atomic player pickup pass for ready dropped items (pickup_delay_ticks == 0).
     let pickup_players: Vec<(
         i32,
+        Uuid,
         crate::world::worldgen::DimensionId,
         f64,
         f64,
@@ -1351,7 +1356,17 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
         players
             .values()
             .filter(|p| !p.dead && p.game_mode != 3)
-            .map(|p| (p.entity_id, p.dimension, p.x, p.y, p.z, p.tx.clone()))
+            .map(|p| {
+                (
+                    p.entity_id,
+                    p.uuid,
+                    p.dimension,
+                    p.x,
+                    p.y,
+                    p.z,
+                    p.tx.clone(),
+                )
+            })
             .collect()
     };
 
@@ -1361,6 +1376,8 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                 dim: crate::world::worldgen::DimensionId,
                 item_eid: i32,
                 player_eid: i32,
+                player_uuid: Uuid,
+                item_id: i32,
                 count: i32,
                 player_tx: OutboundSender,
                 inv_packet: rad_core::packet::play::ContainerSetContentStacks,
@@ -1370,6 +1387,8 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                 dim: crate::world::worldgen::DimensionId,
                 item_eid: i32,
                 player_eid: i32,
+                player_uuid: Uuid,
+                item_id: i32,
                 count: i32,
                 remaining: rad_core::packet::play::ItemStack,
                 player_tx: OutboundSender,
@@ -1395,7 +1414,7 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                 else {
                     continue;
                 };
-                for &(pid, pdim, px, py, pz, ref ptx) in &pickup_players {
+                for &(pid, puuid, pdim, px, py, pz, ref ptx) in &pickup_players {
                     if pdim != item_pos.0 {
                         continue;
                     }
@@ -1430,12 +1449,15 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                             components: c.clone(),
                         })
                         .collect();
+                    let picked_item_id = item.stack.item_id;
                     if item.stack.count <= 0 {
                         entities.remove_dropped_item(iid);
                         outcomes.push(PickupOutcome::Removed {
                             dim: pdim,
                             item_eid: iid,
                             player_eid: pid,
+                            player_uuid: puuid,
+                            item_id: picked_item_id,
                             count: picked,
                             player_tx: ptx.clone(),
                             inv_packet,
@@ -1447,6 +1469,8 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                             dim: pdim,
                             item_eid: iid,
                             player_eid: pid,
+                            player_uuid: puuid,
+                            item_id: picked_item_id,
                             count: picked,
                             remaining,
                             player_tx: ptx.clone(),
@@ -1487,11 +1511,21 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                         dim,
                         item_eid,
                         player_eid,
+                        player_uuid,
+                        item_id,
                         count,
                         player_tx,
                         inv_packet,
                         ..
                     } => {
+                        if let Some(name) = state.registries.item_name_by_id(item_id) {
+                            state.apply_advancement_event(
+                                player_uuid,
+                                &crate::gameplay::advancements::AdvancementEvent::InventoryItem(
+                                    name.to_owned(),
+                                ),
+                            );
+                        }
                         state
                             .broadcast_in_dimension_except(
                                 dim,
@@ -1520,12 +1554,22 @@ pub(crate) async fn step_world_tick_in_area_with_scratch(
                         dim,
                         item_eid,
                         player_eid,
+                        player_uuid,
+                        item_id,
                         count,
                         remaining,
                         player_tx,
                         inv_packet,
                         ..
                     } => {
+                        if let Some(name) = state.registries.item_name_by_id(item_id) {
+                            state.apply_advancement_event(
+                                player_uuid,
+                                &crate::gameplay::advancements::AdvancementEvent::InventoryItem(
+                                    name.to_owned(),
+                                ),
+                            );
+                        }
                         state
                             .broadcast_in_dimension_except(
                                 dim,
@@ -1625,6 +1669,323 @@ pub async fn spawn_and_broadcast_dropped_item(
     Some(eid)
 }
 
+/// Deterministic BossBar UUID for a boss entity ID.
+fn boss_bar_uuid(entity_id: i32) -> Uuid {
+    Uuid::new_v3(&Uuid::NAMESPACE_OID, &entity_id.to_be_bytes())
+}
+
+/// Boss death handling: death drops, dragon exit portal, defeat XP to the
+/// killer (or nearest same-dimension player), kill advancement, entity +
+/// boss-bar removal. Caller removes the boss from `state.bosses` first
+/// (or this fn does). Bounded: drops are a fixed table.
+pub async fn handle_boss_death(
+    state: &ServerState,
+    entity_id: i32,
+    boss: &crate::gameplay::vehicles_bosses::BossState,
+    killer_uuid: Option<Uuid>,
+) {
+    use crate::gameplay::vehicles_bosses::BossKind;
+    let dim = boss.dimension;
+    let pos = [boss.x, boss.y, boss.z];
+    for &(item_name, count) in boss.death_drops() {
+        if let Some(item_id) = state.registries.item_by_name(item_name) {
+            let _ = spawn_and_broadcast_dropped_item(
+                state,
+                dim,
+                pos,
+                [0.0, 0.15, 0.0],
+                rad_core::packet::play::ItemStack {
+                    count,
+                    item_id,
+                    components: Default::default(),
+                },
+                10,
+            )
+            .await;
+        }
+    }
+    if matches!(boss.kind, BossKind::EnderDragon) {
+        // Exit portal: 3x3 end_portal at the island centre (y=63).
+        if let Some(entry) = state.registries.block_by_name("minecraft:end_portal") {
+            let mut world = state.world.write();
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    world.set_block_in(
+                        crate::world::worldgen::DimensionId::End,
+                        dx,
+                        63,
+                        dz,
+                        entry.min_state,
+                    );
+                }
+            }
+        }
+    }
+    // XP + advancement to killer / nearest same-dimension player.
+    let beneficiary: Option<Uuid> = killer_uuid.or_else(|| {
+        let players = state.players.read();
+        players
+            .values()
+            .filter(|p| p.dimension == dim)
+            .min_by(|a, b| {
+                let da = (a.x - pos[0]).powi(2) + (a.z - pos[2]).powi(2);
+                let db = (b.x - pos[0]).powi(2) + (b.z - pos[2]).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|p| p.uuid)
+    });
+    if let Some(uuid) = beneficiary {
+        let xp = match boss.kind {
+            BossKind::EnderDragon => boss.defeat_xp() as i32,
+            BossKind::Wither => 50,
+        };
+        {
+            let mut players = state.players.write();
+            if let Some(p) = players.values_mut().find(|p| p.uuid == uuid)
+                && xp > 0
+            {
+                p.xp.add_points(xp);
+                if let Ok(bytes) = encode_to_bytes(&p.xp.as_packet()) {
+                    let _ = p.tx.try_send(bytes);
+                }
+            }
+        }
+        let entity_name = match boss.kind {
+            BossKind::EnderDragon => "minecraft:ender_dragon",
+            BossKind::Wither => "minecraft:wither",
+        };
+        state.apply_advancement_event(
+            uuid,
+            &crate::gameplay::advancements::AdvancementEvent::KillEntity(entity_name.to_owned()),
+        );
+    }
+    state.bosses.write().remove(&entity_id);
+    state
+        .broadcast_in_dimension_except(
+            dim,
+            &RemoveEntities {
+                entity_ids: vec![VarInt(entity_id)],
+            },
+            None,
+        )
+        .await;
+    let remove_bar = rad_core::packet::play::BossBar {
+        uuid: boss_bar_uuid(entity_id),
+        action: rad_core::packet::play::BossBarAction::Remove,
+    };
+    if let Ok(bytes) = encode_to_bytes(&remove_bar) {
+        let _ = state
+            .broadcast_bytes_in_dimension_except(dim, bytes, None)
+            .await;
+    }
+    let death_msg = match boss.kind {
+        BossKind::EnderDragon => "The Ender Dragon has been defeated!",
+        BossKind::Wither => "The Wither has been defeated!",
+    };
+    state.broadcast_chat(death_msg.to_owned()).await;
+}
+
+/// Ticks every live boss once (bounded by the small boss map): movement /
+/// phases via [`crate::gameplay::vehicles_bosses::BossState::tick`],
+/// projectile fan-out, and BossBar Add/UpdateHealth sync to nearby
+/// same-dimension players (<=128 blocks). No new locks beyond the
+/// existing `bosses`/`players`/`entities` snapshots.
+pub async fn step_boss_tick(state: &ServerState) {
+    use crate::gameplay::vehicles_bosses::BossKind;
+    if state.bosses.read().is_empty() {
+        return;
+    }
+    // Player snapshot: (uuid, dim, x, y, z, tx).
+    let players: Vec<(
+        Uuid,
+        crate::world::worldgen::DimensionId,
+        f64,
+        f64,
+        f64,
+        OutboundSender,
+    )> = {
+        let players = state.players.read();
+        players
+            .values()
+            .map(|p| (p.uuid, p.dimension, p.x, p.y, p.z, p.tx.clone()))
+            .collect()
+    };
+    let mut sends: Vec<(OutboundSender, bytes::Bytes)> = Vec::new();
+    let mut dead: Vec<(i32, crate::gameplay::vehicles_bosses::BossState)> = Vec::new();
+    let mut charge_done: Vec<crate::world::worldgen::DimensionId> = Vec::new();
+    {
+        let mut bosses = state.bosses.write();
+        for (&eid, boss) in bosses.iter_mut() {
+            // Nearest same-dimension player within 128 blocks.
+            let mut target: Option<(f64, f64, f64)> = None;
+            let mut best = f64::MAX;
+            for &(_, dim, px, py, pz, _) in &players {
+                if dim != boss.dimension {
+                    continue;
+                }
+                let d2 = (px - boss.x).powi(2) + (py - boss.y).powi(2) + (pz - boss.z).powi(2);
+                if d2 < best {
+                    best = d2;
+                    target = Some((px, py, pz));
+                }
+            }
+            if best > 128.0 * 128.0 {
+                target = None;
+            }
+            let outcome = boss.tick(target);
+            if outcome.charge_complete {
+                charge_done.push(boss.dimension);
+            }
+            if outcome.died {
+                dead.push((eid, boss.clone()));
+                continue;
+            }
+            for vel in outcome.projectiles {
+                let pid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                let (uuid, pos) = {
+                    let mut entities = state.entities.write();
+                    let proj = entities.spawn_projectile_in(
+                        boss.dimension,
+                        pid,
+                        crate::gameplay::entity::ProjectileKind::Snowball,
+                        eid,
+                        [boss.x, boss.y + 1.0, boss.z],
+                        vel,
+                    );
+                    (proj.uuid, [proj.x, proj.y, proj.z])
+                };
+                let spawn = rad_core::packet::play::SpawnEntity {
+                    entity_id: VarInt(pid),
+                    uuid,
+                    entity_type: VarInt(
+                        crate::gameplay::entity::ProjectileKind::Snowball
+                            .entity_type_id_with(&state.registries.entities),
+                    ),
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                    velocity: rad_core::types::LpVec3::new(vel[0], vel[1], vel[2]),
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: VarInt(0),
+                };
+                if let Ok(bytes) = encode_to_bytes(&spawn) {
+                    for &(_, dim, _, _, _, ref tx) in &players {
+                        if dim == boss.dimension {
+                            sends.push((tx.clone(), bytes.clone()));
+                        }
+                    }
+                }
+            }
+            // BossBar sync to nearby same-dimension players.
+            let bar_uuid = boss_bar_uuid(eid);
+            let title = match boss.kind {
+                BossKind::EnderDragon => "Ender Dragon",
+                BossKind::Wither => "Wither",
+            };
+            for &(puuid, dim, px, py, pz, ref tx) in &players {
+                if dim != boss.dimension {
+                    continue;
+                }
+                let d2 = (px - boss.x).powi(2) + (py - boss.y).powi(2) + (pz - boss.z).powi(2);
+                if d2 > 128.0 * 128.0 {
+                    continue;
+                }
+                if !boss.bossbar_viewers.contains(&puuid) {
+                    boss.bossbar_viewers.push(puuid);
+                    let add = rad_core::packet::play::BossBar {
+                        uuid: bar_uuid,
+                        action: rad_core::packet::play::BossBarAction::Add {
+                            title: rad_core::nbt::NbtTag::String(title.to_owned()),
+                            health: boss.boss_bar_progress(),
+                            color: rad_core::packet::play::BossBarColor::Purple,
+                            division: rad_core::packet::play::BossBarDivision::None,
+                            flags: 0,
+                        },
+                    };
+                    if let Ok(bytes) = encode_to_bytes(&add) {
+                        sends.push((tx.clone(), bytes));
+                    }
+                } else if boss.age_ticks % 20 == 0 {
+                    let upd = rad_core::packet::play::BossBar {
+                        uuid: bar_uuid,
+                        action: rad_core::packet::play::BossBarAction::UpdateHealth {
+                            health: boss.boss_bar_progress(),
+                        },
+                    };
+                    if let Ok(bytes) = encode_to_bytes(&upd) {
+                        sends.push((tx.clone(), bytes));
+                    }
+                }
+            }
+        }
+    }
+    for (tx, bytes) in sends {
+        let _ = tx.try_send(bytes);
+    }
+    for dim in charge_done {
+        let _ = dim;
+        state
+            .broadcast_chat("The Wither has awakened!".to_owned())
+            .await;
+    }
+    for (eid, boss) in dead {
+        handle_boss_death(state, eid, &boss, None).await;
+    }
+}
+
+/// Advances sleep state one tick; on night-skip installs daybreak,
+/// broadcasts `SetTime`, and wakes everyone (handled in the manager).
+pub async fn step_sleep_tick(state: &ServerState) {
+    use crate::gameplay::player_lifecycle::SleepTickOutcome;
+    let total_overworld = {
+        let players = state.players.read();
+        players
+            .values()
+            .filter(|p| p.dimension == crate::world::worldgen::DimensionId::Overworld && !p.dead)
+            .count()
+    };
+    if total_overworld == 0 {
+        return;
+    }
+    let pct = state
+        .game_rules
+        .read()
+        .players_sleeping_percentage
+        .clamp(0, 100) as u32;
+    let day_time = state.level_meta.read().day_time;
+    let outcome = state
+        .sleeping
+        .write()
+        .tick_all(total_overworld, pct, day_time);
+    if let SleepTickOutcome::SkipNight { day_time: new_day } = outcome {
+        let (game_time, day_time_now) = state.set_day_time(new_day).await;
+        if let Ok(bytes) = encode_to_bytes(&rad_core::packet::play::SetTime::overworld(
+            game_time,
+            day_time_now,
+            1.0,
+        )) {
+            state
+                .broadcast_bytes_in_dimension_except(
+                    crate::world::worldgen::DimensionId::Overworld,
+                    bytes,
+                    None,
+                )
+                .await;
+        }
+        state
+            .broadcast_chat("Sleeping through the night".to_owned())
+            .await;
+    }
+}
+
+/// Combined boss + sleep step for the main tick loop.
+pub async fn step_boss_and_sleep_tick(state: &ServerState) {
+    step_boss_tick(state).await;
+    step_sleep_tick(state).await;
+}
+
 pub(super) async fn apply_player_damage(
     state: &ServerState,
     entity_id: i32,
@@ -1679,12 +2040,16 @@ pub(super) async fn apply_player_damage(
             p.username.clone(),
             p.dead,
             p.dimension,
+            p.uuid,
         ))
     };
 
-    let Some((hp, food, saturation, tx, username, died, player_dim)) = update else {
+    let Some((hp, food, saturation, tx, username, died, player_dim, uuid)) = update else {
         return;
     };
+
+    // Damage interrupts sleep (vanilla wakes a sleeping player).
+    state.sleeping.write().on_player_damaged(uuid);
 
     if let Ok(bytes) = encode_to_bytes(&SetHealth {
         health: hp,

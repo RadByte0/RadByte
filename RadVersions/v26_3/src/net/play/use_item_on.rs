@@ -418,17 +418,54 @@ pub(super) async fn handle_use_item_on(
                 )
                 .await;
         }
-    } else if !dead
-        && mode != 3
-        && clicked_within_reach
-        && clicked_name.ends_with("_bed")
-        && cur_dim == crate::world::worldgen::DimensionId::Overworld
-    {
-        let sx = f64::from(use_on.location.x) + 0.5;
-        let sy = f64::from(use_on.location.y) + 0.5625;
-        let sz = f64::from(use_on.location.z) + 0.5;
-        state.bed_spawns.write().insert(player_uuid, (sx, sy, sz));
-        send_chat_to(tx, "Respawn point set".into());
+    } else if !dead && mode != 3 && clicked_within_reach && clicked_name.ends_with("_bed") {
+        use crate::gameplay::player_lifecycle::{
+            BedUseOutcome, is_night_or_thunder, monsters_nearby,
+        };
+        let bed_pos = (
+            f64::from(use_on.location.x) + 0.5,
+            f64::from(use_on.location.y) + 0.5625,
+            f64::from(use_on.location.z) + 0.5,
+        );
+        let mob_positions: Vec<(f64, f64, f64, bool)> = {
+            let entities = state.entities.read();
+            entities
+                .all_mobs()
+                .filter(|m| m.dimension == cur_dim)
+                .map(|m| (m.x, m.y, m.z, m.kind.is_hostile()))
+                .collect()
+        };
+        let nearby_monsters = monsters_nearby(bed_pos, &mob_positions, 8.0);
+        let night = is_night_or_thunder(state.level_meta.read().day_time, false);
+        let outcome =
+            state
+                .sleeping
+                .write()
+                .try_sleep(player_uuid, cur_dim, night, nearby_monsters, bed_pos);
+        match outcome {
+            BedUseOutcome::SleepAndSetSpawn => {
+                state.bed_spawns.write().insert(player_uuid, bed_pos);
+                send_chat_to(tx, "Respawn point set".into());
+                state.apply_advancement_event(
+                    player_uuid,
+                    &crate::gameplay::advancements::AdvancementEvent::Slept,
+                );
+            }
+            BedUseOutcome::NoSleepDaytime => {
+                send_chat_to(tx, "You can only sleep at night".into());
+            }
+            BedUseOutcome::NotSafeMonstersNearby => {
+                send_chat_to(tx, "You may not rest now; there are monsters nearby".into());
+            }
+            BedUseOutcome::TooTired => {
+                send_chat_to(tx, "You are too tired to sleep right now".into());
+            }
+            BedUseOutcome::ExplodePower5 => {
+                send_chat_to(tx, "You can not rest in this dimension".into());
+                apply_player_damage(state, entity_id, 5.0, cur_yaw, None).await;
+            }
+        }
+        let _ = hp;
     } else if !dead
         && mode != 3
         && clicked_within_reach
@@ -1035,6 +1072,94 @@ pub(super) async fn handle_use_item_on(
                         .or_default()
                         .blocks_placed += 1;
                     let placed_name = state.registries.block_by_state(block_state).map(|b| b.name);
+                    if let Some(name) = placed_name.clone() {
+                        state.apply_advancement_event(
+                            player_uuid,
+                            &crate::gameplay::advancements::AdvancementEvent::BlockPlaced(name),
+                        );
+                    }
+                    // Wither spawn: last skull completing soul-sand T.
+                    if placed_name.as_deref().is_some_and(|n| {
+                        n.contains("wither_skeleton_skull")
+                            || n.contains("wither_skeleton_wall_skull")
+                    }) {
+                        let formed = {
+                            // Snapshot the 6 structure cells first
+                            // (get_block_in needs &mut world).
+                            let cells: [(i32, i32, Option<String>); 6] = {
+                                let mut world = state.world.write();
+                                let mut snap: [(i32, i32, Option<String>); 6] =
+                                    std::array::from_fn(|_| (0, 0, None));
+                                let positions = [
+                                    (place_pos.x, place_pos.y - 3),
+                                    (place_pos.x, place_pos.y - 2),
+                                    (place_pos.x, place_pos.y - 1),
+                                    (place_pos.x - 1, place_pos.y),
+                                    (place_pos.x, place_pos.y),
+                                    (place_pos.x + 1, place_pos.y),
+                                ];
+                                for (slot, &(bx, by)) in snap.iter_mut().zip(positions.iter()) {
+                                    let sid = world.get_block_in(cur_dim, bx, by, place_pos.z);
+                                    *slot = (
+                                        bx,
+                                        by,
+                                        state
+                                            .registries
+                                            .block_by_state(sid)
+                                            .map(|b| b.name.clone()),
+                                    );
+                                }
+                                snap
+                            };
+                            crate::gameplay::vehicles_bosses::is_wither_spawn_structure(
+                                |bx, by, _bz| {
+                                    cells
+                                        .iter()
+                                        .find(|(cx, cy, _)| *cx == bx && *cy == by)
+                                        .and_then(|(_, _, name)| name.clone())
+                                },
+                                place_pos.x,
+                                place_pos.y - 2,
+                                place_pos.z,
+                            )
+                        };
+                        if formed {
+                            let eid = state.next_entity_id.fetch_add(1, Ordering::Relaxed);
+                            let boss = crate::gameplay::vehicles_bosses::BossState::spawn_at(
+                                crate::gameplay::vehicles_bosses::BossKind::Wither,
+                                cur_dim,
+                                f64::from(place_pos.x) + 0.5,
+                                f64::from(place_pos.y) + 1.0,
+                                f64::from(place_pos.z) + 0.5,
+                            );
+                            state.bosses.write().insert(eid, boss);
+                            if let Some(type_id) = state
+                                .registries
+                                .provider()
+                                .entity_by_name("minecraft:wither")
+                            {
+                                let pkt = rad_core::packet::play::SpawnEntity {
+                                    entity_id: VarInt(eid),
+                                    uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, &eid.to_be_bytes()),
+                                    entity_type: VarInt(type_id),
+                                    x: f64::from(place_pos.x) + 0.5,
+                                    y: f64::from(place_pos.y) + 1.0,
+                                    z: f64::from(place_pos.z) + 0.5,
+                                    velocity: rad_core::types::LpVec3::ZERO,
+                                    pitch: 0,
+                                    yaw: 0,
+                                    head_yaw: 0,
+                                    data: VarInt(0),
+                                };
+                                state
+                                    .broadcast_in_dimension_except(cur_dim, &pkt, None)
+                                    .await;
+                            }
+                            state
+                                .broadcast_chat("The Wither is spawning...".to_owned())
+                                .await;
+                        }
+                    }
                     if let Some(kind) = placed_name
                         .as_deref()
                         .and_then(crate::world::sim::FurnaceKind::from_block_name)
@@ -1230,6 +1355,7 @@ mod tests {
             level_name: "world".into(),
             difficulty: 1,
             pvp: true,
+            simulation_profile: crate::config::SimulationProfile::Balanced,
             force_gamemode: false,
             white_list: None,
             enforce_whitelist: false,

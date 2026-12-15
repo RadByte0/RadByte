@@ -1,4 +1,4 @@
-﻿//! Player save data and vanilla stats JSON serialization.
+//! Player save data and vanilla stats JSON serialization.
 
 use super::*;
 
@@ -78,6 +78,54 @@ pub struct SavedPlayerData {
     /// Tracked gameplay statistics for this player.
     #[serde(default)]
     pub stats: PlayerStats,
+    /// Persisted bed respawn point (vanilla `SpawnX/Y/Z` + dimension).
+    #[serde(default)]
+    pub bed_spawn: Option<BedSpawn>,
+    /// Granted advancement IDs (persisted across relogin).
+    #[serde(default)]
+    pub advancements: Vec<String>,
+    /// Partial advancement criterion progress `(advancement, criterion_key)`.
+    #[serde(default)]
+    pub advancement_progress: Vec<(String, String)>,
+}
+
+/// Persisted bed respawn point.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BedSpawn {
+    /// World X coordinate.
+    pub x: f64,
+    /// World Y coordinate.
+    pub y: f64,
+    /// World Z coordinate.
+    pub z: f64,
+    /// Dimension of the bed.
+    pub dimension: crate::world::worldgen::DimensionId,
+}
+
+impl Default for SavedPlayerData {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            hp: 20.0,
+            food: 20,
+            saturation: 5.0,
+            xp_level: 0,
+            xp_progress: 0.0,
+            total_xp: 0,
+            game_mode: 0,
+            inventory: Vec::new(),
+            selected_hotbar: 0,
+            dimension: crate::world::worldgen::DimensionId::default(),
+            stats: PlayerStats::default(),
+            bed_spawn: None,
+            advancements: Vec::new(),
+            advancement_progress: Vec::new(),
+        }
+    }
 }
 
 impl SavedPlayerData {
@@ -166,6 +214,52 @@ impl SavedPlayerData {
             NbtTag::Long(self.stats.mobs_killed as i64),
         );
         root.insert("rad_stats".to_owned(), NbtTag::Compound(stats_tag));
+
+        if let Some(bed) = &self.bed_spawn {
+            // Vanilla fields (block-int coords) + exact RadByte compound
+            // (doubles + dimension) so the .5/.5625 offsets survive.
+            root.insert("SpawnX".to_owned(), NbtTag::Int(bed.x.floor() as i32));
+            root.insert("SpawnY".to_owned(), NbtTag::Int(bed.y.floor() as i32));
+            root.insert("SpawnZ".to_owned(), NbtTag::Int(bed.z.floor() as i32));
+            root.insert(
+                "SpawnDimension".to_owned(),
+                NbtTag::String(bed.dimension.resource_name().to_owned()),
+            );
+            root.insert("SpawnForced".to_owned(), NbtTag::Byte(0));
+            let mut bed_tag = std::collections::BTreeMap::new();
+            bed_tag.insert("X".to_owned(), NbtTag::Double(bed.x));
+            bed_tag.insert("Y".to_owned(), NbtTag::Double(bed.y));
+            bed_tag.insert("Z".to_owned(), NbtTag::Double(bed.z));
+            bed_tag.insert(
+                "Dimension".to_owned(),
+                NbtTag::String(bed.dimension.resource_name().to_owned()),
+            );
+            root.insert("rad_bed_spawn".to_owned(), NbtTag::Compound(bed_tag));
+        }
+        if !self.advancements.is_empty() {
+            root.insert(
+                "rad_advancements".to_owned(),
+                NbtTag::List(
+                    self.advancements
+                        .iter()
+                        .map(|id| NbtTag::String(id.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.advancement_progress.is_empty() {
+            let pairs: Vec<NbtTag> = self
+                .advancement_progress
+                .iter()
+                .map(|(id, key)| {
+                    let mut pair = std::collections::BTreeMap::new();
+                    pair.insert("Advancement".to_owned(), NbtTag::String(id.clone()));
+                    pair.insert("Criterion".to_owned(), NbtTag::String(key.clone()));
+                    NbtTag::Compound(pair)
+                })
+                .collect();
+            root.insert("rad_advancement_progress".to_owned(), NbtTag::List(pairs));
+        }
 
         NbtTag::Compound(root)
     }
@@ -296,6 +390,36 @@ impl SavedPlayerData {
             _ => PlayerStats::default(),
         };
 
+        let bed_spawn = parse_bed_spawn(root);
+        let advancements: Vec<String> = match root.get("rad_advancements") {
+            Some(NbtTag::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    NbtTag::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let advancement_progress: Vec<(String, String)> = match root.get("rad_advancement_progress")
+        {
+            Some(NbtTag::List(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    NbtTag::Compound(pair) => {
+                        match (pair.get("Advancement"), pair.get("Criterion")) {
+                            (Some(NbtTag::String(a)), Some(NbtTag::String(c))) => {
+                                Some((a.clone(), c.clone()))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
         Some(Self {
             x,
             y,
@@ -313,8 +437,54 @@ impl SavedPlayerData {
             selected_hotbar,
             dimension,
             stats,
+            bed_spawn,
+            advancements,
+            advancement_progress,
         })
     }
+}
+
+fn parse_dimension_name(name: &str) -> crate::world::worldgen::DimensionId {
+    match name {
+        "minecraft:the_nether" => crate::world::worldgen::DimensionId::Nether,
+        "minecraft:the_end" => crate::world::worldgen::DimensionId::End,
+        _ => crate::world::worldgen::DimensionId::Overworld,
+    }
+}
+
+fn parse_bed_spawn(root: &std::collections::BTreeMap<String, NbtTag>) -> Option<BedSpawn> {
+    if let Some(NbtTag::Compound(bed)) = root.get("rad_bed_spawn") {
+        let get_d = |k: &str| match bed.get(k) {
+            Some(NbtTag::Double(v)) => Some(*v),
+            _ => None,
+        };
+        let dimension = match bed.get("Dimension") {
+            Some(NbtTag::String(s)) => parse_dimension_name(s),
+            _ => crate::world::worldgen::DimensionId::Overworld,
+        };
+        return Some(BedSpawn {
+            x: get_d("X")?,
+            y: get_d("Y")?,
+            z: get_d("Z")?,
+            dimension,
+        });
+    }
+    // Vanilla fallback: SpawnX/Y/Z ints + optional SpawnDimension.
+    let get_i = |k: &str| match root.get(k) {
+        Some(NbtTag::Int(v)) => Some(f64::from(*v)),
+        _ => None,
+    };
+    let (x, y, z) = (get_i("SpawnX")?, get_i("SpawnY")?, get_i("SpawnZ")?);
+    let dimension = match root.get("SpawnDimension") {
+        Some(NbtTag::String(s)) => parse_dimension_name(s),
+        _ => crate::world::worldgen::DimensionId::Overworld,
+    };
+    Some(BedSpawn {
+        x: x + 0.5,
+        y: y + 1.0,
+        z: z + 0.5,
+        dimension,
+    })
 }
 
 pub(super) fn format_vanilla_player_stats(stats: &PlayerStats) -> serde_json::Result<String> {

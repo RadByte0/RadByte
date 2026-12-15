@@ -171,6 +171,7 @@ async fn concurrent_save_all_and_quit_write_stay_consistent() {
                 selected_hotbar: 0,
                 dimension: crate::world::worldgen::DimensionId::Overworld,
                 stats: PlayerStats::default(),
+                ..Default::default()
             };
             data.stats.blocks_placed = u64::from(i as u32);
             s2.save_player_data(uuid, &data).await.unwrap();

@@ -732,6 +732,7 @@ async fn e2e_item_components_chest_restart_roundtrip_preserves_patch() {
             selected_hotbar: 0,
             inventory: seeded_inv,
             stats: Default::default(),
+            ..Default::default()
         };
         state.save_player_data(uuid, &pdata).await.unwrap();
 
@@ -1047,6 +1048,7 @@ async fn e2e_two_player_concurrent_chest_components_and_death_respawn_restart() 
                     selected_hotbar: 0,
                     inventory: alice_inv,
                     stats: Default::default(),
+                    ..Default::default()
                 },
             )
             .await

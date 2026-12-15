@@ -736,6 +736,9 @@ fn anvil_world_roundtrip_preserves_blocks_light_heightmaps_and_dimensions() {
         selected_hotbar: 3,
         dimension: DimensionId::Nether,
         stats: Default::default(),
+        bed_spawn: None,
+        advancements: Vec::new(),
+        advancement_progress: Vec::new(),
     };
     let uuid = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
     let mut player_buf = BytesMut::new();
