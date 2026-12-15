@@ -1942,6 +1942,18 @@ async fn survival_e2e_wave10_mob_spawn_chase_attack_kill_loot_and_despawn() {
         .damage_mob(501, MobKind::Zombie.max_hp() - 1.0, 0.0, 0.0)
         .unwrap();
     assert!(!wound.killed);
+    // Tick past the 10-tick hurt-immunity window opened by the wound;
+    // a same-window arrow (6 dmg <= 19) would now be absorbed.
+    for _ in 0..11 {
+        let _ = mobs.tick_in_area_with_context(&mut world, &[], &area, 13_000, false);
+    }
+    // Restage the zombie under the point-blank arrow (it wanders while
+    // the immunity ticks above elapse).
+    if let Some(zombie) = mobs.get_mut(501) {
+        zombie.x = 20.5;
+        zombie.y = 64.0;
+        zombie.z = 20.5;
+    }
     mobs.spawn_projectile_in(
         DimensionId::Overworld,
         601,
@@ -2615,4 +2627,629 @@ async fn survival_e2e_wave1415_boss_tick_step_drops_on_death() {
         dropped_star,
         "nether star drop must exist after boss death tick"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 19: merchant trade window, comparator container signal, hurt
+// immunity + attack cooldown pacing, brewing/transmute recipe loading.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn survival_e2e_wave19_brewing_and_transmute_registry_from_jar() {
+    use rad_version_26_3::gameplay::inventory::registry::{RecipeRegistry, RegistrySource};
+
+    // Same candidate search as the registry unit test: tracked jar when
+    // present (assert real totals), otherwise the seeded fallback chain.
+    let jar = std::path::Path::new("versions/26.3/server-26.3.jar");
+    let jar = if jar.exists() {
+        jar.to_path_buf()
+    } else {
+        std::path::Path::new("../../versions/26.3/server-26.3.jar").to_path_buf()
+    };
+    if !jar.exists() {
+        let reg = RecipeRegistry::seeded();
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:potion",
+                "minecraft:water",
+                "minecraft:nether_wart"
+            ),
+            Some(("minecraft:potion".into(), "minecraft:awkward".into()))
+        );
+        return;
+    }
+    let reg = RecipeRegistry::load_server_jar(&jar).expect("jar recipes load");
+    assert_eq!(reg.source, RegistrySource::ServerJar);
+    assert_eq!(reg.total_seen, 2042);
+    assert_eq!(
+        reg.len(),
+        2011,
+        "1699 base kinds + 279 brewing + 33 transmute"
+    );
+    assert_eq!(reg.skipped, 31);
+    assert_eq!(reg.counts_by_kind()["brewing"], 279);
+    assert_eq!(reg.counts_by_kind()["crafting_transmute"], 33);
+
+    // Potion chain transitions per loaded data, all three bottle forms.
+    for container in [
+        "minecraft:potion",
+        "minecraft:splash_potion",
+        "minecraft:lingering_potion",
+    ] {
+        assert_eq!(
+            reg.brew_result(container, "minecraft:water", "minecraft:nether_wart"),
+            Some((container.into(), "minecraft:awkward".into())),
+            "{container} water+nether_wart"
+        );
+        assert_eq!(
+            reg.brew_result(container, "minecraft:awkward", "minecraft:blaze_powder"),
+            Some((container.into(), "minecraft:strength".into())),
+            "{container} awkward+blaze_powder"
+        );
+    }
+    // Splash conversion: awkward potion + gunpowder -> splash awkward.
+    assert_eq!(
+        reg.brew_result(
+            "minecraft:potion",
+            "minecraft:awkward",
+            "minecraft:gunpowder"
+        ),
+        Some(("minecraft:splash_potion".into(), "minecraft:awkward".into()))
+    );
+    // Water + blaze powder is the mundane transition in the jar data
+    // (not awkward — that is nether wart); inert pairings do not match.
+    assert_eq!(
+        reg.brew_result(
+            "minecraft:potion",
+            "minecraft:water",
+            "minecraft:blaze_powder"
+        ),
+        Some(("minecraft:potion".into(), "minecraft:mundane".into()))
+    );
+    assert!(
+        reg.match_brewing("minecraft:potion", "minecraft:water", "minecraft:dirt")
+            .is_none()
+    );
+    // Transmute: any bundle + black dye -> black bundle.
+    assert_eq!(
+        reg.match_transmute("minecraft:bundle", "minecraft:black_dye")
+            .map(|d| (d.result.as_str(), d.result_count)),
+        Some(("minecraft:black_bundle", 1))
+    );
+}
+
+#[test]
+fn survival_e2e_wave19_hurt_immunity_window_and_stronger_replaces() {
+    use rad_version_26_3::gameplay::entity::HURT_IMMUNITY_TICKS;
+
+    let registries = wave10_test_registries();
+    let mut world = WorldState::new_with_registries(None, Arc::clone(&registries));
+    let mut mgr = EntityManager::new();
+    mgr.spawn_mob(19, MobKind::Zombie, 0.5, 64.0, 0.5);
+
+    // First hit lands: 20 -> 14 (6 dmg), immunity window opens.
+    let hit = mgr.damage_mob(19, 6.0, 1.0, 0.0).unwrap();
+    assert_eq!(hit.remaining_hp, 14.0);
+    assert_eq!(
+        mgr.get(19).unwrap().hurt_immunity_ticks,
+        HURT_IMMUNITY_TICKS
+    );
+
+    // Equal/weaker back-to-back hits are absorbed (no hp change).
+    assert!(mgr.damage_mob(19, 6.0, 1.0, 0.0).is_none());
+    assert!(mgr.damage_mob(19, 2.0, 1.0, 0.0).is_none());
+    assert_eq!(mgr.get(19).unwrap().hp, 14.0);
+
+    // A stronger hit replaces: full amount lands and restarts.
+    let hit = mgr.damage_mob(19, 9.0, 1.0, 0.0).unwrap();
+    assert_eq!(hit.remaining_hp, 5.0);
+    assert_eq!(mgr.get(19).unwrap().last_damage, 9.0);
+
+    // After ticking past the window the same damage lands again.
+    for _ in 0..HURT_IMMUNITY_TICKS {
+        let _ = mgr.tick(&mut world, &[]);
+    }
+    assert_eq!(mgr.get(19).unwrap().hurt_immunity_ticks, 0);
+    let hit = mgr.damage_mob(19, 9.0, 1.0, 0.0).unwrap();
+    assert!(hit.killed);
+}
+
+#[test]
+fn survival_e2e_wave19_comparator_reads_container_fullness() {
+    use rad_core::packet::play::SimpleSlot;
+    use rad_version_26_3::gameplay::inventory::PlayerInventory;
+    use rad_version_26_3::world::sim::{
+        RedstoneWireState, WireConnection, container_comparator_signal_from_slots,
+    };
+
+    // Signal formula table (vanilla floor(frac*14)+1, 0 when empty).
+    let empty: Vec<SimpleSlot> = vec![SimpleSlot::default(); 27];
+    assert_eq!(container_comparator_signal_from_slots(&empty), 0);
+    let mut one = empty.clone();
+    one[0] = SimpleSlot {
+        count: 1,
+        item_id: 1,
+    };
+    assert_eq!(container_comparator_signal_from_slots(&one), 1);
+    let full: Vec<SimpleSlot> = (0..27)
+        .map(|_| SimpleSlot {
+            count: 64,
+            item_id: 1,
+        })
+        .collect();
+    assert_eq!(container_comparator_signal_from_slots(&full), 15);
+    let mut half = empty.clone();
+    for slot in half.iter_mut().take(14) {
+        *slot = SimpleSlot {
+            count: 64,
+            item_id: 1,
+        };
+    }
+    // 14/27 full -> floor(14/27*14)+1 = 8.
+    assert_eq!(container_comparator_signal_from_slots(&half), 8);
+
+    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("versions");
+    let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") else {
+        return;
+    };
+    let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+        view_distance: 2,
+        compression_threshold: -1,
+        ..Default::default()
+    })
+    .unwrap();
+    let state = Arc::new(ServerState::new_with_world_dir_and_package(
+        cfg,
+        None,
+        Arc::new(pkg),
+    ));
+    let regs = Arc::clone(&state.registries);
+    let _ = PlayerInventory::new_with_registries(Arc::clone(&regs)); // registries sanity
+
+    let chest_state = regs.block_by_name("minecraft:chest").unwrap().default_state;
+    let stone_state = regs.block_by_name("minecraft:stone").unwrap().default_state;
+    let comp_default = regs
+        .block_by_name("minecraft:comparator")
+        .unwrap()
+        .default_state;
+    let comp_state = regs
+        .state_with_properties(
+            comp_default,
+            &[
+                ("facing", "west"),
+                ("mode", "compare"),
+                ("powered", "false"),
+            ],
+        )
+        .expect("comparator facing-west state resolves");
+    let wire0 = RedstoneWireState {
+        east: WireConnection::None,
+        north: WireConnection::None,
+        power: 0,
+        south: WireConnection::None,
+        west: WireConnection::None,
+    }
+    .to_state_id_with(&regs);
+
+    let front_power = |state: &Arc<ServerState>| {
+        let mut world = state.world.write();
+        RedstoneWireState::from_state_id_with(
+            world.get_block_in(DimensionId::Overworld, 6, 64, 0),
+            &state.registries,
+        )
+        .map(|w| w.power)
+    };
+    let refresh = |state: &Arc<ServerState>, slots: Vec<SimpleSlot>| {
+        let mut world = state.world.write();
+        let mut sim = state.world_sim.write();
+        let mut containers = state.containers.write();
+        containers.set_chest_slots_in(
+            DimensionId::Overworld,
+            4,
+            64,
+            0,
+            slots,
+            vec![Default::default(); 27],
+        );
+        sim.refresh_comparator_in_with_containers(
+            &mut world,
+            &mut containers,
+            DimensionId::Overworld,
+            5,
+            64,
+            0,
+        );
+    };
+
+    {
+        let mut world = state.world.write();
+        assert!(world.set_block_in(DimensionId::Overworld, 5, 63, 0, stone_state));
+        assert!(world.set_block_in(DimensionId::Overworld, 4, 64, 0, chest_state));
+        assert!(world.set_block_in(DimensionId::Overworld, 5, 64, 0, comp_state));
+        assert!(world.set_block_in(DimensionId::Overworld, 6, 64, 0, wire0));
+    }
+
+    refresh(&state, empty);
+    assert_eq!(front_power(&state), Some(0), "empty chest reads signal 0");
+
+    refresh(&state, half);
+    assert_eq!(
+        front_power(&state),
+        Some(8),
+        "half-full chest reads signal 8"
+    );
+
+    refresh(&state, full);
+    assert_eq!(front_power(&state), Some(15), "full chest reads signal 15");
+
+    // Cached-signal path used by scheduled ComparatorTicks.
+    {
+        let mut sim = state.world_sim.write();
+        sim.set_container_signal(DimensionId::Overworld, 4, 64, 0, 3);
+        assert_eq!(sim.container_signal(DimensionId::Overworld, 4, 64, 0), 3);
+        sim.clear_container_signals();
+        assert_eq!(sim.container_signal(DimensionId::Overworld, 4, 64, 0), 0);
+    }
+}
+
+async fn wave19_collect_until<F>(
+    client: &mut TcpStream,
+    buf: &mut BytesMut,
+    max_frames: usize,
+    mut done: F,
+) -> Vec<rad_core::codec::RawPacket>
+where
+    F: FnMut(&rad_core::codec::RawPacket) -> bool,
+{
+    let mut frames = Vec::new();
+    for _ in 0..max_frames {
+        let frame = recv_frame(client, buf).await;
+        let finished = done(&frame);
+        frames.push(frame);
+        if finished {
+            break;
+        }
+    }
+    frames
+}
+
+fn wave19_latest_merchant_content(
+    frames: &[rad_core::codec::RawPacket],
+) -> Option<(
+    i32,
+    Vec<rad_core::packet::play::SimpleSlot>,
+    rad_core::packet::play::SimpleSlot,
+)> {
+    use rad_core::packet::play::ContainerSetContent;
+    let mut latest = None;
+    for frame in frames {
+        if frame.id == ContainerSetContent::ID
+            && let Ok(c) = frame.decode_as::<ContainerSetContent>()
+            && c.window_id.0 == rad_version_26_3::gameplay::inventory::MERCHANT_WINDOW_ID
+        {
+            latest = Some((c.state_id.0, c.slots, c.carried));
+        }
+    }
+    latest
+}
+
+#[tokio::test]
+async fn survival_e2e_wave19_merchant_trade_buy_via_menu_conserves_items() {
+    use rad_core::packet::play::{
+        ContainerClick, ContainerSetContent, Interact, OpenScreen, SimpleSlot,
+    };
+    use rad_core::protocol::types::LpVec3;
+    use rad_version_26_3::gameplay::entity::MobKind;
+    use rad_version_26_3::gameplay::inventory::MERCHANT_WINDOW_ID;
+    use rad_version_26_3::gameplay::villager::{VillagerMerchant, VillagerProfession};
+
+    let dir =
+        std::env::temp_dir().join(format!("radserver-wave19-merchant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let versions_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("versions");
+    let Ok(pkg) = LoadedVersionPackage::load_from_versions_dir(&versions_root, "26.3") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let cfg = ServerConfig::from_file_struct(ServerConfigFile {
+        view_distance: 2,
+        compression_threshold: -1,
+        ..Default::default()
+    })
+    .unwrap();
+    let state = Arc::new(ServerState::new_with_world_dir_and_package(
+        cfg,
+        Some(dir.clone()),
+        Arc::new(pkg),
+    ));
+
+    // Villager mob + Farmer merchant (tier 1: 20 wheat -> 1 emerald).
+    let villager_id = 9101;
+    state
+        .entities
+        .write()
+        .spawn_mob(villager_id, MobKind::Villager, 1.5, 64.0, 0.5);
+    state.villagers.write().insert(
+        villager_id,
+        VillagerMerchant::new(VillagerProfession::Farmer),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        if let Ok((sock, peer)) = listener.accept().await {
+            handle_connection(sock, peer, accept_state).await;
+        }
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+    send_pkt(
+        &mut client,
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "127.0.0.1".to_owned(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        },
+    )
+    .await;
+    send_pkt(
+        &mut client,
+        &LoginStart {
+            username: "TraderBot".to_owned(),
+            player_uuid: Uuid::new_v3(&Uuid::NAMESPACE_OID, b"OfflinePlayer:TraderBot"),
+        },
+    )
+    .await;
+    assert_eq!(recv_frame_id(&mut client, &mut buf).await, LoginSuccess::ID);
+    send_pkt(&mut client, &LoginAcknowledged).await;
+    loop {
+        if recv_frame_id(&mut client, &mut buf).await == FinishConfiguration::ID {
+            send_pkt(&mut client, &AcknowledgeFinishConfiguration).await;
+            break;
+        }
+    }
+    let mut saw_play_login = false;
+    let mut saw_chunk = false;
+    for _ in 0..128 {
+        let frame_id = recv_frame_id(&mut client, &mut buf).await;
+        if frame_id == PlayLogin::ID {
+            saw_play_login = true;
+        } else if frame_id == LevelChunkWithLight::ID {
+            saw_chunk = true;
+        }
+        if saw_play_login && saw_chunk {
+            break;
+        }
+    }
+    assert!(saw_play_login && saw_chunk);
+
+    // Seed 20 wheat into the live inventory; remember its slot.
+    let wheat_id = state
+        .registries
+        .item_by_name("minecraft:wheat")
+        .expect("real registries carry wheat");
+    let emerald_id = state
+        .registries
+        .item_by_name("minecraft:emerald")
+        .expect("real registries carry emerald");
+    let (player_eid, inv_arc) = {
+        let players = state.players.read();
+        let p = players
+            .values()
+            .find(|p| p.username == "TraderBot")
+            .expect("TraderBot registered");
+        (
+            p.entity_id,
+            state
+                .live_inventories
+                .read()
+                .get(&p.entity_id)
+                .expect("live inventory")
+                .clone(),
+        )
+    };
+    let wheat_inv_slot = {
+        let mut inv = inv_arc.lock().unwrap();
+        assert!(inv.give_item(wheat_id, 20), "seed wheat fits");
+        inv.slots
+            .iter()
+            .position(|s| s.item_id == wheat_id && s.count == 20)
+            .expect("seeded wheat stack present")
+    };
+
+    // Right-click the villager: merchant window opens.
+    send_pkt(
+        &mut client,
+        &Interact {
+            entity_id: VarInt(villager_id),
+            hand: VarInt(0),
+            location: LpVec3::ZERO,
+            sneaking: false,
+        },
+    )
+    .await;
+    let mut all_frames: Vec<rad_core::codec::RawPacket> = Vec::new();
+    let mut saw_open = false;
+    let frames = wave19_collect_until(&mut client, &mut buf, 300, |f| {
+        if f.id == OpenScreen::ID
+            && let Ok(o) = f.decode_as::<OpenScreen>()
+        {
+            saw_open = o.window_id.0 == MERCHANT_WINDOW_ID;
+        }
+        saw_open
+            && f.id == ContainerSetContent::ID
+            && f.decode_as::<ContainerSetContent>()
+                .is_ok_and(|c| c.window_id.0 == MERCHANT_WINDOW_ID)
+    })
+    .await;
+    all_frames.extend(frames);
+    assert!(saw_open, "villager interact must open the merchant window");
+    let (mut state_id, slots, _) =
+        wave19_latest_merchant_content(&all_frames).expect("merchant content sent");
+    assert_eq!(slots.len(), 39, "3 trade slots + 36 player slots");
+    assert_eq!(slots[0], SimpleSlot::default(), "no payment placed yet");
+    assert_eq!(
+        slots[2],
+        SimpleSlot::default(),
+        "no preview without payment"
+    );
+
+    let click = |window_state: i32, slot: i16, mode: i32| ContainerClick {
+        window_id: VarInt(MERCHANT_WINDOW_ID),
+        state_id: VarInt(window_state),
+        slot,
+        button: 0,
+        mode: VarInt(mode),
+        changed_slots: Vec::new(),
+        carried_item: SimpleSlot::default(),
+    };
+
+    // Pickup wheat from the player section (window slot = 3 + inv-9).
+    let player_window_slot = (3 + (wheat_inv_slot - 9)) as i16;
+    send_pkt(&mut client, &click(state_id, player_window_slot, 0)).await;
+    let frames = wave19_collect_until(&mut client, &mut buf, 300, |f| {
+        f.id == ContainerSetContent::ID
+            && f.decode_as::<ContainerSetContent>()
+                .is_ok_and(|c| c.window_id.0 == MERCHANT_WINDOW_ID && c.carried.item_id == wheat_id)
+    })
+    .await;
+    all_frames.extend(frames);
+    let (sid, _, carried) =
+        wave19_latest_merchant_content(&all_frames).expect("content after pickup");
+    state_id = sid;
+    assert_eq!(
+        carried,
+        SimpleSlot {
+            count: 20,
+            item_id: wheat_id
+        }
+    );
+
+    // Place wheat into trade input slot 0: output preview = 1 emerald.
+    send_pkt(&mut client, &click(state_id, 0, 0)).await;
+    let frames = wave19_collect_until(&mut client, &mut buf, 300, |f| {
+        f.id == ContainerSetContent::ID
+            && f.decode_as::<ContainerSetContent>().is_ok_and(|c| {
+                c.window_id.0 == MERCHANT_WINDOW_ID
+                    && c.slots
+                        .get(2)
+                        .is_some_and(|s| s.item_id == emerald_id && s.count == 1)
+            })
+    })
+    .await;
+    all_frames.extend(frames);
+    let (sid, slots, _) = wave19_latest_merchant_content(&all_frames).expect("content after place");
+    state_id = sid;
+    assert_eq!(
+        slots[0],
+        SimpleSlot {
+            count: 20,
+            item_id: wheat_id
+        }
+    );
+    assert_eq!(
+        slots[2],
+        SimpleSlot {
+            count: 1,
+            item_id: emerald_id
+        }
+    );
+
+    // Stale state_id click on the output slot must not trade.
+    send_pkt(&mut client, &click(state_id - 1, 2, 0)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        state.villagers.read().get(&villager_id).unwrap().offers[0].uses,
+        0,
+        "stale click must not execute the trade"
+    );
+
+    // Click output slot 2 with the fresh state_id: trade executes.
+    let frames_before = all_frames.len();
+    send_pkt(&mut client, &click(state_id, 2, 0)).await;
+    let frames = wave19_collect_until(&mut client, &mut buf, 300, |f| {
+        f.id == ContainerSetContent::ID
+            && f.decode_as::<ContainerSetContent>()
+                .is_ok_and(|c| c.window_id.0 == MERCHANT_WINDOW_ID && c.slots[0].count == 0)
+    })
+    .await;
+    all_frames.extend(frames);
+    assert!(all_frames.len() > frames_before);
+    let (_sid, slots, _) =
+        wave19_latest_merchant_content(&all_frames).expect("content after trade");
+    assert_eq!(
+        slots[0],
+        SimpleSlot::default(),
+        "payment consumed from input slot"
+    );
+    assert_eq!(
+        slots[2],
+        SimpleSlot::default(),
+        "preview cleared after trade"
+    );
+
+    // Conservation + villager accounting, server-side.
+    {
+        let villagers = state.villagers.read();
+        let merchant = villagers.get(&villager_id).expect("merchant present");
+        assert_eq!(merchant.offers[0].uses, 1, "exactly one trade executed");
+        assert_eq!(merchant.xp, 2, "farmer tier-1 villager xp");
+    }
+    {
+        let inv = inv_arc.lock().unwrap();
+        let wheat_total: i32 = inv
+            .slots
+            .iter()
+            .chain(std::iter::once(&inv.carried))
+            .filter(|s| s.item_id == wheat_id)
+            .map(|s| s.count)
+            .sum();
+        let emerald_total: i32 = inv
+            .slots
+            .iter()
+            .chain(std::iter::once(&inv.carried))
+            .filter(|s| s.item_id == emerald_id)
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(wheat_total, 0, "20 wheat consumed by the trade");
+        assert_eq!(emerald_total, 1, "1 emerald received");
+    }
+    let _ = player_eid;
+
+    // Close: nothing left in the window to return.
+    send_pkt(
+        &mut client,
+        &rad_core::packet::play::ContainerClose {
+            window_id: VarInt(MERCHANT_WINDOW_ID),
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let inv = inv_arc.lock().unwrap();
+        let emerald_total: i32 = inv
+            .slots
+            .iter()
+            .chain(std::iter::once(&inv.carried))
+            .filter(|s| s.item_id == emerald_id)
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(emerald_total, 1, "close must not duplicate the reward");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

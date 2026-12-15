@@ -277,8 +277,26 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
     }
     assert_eq!(hp_after_fall, Some(13.0));
 
-    // 2. Attack zombie (20 HP, 5 dmg/hit -> 4 hits kills it)
-    for _ in 0..4 {
+    // 2. Attack zombie (20 HP, 5 dmg/hit -> 4 hits kills it). Hits are
+    // paced by tick steps: the net attack cooldown plus the zombie's
+    // 10-tick hurt immunity absorb back-to-back equal hits, so advance
+    // 12 world ticks between swings (same hit count, tick-paced).
+    let mut prev_zombie_hp = 20.0f32;
+    for hit in 0..4 {
+        if hit > 0 {
+            // Pace by entity ticks only (direct manager tick: advances
+            // hurt immunity + the attack-cooldown clock without
+            // broadcast backlog), then restage the zombie in reach.
+            for _ in 0..12 {
+                let mut world = state.world.write();
+                let _ = state.entities.write().tick(&mut world, &[]);
+            }
+            if let Some(zombie) = state.entities.write().get_mut(zombie_id) {
+                zombie.x = 1.5;
+                zombie.y = 64.0;
+                zombie.z = 0.5;
+            }
+        }
         send_packet(
             &mut p1,
             &Attack {
@@ -287,17 +305,41 @@ async fn e2e_server_survival_fall_damage_mob_combat_and_respawn() {
         )
         .await
         .unwrap();
+        // Wait until this swing has actually been processed (hp drop
+        // or removal) before pacing the next one by ticks.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let hp_now = state.entities.read().get(zombie_id).map(|m| m.hp);
+            match hp_now {
+                None => break,
+                Some(hp) if hp < prev_zombie_hp => {
+                    prev_zombie_hp = hp;
+                    break;
+                }
+                _ => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "zombie hit {hit} never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
     let mut saw_mob_removed = false;
-    for _ in 0..20 {
-        let frame = read_raw_frame(&mut p1, &mut buf1, 1024 * 1024)
-            .await
-            .unwrap();
-        if frame.id == RemoveEntities::ID {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_mob_removed {
+        if let Some(frame) = timeout(
+            Duration::from_millis(300),
+            read_raw_frame(&mut p1, &mut buf1, 1024 * 1024),
+        )
+        .await
+        .ok()
+        .flatten()
+            && frame.id == RemoveEntities::ID
+        {
             let rem = frame.decode_as::<RemoveEntities>().unwrap();
             if rem.entity_ids.contains(&VarInt(zombie_id)) {
                 saw_mob_removed = true;
-                break;
             }
         }
     }
@@ -559,8 +601,24 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
         1.5,
     );
 
-    // Attack twice (10 HP / 5.0 damage = killed)
-    for _ in 0..2 {
+    // Attack twice (10 HP / 5.0 damage = killed), paced by 12 tick
+    // steps between swings (attack cooldown + hurt immunity, as above).
+    let mut prev_pig_hp = 10.0f32;
+    for hit in 0..2 {
+        if hit > 0 {
+            // Entity-tick pacing (see zombie test above).
+            for _ in 0..12 {
+                let mut world = state.world.write();
+                let _ = state.entities.write().tick(&mut world, &[]);
+            }
+            // The pig flees while ticking; restage it within reach
+            // (same server-side staging style as the fall test above).
+            if let Some(pig) = state.entities.write().get_mut(pig_id) {
+                pig.x = 1.5;
+                pig.y = 64.0;
+                pig.z = 1.5;
+            }
+        }
         send_packet(
             &mut p1,
             &Attack {
@@ -569,6 +627,24 @@ async fn m4_mob_loot_and_food_consumption_restores_hunger() {
         )
         .await
         .unwrap();
+        // Wait until this swing has actually been processed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let hp_now = state.entities.read().get(pig_id).map(|m| m.hp);
+            match hp_now {
+                None => break,
+                Some(hp) if hp < prev_pig_hp => {
+                    prev_pig_hp = hp;
+                    break;
+                }
+                _ => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pig hit {hit} never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
 

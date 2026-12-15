@@ -1,6 +1,7 @@
 //! Play-state packet loop, movement validation, and world interactions.
 
 mod containers;
+pub(super) mod merchant;
 mod mining;
 mod use_item_on;
 
@@ -28,6 +29,34 @@ const EYE_HEIGHT: f64 = 1.62;
 /// block/entity center.
 fn interaction_reach(game_mode: u8) -> f64 {
     if game_mode == 1 { 5.0 } else { 3.0 }
+}
+
+/// Player melee attack cooldown (ticks) for the held item, from vanilla
+/// attack speeds (sword 1.6/s, axe 1.0/s, pickaxe 1.2/s, shovel 1.0/s,
+/// hoe 2.0/s, bare hand/other 4.0/s). Creative players are exempt at
+/// the call site. The clock is the entity-manager tick, which advances
+/// with the world tick in production and with manual tick steps in
+/// tests — together with mob hurt immunity (10 ticks) this paces
+/// follow-up hits so they land only after immunity expires.
+fn player_attack_cooldown_ticks(
+    held_item_id: i32,
+    registries: &crate::registries::Version26_3Registries,
+) -> u64 {
+    let name = registries.item_name_by_id(held_item_id).unwrap_or("");
+    let speed: f32 = if name.ends_with("_sword") {
+        1.6
+    } else if name.ends_with("_axe") {
+        1.0
+    } else if name.ends_with("_pickaxe") {
+        1.2
+    } else if name.ends_with("_shovel") {
+        1.0
+    } else if name.ends_with("_hoe") {
+        2.0
+    } else {
+        4.0
+    };
+    (20.0 / speed).ceil() as u64
 }
 
 /// Unit look vector from yaw/pitch degrees (same convention as item drops).
@@ -428,8 +457,10 @@ pub(super) async fn run_play(
     inventory.set_recipes(crate::gameplay::inventory::registry::RecipeRegistry::load_best_cached());
     let mut open_chest_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
     let mut open_furnace_pos: Option<(crate::world::worldgen::DimensionId, i32, i32, i32)> = None;
+    let mut open_merchant: Option<merchant::MerchantSession> = None;
     let mut _anvil_rename: Option<String> = None;
     let mut last_projectile_tick: Option<u64> = None;
+    let mut last_attack_tick: Option<u64> = None;
     inventory.custom_recipes = state.recipes.read().clone();
     if let Some(ref s) = saved {
         if !s.inventory.is_empty() {
@@ -1217,7 +1248,28 @@ pub(super) async fn run_play(
                     36usize + usize::from(lock_or_recover(&inventory).selected_hotbar)
                 };
                 let held_id = lock_or_recover(&inventory).slots[slot_idx].item_id;
-                if held_id > 0
+                // Villager right-click opens the merchant window (main
+                // hand, not sneaking); feeding is skipped for villagers.
+                let villager_opened = interact.hand.0 == 0
+                    && !interact.sneaking
+                    && !actor_inactive(actor_dead, game_mode)
+                    && merchant::handle_villager_interact(
+                        &state,
+                        entity_id,
+                        interact.entity_id.0,
+                        cur_dim,
+                        cur_x,
+                        cur_y,
+                        cur_z,
+                        cur_yaw,
+                        cur_pitch,
+                        game_mode,
+                        &inventory,
+                        &tx,
+                        &mut open_merchant,
+                    );
+                if !villager_opened
+                    && held_id > 0
                     && !actor_inactive(actor_dead, game_mode)
                     && let Some(item_name) = state.registries.item_name_by_id(held_id)
                 {
@@ -1294,7 +1346,23 @@ pub(super) async fn run_play(
                 })
             };
             let target_id = frame.decode_as::<Attack>().ok().map(|a| a.entity_id.0);
+            // Attack cooldown gate (creative exempt): swings landing
+            // before the held item's cooldown expires are ignored, so
+            // follow-up hits pace against mob hurt immunity instead of
+            // same-tick packet spam landing every hit.
+            let attack_tick = state.entities.read().tick_number();
+            let cooldown_ticks = player_attack_cooldown_ticks(
+                lock_or_recover(&inventory).held_item().item_id,
+                &state.registries,
+            );
+            let cooldown_ready = attacker_mode == 1
+                || last_attack_tick
+                    .is_none_or(|prev| attack_tick.saturating_sub(prev) >= cooldown_ticks);
+            if cooldown_ready && !attacker_inactive {
+                last_attack_tick = Some(attack_tick);
+            }
             if !attacker_inactive
+                && cooldown_ready
                 && let Some(target_id) = target_id
             {
                 let cur_dim = state
@@ -2476,6 +2544,7 @@ pub(super) async fn run_play(
                     &tx,
                     &mut open_chest_pos,
                     &mut open_furnace_pos,
+                    &mut open_merchant,
                     click,
                 )
                 .await;
@@ -2490,6 +2559,7 @@ pub(super) async fn run_play(
                     &tx,
                     &mut open_chest_pos,
                     &mut open_furnace_pos,
+                    &mut open_merchant,
                     close,
                 )
                 .await;
@@ -2677,6 +2747,10 @@ pub(super) async fn run_play(
         }
     }
 
+    // Return any payment left in an open merchant window before saving.
+    if open_merchant.is_some() {
+        merchant::close_merchant(&state, entity_id, &inventory, &tx, &mut open_merchant).await;
+    }
     tx.disconnect();
     chunk_streamer.close();
     // Cleanup on disconnect

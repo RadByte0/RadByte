@@ -568,7 +568,7 @@ pub(super) async fn handle_use_item_on(
                     cpos.1,
                     cpos.2,
                     cpos.3,
-                    &state.registries,
+                    state.registries.provider().as_ref(),
                 );
                 if let Some(slots) = containers.get_chest_mut_in(cpos.0, cpos.1, cpos.2, cpos.3) {
                     *slots = loot;

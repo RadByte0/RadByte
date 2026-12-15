@@ -15,6 +15,7 @@ pub(super) async fn handle_container_click(
     tx: &OutboundSender,
     open_chest_pos: &mut Option<(DimensionId, i32, i32, i32)>,
     open_furnace_pos: &mut Option<(DimensionId, i32, i32, i32)>,
+    open_merchant: &mut Option<super::merchant::MerchantSession>,
     click: ContainerClick,
 ) {
     // Dead/spectator actors cannot manipulate containers (plan 6.6,
@@ -27,6 +28,28 @@ pub(super) async fn handle_container_click(
     };
     if actor_inactive {
         return;
+    }
+    // Merchant window: clicks route to the trade handler; clicking any
+    // other window closes the merchant session (payment returned).
+    if click.window_id.0 == crate::gameplay::inventory::MERCHANT_WINDOW_ID {
+        if open_merchant.is_some() {
+            super::merchant::handle_merchant_click(
+                state,
+                entity_id,
+                cur_x,
+                cur_y,
+                cur_z,
+                inventory,
+                tx,
+                open_merchant,
+                click,
+            )
+            .await;
+        }
+        return;
+    }
+    if open_merchant.is_some() {
+        super::merchant::close_merchant(state, entity_id, inventory, tx, open_merchant).await;
     }
     let is_craft3x3 = click.window_id.0 == crate::gameplay::inventory::CRAFTING_WINDOW_ID;
     let is_furnace = click.window_id.0 == crate::gameplay::inventory::FURNACE_WINDOW_ID;
@@ -250,6 +273,7 @@ pub(super) async fn handle_container_click(
     sync_player_inventory(state, entity_id, inventory, tx).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_container_close(
     state: &Arc<ServerState>,
     entity_id: i32,
@@ -257,8 +281,15 @@ pub(super) async fn handle_container_close(
     tx: &OutboundSender,
     open_chest_pos: &mut Option<(DimensionId, i32, i32, i32)>,
     open_furnace_pos: &mut Option<(DimensionId, i32, i32, i32)>,
+    open_merchant: &mut Option<super::merchant::MerchantSession>,
     close: ContainerClose,
 ) {
+    if close.window_id.0 == crate::gameplay::inventory::MERCHANT_WINDOW_ID
+        && open_merchant.is_some()
+    {
+        super::merchant::close_merchant(state, entity_id, inventory, tx, open_merchant).await;
+        return;
+    }
     if close.window_id.0 > 0 {
         if close.window_id.0 == crate::gameplay::inventory::CRAFTING_WINDOW_ID {
             lock_or_recover(inventory).close_craft3x3();

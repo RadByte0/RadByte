@@ -26,6 +26,10 @@ pub enum VanillaRecipeKind {
     SmithingTransform,
     #[serde(rename = "minecraft:smithing_trim")]
     SmithingTrim,
+    #[serde(rename = "minecraft:brewing")]
+    Brewing,
+    #[serde(rename = "minecraft:crafting_transmute")]
+    CraftingTransmute,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -41,6 +41,28 @@ use crate::world::WorldState;
 use crate::world::anvil::{MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 use crate::world::worldgen::DimensionId;
 
+/// Vanilla comparator container signal (`0..=15`) for a slot list:
+/// `floor(filled_fraction * 14) + 1` (capped at 15), `0` when empty,
+/// where `filled_fraction` is the mean per-slot fill ratio. Per-slot
+/// maxima are approximated as `64` (the `SimpleSlot` form carries no
+/// item max-stack data); unstackable-heavy containers therefore under-
+/// read slightly versus vanilla, documented approximation.
+#[must_use]
+pub fn container_comparator_signal_from_slots(slots: &[SimpleSlot]) -> u8 {
+    if slots.is_empty() {
+        return 0;
+    }
+    let mut fill_sum = 0.0f32;
+    let mut has_any = false;
+    for slot in slots {
+        if slot.count > 0 {
+            has_any = true;
+            fill_sum += (slot.count.min(64) as f32) / 64.0;
+        }
+    }
+    mechanics::container_comparator_signal(fill_sum / slots.len() as f32, has_any)
+}
+
 fn is_gravity_block(state: u16, regs: &Version26_3Registries) -> bool {
     // Single live implementation (incl. pointed dripstone) via the shared
     // name rule; the duplicate list that omitted dripstone is gone.
@@ -753,6 +775,11 @@ pub struct WorldSim {
     hopper_states: HashMap<(DimensionId, i32, i32, i32), mechanics::HopperState>,
     /// Redstone-torch burnout bookkeeping per torch position.
     torch_burnout: HashMap<(DimensionId, i32, i32, i32), mechanics::TorchBurnoutState>,
+    /// Cached comparator container signals keyed by container position,
+    /// refreshed by the net tick loop from the `ContainerStore` (the
+    /// scheduled `ComparatorTick` path has no store access). Absent
+    /// entries read as empty containers, matching pre-plumbing behaviour.
+    container_signals: HashMap<(DimensionId, i32, i32, i32), u8>,
 }
 
 impl WorldSim {
@@ -767,6 +794,163 @@ impl WorldSim {
     #[must_use]
     pub fn rules(&self) -> SimulationRules {
         self.rules
+    }
+
+    /// Caches one container's comparator signal for scheduled
+    /// `ComparatorTick` refreshes. The net tick loop owns the
+    /// `ContainerStore`; coordinator TODO (net/tick): call this (or
+    /// [`Self::refresh_container_signal_cache`]) when chest contents
+    /// change, then scheduled comparator ticks read real fullness
+    /// instead of the legacy empty-container `0`.
+    pub fn set_container_signal(&mut self, dim: DimensionId, x: i32, y: i32, z: i32, signal: u8) {
+        self.container_signals
+            .insert((dim, x, y, z), signal.min(15));
+    }
+
+    /// Cached comparator signal for a container cell (`0` when absent).
+    #[must_use]
+    pub fn container_signal(&self, dim: DimensionId, x: i32, y: i32, z: i32) -> u8 {
+        self.container_signals
+            .get(&(dim, x, y, z))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Rebuilds the whole signal cache from a `ContainerStore` snapshot
+    /// (chests only; furnace/brewing stores are separate and not yet
+    /// plumbed). Snapshot cost is O(chests * slots); prefer
+    /// [`Self::set_container_signal`] per changed chest per tick.
+    pub fn refresh_container_signal_cache(
+        &mut self,
+        containers: &crate::world::containers::ContainerStore,
+    ) {
+        self.container_signals.clear();
+        for (dim, x, y, z, slots, _) in containers.all_chests() {
+            let signal = container_comparator_signal_from_slots(&slots);
+            self.container_signals.insert((dim, x, y, z), signal);
+        }
+    }
+
+    /// Drops all cached container signals (containers read empty again).
+    pub fn clear_container_signals(&mut self) {
+        self.container_signals.clear();
+    }
+
+    /// Comparator refresh with live container fullness: back/side cells
+    /// holding container blocks read their signal from `containers`
+    /// (chest store) instead of the legacy empty `0`. When no relevant
+    /// cell is a container this is exactly [`Self::refresh_comparator_in`].
+    /// Lock order matches `tick_hoppers`: world -> sim -> containers.
+    pub fn refresh_comparator_in_with_containers(
+        &mut self,
+        world: &mut WorldState,
+        containers: &mut crate::world::containers::ContainerStore,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Vec<(i32, i32, i32, u16)> {
+        self.refresh_comparator_with_signals(world, dim, x, y, z, |d, cx, cy, cz| {
+            containers
+                .get_chest_mut_in(d, cx, cy, cz)
+                .map_or(0, |slots| container_comparator_signal_from_slots(slots))
+        })
+    }
+
+    /// `refresh_comparator_in_with_containers` core with an explicit
+    /// per-cell signal lookup (live store or the cached-signal map).
+    fn refresh_comparator_with_signals(
+        &mut self,
+        world: &mut WorldState,
+        dim: DimensionId,
+        x: i32,
+        y: i32,
+        z: i32,
+        mut signal_at: impl FnMut(DimensionId, i32, i32, i32) -> u8,
+    ) -> Vec<(i32, i32, i32, u16)> {
+        let regs = std::sync::Arc::clone(world.registries());
+        let state = world.get_block_in(dim, x, y, z);
+        let Some((facing, subtract, powered)) = comparator_info_with(state, &regs) else {
+            return Vec::new();
+        };
+        let (bdx, bdz) = repeater_back_dir(facing);
+        let (fdx, fdz) = repeater_front_dir(facing);
+        let back = (x + bdx, y, z + bdz);
+        let sides = [(x + fdz, y, z - fdx), (x - fdz, y, z + fdx)];
+        // Same container block list the legacy path recognised (but
+        // read as empty); only chest contents are actually stored in
+        // the `ContainerStore` today.
+        const CONTAINER_BLOCKS: &[&str] = &[
+            "minecraft:chest",
+            "minecraft:trapped_chest",
+            "minecraft:barrel",
+            "minecraft:furnace",
+            "minecraft:blast_furnace",
+            "minecraft:smoker",
+            "minecraft:hopper",
+            "minecraft:dropper",
+            "minecraft:dispenser",
+            "minecraft:brewing_stand",
+            "minecraft:crafter",
+        ];
+        let is_container = |world: &mut WorldState, pos: (i32, i32, i32)| {
+            regs.block_by_state(world.get_block_in(dim, pos.0, pos.1, pos.2))
+                .is_some_and(|b| CONTAINER_BLOCKS.contains(&b.name.as_str()))
+        };
+        if !is_container(world, back) && !sides.iter().any(|&s| is_container(world, s)) {
+            return self.refresh_comparator_in(world, dim, x, y, z);
+        }
+        let output = {
+            let mut input_at = |pos: (i32, i32, i32), toward_x: i32, toward_z: i32| -> u8 {
+                if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&pos.1) {
+                    return 0;
+                }
+                let cell_state = world.get_block_in(dim, pos.0, pos.1, pos.2);
+                if let Some(wire) = RedstoneWireState::from_state_id_with(cell_state, &regs) {
+                    return wire.power;
+                }
+                if is_container(world, pos) {
+                    return signal_at(dim, pos.0, pos.1, pos.2);
+                }
+                if is_block_strongly_powered_at(world, dim, pos.0, pos.1, pos.2, &regs)
+                    || powers_neighbor_with(cell_state, toward_x, 0, toward_z, &regs)
+                {
+                    return 15;
+                }
+                0
+            };
+            let back_signal = input_at(back, -bdx, -bdz);
+            let side_max = sides
+                .iter()
+                .map(|&(sx, _, sz)| input_at((sx, y, sz), x - sx, z - sz))
+                .max()
+                .unwrap_or(0);
+            mechanics::evaluate_comparator(
+                back_signal,
+                side_max,
+                if subtract {
+                    mechanics::ComparatorMode::Subtract
+                } else {
+                    mechanics::ComparatorMode::Compare
+                },
+            )
+        };
+        let want = output > 0;
+        let mut updates = Vec::new();
+        if want != powered {
+            let Some(next) = regs
+                .state_with_properties(state, &[("powered", if want { "true" } else { "false" })])
+            else {
+                // Property-unaware registries: fall back to the legacy
+                // refresh (empty-container read) rather than guessing.
+                return self.refresh_comparator_in(world, dim, x, y, z);
+            };
+            if next != state && world.set_block_in(dim, x, y, z, next) {
+                updates.push((x, y, z, next));
+            }
+        }
+        updates.extend(self.update_redstone_around_in(world, dim, x + fdx, y, z + fdz));
+        updates
     }
 }
 
@@ -1362,8 +1546,28 @@ impl WorldSim {
                         );
                     }
                     SimAction::ComparatorTick => {
+                        // Scheduled refreshes use the container signals
+                        // cached by the net tick loop (see
+                        // `set_container_signal`); with none cached this
+                        // is exactly the legacy empty-container read.
+                        // The cache is taken out for the call (the
+                        // refresh never writes it) and restored after.
+                        let cached = std::mem::take(&mut self.container_signals);
+                        let refreshed = self.refresh_comparator_with_signals(
+                            world,
+                            dim,
+                            x,
+                            y,
+                            z,
+                            |d, cx, cy, cz| cached.get(&(d, cx, cy, cz)).copied().unwrap_or(0),
+                        );
+                        // Preserve any signals set re-entrantly during the
+                        // refresh (none today) by merging the cache back.
+                        for (key, signal) in cached {
+                            self.container_signals.entry(key).or_insert(signal);
+                        }
                         updates.extend(
-                            self.refresh_comparator_in(world, dim, x, y, z)
+                            refreshed
                                 .into_iter()
                                 .map(|(bx, by, bz, s)| (dim, bx, by, bz, s)),
                         );

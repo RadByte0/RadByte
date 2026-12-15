@@ -384,6 +384,11 @@ impl MobKind {
 /// their dimension are removed by [`EntityManager::despawn_far_mobs`].
 pub const MOB_DESPAWN_RADIUS: f64 = 128.0;
 
+/// Vanilla hurt-immunity window (ticks) after a landed hit: further hits
+/// are absorbed unless they exceed the last hit's damage, which replaces
+/// it (full stronger hit lands and restarts the window).
+pub const HURT_IMMUNITY_TICKS: u16 = 10;
+
 /// Active mob instance in the world.
 #[derive(Debug, Clone)]
 pub struct MobEntity {
@@ -427,6 +432,11 @@ pub struct MobEntity {
     pub teleport_pending: bool,
     /// Remaining fire ticks.
     pub fire_ticks: u16,
+    /// Remaining vanilla hurt-immunity ticks (`10` after a landed hit;
+    /// hits not exceeding `last_damage` are absorbed while this runs).
+    pub hurt_immunity_ticks: u16,
+    /// Damage of the last landed hit, for the immunity comparison.
+    pub last_damage: f32,
     /// Explicitly permanent mob (`PersistenceRequired`); never despawns.
     pub persistent: bool,
     /// Has a custom name; never despawns.
@@ -1086,6 +1096,8 @@ impl EntityManager {
             },
             teleport_pending: false,
             fire_ticks: 0,
+            hurt_immunity_ticks: 0,
+            last_damage: 0.0,
             persistent: false,
             named: false,
             tamed: false,
@@ -1562,18 +1574,32 @@ impl EntityManager {
         self.mobs.get(&entity_id)
     }
 
+    /// Mutable mob lookup (server-side staging/admin paths).
+    pub fn get_mut(&mut self, entity_id: i32) -> Option<&mut MobEntity> {
+        self.mobs.get_mut(&entity_id)
+    }
+
+    /// Ticks elapsed in this manager (the entity-tick clock the net
+    /// player attack cooldown paces against; advances with the world
+    /// tick in production and with manual `step_world_tick` in tests).
+    #[must_use]
+    pub const fn tick_number(&self) -> u64 {
+        self.tick_number
+    }
+
     /// Applies melee damage and knockback to a mob, removing it if `hp <= 0`.
     ///
     /// Audit fixes over the previous version: non-positive/non-finite
     /// amounts are rejected, and knockback (including the upward pop)
     /// is scaled by `1 - knockback_resistance` for the mob kind.
     ///
-    /// Vanilla hurt immunity (absorb hits during a 10-tick window unless
-    /// they exceed the last hit) is deliberately **not** applied here
-    /// yet: the live net combat tests drive repeated attack packets
-    /// back-to-back and expect every hit to land, and those tests live
-    /// outside this module's ownership. Wiring it needs the player
-    /// attack-cooldown path (net layer) plus test updates together.
+    /// Vanilla hurt immunity: for [`HURT_IMMUNITY_TICKS`] after a landed
+    /// hit, further hits are absorbed (`None`, no knockback) unless they
+    /// exceed the last hit's damage — a stronger hit replaces it (full
+    /// amount lands, window and `last_damage` restart). The net player
+    /// attack path enforces its own attack cooldown (see
+    /// `net::play`) so live combat paces hits by cooldown expiry instead
+    /// of relying on same-tick packet spam landing every hit.
     pub fn damage_mob(
         &mut self,
         entity_id: i32,
@@ -1585,6 +1611,11 @@ impl EntityManager {
             return None;
         }
         let mob = self.mobs.get_mut(&entity_id)?;
+        if mob.hurt_immunity_ticks > 0 && amount <= mob.last_damage {
+            return None;
+        }
+        mob.hurt_immunity_ticks = HURT_IMMUNITY_TICKS;
+        mob.last_damage = amount;
         mob.hp = (mob.hp - amount).max(0.0);
         if mob.kind == MobKind::Enderman {
             mob.anger_ticks = 1200;
@@ -1773,6 +1804,9 @@ impl EntityManager {
             }
             if mob.attack_cooldown > 0 {
                 mob.attack_cooldown -= 1;
+            }
+            if mob.hurt_immunity_ticks > 0 {
+                mob.hurt_immunity_ticks -= 1;
             }
             if mob.love_ticks > 0 {
                 mob.love_ticks -= 1;
@@ -3164,6 +3198,8 @@ fn decode_entities_chunk_payload(
                 idle_pause_ticks: 0,
                 teleport_pending: false,
                 fire_ticks: 0,
+                hurt_immunity_ticks: 0,
+                last_damage: 0.0,
                 persistent,
                 named,
                 tamed,
@@ -4123,6 +4159,8 @@ mod tests {
             idle_pause_ticks: 0,
             teleport_pending: false,
             fire_ticks: 0,
+            hurt_immunity_ticks: 0,
+            last_damage: 0.0,
             persistent: false,
             named: false,
             tamed: false,
@@ -4308,6 +4346,41 @@ mod tests {
         let outcome = mgr.damage_mob(11, 4.0, 1.0, 0.0).unwrap();
         assert!(outcome.knockback_vx > 0);
         assert!(outcome.knockback_vy > 0);
+    }
+
+    #[test]
+    fn hurt_immunity_absorbs_equal_hits_stronger_hit_replaces() {
+        let mut world = test_world();
+        let mut mgr = EntityManager::new();
+        mgr.spawn_mob(77, MobKind::Zombie, 0.5, 64.0, 0.5);
+
+        // First hit lands: 20 -> 15, immunity window opens.
+        let hit = mgr.damage_mob(77, 5.0, 1.0, 0.0).unwrap();
+        assert_eq!(hit.remaining_hp, 15.0);
+        assert_eq!(
+            mgr.get(77).unwrap().hurt_immunity_ticks,
+            HURT_IMMUNITY_TICKS
+        );
+        assert_eq!(mgr.get(77).unwrap().last_damage, 5.0);
+
+        // Equal and weaker hits inside the window are absorbed.
+        assert!(mgr.damage_mob(77, 5.0, 1.0, 0.0).is_none());
+        assert!(mgr.damage_mob(77, 4.0, 1.0, 0.0).is_none());
+        assert_eq!(mgr.get(77).unwrap().hp, 15.0);
+
+        // A stronger hit replaces: full amount lands, window restarts.
+        let hit = mgr.damage_mob(77, 8.0, 1.0, 0.0).unwrap();
+        assert_eq!(hit.remaining_hp, 7.0);
+        assert_eq!(mgr.get(77).unwrap().last_damage, 8.0);
+        assert!(mgr.damage_mob(77, 8.0, 1.0, 0.0).is_none());
+
+        // Tick-advanced past the window, an equal hit lands again.
+        for _ in 0..HURT_IMMUNITY_TICKS {
+            let _ = mgr.tick(&mut world, &[]);
+        }
+        assert_eq!(mgr.get(77).unwrap().hurt_immunity_ticks, 0);
+        let hit = mgr.damage_mob(77, 8.0, 1.0, 0.0).unwrap();
+        assert!(hit.killed, "7 hp - 8 dmg must kill");
     }
 
     #[test]

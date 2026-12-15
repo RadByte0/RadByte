@@ -32,6 +32,10 @@ pub const HOTBAR_START_SLOT: usize = 36;
 pub const CRAFTING_WINDOW_ID: i32 = 2;
 /// Window ID for an open Furnace screen.
 pub const FURNACE_WINDOW_ID: i32 = 3;
+/// Window ID for an open Merchant (villager trade) screen. Slots are
+/// `0`/`1` = trade inputs, `2` = trade output preview, `3..=38` =
+/// player main + hotbar (`slots[9..45]`).
+pub const MERCHANT_WINDOW_ID: i32 = 9;
 
 /// Per-player inventory state.
 #[derive(Debug, Clone)]
@@ -699,6 +703,29 @@ impl PlayerInventory {
         slots.push(input);
         slots.push(fuel);
         slots.push(output);
+        slots.extend_from_slice(&self.slots[9..45]);
+        ContainerSetContent {
+            window_id: VarInt(window_id),
+            state_id: VarInt(self.state_id),
+            slots,
+            carried: self.carried,
+        }
+    }
+
+    /// Builds a [`ContainerSetContent`] packet for an open Merchant
+    /// screen (`window_id == MERCHANT_WINDOW_ID`): the three trade
+    /// slots (`input A`, `input B`, `output`) plus player inventory.
+    /// `take_slots` is the session's slot trio (inputs are the player's
+    /// placed payment stacks, output is the matched offer's sell stack
+    /// or empty).
+    #[must_use]
+    pub fn to_merchant_container_set_content(
+        &self,
+        window_id: i32,
+        merchant_slots: [SimpleSlot; 3],
+    ) -> ContainerSetContent {
+        let mut slots = Vec::with_capacity(3 + 36);
+        slots.extend_from_slice(&merchant_slots);
         slots.extend_from_slice(&self.slots[9..45]);
         ContainerSetContent {
             window_id: VarInt(window_id),
@@ -1941,7 +1968,7 @@ const fn is_empty(slot: SimpleSlot) -> bool {
     slot.count <= 0 || slot.item_id <= 0
 }
 
-fn apply_pickup_or_place(target: &mut SimpleSlot, carried: &mut SimpleSlot, button: i8) {
+pub(crate) fn apply_pickup_or_place(target: &mut SimpleSlot, carried: &mut SimpleSlot, button: i8) {
     let mut t_comp = ItemComponentPatch::default();
     let mut c_comp = ItemComponentPatch::default();
     apply_pickup_or_place_with_comp(target, &mut t_comp, carried, &mut c_comp, button);

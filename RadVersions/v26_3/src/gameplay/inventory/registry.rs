@@ -10,9 +10,12 @@
 //!    in `world/sim/furnace.rs`, and the const tables in `workstations.rs`).
 //!
 //! Supported kinds: shaped, shapeless, smelting, blasting, smoking,
-//! campfire_cooking, stonecutting, smithing_transform, smithing_trim.
-//! All other kinds (special crafting, transmute, brewing, dye, ...) are
-//! counted in [`RecipeRegistry::skipped`] and never matched.
+//! campfire_cooking, stonecutting, smithing_transform, smithing_trim,
+//! brewing (potion-bottle transitions keyed by input item + potion +
+//! reagent) and crafting_transmute (input + material -> result, also
+//! matched as a two-item shapeless craft).
+//! All other kinds (special crafting, dye, ...) are counted in
+//! [`RecipeRegistry::skipped`] and never matched.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -75,6 +78,29 @@ pub enum RecipeBody {
         base: Ingredient,
         /// Addition ingredient (material / trim material).
         addition: Ingredient,
+    },
+    /// Brewing-stand potion transition: a bottle item carrying one of
+    /// `input_potions` plus `reagent` becomes `RecipeDef::result`
+    /// carrying `output_potion` (empty when the recipe JSON has no
+    /// `potion_contents` output component).
+    Brewing {
+        /// Base bottle item (`minecraft:potion` / `splash_potion` /
+        /// `lingering_potion` in the vanilla set).
+        input_item: String,
+        /// Accepted input potion IDs (`minecraft:water`, ...); empty
+        /// matches any potion of `input_item`.
+        input_potions: Vec<String>,
+        /// Brewing reagent ingredient.
+        reagent: Ingredient,
+        /// Output potion ID (result item's `potion_contents`).
+        output_potion: String,
+    },
+    /// Transmute craft: `input` + `material` -> result.
+    Transmute {
+        /// Input ingredient.
+        input: Ingredient,
+        /// Material ingredient.
+        material: Ingredient,
     },
 }
 
@@ -348,6 +374,13 @@ impl RecipeRegistry {
                     shaped_matches(pattern, key, grid, width, height)
                 }
                 RecipeBody::Shapeless(ings) => shapeless_matches(ings, grid),
+                // Transmute crafts occupy any two cells: input + material.
+                RecipeBody::Transmute { input, material } => {
+                    let present: Vec<&str> = grid.iter().flatten().map(String::as_str).collect();
+                    present.len() == 2
+                        && ((input.matches(present[0]) && material.matches(present[1]))
+                            || (input.matches(present[1]) && material.matches(present[0])))
+                }
                 _ => false,
             };
             if matched {
@@ -387,6 +420,53 @@ impl RecipeRegistry {
                 if t.matches(template) && b.matches(base) && a.matches(addition))
         })
     }
+
+    /// Matches a brewing transition: bottle `input_item` carrying
+    /// potion `input_potion` plus brewing `reagent`.
+    #[must_use]
+    pub fn match_brewing(
+        &self,
+        input_item: &str,
+        input_potion: &str,
+        reagent: &str,
+    ) -> Option<&RecipeDef> {
+        self.recipes.iter().find(|r| {
+            matches!(&r.body, RecipeBody::Brewing{
+                input_item: item,
+                input_potions,
+                reagent: ing,
+                ..
+            } if item == input_item
+                && (input_potions.is_empty() || input_potions.iter().any(|p| p == input_potion))
+                && ing.matches(reagent))
+        })
+    }
+
+    /// Brewing result as `(result_item, result_potion)` for
+    /// `match_brewing` inputs, if any.
+    #[must_use]
+    pub fn brew_result(
+        &self,
+        input_item: &str,
+        input_potion: &str,
+        reagent: &str,
+    ) -> Option<(String, String)> {
+        let def = self.match_brewing(input_item, input_potion, reagent)?;
+        let output_potion = match &def.body {
+            RecipeBody::Brewing { output_potion, .. } => output_potion.clone(),
+            _ => String::new(),
+        };
+        Some((def.result.clone(), output_potion))
+    }
+
+    /// Matches a transmute craft (`input` + `material`).
+    #[must_use]
+    pub fn match_transmute(&self, input: &str, material: &str) -> Option<&RecipeDef> {
+        self.recipes.iter().find(|r| {
+            matches!(&r.body, RecipeBody::Transmute{input: i, material: m}
+                if i.matches(input) && m.matches(material))
+        })
+    }
 }
 
 const fn kind_label(kind: VanillaRecipeKind) -> &'static str {
@@ -400,6 +480,8 @@ const fn kind_label(kind: VanillaRecipeKind) -> &'static str {
         VanillaRecipeKind::Stonecutting => "stonecutting",
         VanillaRecipeKind::SmithingTransform => "smithing_transform",
         VanillaRecipeKind::SmithingTrim => "smithing_trim",
+        VanillaRecipeKind::Brewing => "brewing",
+        VanillaRecipeKind::CraftingTransmute => "crafting_transmute",
     }
 }
 
@@ -585,11 +667,26 @@ fn parse_recipe(id: &str, value: &serde_json::Value, tags: &TagResolver<'_>) -> 
         "minecraft:stonecutting" => VanillaRecipeKind::Stonecutting,
         "minecraft:smithing_transform" => VanillaRecipeKind::SmithingTransform,
         "minecraft:smithing_trim" => VanillaRecipeKind::SmithingTrim,
+        "minecraft:brewing" => VanillaRecipeKind::Brewing,
+        "minecraft:crafting_transmute" => VanillaRecipeKind::CraftingTransmute,
         _ => return None,
     };
     // Smithing-trim recipes carry no `result` (the base item is the result).
-    let (result, result_count) = match obj.get("result") {
-        Some(v) => parse_result(v)?,
+    // Brewing recipes name their output `output`, not `result`.
+    let result_field = if kind == VanillaRecipeKind::Brewing {
+        obj.get("output").or_else(|| obj.get("result"))
+    } else {
+        obj.get("result")
+    };
+    // Transmute recipes may carry an empty `result` object (map_cloning:
+    // the result is the input item itself, copied); those are filled
+    // from the input ingredient in the body arm below.
+    let (mut result, result_count) = match result_field {
+        Some(v) => match parse_result(v) {
+            Some(parsed) => parsed,
+            None if kind == VanillaRecipeKind::CraftingTransmute => (String::new(), 1),
+            None => return None,
+        },
         None if kind == VanillaRecipeKind::SmithingTrim => (String::new(), 1),
         None => return None,
     };
@@ -646,6 +743,45 @@ fn parse_recipe(id: &str, value: &serde_json::Value, tags: &TagResolver<'_>) -> 
                 addition: tags.ingredient(obj.get("addition")?)?,
             }
         }
+        VanillaRecipeKind::Brewing => {
+            let input_obj = obj.get("input")?.as_object()?;
+            let input_item = qualify(str_field(input_obj, &["item", "id"])?);
+            let input_potions = match input_obj.get("potion_contents") {
+                Some(contents) => potion_contents_ids(contents),
+                None => Vec::new(),
+            };
+            // Output potion lives in the result item's components:
+            // `components."minecraft:potion_contents".potion`.
+            let output_potion = obj
+                .get("output")
+                .or_else(|| obj.get("result"))
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get("components"))
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get("minecraft:potion_contents"))
+                .and_then(|v| v.as_object())
+                .and_then(|m| str_field(m, &["potion", "potions"]))
+                .map_or_else(String::new, qualify);
+            RecipeBody::Brewing {
+                input_item,
+                input_potions,
+                reagent: tags.ingredient(obj.get("reagent")?)?,
+                output_potion,
+            }
+        }
+        VanillaRecipeKind::CraftingTransmute => {
+            let input = tags.ingredient(obj.get("input")?)?;
+            if result.is_empty() {
+                // Empty-result transmute (map_cloning): result is the
+                // input item copied; `material_count` copy semantics are
+                // approximated as a single result (documented).
+                result = input.items.first().cloned().unwrap_or_default();
+            }
+            RecipeBody::Transmute {
+                input,
+                material: tags.ingredient(obj.get("material")?)?,
+            }
+        }
     };
     Some(RecipeDef {
         id: id.to_owned(),
@@ -656,6 +792,35 @@ fn parse_recipe(id: &str, value: &serde_json::Value, tags: &TagResolver<'_>) -> 
         cook_ticks,
         experience,
     })
+}
+
+/// Potion IDs from a `potion_contents` component value: the `potions`
+/// field is a single ID string in the vanilla brewing set (an array is
+/// also accepted); a lone `potion` field is treated the same way.
+fn potion_contents_ids(value: &serde_json::Value) -> Vec<String> {
+    let Some(map) = value.as_object() else {
+        return Vec::new();
+    };
+    let collect = |field: &serde_json::Value| -> Vec<String> {
+        match field {
+            serde_json::Value::String(s) => vec![qualify(s)],
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(qualify)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    for key in ["potions", "potion"] {
+        if let Some(field) = map.get(key) {
+            let ids = collect(field);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn parse_result(value: &serde_json::Value) -> Option<(String, i32)> {
@@ -1271,6 +1436,56 @@ impl RecipeRegistry {
             }
         }
 
+        // Brewing transitions transcribed from `vanilla_recipes::brew_potion`
+        // (drinkable potion container; the jar set covers all forms).
+        for (base, reagent, result_potion) in [
+            (
+                "minecraft:water",
+                "minecraft:nether_wart",
+                "minecraft:awkward",
+            ),
+            (
+                "minecraft:awkward",
+                "minecraft:sugar",
+                "minecraft:swiftness",
+            ),
+            (
+                "minecraft:awkward",
+                "minecraft:blaze_powder",
+                "minecraft:strength",
+            ),
+            (
+                "minecraft:awkward",
+                "minecraft:glistering_melon_slice",
+                "minecraft:healing",
+            ),
+            (
+                "minecraft:awkward",
+                "minecraft:golden_carrot",
+                "minecraft:night_vision",
+            ),
+            (
+                "minecraft:awkward",
+                "minecraft:magma_cream",
+                "minecraft:fire_resistance",
+            ),
+        ] {
+            recipes.push(RecipeDef {
+                id: format!("seeded:brewing:{base}+{reagent}"),
+                kind: VanillaRecipeKind::Brewing,
+                body: RecipeBody::Brewing {
+                    input_item: "minecraft:potion".to_owned(),
+                    input_potions: vec![base.to_owned()],
+                    reagent: Ingredient::one(reagent),
+                    output_potion: result_potion.to_owned(),
+                },
+                result: "minecraft:potion".to_owned(),
+                result_count: 1,
+                cook_ticks: 0,
+                experience: 0.0,
+            });
+        }
+
         // Stonecutter + smithing from `workstations.rs` consts.
         for r in super::workstations::STONECUTTER_RECIPES {
             recipes.push(RecipeDef {
@@ -1406,6 +1621,24 @@ mod tests {
             )
             .is_some()
         );
+        // Seeded brewing chain (water -> awkward -> strength).
+        assert_eq!(reg.counts_by_kind()["brewing"], 6);
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:potion",
+                "minecraft:water",
+                "minecraft:nether_wart"
+            ),
+            Some(("minecraft:potion".into(), "minecraft:awkward".into()))
+        );
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:potion",
+                "minecraft:awkward",
+                "minecraft:blaze_powder"
+            ),
+            Some(("minecraft:potion".into(), "minecraft:strength".into()))
+        );
     }
 
     #[test]
@@ -1431,11 +1664,47 @@ mod tests {
                 "special.json".into(),
                 r#"{"type":"minecraft:crafting_special_repairitem","result":{"id":"minecraft:stone"}}"#.into(),
             ),
+            (
+                "brewing/awkward.json".into(),
+                r##"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"potions":"minecraft:water"}},"output":{"components":{"minecraft:potion_contents":{"potion":"minecraft:awkward"}},"id":"minecraft:potion"},"reagent":{"item":"minecraft:nether_wart"}}"##.into(),
+            ),
+            (
+                "transmute.json".into(),
+                r##"{"type":"minecraft:crafting_transmute","input":"#minecraft:planks","material":"minecraft:stick","result":{"id":"minecraft:chest"}}"##.into(),
+            ),
         ];
         let reg = RecipeRegistry::from_json_docs(&docs, &tags, RegistrySource::DatapackDir);
-        assert_eq!(reg.len(), 2);
+        assert_eq!(reg.len(), 4);
         assert_eq!(reg.skipped, 1);
-        assert_eq!(reg.total_seen, 3);
+        assert_eq!(reg.total_seen, 5);
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:potion",
+                "minecraft:water",
+                "minecraft:nether_wart"
+            ),
+            Some(("minecraft:potion".into(), "minecraft:awkward".into()))
+        );
+        assert!(
+            reg.match_brewing(
+                "minecraft:potion",
+                "minecraft:awkward",
+                "minecraft:nether_wart"
+            )
+            .is_none(),
+            "brewing input potion must match exactly"
+        );
+        assert_eq!(
+            reg.match_transmute("minecraft:spruce_planks", "minecraft:stick")
+                .map(|d| d.result.as_str()),
+            Some("minecraft:chest")
+        );
+        // Transmute also matches as a two-item shapeless craft.
+        let g = grid3(&[(0, "minecraft:oak_planks"), (8, "minecraft:stick")]);
+        assert_eq!(
+            reg.match_crafting(&g, 3, 3),
+            Some(("minecraft:chest".into(), 1))
+        );
         let g = grid3(&[(0, "minecraft:spruce_planks"), (3, "minecraft:oak_planks")]);
         assert_eq!(
             reg.match_crafting(&g, 3, 3),
@@ -1464,11 +1733,35 @@ mod tests {
         let reg = RecipeRegistry::load_server_jar(&jar).expect("jar recipes load");
         assert_eq!(reg.source, RegistrySource::ServerJar);
         // 26.3 vanilla datapack inside the tracked jar: 2042 documents,
-        // 1699 of supported kinds (see module docs / wave report).
+        // 2011 of supported kinds: 1699 shaped/shapeless/cooking/
+        // stonecutting/smithing + 279 brewing + 33 crafting_transmute.
+        // Skipped (31): special crafting kinds and crafting_dye/imbue/
+        // decorated_pot, which need stateful matching, not a static grid.
         assert_eq!(reg.total_seen, 2042);
         assert_eq!(reg.len() + reg.skipped, 2042);
-        assert_eq!(reg.len(), 1699, "supported-kind vanilla recipes");
-        assert_eq!(reg.skipped, 343);
+        assert_eq!(reg.len(), 2011, "supported-kind vanilla recipes");
+        assert_eq!(reg.skipped, 31);
+        assert_eq!(reg.counts_by_kind()["brewing"], 279);
+        assert_eq!(reg.counts_by_kind()["crafting_transmute"], 33);
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:potion",
+                "minecraft:water",
+                "minecraft:nether_wart"
+            ),
+            Some(("minecraft:potion".into(), "minecraft:awkward".into()))
+        );
+        assert_eq!(
+            reg.brew_result(
+                "minecraft:splash_potion",
+                "minecraft:awkward",
+                "minecraft:blaze_powder"
+            ),
+            Some((
+                "minecraft:splash_potion".into(),
+                "minecraft:strength".into()
+            ))
+        );
         let g = grid3(&[(4, "minecraft:oak_log")]);
         assert_eq!(
             reg.match_crafting(&g, 3, 3),
