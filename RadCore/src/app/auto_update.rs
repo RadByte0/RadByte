@@ -1612,12 +1612,16 @@ pub const MAX_SHA256SUMS_BYTES: u64 = 256 * 1024;
 /// Ed25519 public key that must have signed the release `SHA256S`
 /// manifest (`SHA256S.sig`).
 ///
-/// Paste the 32-byte Ed25519 public key from `rad-tools release keygen`
-/// here during the owner's key ceremony to require signatures, e.g.
-/// `pub const RELEASE_VERIFYING_KEY: Option<[u8; 32]> = Some([0x.., ..]);`.
-/// While this is `None` (the pre-ceremony default), releases are
-/// verified by SHA-256 manifest hashes only, exactly as before.
-pub const RELEASE_VERIFYING_KEY: Option<[u8; 32]> = None;
+/// Pinned during the owner's key ceremony (`rad-tools release keygen`,
+/// 2026-12): the corresponding private key lives in the
+/// `RADBYTE_RELEASE_SIGNING_KEY` GitHub Secret and signs `SHA256S` in
+/// `release.yml`. Releases at `>= 0.18.0` are verified against this key
+/// (fail-closed when `SHA256S.sig` is missing or invalid); older tags
+/// keep their historic manifest behaviour.
+pub const RELEASE_VERIFYING_KEY: Option<[u8; 32]> = Some([
+    0xd1, 0x7b, 0x7a, 0xa7, 0x69, 0xd0, 0x8c, 0xcc, 0xe8, 0xdf, 0xc1, 0xa4, 0x20, 0x9c, 0x6f, 0x4d,
+    0x41, 0x6b, 0x71, 0xc6, 0xd0, 0x70, 0x85, 0x3e, 0x52, 0x8c, 0xff, 0x0f, 0x00, 0xb2, 0xf3, 0x78,
+]);
 
 /// Maximum accepted `SHA256S.sig` size in bytes. A genuine Ed25519
 /// signature is 64 bytes; the cap only bounds hostile/compromised
