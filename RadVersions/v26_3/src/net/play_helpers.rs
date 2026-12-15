@@ -511,7 +511,7 @@ impl ChunkStream {
     /// frames.
     pub(super) fn encode_ready_limited(
         &mut self,
-        _state: &ServerState,
+        state: &ServerState,
         packets: &mut BytesMut,
         limit: usize,
     ) -> Vec<(i32, i32)> {
@@ -554,7 +554,36 @@ impl ChunkStream {
                 neighbor_cols,
                 &section_range,
             );
-            if let Some(cached) = self.packet_cache.get(&cache_key) {
+            // Stored light (Wave 19): when the world holds valid stored
+            // light computed against this snapshot's column revision,
+            // overlay it instead of packet-time light — the same rule
+            // `WorldState::chunk_packet_in` applies via
+            // `apply_stored_light`. The framed cache is *bypassed*
+            // (neither read nor written) in that case, deliberately:
+            // `packet_cache_key` fingerprints revision/dirty/vanilla
+            // light but not the stored-light storage, and a neighbour
+            // border spill can change stored sections without changing
+            // this column's key inputs, so a cached packet-time frame
+            // could go stale. Bypassing is the safe option until the
+            // cache key grows a stored-light revision fingerprint
+            // (RadWorld anvil, read-only for this wave).
+            //
+            // Revision equality is the snapshot-safety condition: an
+            // edit after this snapshot was taken bumps the live column
+            // revision and relights storage against it, so the stored
+            // `column_revision` then differs from the snapshot's and the
+            // overlay is skipped (packet-time compute on the snapshot,
+            // as before).
+            let stored_sections = {
+                let world = state.world.read();
+                world
+                    .stored_light(self.dim, cx, cz)
+                    .filter(|storage| storage.column_revision() == col.revision)
+                    .map(|storage| storage.packet_sections(section_range.start, section_range.end))
+            };
+            if stored_sections.is_none()
+                && let Some(cached) = self.packet_cache.get(&cache_key)
+            {
                 packets.extend_from_slice(&cached);
                 self.sent.insert((cx, cz));
                 encoded.push((cx, cz));
@@ -563,20 +592,35 @@ impl ChunkStream {
             // Light tables are captured at stream creation: encoding no
             // longer holds the world read lock for the whole lighting
             // computation.
-            let pkt = col.to_packet_with_tables_and_neighbors_dim(
+            let mut pkt = col.to_packet_with_tables_and_neighbors_dim(
                 cx,
                 cz,
                 &self.light_tables,
                 neighbor_cols,
                 section_range,
             );
+            if let Some(sections) = &stored_sections {
+                pkt.sky_light_mask.clone_from(&sections.sky_light_mask);
+                pkt.block_light_mask.clone_from(&sections.block_light_mask);
+                pkt.empty_sky_light_mask
+                    .clone_from(&sections.empty_sky_light_mask);
+                pkt.empty_block_light_mask
+                    .clone_from(&sections.empty_block_light_mask);
+                pkt.sky_lights.clone_from(&sections.sky_lights);
+                pkt.block_lights.clone_from(&sections.block_lights);
+            }
             // Encode to a scratch buffer first so a failed encode leaves
             // `packets` untouched (and uncached), matching the retry
             // semantics below.
             let mut framed = BytesMut::with_capacity(4096);
             if encode_packet(&pkt, &mut framed).is_ok() {
                 let framed = framed.freeze();
-                self.packet_cache.insert(cache_key, framed.clone());
+                // Stored-light frames stay out of the shared cache (see
+                // the bypass rationale above): the cache key cannot
+                // distinguish stored-light vintages.
+                if stored_sections.is_none() {
+                    self.packet_cache.insert(cache_key, framed.clone());
+                }
                 packets.extend_from_slice(&framed);
                 self.sent.insert((cx, cz));
                 encoded.push((cx, cz));
@@ -1667,6 +1711,154 @@ mod streamer_tests {
             10,
             "only the mutated centre chunk adds an entry"
         );
+    }
+
+    #[test]
+    fn streamer_uses_stored_light_and_bypasses_framed_cache() {
+        use crate::world::anvil::VanillaChunkLight;
+        use rad_core::codec::decode_frame;
+        use rad_core::packet::play::LevelChunkWithLight;
+
+        let state = packet_cache_test_state();
+        let dim = crate::world::worldgen::DimensionId::Overworld;
+        // Far from the spawn chunk so the world insert below cannot hit a
+        // pre-cached column.
+        let (cx, cz) = (100, 100);
+
+        // World column: clean flat column carrying custom preserved light
+        // (sky all zero, one block section at 0xEE). Stored light seeded
+        // from it therefore differs from packet-time compute on a dirty,
+        // vanilla-less clone of the same blocks (flat sky would be 15).
+        let mut custom = ChunkColumn::flat();
+        let mut block_sections = vec![[0u8; 2048]; 26];
+        block_sections[10] = [0xEE; 2048];
+        custom.vanilla_light = Some(Box::new(VanillaChunkLight {
+            sky_sections: vec![[0u8; 2048]; 26],
+            block_sections,
+        }));
+        let revision = custom.revision;
+        {
+            let mut world = state.world.write();
+            let inserted = world.insert_generated_chunks(dim, vec![(cx, cz, custom, false)]);
+            assert_eq!(inserted.len(), 1);
+            // Populate stored light (seeds from the preserved vanilla
+            // light because the column is clean).
+            world.ensure_chunk_light(dim, cx, cz);
+        }
+        let expected = {
+            let world = state.world.read();
+            let storage = world
+                .stored_light(dim, cx, cz)
+                .expect("stored light seeded from preserved vanilla light")
+                .clone();
+            assert_eq!(storage.column_revision(), revision);
+            let range = ChunkColumn::section_range_for(dim.min_y(), dim.height());
+            storage.packet_sections(range.start, range.end)
+        };
+        assert!(
+            expected.sky_lights.is_empty(),
+            "custom stored sky light is all-zero (differs from packet-time)"
+        );
+        assert_eq!(expected.block_lights, vec![vec![0xEE; 2048]]);
+
+        // 3x3 stream around the centre; the centre snapshot is a dirty,
+        // vanilla-less clone at the same revision, so packet-time encode
+        // would recompute flat sky light instead of the stored sections.
+        let coords: Vec<(i32, i32)> = (cz - 1..=cz + 1)
+            .flat_map(|z| (cx - 1..=cx + 1).map(move |x| (x, z)))
+            .collect();
+        let mut stream = ChunkStream::new(&state, dim, &coords);
+        for &(x, z) in &coords {
+            stream
+                .columns
+                .insert((x, z), std::sync::Arc::new(ChunkColumn::flat()));
+        }
+        {
+            let centre = stream.columns.get_mut(&(cx, cz)).expect("centre");
+            let col = std::sync::Arc::make_mut(centre);
+            col.dirty = true;
+            col.vanilla_light = None;
+            assert_eq!(col.revision, revision);
+            // Packet-time compute on this clone must differ from stored.
+            let pkt_time = col.to_packet_with_tables_and_neighbors_dim(
+                cx,
+                cz,
+                &stream.light_tables,
+                [None; 4],
+                ChunkColumn::section_range_for(dim.min_y(), dim.height()),
+            );
+            assert_ne!(
+                pkt_time.sky_lights, expected.sky_lights,
+                "test setup: packet-time sky must differ from stored sky"
+            );
+        }
+
+        // Seed the shared framed cache with garbage under the exact key
+        // the streamer will compute for the centre chunk: stored-light
+        // encodes must bypass the cache, never replay or replace it.
+        let cache_len_before = {
+            let centre = stream.columns.get(&(cx, cz)).expect("centre");
+            let neighbours = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
+            let neighbour_cols: [Option<&ChunkColumn>; 4] =
+                neighbours.map(|n| stream.columns.get(&n).map(|arc| &**arc));
+            let range = ChunkColumn::section_range_for(dim.min_y(), dim.height());
+            let key = centre.packet_cache_key(
+                dim,
+                cx,
+                cz,
+                std::sync::Arc::as_ptr(&stream.light_tables) as usize,
+                neighbour_cols,
+                &range,
+            );
+            stream
+                .packet_cache
+                .insert(key, Bytes::from_static(b"STALE-CACHE-ENTRY"));
+            stream.packet_cache.len()
+        };
+
+        let mut out = BytesMut::new();
+        let encoded = stream.encode_ready_limited(&state, &mut out, usize::MAX);
+        assert_eq!(encoded.len(), 9);
+        assert_eq!(
+            stream.packet_cache.len(),
+            cache_len_before + 8,
+            "stored-light centre encode must not insert into the framed \
+             cache (the other eight chunks still cache normally)"
+        );
+        let out_bytes = out.clone().freeze();
+        assert!(
+            !out_bytes
+                .windows(b"STALE-CACHE-ENTRY".len())
+                .any(|w| w == b"STALE-CACHE-ENTRY"),
+            "stored-light encode must not replay the framed cache entry"
+        );
+
+        // Decode the framed output and compare the centre chunk's light
+        // sections against the stored sections.
+        let mut buf = BytesMut::from(&out_bytes[..]);
+        let mut centre_pkt = None;
+        while let Some(frame) = decode_frame(&mut buf, DEFAULT_MAX_PACKET_SIZE).unwrap() {
+            if frame.id != LevelChunkWithLight::ID {
+                continue;
+            }
+            let pkt: LevelChunkWithLight = frame.decode_as().unwrap();
+            if pkt.chunk_x == cx && pkt.chunk_z == cz {
+                centre_pkt = Some(pkt);
+            }
+        }
+        let centre_pkt = centre_pkt.expect("centre chunk framed in streamer output");
+        assert_eq!(centre_pkt.sky_light_mask, expected.sky_light_mask);
+        assert_eq!(centre_pkt.block_light_mask, expected.block_light_mask);
+        assert_eq!(
+            centre_pkt.empty_sky_light_mask,
+            expected.empty_sky_light_mask
+        );
+        assert_eq!(
+            centre_pkt.empty_block_light_mask,
+            expected.empty_block_light_mask
+        );
+        assert_eq!(centre_pkt.sky_lights, expected.sky_lights);
+        assert_eq!(centre_pkt.block_lights, expected.block_lights);
     }
 
     #[tokio::test]

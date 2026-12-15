@@ -234,6 +234,88 @@ unsafe extern "C" fn disconnect_play_session(context: *mut c_void, session_id: u
     true
 }
 
+/// Collects queued stored-light changes as `(dimension, packet)` pairs and
+/// clears the world's pending queue (Wave 19 fan-out).
+///
+/// `WorldState::drain_pending_light_updates` returns packets without their
+/// dimension, which the per-dimension broadcast below needs, so the pairs
+/// are rebuilt here from `pending_light_update_coords` +
+/// `stored_light` (valid and revision-matched, the same rule
+/// `apply_stored_light` uses), and the queue is then cleared through the
+/// drain API. The drained packets are discarded, so pending chunks pay
+/// one extra sections copy per tick on ticks with edits — accepted until
+/// the world owner makes drain return `(dim, packet)` pairs (TODO,
+/// coordinator). Deterministic order: the pending-coords order
+/// (dimension, chunk_x, chunk_z).
+fn collect_pending_light_updates(
+    world: &mut crate::world::WorldState,
+) -> Vec<(
+    crate::world::worldgen::DimensionId,
+    rad_core::packet::play::UpdateLight,
+)> {
+    let coords = world.pending_light_update_coords();
+    if coords.is_empty() {
+        return Vec::new();
+    }
+    let mut pending = Vec::with_capacity(coords.len());
+    for &(dim, cx, cz) in &coords {
+        let Some(storage) = world.stored_light(dim, cx, cz) else {
+            continue;
+        };
+        let range = crate::world::anvil::ChunkColumn::section_range_for(dim.min_y(), dim.height());
+        let sections = storage.packet_sections(range.start, range.end);
+        pending.push((
+            dim,
+            rad_core::packet::play::UpdateLight {
+                chunk_x: cx,
+                chunk_z: cz,
+                sky_light_mask: sections.sky_light_mask,
+                block_light_mask: sections.block_light_mask,
+                empty_sky_light_mask: sections.empty_sky_light_mask,
+                empty_block_light_mask: sections.empty_block_light_mask,
+                sky_lights: sections.sky_lights,
+                block_lights: sections.block_lights,
+            },
+        ));
+    }
+    // Clear the queue (also covers coords whose storage was absent or
+    // stale, which produce no packet).
+    let _ = world.drain_pending_light_updates();
+    pending
+}
+
+/// Fans queued light updates out to likely viewers after the sim step.
+///
+/// Per-viewer loaded-chunk sets live only inside each session's streamer
+/// task (`StreamerShared`), not in `ServerState`, so recipients are
+/// approximated with the existing dimension + view-distance broadcast
+/// (the `BlockUpdate` pattern in this loop): players in the packet's
+/// dimension whose position is within view distance of the chunk centre.
+/// Packets are shared as one uncompressed `Bytes` via `encode_to_bytes`;
+/// per-connection compression is applied by the writer task
+/// (`reframe_bytes_with_compression`), per the outbound queue invariant
+/// in `net/mod.rs`. Returns the number of packets fanned out.
+async fn fan_out_pending_light_updates(state: &ServerState) -> usize {
+    let pending = {
+        let mut world = state.world.write();
+        collect_pending_light_updates(&mut world)
+    };
+    let count = pending.len();
+    for (dim, pkt) in pending {
+        let Ok(bytes) = encode_to_bytes(&pkt) else {
+            continue;
+        };
+        let centre = (
+            f64::from(pkt.chunk_x) * 16.0 + 8.0,
+            f64::from(pkt.chunk_z) * 16.0 + 8.0,
+        );
+        state
+            .broadcast_bytes_in_view_distance_except(dim, centre, bytes, None)
+            .await;
+    }
+    count
+}
+
 /// Spawns the fixed-rate server tick loop (default `20 TPS` = `50 ms` per tick) with shutdown cancellation.
 pub fn spawn_tick_loop_with_shutdown(
     state: Arc<ServerState>,
@@ -623,7 +705,19 @@ pub(crate) fn spawn_tick_loop_with_hook(
                 let mut world = state.world.write();
                 let mut sim = state.world_sim.write();
                 let mut containers = state.containers.write();
-                sim.tick_hoppers(&mut world, &mut containers);
+                let moved = sim.tick_hoppers(&mut world, &mut containers);
+                if moved > 0 {
+                    // Chest contents changed: comparator container signals
+                    // must reflect the new fullness this tick.
+                    sim.refresh_container_signal_cache(&containers);
+                }
+            }
+            // Periodic (≈1 s) comparator container-signal refresh for
+            // click-driven chest changes between hopper transfers.
+            if tick_num.is_multiple_of(20) {
+                let mut sim = state.world_sim.write();
+                let containers = state.containers.read();
+                sim.refresh_container_signal_cache(&containers);
             }
             for (dim, entity_id, uuid, x, y, z, block_state) in fb_spawns {
                 {
@@ -685,6 +779,11 @@ pub(crate) fn spawn_tick_loop_with_hook(
                         .await;
                 }
             }
+            // Stored-light fan-out (Wave 19): after sim block updates, so
+            // clients apply the block change before its light change.
+            // Also drains light edits queued by the play loop since the
+            // previous tick. No-op on ticks without light changes.
+            fan_out_pending_light_updates(&state).await;
             for (dim, x, y, z, item_id) in support_drops {
                 let _ = spawn_and_broadcast_dropped_item(
                     &state,
@@ -2443,5 +2542,68 @@ mod tests {
             );
         }
         assert_eq!(total, MAX_BLOB_STORE_BYTES);
+    }
+
+    #[test]
+    fn fan_out_collect_drains_queue_into_dimensioned_packets() {
+        use crate::world::WorldState;
+        use rad_core::packet::Packet as _;
+        use std::sync::Arc;
+
+        let regs = Arc::new(
+            crate::registries::Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .expect("synthetic 26.3 registries"),
+        );
+        let mut world = WorldState::new_with_registries(None, regs);
+        let dim = crate::world::worldgen::DimensionId::Overworld;
+        let tables = world.light_tables_arc();
+        let light_state = (1..=512u16)
+            .find(|&s| tables.emission(s) > 0)
+            .expect("synthetic provider should have a light-emitting block");
+        drop(tables);
+
+        // Populate stored light without queueing an update.
+        let _ = world.chunk_packet_in(dim, 0, 0);
+        assert!(
+            world.pending_light_update_coords().is_empty(),
+            "lazy stored-light population must not queue an update"
+        );
+        assert!(
+            world.stored_light(dim, 0, 0).is_some(),
+            "stored light populated by encode"
+        );
+
+        // A light-emitting edit relights and queues the centre chunk.
+        assert!(world.set_block_in(dim, 4, 65, 4, light_state));
+        let queued_before = world.pending_light_update_coords();
+        assert!(
+            queued_before.contains(&(dim, 0, 0)),
+            "edit must queue (0, 0): {queued_before:?}"
+        );
+
+        let collected = collect_pending_light_updates(&mut world);
+        assert_eq!(collected.len(), queued_before.len());
+        assert!(collected.iter().all(|(d, _)| *d == dim));
+        let (_, pkt) = collected
+            .iter()
+            .find(|(_, p)| p.chunk_x == 0 && p.chunk_z == 0)
+            .expect("centre chunk packet collected");
+        assert!(
+            !pkt.block_lights.is_empty(),
+            "emitting edit must produce non-empty block-light arrays"
+        );
+        // Collected packet must re-encode cleanly at the confirmed ID.
+        assert_eq!(
+            rad_core::packet::play::UpdateLight::ID,
+            49,
+            "Wave 19 confirmed light_update ID"
+        );
+
+        // Queue is drained: a second collect yields nothing.
+        assert!(world.pending_light_update_coords().is_empty());
+        assert!(collect_pending_light_updates(&mut world).is_empty());
     }
 }

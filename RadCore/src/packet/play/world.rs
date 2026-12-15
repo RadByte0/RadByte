@@ -180,14 +180,30 @@ impl Packet for LevelChunkWithLight {
 ///
 /// Field layout mirrors the light tail of [`LevelChunkWithLight`]: chunk
 /// coordinates, the four light-section `BitSet`s, then the non-empty sky and
-/// block nibble arrays in mask order.
+/// block nibble arrays in mask order. Unlike `LevelChunkWithLight` (whose
+/// coordinates are fixed `i32`s), this packet's coordinates are `VarInt`s.
 ///
-/// TODO(clean-room §6 Q2): the numeric Play ID has not been confirmed against
-/// 26.3 `--reports` goldens (no golden output exists in this repo and no Java
-/// runtime is available to generate it). `0x2F` (47) is the first unassigned
-/// ID after `level_chunk_with_light` (46) in the registry table below and is
-/// provisional — coordinator must confirm from goldens before this packet is
-/// sent to real clients.
+/// ID/layout verdict (Wave 19, clean-room — in-repo evidence only; no
+/// `--reports` output exists in this repo): **confirmed 49 (`0x31`)**,
+/// registry name `minecraft:light_update` (not the `level_light_update`
+/// guessed in Wave 13). Evidence from the in-repo server jar
+/// (`versions/26.3/server-26.3.jar`, inner `server-26.3.jar`): string
+/// metadata of `GameProtocols` lists the `CLIENTBOUND_*` packet types in
+/// registration order, and that order calibrates exactly against every
+/// ID already in the registry table in `mod.rs` (e.g.
+/// `keep_alive`=45, `level_chunk_with_light`=46, `login`=50,
+/// `move_entity_pos_rot`=55, `system_chat`=124, `transfer`=132), placing
+/// `CLIENTBOUND_LIGHT_UPDATE` at index 49 — between `level_particles`
+/// (48) and `login` (50), with `level_event` at 47. The provisional 47
+/// from Wave 13 was therefore wrong (47 is `level_event`).
+/// `GamePacketTypes` string metadata gives the registry literal
+/// `light_update`, and `ClientboundLightUpdatePacket[Data]` string
+/// metadata gives the record components in order — packet:
+/// `(x: VarInt, z: VarInt, lightData)`; data: four `BitSet`s
+/// (`skyYMask`, `blockYMask`, `emptySkyYMask`, `emptyBlockYMask`) then
+/// sky/block `List<byte[]>` updates — exactly the field order below.
+/// No Java code was decompiled or copied; only class-name/literal
+/// metadata strings were read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateLight {
     /// Chunk X coordinate.
@@ -209,13 +225,15 @@ pub struct UpdateLight {
 }
 
 impl Packet for UpdateLight {
-    const ID: i32 = 0x2F;
+    const ID: i32 = 0x31;
     const STATE: ConnectionState = ConnectionState::Play;
     const DIRECTION: PacketDirection = PacketDirection::Clientbound;
 
     fn decode_body(buf: &mut impl Buf) -> Result<Self> {
-        let chunk_x = i32::decode(buf)?;
-        let chunk_z = i32::decode(buf)?;
+        // Coordinates are VarInts here (see the type-level ID/layout
+        // verdict), unlike LevelChunkWithLight's fixed i32 coordinates.
+        let chunk_x = VarInt::decode(buf)?.0;
+        let chunk_z = VarInt::decode(buf)?.0;
         let sky_light_mask = decode_byte_mask(buf)?;
         let block_light_mask = decode_byte_mask(buf)?;
         let empty_sky_light_mask = decode_byte_mask(buf)?;
@@ -235,8 +253,8 @@ impl Packet for UpdateLight {
     }
 
     fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
-        self.chunk_x.encode(buf)?;
-        self.chunk_z.encode(buf)?;
+        VarInt(self.chunk_x).encode(buf)?;
+        VarInt(self.chunk_z).encode(buf)?;
         encode_byte_mask(&self.sky_light_mask, buf)?;
         encode_byte_mask(&self.block_light_mask, buf)?;
         encode_byte_mask(&self.empty_sky_light_mask, buf)?;
@@ -636,9 +654,26 @@ mod world_time_tests {
             .unwrap()
             .unwrap();
         assert_eq!(frame.id, UpdateLight::ID);
-        assert_eq!(UpdateLight::ID, 47, "provisional pending §6 Q2 goldens");
+        // Wave 19 verdict (see the type-level doc): ID 49 confirmed from
+        // in-repo jar string metadata, bracketed by level_chunk_with_light
+        // (46) and login (50); 47/48 are level_event/level_particles (no
+        // Rust types exist for them yet).
+        assert_eq!(UpdateLight::ID, 49, "confirmed 26.3 light_update ID");
+        assert_eq!(LevelChunkWithLight::ID, 46);
+        assert_eq!(UpdateLight::ID, LevelChunkWithLight::ID + 3);
+        assert_eq!(crate::packet::play::PlayLogin::ID, 50);
+        assert_eq!(UpdateLight::ID + 1, crate::packet::play::PlayLogin::ID);
         let decoded: UpdateLight = frame.decode_as().unwrap();
         assert_eq!(decoded, pkt);
+
+        // Coordinates are VarInts, not fixed i32s (unlike
+        // LevelChunkWithLight): -3 encodes as the 5-byte LEB128 of its
+        // u32 bit pattern, 0xFD 0xFF 0xFF 0xFF 0x0F, immediately followed
+        // by z = 7 (0x07).
+        use crate::packet::Packet as _;
+        let mut body = BytesMut::new();
+        pkt.encode_body(&mut body).unwrap();
+        assert_eq!(&body[..6], &[0xFD, 0xFF, 0xFF, 0xFF, 0x0F, 0x07]);
     }
 
     #[test]

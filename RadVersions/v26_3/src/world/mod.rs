@@ -12,11 +12,12 @@ pub mod migrate;
 pub mod physics;
 pub mod portals;
 pub mod sim;
-#[allow(missing_docs)]
-pub mod vanilla;
+/// Vanilla world generation (moved to `rad_world::worldgen::vanilla`; re-exported here).
+pub use rad_world::worldgen::vanilla;
 #[allow(missing_docs, dead_code)]
 pub mod villagers;
-pub mod worldgen;
+/// World generation (moved to `rad_world::worldgen`; re-exported here).
+pub use rad_world::worldgen;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -970,9 +971,10 @@ impl WorldState {
     /// Drains queued light changes as one [`UpdateLight`] packet per chunk
     /// (full stored sections for the dimension window; per-section diffing
     /// is a coordinator optimisation). The net layer calls this per edit
-    /// flush and fans packets out to viewers of each chunk. NOTE: the
-    /// packet ID is provisional pending §6 Q2 goldens (see RadCore
-    /// `UpdateLight`) — confirm before sending to real clients.
+    /// flush and fans packets out to viewers of each chunk. Packet ID 49
+    /// (`minecraft:light_update`) confirmed against the 777 registry in
+    /// Wave 19 (see RadCore `UpdateLight` docs); fan-out lives in
+    /// `net/tick.rs`.
     #[must_use]
     pub fn drain_pending_light_updates(&mut self) -> Vec<UpdateLight> {
         let mut coords: Vec<ChunkCoord> = self.pending_light_updates.drain().collect();
@@ -2769,7 +2771,7 @@ mod tests {
     /// Minimal complete worldgen palette: the synthetic provider only knows a
     /// handful of blocks, so tests that need the vanilla generator install this.
     fn test_worldgen_palette() -> worldgen::WorldgenPalette {
-        worldgen::WorldgenPalette {
+        let mut palette = worldgen::WorldgenPalette {
             air: 0,
             bedrock: 1,
             stone: 2,
@@ -2863,8 +2865,11 @@ mod tests {
             moss_block: 12,
             pointed_dripstone: 12,
             sculk: 12,
+            ground_cover: worldgen::GroundCoverPalette::default(),
             biomes: crate::world::vanilla::biome_ids::BiomeIds::default(),
-        }
+        };
+        palette.ground_cover = worldgen::GroundCoverPalette::fallback(&palette);
+        palette
     }
 
     fn seeded_world(seed: i64) -> WorldState {
