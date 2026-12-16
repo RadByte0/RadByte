@@ -125,6 +125,77 @@ where
     .0
 }
 
+/// Reusable A* working memory for hot-path callers (mob ticks): keeps the
+/// open heap and both search maps allocated between searches so repeated
+/// path requests do not allocate per call.
+#[derive(Debug, Default)]
+pub struct PathScratch {
+    open: BinaryHeap<Node>,
+    came_from: FxHashMap<GridPos, GridPos>,
+    g_scores: FxHashMap<GridPos, i32>,
+}
+
+impl PathScratch {
+    /// Creates empty scratch space.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.open.clear();
+        self.came_from.clear();
+        self.g_scores.clear();
+    }
+}
+
+/// Result of a path search with partial-path fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSearch {
+    /// Path from start to the goal, or to the closest reachable node
+    /// (empty when not even one step from `start` is reachable).
+    pub path: Vec<GridPos>,
+    /// Expanded nodes (charge against per-tick budgets).
+    pub expansions: usize,
+    /// Whether [`Self::path`] ends at the requested goal.
+    pub reached_goal: bool,
+}
+
+/// Parameters of one A* path query.
+#[derive(Debug, Clone, Copy)]
+pub struct PathQuery {
+    /// Traversal rules for the mob.
+    pub mode: NavigationMode,
+    /// Start cell (feet position).
+    pub start: GridPos,
+    /// Goal cell (feet position).
+    pub goal: GridPos,
+    /// Expansion budget for this search.
+    pub max_expansions: usize,
+    /// Extra cost per water cell (scaled by [`STEP_COST`]).
+    pub water_penalty: f32,
+}
+
+impl PathQuery {
+    /// Creates a query.
+    #[must_use]
+    pub const fn new(
+        mode: NavigationMode,
+        start: GridPos,
+        goal: GridPos,
+        max_expansions: usize,
+        water_penalty: f32,
+    ) -> Self {
+        Self {
+            mode,
+            start,
+            goal,
+            max_expansions,
+            water_penalty,
+        }
+    }
+}
+
 /// Finds a path in the given navigation `mode`, returning the path and
 /// the number of node expansions consumed (for per-tick budgets).
 #[must_use]
@@ -134,22 +205,63 @@ pub fn find_path_counted<F, W>(
     goal: GridPos,
     max_expansions: usize,
     water_penalty: f32,
-    mut is_solid: F,
-    mut is_water: W,
+    is_solid: F,
+    is_water: W,
 ) -> (Option<Vec<GridPos>>, usize)
 where
     F: FnMut(i32, i32, i32) -> bool,
     W: FnMut(i32, i32, i32) -> bool,
 {
+    let mut scratch = PathScratch::default();
+    let search = find_path_with_scratch(
+        &mut scratch,
+        PathQuery::new(mode, start, goal, max_expansions, water_penalty),
+        is_solid,
+        is_water,
+    );
+    (
+        search.reached_goal.then_some(search.path),
+        search.expansions,
+    )
+}
+
+/// Finds a path reusing `scratch`, falling back to the partial path to the
+/// closest reachable node when the goal cannot be reached within the
+/// query's expansion budget (Vanilla "move toward the target until stuck"
+/// behaviour). The returned path is empty when no neighbour of the start
+/// can be entered.
+pub fn find_path_with_scratch<F, W>(
+    scratch: &mut PathScratch,
+    query: PathQuery,
+    mut is_solid: F,
+    mut is_water: W,
+) -> PathSearch
+where
+    F: FnMut(i32, i32, i32) -> bool,
+    W: FnMut(i32, i32, i32) -> bool,
+{
+    let PathQuery {
+        mode,
+        start,
+        goal,
+        max_expansions,
+        water_penalty,
+    } = query;
+    scratch.reset();
     if start == goal {
-        return (Some(vec![start]), 0);
+        return PathSearch {
+            path: vec![start],
+            expansions: 0,
+            reached_goal: true,
+        };
     }
     let water_cost = (f64::from(water_penalty) * f64::from(STEP_COST)).round() as i32;
 
-    let mut open = BinaryHeap::new();
-    let mut came_from: FxHashMap<GridPos, GridPos> = FxHashMap::default();
-    let mut g_scores: FxHashMap<GridPos, i32> = FxHashMap::default();
-
+    let PathScratch {
+        open,
+        came_from,
+        g_scores,
+    } = scratch;
     g_scores.insert(start, 0);
     open.push(Node {
         pos: start,
@@ -159,28 +271,33 @@ where
 
     let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
     let mut expansions = 0usize;
+    let mut best = start;
+    let mut best_h = start.manhattan(goal);
 
     while let Some(current) = open.pop() {
         if current.pos == goal {
-            let mut path = vec![goal];
-            let mut cur = goal;
-            while let Some(&prev) = came_from.get(&cur) {
-                path.push(prev);
-                cur = prev;
-            }
-            path.reverse();
-            return (Some(path), expansions);
+            return PathSearch {
+                path: reconstruct(came_from, goal),
+                expansions,
+                reached_goal: true,
+            };
         }
 
         expansions += 1;
         if expansions > max_expansions {
-            return (None, expansions);
+            break;
         }
 
         if let Some(&best_g) = g_scores.get(&current.pos)
             && current.g_score > best_g
         {
             continue;
+        }
+
+        let h = current.pos.manhattan(goal);
+        if h < best_h {
+            best = current.pos;
+            best_h = h;
         }
 
         for (dx, dz) in dirs {
@@ -268,7 +385,29 @@ where
         }
     }
 
-    (None, expansions)
+    // Unreachable within the budget: return the best-effort path toward the
+    // goal (empty when not even one step left `start`).
+    PathSearch {
+        path: if best == start {
+            Vec::new()
+        } else {
+            reconstruct(came_from, best)
+        },
+        expansions,
+        reached_goal: false,
+    }
+}
+
+/// Walks `came_from` back from `goal` and returns the start-to-goal path.
+fn reconstruct(came_from: &FxHashMap<GridPos, GridPos>, goal: GridPos) -> Vec<GridPos> {
+    let mut path = vec![goal];
+    let mut cur = goal;
+    while let Some(&prev) = came_from.get(&cur) {
+        path.push(prev);
+        cur = prev;
+    }
+    path.reverse();
+    path
 }
 
 /// Whether a mob in `mode` can occupy cell `(x, y, z)` (feet at `y`).
@@ -526,6 +665,76 @@ mod tests {
         );
         let path = path.expect("fly path over the wall");
         assert!(path.iter().any(|p| p.x == 2 && p.y >= 3));
+    }
+
+    #[test]
+    fn partial_path_when_goal_unreachable() {
+        // Wall at x == 2 spanning every y: the goal behind it is unreachable.
+        let solid = |x: i32, y: i32, _z: i32| y < 0 || x == 2;
+        let water = |_, _, _| false;
+        let mut scratch = PathScratch::new();
+        let search = find_path_with_scratch(
+            &mut scratch,
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(5, 0, 0),
+                500,
+                8.0,
+            ),
+            solid,
+            water,
+        );
+        assert!(!search.reached_goal);
+        assert_eq!(search.path.first().copied(), Some(GridPos::new(0, 0, 0)));
+        assert_eq!(
+            search.path.last().copied(),
+            Some(GridPos::new(1, 0, 0)),
+            "partial path must end at the closest reachable cell"
+        );
+        assert!(search.expansions > 0);
+
+        // Fully enclosed start: no progress, empty partial path.
+        let enclosed = |x: i32, y: i32, z: i32| y < 0 || x.abs() + z.abs() == 1 || y == 2;
+        let search = find_path_with_scratch(
+            &mut scratch,
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(5, 0, 0),
+                500,
+                8.0,
+            ),
+            enclosed,
+            water,
+        );
+        assert!(!search.reached_goal);
+        assert!(search.path.is_empty());
+    }
+
+    #[test]
+    fn scratch_reuse_is_deterministic_and_matches_fresh_search() {
+        let solid = |x: i32, y: i32, z: i32| y < 0 || (x == 2 && (-1..=1).contains(&z));
+        let water = |_x, _y, _z| false;
+        let query = |sx: i32, sz: i32, gx: i32, gz: i32| {
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(sx, 0, sz),
+                GridPos::new(gx, 0, gz),
+                500,
+                8.0,
+            )
+        };
+        let mut scratch = PathScratch::new();
+        let first = find_path_with_scratch(&mut scratch, query(0, 0, 4, 0), solid, water);
+        // A second, different search on the same scratch must not see stale state.
+        let _ = find_path_with_scratch(&mut scratch, query(0, 5, 0, 9), solid, water);
+        let again = find_path_with_scratch(&mut scratch, query(0, 0, 4, 0), solid, water);
+        let fresh =
+            find_path_with_scratch(&mut PathScratch::new(), query(0, 0, 4, 0), solid, water);
+        assert!(first.reached_goal);
+        assert_eq!(again, fresh);
+        assert_eq!(first.path, fresh.path);
     }
 
     #[test]

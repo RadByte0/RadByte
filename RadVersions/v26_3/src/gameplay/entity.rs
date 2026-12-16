@@ -10,8 +10,8 @@ use rad_core::types::{LpVec3, VarInt};
 use uuid::Uuid;
 
 use crate::gameplay::pathfinding::{
-    GridPos, MAX_EXPANSIONS_PER_PATH, MAX_EXPANSIONS_PER_TICK, NavigationMode, find_path_counted,
-    smooth_path,
+    GridPos, MAX_EXPANSIONS_PER_PATH, MAX_EXPANSIONS_PER_TICK, NavigationMode, PathQuery,
+    PathScratch, find_path_with_scratch, smooth_path,
 };
 use crate::registries::EntityIds;
 use crate::world::WorldState;
@@ -927,6 +927,19 @@ pub struct EntityManager {
     /// Chunks that held entities at some point during this process. Saves use it to
     /// distinguish "entities were removed" from "chunk was never loaded".
     session_chunks: FxHashSet<(DimensionId, i32, i32)>,
+    /// One-shot loot sites whose item was already removed (picked up or
+    /// despawned), so they must never materialise again. Persisted in the
+    /// entities manifest (see [`LootSiteKey`]); the End Ship elytra is the
+    /// first consumer.
+    loot_taken: std::collections::BTreeSet<LootSiteKey>,
+    /// Live dropped items tagged as one-shot loot: entity ID → site. When the
+    /// item leaves the world (pickup/despawn/merge) its site is moved into
+    /// [`Self::loot_taken`].
+    one_shot_items: FxHashMap<i32, LootSiteKey>,
+    /// Reusable A* working memory for mob path searches (no per-call
+    /// allocation once warmed up). Taken out for the duration of a tick so
+    /// the search does not borrow the manager while mobs are borrowed.
+    path_scratch: PathScratch,
 }
 
 /// Pushes `entity_id` into `chunk`'s bucket unless already present (duplicate
@@ -1030,11 +1043,15 @@ impl EntityManager {
     }
 
     /// Dropped-item counterpart of [`Self::detach_existing_mob`].
+    ///
+    /// A re-spawned ID starts a new item, so any one-shot loot tag of the old
+    /// record is dropped (the old item is not "taken" by being replaced).
     fn detach_existing_dropped(&mut self, entity_id: i32) {
         if let Some(old) = self.dropped_items.get(&entity_id) {
             let old_chunk = old.chunk_coords();
             self.remove_dropped_from_index(entity_id, old_chunk);
         }
+        self.one_shot_items.remove(&entity_id);
     }
 
     /// Number of active mobs.
@@ -1502,11 +1519,63 @@ impl EntityManager {
 
     /// Removes and returns a dropped item by entity ID, also dropping its
     /// spatial bucket entry.
+    ///
+    /// A tagged one-shot loot item (see [`Self::tag_one_shot_loot_item`])
+    /// records its site as taken on removal, so the next session never
+    /// materialises it again (this is the End Ship elytra once-only guard).
     pub fn remove_dropped_item(&mut self, entity_id: i32) -> Option<DroppedItemEntity> {
         let item = self.dropped_items.remove(&entity_id)?;
+        if let Some(site) = self.one_shot_items.remove(&entity_id) {
+            self.loot_taken.insert(site);
+        }
         let chunk = item.chunk_coords();
         self.remove_dropped_from_index(entity_id, chunk);
         Some(item)
+    }
+
+    /// Tags live dropped item `entity_id` as the one-shot loot of `site`.
+    ///
+    /// Returns `false` (and records nothing) when the item does not exist.
+    /// A later [`Self::remove_dropped_item`] of this ID marks `site` taken.
+    pub fn tag_one_shot_loot_item(&mut self, entity_id: i32, site: LootSiteKey) -> bool {
+        if !self.dropped_items.contains_key(&entity_id) {
+            return false;
+        }
+        self.one_shot_items.insert(entity_id, site);
+        true
+    }
+
+    /// Returns `true` when `site`'s one-shot loot was already consumed
+    /// (this session or a previous one, via [`Self::adopt_loot_taken`]).
+    #[must_use]
+    pub fn is_loot_site_taken(&self, site: &LootSiteKey) -> bool {
+        self.loot_taken.contains(site)
+    }
+
+    /// Marks `site` taken without a live item (e.g. item despawned off-screen
+    /// before being tagged). Returns `true` if it was newly inserted.
+    pub fn mark_loot_site_taken(&mut self, site: LootSiteKey) -> bool {
+        self.loot_taken.insert(site)
+    }
+
+    /// Snapshot of taken one-shot loot sites, sorted for deterministic saves.
+    #[must_use]
+    pub fn loot_taken_sites(&self) -> Vec<LootSiteKey> {
+        self.loot_taken.iter().cloned().collect()
+    }
+
+    /// Adopts taken one-shot loot sites persisted by an earlier session.
+    pub fn adopt_loot_taken(&mut self, sites: impl IntoIterator<Item = LootSiteKey>) {
+        self.loot_taken.extend(sites);
+    }
+
+    /// Loads taken one-shot loot sites from the world's entities manifest.
+    ///
+    /// Call once at startup so [`Self::is_loot_site_taken`] knows about
+    /// sites consumed in earlier sessions.
+    pub fn adopt_loot_taken_from_world(&mut self, world_dir: &std::path::Path) {
+        let sites = read_persisted_loot_taken(world_dir);
+        self.adopt_loot_taken(sites);
     }
 
     /// Returns all active mobs.
@@ -1794,6 +1863,10 @@ impl EntityManager {
         // actual A* expansions (canonical pathfinding module).
         let mut path_expansions_left = MAX_EXPANSIONS_PER_TICK;
         self.tick_number = self.tick_number.wrapping_add(1);
+        // Take the reusable A* scratch out of `self` for the mob loop: the
+        // loop holds a mutable borrow of `self.mobs`, so the search cannot
+        // borrow another field through `self`. Restored after the loop.
+        let mut path_scratch = std::mem::take(&mut self.path_scratch);
 
         for mob_id in &candidate_ids {
             let Some(mob) = self.mobs.get_mut(mob_id) else {
@@ -2068,31 +2141,37 @@ impl EntityManager {
                         let mode = mob.kind.navigation_mode();
                         let mob_dim = mob.dimension;
                         let budget = path_expansions_left.min(MAX_EXPANSIONS_PER_PATH);
-                        let (found, used) = find_path_counted(
-                            mode,
-                            start,
-                            goal,
-                            budget,
-                            if mode == NavigationMode::Walk {
-                                8.0
-                            } else {
-                                0.0
-                            },
+                        let search = find_path_with_scratch(
+                            &mut path_scratch,
+                            PathQuery::new(
+                                mode,
+                                start,
+                                goal,
+                                budget,
+                                if mode == NavigationMode::Walk {
+                                    8.0
+                                } else {
+                                    0.0
+                                },
+                            ),
                             mob_solid_predicate(world, area, mob_dim),
                             mob_water_predicate(world, mob_dim),
                         );
-                        path_expansions_left = path_expansions_left.saturating_sub(used);
-                        entry.points = found
-                            .map(|path| {
-                                smooth_path(
-                                    &path,
-                                    mode,
-                                    mob_solid_predicate(world, area, mob_dim),
-                                    mob_water_predicate(world, mob_dim),
-                                )
-                                .into()
-                            })
-                            .unwrap_or_default();
+                        path_expansions_left =
+                            path_expansions_left.saturating_sub(search.expansions);
+                        // Partial paths are kept so a mob blocked from the
+                        // exact goal still walks toward it (Vanilla).
+                        entry.points = if search.path.is_empty() {
+                            VecDeque::new()
+                        } else {
+                            smooth_path(
+                                &search.path,
+                                mode,
+                                mob_solid_predicate(world, area, mob_dim),
+                                mob_water_predicate(world, mob_dim),
+                            )
+                            .into()
+                        };
                     }
                     while entry.points.front().is_some_and(|point| {
                         ((f64::from(point.x) + 0.5 - mob.x).powi(2)
@@ -2318,6 +2397,7 @@ impl EntityManager {
                 });
             }
         }
+        self.path_scratch = path_scratch;
 
         for (dimension, entity_id, x, y, z) in exploded_mobs {
             if let Some(mob) = self.mobs.remove(&entity_id) {
@@ -3256,27 +3336,96 @@ impl Ord for EntityChunkKey {
     }
 }
 
-/// Persisted set of chunks whose `entities/*.mca` records were written by `RadServer`.
+/// Stable identity of a one-shot world loot site, persisted across
+/// sessions so consumed loot never materialises twice.
+///
+/// Keyed by dimension + chunk + a loot kind string (e.g. `"end_ship_elytra"`)
+/// rather than by entity ID, which is session-local.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct LootSiteKey {
+    /// Dimension containing the site.
+    pub dimension: DimensionId,
+    /// Chunk X of the site.
+    pub chunk_x: i32,
+    /// Chunk Z of the site.
+    pub chunk_z: i32,
+    /// Loot kind identifier (stable, namespaced by convention).
+    pub loot: String,
+}
+
+impl LootSiteKey {
+    /// Creates a loot-site key.
+    #[must_use]
+    pub fn new(
+        dimension: DimensionId,
+        chunk_x: i32,
+        chunk_z: i32,
+        loot: impl Into<String>,
+    ) -> Self {
+        Self {
+            dimension,
+            chunk_x,
+            chunk_z,
+            loot: loot.into(),
+        }
+    }
+
+    /// `DimensionId` only derives `PartialEq`/`Eq`, so order by discriminant.
+    const fn sort_key(&self) -> (u8, i32, i32, &str) {
+        (
+            self.dimension as u8,
+            self.chunk_x,
+            self.chunk_z,
+            self.loot.as_str(),
+        )
+    }
+}
+
+impl PartialOrd for LootSiteKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LootSiteKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+/// Persisted set of chunks whose `entities/*.mca` records were written by `RadServer`,
+/// plus one-shot loot sites already consumed.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct EntitiesManifest {
     #[serde(default)]
     chunks: Vec<EntityChunkKey>,
+    #[serde(default)]
+    taken_loot: Vec<LootSiteKey>,
 }
 
-fn read_entities_manifest(
-    world_dir: &std::path::Path,
-) -> Option<std::collections::BTreeSet<EntityChunkKey>> {
+fn read_persisted_manifest(world_dir: &std::path::Path) -> Option<EntitiesManifest> {
     let text = std::fs::read_to_string(world_dir.join(ENTITIES_MANIFEST_FILE)).ok()?;
-    let manifest: EntitiesManifest = serde_json::from_str(&text).ok()?;
-    Some(manifest.chunks.into_iter().collect())
+    serde_json::from_str(&text).ok()
+}
+
+/// Reads the one-shot loot sites recorded as taken in the entities manifest.
+#[must_use]
+pub fn read_persisted_loot_taken(
+    world_dir: &std::path::Path,
+) -> std::collections::BTreeSet<LootSiteKey> {
+    read_persisted_manifest(world_dir)
+        .map(|manifest| manifest.taken_loot.into_iter().collect())
+        .unwrap_or_default()
 }
 
 fn write_entities_manifest_atomic(
     world_dir: &std::path::Path,
     chunks: &std::collections::BTreeSet<EntityChunkKey>,
+    taken_loot: &std::collections::BTreeSet<LootSiteKey>,
 ) -> std::io::Result<()> {
     let manifest = EntitiesManifest {
         chunks: chunks.iter().copied().collect(),
+        taken_loot: taken_loot.iter().cloned().collect(),
     };
     let json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| std::io::Error::other(format!("serialize entities manifest: {e}")))?;
@@ -3385,6 +3534,24 @@ pub fn write_entities_to_world_mca(
     items: &[DroppedItemEntity],
     mobs: &[MobEntity],
     loaded_chunks: &[(DimensionId, i32, i32)],
+    registries: &crate::registries::Version26_3Registries,
+) -> std::io::Result<()> {
+    // Preserve the on-disk taken-loot set: this overload has no
+    // `EntityManager` to source it from.
+    write_entities_to_world_mca_with_loot(world_dir, items, mobs, loaded_chunks, None, registries)
+}
+
+/// [`write_entities_to_world_mca`] variant that also persists consumed
+/// one-shot loot sites (pass [`EntityManager::loot_taken_sites`]).
+///
+/// `taken_loot: None` keeps the manifest's existing set; `Some(sites)` is
+/// merged into it (the set only grows: a site is never un-consumed).
+pub fn write_entities_to_world_mca_with_loot(
+    world_dir: &std::path::Path,
+    items: &[DroppedItemEntity],
+    mobs: &[MobEntity],
+    loaded_chunks: &[(DimensionId, i32, i32)],
+    taken_loot: Option<&[LootSiteKey]>,
     registries: &crate::registries::Version26_3Registries,
 ) -> std::io::Result<()> {
     use std::collections::BTreeMap;
@@ -3503,8 +3670,17 @@ pub fn write_entities_to_world_mca(
     // Adopt the previous manifest, or discover records written before it existed.
     // Then clear every tracked chunk that was loaded this session but is now empty:
     // leaving its old record would resurrect removed entities after a restart.
-    let mut tracked =
-        read_entities_manifest(world_dir).unwrap_or_else(|| persisted_entity_chunks(world_dir));
+    let persisted = read_persisted_manifest(world_dir);
+    let mut tracked = persisted
+        .as_ref()
+        .map(|manifest| manifest.chunks.iter().copied().collect())
+        .unwrap_or_else(|| persisted_entity_chunks(world_dir));
+    let mut merged_loot: std::collections::BTreeSet<LootSiteKey> = persisted
+        .map(|manifest| manifest.taken_loot.into_iter().collect())
+        .unwrap_or_default();
+    if let Some(sites) = taken_loot {
+        merged_loot.extend(sites.iter().cloned());
+    }
     let stale: Vec<EntityChunkKey> = tracked
         .iter()
         .copied()
@@ -3528,8 +3704,11 @@ pub fn write_entities_to_world_mca(
     }
 
     tracked.extend(current);
-    if !tracked.is_empty() || world_dir.join(ENTITIES_MANIFEST_FILE).exists() {
-        write_entities_manifest_atomic(world_dir, &tracked)?;
+    if !tracked.is_empty()
+        || !merged_loot.is_empty()
+        || world_dir.join(ENTITIES_MANIFEST_FILE).exists()
+    {
+        write_entities_manifest_atomic(world_dir, &tracked, &merged_loot)?;
     }
 
     Ok(())
@@ -4020,6 +4199,108 @@ mod tests {
         assert!(
             reloaded.is_empty(),
             "removed item resurrected from stale entities record"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_shot_loot_taken_set_marks_on_removal_and_survives_manifest_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rad-loot-taken-{}-{}",
+            std::process::id(),
+            crate::net::unique_tmp_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        let regs = crate::registries::Version26_3Registries::from_provider(provider, true)
+            .expect("synthetic registries");
+        let item_id = regs.item_by_name("minecraft:elytra").unwrap_or(1);
+
+        let site = LootSiteKey::new(DimensionId::End, 3, -2, "end_ship_elytra");
+        let mut mgr = EntityManager::new();
+        assert!(
+            mgr.spawn_dropped_item_in(
+                DimensionId::End,
+                55,
+                [49.5, 70.5, -31.5],
+                [0.0, 0.0, 0.0],
+                ItemStack {
+                    count: 1,
+                    item_id,
+                    components: Default::default(),
+                },
+                0,
+            )
+            .is_some()
+        );
+        assert!(!mgr.is_loot_site_taken(&site));
+        // Tagging requires a live item.
+        assert!(!mgr.tag_one_shot_loot_item(999, site.clone()));
+        assert!(mgr.tag_one_shot_loot_item(55, site.clone()));
+        // Re-spawning the same ID detaches (not consumes) the old tag.
+        assert!(
+            mgr.spawn_dropped_item_in(
+                DimensionId::End,
+                55,
+                [49.5, 70.5, -31.5],
+                [0.0, 0.0, 0.0],
+                ItemStack {
+                    count: 1,
+                    item_id,
+                    components: Default::default(),
+                },
+                0,
+            )
+            .is_some()
+        );
+        assert!(!mgr.is_loot_site_taken(&site));
+        // Removal of an untagged item never marks a site.
+        assert!(mgr.remove_dropped_item(55).is_some());
+        assert!(!mgr.is_loot_site_taken(&site));
+
+        // Tagged removal marks the site taken.
+        assert!(
+            mgr.spawn_dropped_item_in(
+                DimensionId::End,
+                56,
+                [49.5, 70.5, -31.5],
+                [0.0, 0.0, 0.0],
+                ItemStack {
+                    count: 1,
+                    item_id,
+                    components: Default::default(),
+                },
+                0,
+            )
+            .is_some()
+        );
+        assert!(mgr.tag_one_shot_loot_item(56, site.clone()));
+        assert!(mgr.remove_dropped_item(56).is_some());
+        assert!(mgr.is_loot_site_taken(&site));
+
+        // Persist, then adopt in a fresh manager.
+        write_entities_to_world_mca_with_loot(
+            &dir,
+            &[],
+            &[],
+            &[],
+            Some(&mgr.loot_taken_sites()),
+            &regs,
+        )
+        .unwrap();
+        let mut reloaded = EntityManager::new();
+        reloaded.adopt_loot_taken_from_world(&dir);
+        assert!(reloaded.is_loot_site_taken(&site));
+
+        // The manifest-preserving overload keeps the taken set.
+        write_entities_to_world_mca(&dir, &[], &[], &[], &regs).unwrap();
+        let mut again = EntityManager::new();
+        again.adopt_loot_taken_from_world(&dir);
+        assert!(
+            again.is_loot_site_taken(&site),
+            "plain save must not erase consumed one-shot loot"
         );
 
         std::fs::remove_dir_all(&dir).unwrap();

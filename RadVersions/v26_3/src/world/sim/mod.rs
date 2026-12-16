@@ -484,6 +484,40 @@ const MAX_SCHEDULED_PER_TICK: usize = 256;
 const MAX_SCANNED_PER_TICK: usize = 4096;
 const MAX_PENDING_SIM_TASKS: usize = 65_536;
 const MAX_SUSPENDED_PER_CHUNK: usize = 512;
+/// Bound on distinct quarantined Vanilla tick-type names kept for diagnostics.
+const MAX_QUARANTINED_TICK_NAMES: usize = 64;
+
+/// Outcome of importing one Vanilla Anvil `block_ticks` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadedTickOutcome {
+    /// Mapped onto a [`SimAction`] and enqueued (duplicates merge).
+    Scheduled,
+    /// No simulation equivalent yet: counted and named, never run.
+    Quarantined,
+    /// Missing/invalid `x`/`y`/`z` fields or below the world floor.
+    Malformed,
+    /// Pending-task cap reached; the tick was dropped.
+    QueueFull,
+}
+
+/// Aggregate counts of Vanilla `block_ticks` imports into a [`WorldSim`].
+///
+/// Quarantine is explicit: `quarantined` counts entries whose block type has
+/// no simulation action yet, and `quarantined_names` records which types
+/// (bounded by [`MAX_QUARANTINED_TICK_NAMES`]) so nothing is silently lost.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LoadedTickImportStats {
+    /// Entries mapped and enqueued.
+    pub scheduled: usize,
+    /// Entries with no simulation equivalent.
+    pub quarantined: usize,
+    /// Entries with missing/invalid coordinates.
+    pub malformed: usize,
+    /// Entries dropped because the pending queue was full.
+    pub queue_full: usize,
+    /// Distinct quarantined tick-type names (sorted).
+    pub quarantined_names: std::collections::BTreeSet<String>,
+}
 
 /// Optional chunk-level simulation ticket (for forced-loaded or temporary portal regions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,6 +716,33 @@ impl SimAction {
             _ => None,
         }
     }
+
+    /// Maps a Vanilla Anvil `block_ticks` block resource name
+    /// (`minecraft:water`, `minecraft:repeater`, …) onto the scheduled
+    /// action that re-runs it.
+    ///
+    /// Only tick types this simulation can actually execute are mapped;
+    /// everything else returns `None` so importers quarantine it with a
+    /// counted name ([`LoadedTickImportStats`]) instead of silently
+    /// dropping it.
+    pub(crate) fn from_vanilla_block_name(name: &str) -> Option<Self> {
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        Some(match short {
+            "water" | "flowing_water" | "lava" | "flowing_lava" => Self::FluidSpread { depth: 0 },
+            "sand" | "red_sand" | "gravel" | "dragon_egg" | "anvil" | "chipped_anvil"
+            | "damaged_anvil" | "suspicious_sand" | "suspicious_gravel" => Self::GravityFall,
+            "repeater" => Self::RepeaterTick,
+            "comparator" => Self::ComparatorTick,
+            "observer" => Self::ObserverTick,
+            "torch" | "redstone_torch" | "soul_torch" => Self::TorchTick,
+            "fire" | "soul_fire" => Self::FireExtinguish,
+            "redstone_wire" => Self::WireSupportCheck,
+            "wheat" => Self::CropGrow,
+            _ if short.ends_with("_button") => Self::ButtonRelease,
+            _ if short.ends_with("_concrete_powder") => Self::GravityFall,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -780,6 +841,9 @@ pub struct WorldSim {
     /// scheduled `ComparatorTick` path has no store access). Absent
     /// entries read as empty containers, matching pre-plumbing behaviour.
     container_signals: HashMap<(DimensionId, i32, i32, i32), u8>,
+    /// Counted outcomes of Vanilla `block_ticks` imports (see
+    /// [`Self::schedule_loaded_vanilla_tick`]).
+    loaded_tick_stats: LoadedTickImportStats,
 }
 
 impl WorldSim {
@@ -1332,6 +1396,75 @@ impl WorldSim {
             }
         }
         out
+    }
+
+    /// Imports one Vanilla Anvil `block_ticks` compound (`i` block name,
+    /// `x`/`y`/`z` position, `t` delay, optional RadByte `rad_action`).
+    ///
+    /// Every entry ends in a counted [`LoadedTickOutcome`]: unsupported
+    /// block types are quarantined with their names in
+    /// [`Self::loaded_tick_import_stats`] instead of being silently
+    /// dropped, and a RadByte `rad_action` tag wins over the Vanilla name
+    /// mapping when it decodes.
+    pub fn schedule_loaded_vanilla_tick(
+        &mut self,
+        dim: DimensionId,
+        map: &BTreeMap<String, rad_core::nbt::NbtTag>,
+    ) -> LoadedTickOutcome {
+        let (
+            Some(rad_core::nbt::NbtTag::Int(x)),
+            Some(rad_core::nbt::NbtTag::Int(y)),
+            Some(rad_core::nbt::NbtTag::Int(z)),
+        ) = (map.get("x"), map.get("y"), map.get("z"))
+        else {
+            self.loaded_tick_stats.malformed += 1;
+            return LoadedTickOutcome::Malformed;
+        };
+        if *y < MIN_WORLD_Y {
+            self.loaded_tick_stats.malformed += 1;
+            return LoadedTickOutcome::Malformed;
+        }
+        let delay = match map.get("t") {
+            Some(rad_core::nbt::NbtTag::Int(t)) => (*t).max(1) as u64,
+            _ => 1,
+        };
+        let action = match map.get("rad_action") {
+            Some(rad_core::nbt::NbtTag::String(tag)) => SimAction::decode_tag(tag),
+            _ => None,
+        }
+        .or_else(|| match map.get("i") {
+            Some(rad_core::nbt::NbtTag::String(name)) => SimAction::from_vanilla_block_name(name),
+            _ => None,
+        });
+        let Some(action) = action else {
+            let name = match map.get("i") {
+                Some(rad_core::nbt::NbtTag::String(name)) => name.clone(),
+                _ => "<missing>".to_owned(),
+            };
+            self.loaded_tick_stats.quarantined += 1;
+            if self.loaded_tick_stats.quarantined_names.len() < MAX_QUARANTINED_TICK_NAMES {
+                self.loaded_tick_stats.quarantined_names.insert(name);
+            }
+            return LoadedTickOutcome::Quarantined;
+        };
+        if self.total_pending >= MAX_PENDING_SIM_TASKS {
+            self.loaded_tick_stats.queue_full += 1;
+            return LoadedTickOutcome::QueueFull;
+        }
+        self.schedule_loaded_tick(dim, *x, *y, *z, delay, action);
+        self.loaded_tick_stats.scheduled += 1;
+        LoadedTickOutcome::Scheduled
+    }
+
+    /// Counted outcomes of Vanilla `block_ticks` imports so far.
+    #[must_use]
+    pub fn loaded_tick_import_stats(&self) -> &LoadedTickImportStats {
+        &self.loaded_tick_stats
+    }
+
+    /// Resets [`Self::loaded_tick_import_stats`] (e.g. after a chunk-load batch).
+    pub fn clear_loaded_tick_import_stats(&mut self) {
+        self.loaded_tick_stats = LoadedTickImportStats::default();
     }
 
     /// Enqueues a block tick loaded from Vanilla Anvil `block_ticks` without dirtying.
@@ -2607,5 +2740,80 @@ mod tests {
         ] {
             assert_eq!(SimAction::decode_tag(&action.encode_tag()), Some(action));
         }
+    }
+
+    #[test]
+    fn vanilla_block_ticks_map_or_quarantine_with_counts() {
+        use rad_core::nbt::NbtTag;
+
+        fn tick(name: &str, x: i32, y: i32, z: i32, t: i32) -> BTreeMap<String, NbtTag> {
+            let mut map = BTreeMap::new();
+            map.insert("i".to_owned(), NbtTag::String(name.to_owned()));
+            map.insert("x".to_owned(), NbtTag::Int(x));
+            map.insert("y".to_owned(), NbtTag::Int(y));
+            map.insert("z".to_owned(), NbtTag::Int(z));
+            map.insert("t".to_owned(), NbtTag::Int(t));
+            map
+        }
+
+        let mut sim = WorldSim::default();
+        // Vanilla tick types with a live simulation action.
+        for (name, x) in [
+            ("minecraft:water", 1),
+            ("minecraft:lava", 2),
+            ("minecraft:sand", 3),
+            ("minecraft:white_concrete_powder", 4),
+            ("minecraft:repeater", 5),
+            ("minecraft:observer", 6),
+            ("minecraft:redstone_torch", 7),
+            ("minecraft:oak_button", 8),
+            ("minecraft:redstone_wire", 9),
+            ("minecraft:wheat", 10),
+        ] {
+            assert_eq!(
+                sim.schedule_loaded_vanilla_tick(DimensionId::Overworld, &tick(name, x, 64, 0, 3)),
+                LoadedTickOutcome::Scheduled,
+                "{name} must map onto a simulation action"
+            );
+        }
+        // Unsupported types are quarantined with their names, never run.
+        for (name, x) in [("minecraft:hopper", 11), ("minecraft:piston", 12)] {
+            assert_eq!(
+                sim.schedule_loaded_vanilla_tick(DimensionId::Overworld, &tick(name, x, 64, 0, 1)),
+                LoadedTickOutcome::Quarantined
+            );
+        }
+        // A RadByte action tag wins over the Vanilla name mapping.
+        let mut tagged = tick("minecraft:hopper", 13, 64, 0, 1);
+        tagged.insert(
+            "rad_action".to_owned(),
+            NbtTag::String("observer_tick".to_owned()),
+        );
+        assert_eq!(
+            sim.schedule_loaded_vanilla_tick(DimensionId::Overworld, &tagged),
+            LoadedTickOutcome::Scheduled
+        );
+        // Missing coordinates are malformed, not silently skipped.
+        let mut bad = BTreeMap::new();
+        bad.insert("i".to_owned(), NbtTag::String("minecraft:water".to_owned()));
+        assert_eq!(
+            sim.schedule_loaded_vanilla_tick(DimensionId::Overworld, &bad),
+            LoadedTickOutcome::Malformed
+        );
+
+        let stats = sim.loaded_tick_import_stats().clone();
+        assert_eq!(stats.scheduled, 11);
+        assert_eq!(stats.quarantined, 2);
+        assert_eq!(stats.malformed, 1);
+        assert_eq!(stats.queue_full, 0);
+        assert!(stats.quarantined_names.contains("minecraft:hopper"));
+        assert!(stats.quarantined_names.contains("minecraft:piston"));
+        assert_eq!(sim.pending_count(), 11);
+
+        sim.clear_loaded_tick_import_stats();
+        assert_eq!(
+            sim.loaded_tick_import_stats(),
+            &LoadedTickImportStats::default()
+        );
     }
 }
