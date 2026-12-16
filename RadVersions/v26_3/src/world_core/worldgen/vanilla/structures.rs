@@ -33,6 +33,32 @@ pub struct StructurePalette {
     pub prismarine_bricks: u16,
     pub dark_prismarine: u16,
     pub sea_lantern: u16,
+    /// Plain stone (trial-chamber / foundation filler).
+    pub stone: u16,
+    /// Deepslate (ancient-city shell).
+    pub deepslate: u16,
+    /// Dirt (foundation blend under surface structures).
+    pub dirt: u16,
+    /// Monster spawner (dungeons are placed by `features.rs`; trial
+    /// chambers / ancient cities reuse the spawner state as a stand-in
+    /// until a `trial_spawner` state exists in the worldgen palette).
+    pub spawner: u16,
+    /// Crying obsidian (ruined-portal fragments).
+    pub crying_obsidian: u16,
+    /// Orange terracotta (mesa mineshaft accents).
+    pub orange_terracotta: u16,
+    /// Spruce log (mesa mineshaft supports, snowy/taiga houses).
+    pub spruce_log: u16,
+    /// Sculk (ancient-city ground cover / sensor stand-in).
+    pub sculk: u16,
+    /// Crafting table (village house probe block).
+    pub crafting_table: u16,
+    /// Furnace (village house furniture).
+    pub furnace: u16,
+    /// Glass (windows).
+    pub glass: u16,
+    /// Gold block (trial-chamber vault accents).
+    pub gold_block: u16,
 }
 
 impl StructurePalette {
@@ -63,6 +89,18 @@ impl StructurePalette {
             prismarine_bricks: pal.prismarine_bricks,
             dark_prismarine: pal.dark_prismarine,
             sea_lantern: pal.sea_lantern,
+            stone: pal.stone,
+            deepslate: pal.deepslate,
+            dirt: pal.dirt,
+            spawner: pal.spawner,
+            crying_obsidian: pal.crying_obsidian,
+            orange_terracotta: pal.orange_terracotta,
+            spruce_log: pal.spruce_log,
+            sculk: pal.sculk,
+            crafting_table: pal.crafting_table,
+            furnace: pal.furnace,
+            glass: pal.glass,
+            gold_block: pal.gold_block,
         }
     }
 }
@@ -93,6 +131,20 @@ impl Default for StructurePalette {
             prismarine_bricks: 52,
             dark_prismarine: 53,
             sea_lantern: 54,
+            // Fallback IDs distinct from every field above and from air;
+            // only used when no provider resolved the palette.
+            stone: 57,
+            deepslate: 58,
+            dirt: 59,
+            spawner: 60,
+            crying_obsidian: 61,
+            orange_terracotta: 62,
+            spruce_log: 63,
+            sculk: 64,
+            crafting_table: 65,
+            furnace: 66,
+            glass: 67,
+            gold_block: 68,
         }
     }
 }
@@ -113,6 +165,22 @@ pub enum StructureKind {
     SwampHut,
     BuriedTreasure,
     OceanMonument,
+    /// Woodland mansion (dark forest; large procedural shell).
+    WoodlandMansion,
+    /// Trail ruins (buried tower ruins, temperate biomes).
+    TrailRuins,
+    /// Trial chambers (underground; spawner stands in for trial spawner).
+    TrialChambers,
+    /// Ancient city (deep dark, deep underground).
+    AncientCity,
+    /// Beached shipwreck variant (beaches / stony shores / rivers).
+    ShipwreckBeached,
+    /// Cold ocean ruin (cold / frozen oceans).
+    OceanRuinCold,
+    /// Warm ocean ruin (warm / lukewarm / temperate oceans).
+    OceanRuinWarm,
+    /// Mesa (badlands) mineshaft variant of [`Self::Mineshaft`].
+    MineshaftMesa,
 }
 
 /// Structures that have a whole-structure (or single-building) template in
@@ -154,11 +222,26 @@ const PLACEMENT_SETS: &[PlacementSet] = &[
         separation: 4,
         salt: 165745295,
     },
+    // Ocean ruins are two sets (cold / warm), split by origin ocean type.
+    // Salts are documented approximations (spec §1 gives no numbers);
+    // the warm set keeps the pre-split ocean-ruin salt.
     PlacementSet {
-        kind: StructureKind::OceanRuin,
+        kind: StructureKind::OceanRuinWarm,
         spacing: 20,
         separation: 8,
         salt: 14357621,
+    },
+    PlacementSet {
+        kind: StructureKind::OceanRuinCold,
+        spacing: 20,
+        separation: 8,
+        salt: 14357622,
+    },
+    PlacementSet {
+        kind: StructureKind::ShipwreckBeached,
+        spacing: 24,
+        separation: 4,
+        salt: 165745294,
     },
     PlacementSet {
         kind: StructureKind::AbandonedCamp,
@@ -202,6 +285,33 @@ const PROCEDURAL_SETS: &[PlacementSet] = &[
         separation: 5,
         salt: 10387313,
     },
+    // Documented approximations (spec §1 lists no spacing/salt for these):
+    // mansion 80/20, trail ruins 32/8, trial chambers 81/41, ancient city
+    // 80/20. All four are procedural code-built shells (see builders).
+    PlacementSet {
+        kind: StructureKind::WoodlandMansion,
+        spacing: 80,
+        separation: 20,
+        salt: 10387319,
+    },
+    PlacementSet {
+        kind: StructureKind::TrailRuins,
+        spacing: 32,
+        separation: 8,
+        salt: 9429011,
+    },
+    PlacementSet {
+        kind: StructureKind::TrialChambers,
+        spacing: 81,
+        separation: 41,
+        salt: 94292212,
+    },
+    PlacementSet {
+        kind: StructureKind::AncientCity,
+        spacing: 80,
+        separation: 20,
+        salt: 94292213,
+    },
 ];
 
 impl StructureKind {
@@ -223,6 +333,13 @@ impl StructureKind {
             Self::SwampHut => "swamp_hut",
             Self::BuriedTreasure => "buried_treasure",
             Self::OceanMonument => "ocean_monument",
+            Self::WoodlandMansion => "woodland_mansion",
+            Self::TrailRuins => "trail_ruins",
+            Self::TrialChambers => "trial_chambers",
+            Self::AncientCity => "ancient_city",
+            Self::ShipwreckBeached => "shipwreck",
+            Self::OceanRuinCold | Self::OceanRuinWarm => "underwater_ruin",
+            Self::MineshaftMesa => "mineshaft_mesa",
         }
     }
 }
@@ -317,10 +434,23 @@ fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
                 || bare == "lush_caves"
                 || bare == "mushroom_fields")
         }
-        StructureKind::Shipwreck => {
-            bare.contains("ocean") || bare == "beach" || bare == "river" || bare == "stony_shore"
+        // Submerged shipwrecks: open ocean and rivers. Beaches belong to
+        // the beached variant set below.
+        StructureKind::Shipwreck => bare.contains("ocean") || bare == "river",
+        StructureKind::ShipwreckBeached => {
+            matches!(bare, "beach" | "stony_shore" | "river")
         }
+        // Legacy pre-split kind: allowed wherever the split kinds are, but
+        // has no placement set of its own any more.
         StructureKind::OceanRuin => bare.contains("ocean"),
+        StructureKind::OceanRuinCold => matches!(
+            bare,
+            "cold_ocean" | "frozen_ocean" | "deep_cold_ocean" | "deep_frozen_ocean"
+        ),
+        StructureKind::OceanRuinWarm => matches!(
+            bare,
+            "warm_ocean" | "lukewarm_ocean" | "deep_lukewarm_ocean" | "ocean" | "deep_ocean"
+        ),
         StructureKind::Igloo => matches!(
             bare,
             "snowy_plains"
@@ -336,6 +466,38 @@ fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
             matches!(bare, "jungle" | "sparse_jungle" | "bamboo_jungle")
         }
         StructureKind::SwampHut => matches!(bare, "swamp" | "mangrove_swamp"),
+        StructureKind::WoodlandMansion => matches!(bare, "dark_forest"),
+        StructureKind::TrailRuins => matches!(
+            bare,
+            "plains"
+                | "sunflower_plains"
+                | "meadow"
+                | "forest"
+                | "flower_forest"
+                | "birch_forest"
+                | "dark_forest"
+                | "taiga"
+                | "old_growth_pine_taiga"
+                | "old_growth_spruce_taiga"
+                | "snowy_taiga"
+                | "swamp"
+                | "mangrove_swamp"
+                | "jungle"
+                | "sparse_jungle"
+        ),
+        // Trial chambers spawn underground across most overworld biomes;
+        // ocean/river/deep-dark origins are excluded (documented approx).
+        StructureKind::TrialChambers => {
+            !(bare.contains("ocean")
+                || bare == "river"
+                || bare == "deep_dark"
+                || bare == "lush_caves"
+                || bare == "dripstone_caves")
+        }
+        StructureKind::AncientCity => bare == "deep_dark",
+        StructureKind::MineshaftMesa => {
+            matches!(bare, "badlands" | "eroded_badlands" | "wooded_badlands")
+        }
         StructureKind::BuriedTreasure => matches!(bare, "beach" | "stony_shore"),
         // Vanilla gate: the `has_structure/ocean_monument` biome tag
         // (`#is_deep_ocean`); the surrounding-biome tag is not modelled.
@@ -366,6 +528,137 @@ fn structure_biome_allowed(kind: StructureKind, bare: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Bare-biome check shared by the mesa mineshaft placement roll.
+fn is_badlands_bare(bare: &str) -> bool {
+    matches!(bare, "badlands" | "eroded_badlands" | "wooded_badlands")
+}
+
+/// Ruined-portal variant for a bare biome name, matching the vanilla
+/// variant pools (standard / desert / jungle / mountain / ocean / swamp).
+fn ruined_portal_variant(bare: &str) -> &'static str {
+    match bare {
+        "desert" => "desert",
+        "jungle" | "sparse_jungle" | "bamboo_jungle" => "jungle",
+        "swamp" | "mangrove_swamp" => "swamp",
+        b if b.contains("ocean") || b == "river" || b == "beach" || b == "stony_shore" => "ocean",
+        b if b.contains("peak")
+            || b.contains("slope")
+            || b.contains("windswept")
+            || b == "stony_shore"
+            || b.contains("badland") =>
+        {
+            "mountain"
+        }
+        _ => "standard",
+    }
+}
+
+/// Grid placement parameters for `kind`, if it belongs to a random-spread
+/// structure set (template or procedural). Spacing-1 kinds (buried
+/// treasure, mineshafts), the stronghold ring, and legacy alias kinds
+/// return `None`.
+#[must_use]
+pub fn placement_for(kind: StructureKind) -> Option<(i32, i32, u64, bool)> {
+    let find = |set: &PlacementSet| (set.spacing, set.separation, set.salt, false);
+    if let Some(set) = PLACEMENT_SETS.iter().find(|s| s.kind == kind) {
+        return Some(find(set));
+    }
+    PROCEDURAL_SETS
+        .iter()
+        .find(|s| s.kind == kind)
+        .map(|set| (set.spacing, set.separation, set.salt, true))
+}
+
+/// Half-extent (blocks) of the structure's bounding box around its origin
+/// centre, for the kinds built procedurally or stamped from templates of
+/// known size. Drives both [`StructureStart::bounds`] and the
+/// reference/rebuild radius, so large structures use a data-driven window
+/// instead of the old fixed ±1/±2 chunk scan. Template kinds whose real
+/// template is larger than this estimate still stamp correctly inside the
+/// start chunk; neighbour chunks beyond the window simply will not
+/// rebuild the spill (documented approximation, bounded by construction).
+#[must_use]
+pub fn structure_half_extent_blocks(kind: StructureKind) -> i32 {
+    match kind {
+        StructureKind::OceanMonument => 28,
+        StructureKind::WoodlandMansion => 20,
+        StructureKind::AncientCity => 24,
+        StructureKind::TrialChambers => 20,
+        StructureKind::Village => 34,
+        StructureKind::TrailRuins => 12,
+        StructureKind::DesertPyramid => 11,
+        StructureKind::OceanRuinCold | StructureKind::OceanRuinWarm => 16,
+        StructureKind::Shipwreck | StructureKind::ShipwreckBeached => 14,
+        StructureKind::RuinedPortal => 10,
+        StructureKind::Stronghold => 12,
+        _ => 8,
+    }
+}
+
+/// Chunk distance from a start chunk within which a chunk may intersect
+/// the start's bounding box (origin sits at the start chunk's centre).
+#[must_use]
+pub fn structure_reach_chunks(kind: StructureKind) -> i32 {
+    // The near edge of chunk `r` away sits `r*16 - 8` blocks from the
+    // origin centre (the origin is the start chunk's centre block), so
+    // chunk `r` can intersect the footprint iff `r*16 - 8 <= half`.
+    ((structure_half_extent_blocks(kind) + 8) / 16).max(1)
+}
+
+/// Bounds (XZ at least) for a start at chunk `(scx, scz)` whose centre is
+/// the structure origin. Y is left as the full world range here; placement
+/// narrows it once a height sampler is available.
+fn start_bounds(kind: StructureKind, scx: i32, scz: i32) -> BoundingBox {
+    let half = structure_half_extent_blocks(kind);
+    let (wx, wz) = (scx * 16 + 8, scz * 16 + 8);
+    BoundingBox {
+        min_x: wx - half,
+        min_y: MIN_WORLD_Y,
+        min_z: wz - half,
+        max_x: wx + half,
+        max_y: MAX_WORLD_Y_MINUS_1,
+        max_z: wz + half,
+    }
+}
+
+/// Salt for the village multi-building assembly draw.
+const STRUCTURE_VILLAGE_ASSEMBLY_SALT: u64 = 0x5354_5255_4354_0010;
+/// Frequency of the spacing-1 buried-treasure set.
+const BURIED_TREASURE_FREQUENCY: f64 = 0.01;
+/// Frequency of the spacing-1 mineshaft set (per chunk, both variants).
+const MINESHAFT_FREQUENCY: f64 = 0.004;
+
+/// Whether the mineshaft frequency roll passes for chunk `(cx, cz)`.
+/// Factored out so start determination and placement share one draw.
+fn mineshaft_roll_passes(seed: i64, cx: i32, cz: i32) -> bool {
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(region_seed(seed, cx, cz, STRUCTURE_MINESHAFT_SALT) as i64);
+    rng.next_double() < MINESHAFT_FREQUENCY
+}
+
+/// Whether the buried-treasure frequency roll passes for chunk `(cx, cz)`.
+fn treasure_roll_passes(seed: i64, cx: i32, cz: i32) -> bool {
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(region_seed(seed, cx, cz, STRUCTURE_TREASURE_SALT) as i64);
+    rng.next_double() < BURIED_TREASURE_FREQUENCY
+}
+
+/// Sorted keys of the village house templates for `bare`'s variant
+/// folder (BTreeMap order, deterministic).
+fn village_house_template_keys<'a>(
+    templates: &'a BTreeMap<String, ResolvedStructureTemplate>,
+    bare: &str,
+) -> Vec<&'a String> {
+    let Some(folder) = village_folder(bare) else {
+        return Vec::new();
+    };
+    let prefix = format!("village/{folder}/houses/");
+    templates
+        .keys()
+        .filter(|key| key.contains(&prefix))
+        .collect()
 }
 
 /// Picks a template for `kind` in `biome_name`, deterministically varying
@@ -405,10 +698,60 @@ fn template_for_kind<'a>(
             .keys()
             .filter(|key| key.contains("shipwreck") && key.contains("full"))
             .collect(),
-        StructureKind::OceanRuin => templates
+        StructureKind::ShipwreckBeached => {
+            // Prefer beached-specific templates when the datapack has
+            // them; fall back to full hulls (buried by the placer).
+            let beached: Vec<&String> = templates
+                .keys()
+                .filter(|key| key.contains("shipwreck") && key.contains("beached"))
+                .collect();
+            if beached.is_empty() {
+                templates
+                    .keys()
+                    .filter(|key| key.contains("shipwreck") && key.contains("full"))
+                    .collect()
+            } else {
+                beached
+            }
+        }
+        StructureKind::OceanRuin | StructureKind::OceanRuinWarm => templates
             .keys()
             .filter(|key| key.contains("underwater_ruin/big_"))
             .collect(),
+        StructureKind::OceanRuinCold => {
+            let cold: Vec<&String> = templates
+                .keys()
+                .filter(|key| key.contains("underwater_ruin") && key.contains("cold"))
+                .collect();
+            if cold.is_empty() {
+                templates
+                    .keys()
+                    .filter(|key| key.contains("underwater_ruin/big_"))
+                    .collect()
+            } else {
+                cold
+            }
+        }
+        StructureKind::RuinedPortal => {
+            // Prefer the origin biome's variant pool when present.
+            let variant = ruined_portal_variant(bare);
+            let preferred: Vec<&String> = templates
+                .keys()
+                .filter(|key| {
+                    key.contains("ruined_portal")
+                        && (key.contains(&format!("_{variant}"))
+                            || key.contains(&format!("/{variant}")))
+                })
+                .collect();
+            if preferred.is_empty() {
+                templates
+                    .keys()
+                    .filter(|key| key.contains("ruined_portal"))
+                    .collect()
+            } else {
+                preferred
+            }
+        }
         _ => {
             let keyword = kind.template_keyword();
             templates
@@ -437,26 +780,50 @@ fn structure_transform_at(seed: i64, rx: i32, rz: i32) -> (Rotation, Mirror) {
     (rotation, mirror)
 }
 
-type StrongholdRingCache = std::sync::Mutex<Option<(i64, Vec<(i32, i32)>)>>;
+type StrongholdRingCache =
+    std::sync::Mutex<Option<(i64, Vec<(i32, i32)>, std::collections::BTreeSet<(i32, i32)>)>>;
+
+fn stronghold_ring_cache() -> &'static StrongholdRingCache {
+    static CACHE: std::sync::OnceLock<StrongholdRingCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
 
 /// Stronghold ring chunks for `seed`, memoized in a single-entry cache
 /// (placement asks for the ring on every generated chunk; the trig+RNG
 /// derivation is seed-fixed for a world's lifetime).
 #[must_use]
 pub fn stronghold_chunks(seed: i64) -> Vec<(i32, i32)> {
-    static CACHE: std::sync::OnceLock<StrongholdRingCache> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let cache = stronghold_ring_cache();
     if let Ok(guard) = cache.lock()
-        && let Some((cached_seed, chunks)) = &*guard
+        && let Some((cached_seed, chunks, _)) = &*guard
         && *cached_seed == seed
     {
         return chunks.clone();
     }
     let computed = stronghold_chunks_uncached(seed);
+    let index: std::collections::BTreeSet<(i32, i32)> = computed.iter().copied().collect();
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((seed, computed.clone()));
+        *guard = Some((seed, computed.clone(), index));
     }
     computed
+}
+
+/// Whether `(cx, cz)` is a stronghold ring-start chunk for `seed`.
+///
+/// O(log 128) set lookup against the cached ring index — replaces the old
+/// per-chunk linear scan of all 128 ring chunks on the generation hot
+/// path (spec §5 rule 1). Neighbour queries check the 3×3 neighbourhood.
+#[must_use]
+pub fn stronghold_start_at(seed: i64, cx: i32, cz: i32) -> bool {
+    let cache = stronghold_ring_cache();
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_seed, _, index)) = &*guard
+        && *cached_seed == seed
+    {
+        return index.contains(&(cx, cz));
+    }
+    // Cold path: derive via the public ring (which also warms the cache).
+    stronghold_chunks(seed).contains(&(cx, cz))
 }
 
 fn stronghold_chunks_uncached(seed: i64) -> Vec<(i32, i32)> {
@@ -475,6 +842,239 @@ fn stronghold_chunks_uncached(seed: i64) -> Vec<(i32, i32)> {
         }
     }
     out
+}
+
+/// Internal start record carrying the grid region, so placement can
+/// reproduce per-region draws (template choice, transforms) exactly.
+#[derive(Debug, Clone)]
+struct CandidateStart {
+    start: StructureStart,
+    region_x: i32,
+    region_z: i32,
+}
+
+/// Pure start determination: does `kind` start at chunk `(chunk_x,
+/// chunk_z)` for `seed`, given the biome at the structure origin
+/// (chunk-independent, sampled by the caller)?
+///
+/// This is the *starts* layer (spec §3.1 step 1): a pure function of
+/// `(seed, kind, chunk coords, origin biome)` consuming only
+/// [`region_structure_chunk`] / frequency rolls / the stronghold ring.
+/// Reference resolution ([`structure_references_for_chunk`]) and block
+/// stamping ([`place_structures_in_chunk_with_templates`]) consume it;
+/// no placement decision is made anywhere else.
+#[must_use]
+pub fn structure_start_for_chunk(
+    kind: StructureKind,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    origin_biome: &str,
+) -> Option<StructureStart> {
+    candidate_for(kind, seed, chunk_x, chunk_z, origin_biome).map(|c| c.start)
+}
+
+fn candidate_for(
+    kind: StructureKind,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    origin_biome: &str,
+) -> Option<CandidateStart> {
+    let bare = origin_biome
+        .strip_prefix("minecraft:")
+        .unwrap_or(origin_biome);
+    let make = |kind: StructureKind, region_x: i32, region_z: i32| CandidateStart {
+        start: StructureStart {
+            kind,
+            chunk_x,
+            chunk_z,
+            bounds: start_bounds(kind, chunk_x, chunk_z),
+        },
+        region_x,
+        region_z,
+    };
+    match kind {
+        StructureKind::Stronghold => {
+            if stronghold_start_at(seed, chunk_x, chunk_z) {
+                Some(make(kind, chunk_x, chunk_z))
+            } else {
+                None
+            }
+        }
+        StructureKind::BuriedTreasure => {
+            if structure_biome_allowed(kind, bare) && treasure_roll_passes(seed, chunk_x, chunk_z) {
+                Some(make(kind, chunk_x, chunk_z))
+            } else {
+                None
+            }
+        }
+        StructureKind::Mineshaft | StructureKind::MineshaftMesa => {
+            // One spacing-1 roll; the mesa variant is the same shaft
+            // restyled when the origin biome is badlands family.
+            if !mineshaft_roll_passes(seed, chunk_x, chunk_z) {
+                return None;
+            }
+            let resolved = if is_badlands_bare(bare) {
+                StructureKind::MineshaftMesa
+            } else {
+                StructureKind::Mineshaft
+            };
+            if kind == StructureKind::MineshaftMesa && resolved != kind {
+                return None;
+            }
+            if kind == StructureKind::Mineshaft && resolved != kind {
+                return None;
+            }
+            Some(make(resolved, chunk_x, chunk_z))
+        }
+        _ => {
+            let (spacing, separation, salt, _) = placement_for(kind)?;
+            if !structure_biome_allowed(kind, bare) {
+                return None;
+            }
+            let (rx, rz) = (chunk_x.div_euclid(spacing), chunk_z.div_euclid(spacing));
+            if region_structure_chunk(seed, rx, rz, spacing, separation, salt) != (chunk_x, chunk_z)
+            {
+                return None;
+            }
+            if kind == StructureKind::PillagerOutpost {
+                let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
+                    seed,
+                    rx,
+                    rz,
+                    STRUCTURE_OUTPOST_FREQ_SALT,
+                ) as i64);
+                if rng.next_double() >= 0.2 {
+                    return None;
+                }
+            }
+            Some(make(kind, rx, rz))
+        }
+    }
+}
+
+/// All grid kinds whose starts are resolved by the references scan.
+const GRID_KINDS: &[StructureKind] = &[
+    StructureKind::RuinedPortal,
+    StructureKind::Village,
+    StructureKind::PillagerOutpost,
+    StructureKind::Shipwreck,
+    StructureKind::ShipwreckBeached,
+    StructureKind::OceanRuinWarm,
+    StructureKind::OceanRuinCold,
+    StructureKind::AbandonedCamp,
+    StructureKind::Igloo,
+    StructureKind::DesertPyramid,
+    StructureKind::JunglePyramid,
+    StructureKind::SwampHut,
+    StructureKind::OceanMonument,
+    StructureKind::WoodlandMansion,
+    StructureKind::TrailRuins,
+    StructureKind::TrialChambers,
+    StructureKind::AncientCity,
+];
+
+/// Reference resolution (spec §3.1 step 2) for chunk `(cx, cz)`: every
+/// start whose bounding box may touch this chunk. Grid starts are found
+/// by scanning the regions within each kind's reach (region radius 1 for
+/// every current set, since all spacings exceed the reach), checking the
+/// pure [`structure_start_for_chunk`] decision at each candidate chunk,
+/// plus the stronghold 3×3 ring neighbourhood and the chunk's own
+/// spacing-1 starts. `biome_at` is sampled only at candidate origins, so
+/// the result is generation-order independent.
+///
+/// Returns the starts and the number of candidate chunks examined
+/// (deterministic perf counter, spec §5: bounded by
+/// `9 × GRID_KINDS.len() + O(1)` regardless of world position).
+#[must_use]
+pub fn structure_starts_with_count(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+) -> (Vec<StructureStart>, usize) {
+    let (candidates, examined) = structure_candidates_with_count(seed, cx, cz, biome_at);
+    (candidates.into_iter().map(|c| c.start).collect(), examined)
+}
+
+/// Starts referencing chunk `(cx, cz)` (see
+/// [`structure_starts_with_count`]).
+#[must_use]
+pub fn structure_references_for_chunk(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+) -> Vec<StructureStart> {
+    structure_starts_with_count(seed, cx, cz, biome_at).0
+}
+
+fn structure_candidates_with_count(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+) -> (Vec<CandidateStart>, usize) {
+    let mut examined = 0usize;
+    let mut out: Vec<CandidateStart> = Vec::new();
+    for &kind in GRID_KINDS {
+        let Some((spacing, separation, salt, _)) = placement_for(kind) else {
+            continue;
+        };
+        let reach = structure_reach_chunks(kind);
+        let rx0 = cx.div_euclid(spacing);
+        let rz0 = cz.div_euclid(spacing);
+        // Region radius 1 suffices while reach < spacing; keep the scan
+        // bounded by the reach/spacing ratio for future large kinds.
+        let region_radius = reach.div_euclid(spacing) + 1;
+        for drx in -region_radius..=region_radius {
+            for drz in -region_radius..=region_radius {
+                let (rx, rz) = (rx0 + drx, rz0 + drz);
+                examined += 1;
+                let (scx, scz) = region_structure_chunk(seed, rx, rz, spacing, separation, salt);
+                if (scx - cx).abs() > reach || (scz - cz).abs() > reach {
+                    continue;
+                }
+                let biome = biome_at(scx * 16 + 8, scz * 16 + 8);
+                if let Some(candidate) = candidate_for(kind, seed, scx, scz, biome)
+                    && !out.iter().any(|c: &CandidateStart| {
+                        c.start.kind == candidate.start.kind
+                            && c.start.chunk_x == candidate.start.chunk_x
+                            && c.start.chunk_z == candidate.start.chunk_z
+                    })
+                {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    // Stronghold: 3×3 ring-index neighbourhood (portal room reach 1).
+    for dx in -1..=1i32 {
+        for dz in -1..=1i32 {
+            examined += 1;
+            if let Some(candidate) =
+                candidate_for(StructureKind::Stronghold, seed, cx + dx, cz + dz, "")
+            {
+                out.push(candidate);
+            }
+        }
+    }
+    // Spacing-1 kinds start only in their own chunk.
+    for kind in [
+        StructureKind::BuriedTreasure,
+        StructureKind::Mineshaft,
+        StructureKind::MineshaftMesa,
+    ] {
+        examined += 1;
+        let biome = biome_at(cx * 16 + 8, cz * 16 + 8);
+        if let Some(candidate) = candidate_for(kind, seed, cx, cz, biome)
+            && !out.iter().any(|c| c.start.kind == candidate.start.kind)
+        {
+            out.push(candidate);
+        }
+    }
+    (out, examined)
 }
 
 /// A structure template whose palette entries have been resolved to block state IDs.
@@ -703,6 +1303,54 @@ fn set_world(
     }
 }
 
+/// Terrain adaptation ("beardifier-lite", spec §3.1 step 4 applied at
+/// stamp time): flatten a foundation pad under a surface structure's
+/// footprint. For every footprint column inside chunk `(cx, cz)`:
+///
+/// - the two layers below `foundation_y` become `foundation` (never
+///   bedrock), blending the structure into slopes;
+/// - the three layers at/above `foundation_y` are cleared to air
+///   (never bedrock), so hills do not poke through floors.
+///
+/// `foundation_y` is the chunk-independent origin height, so every
+/// neighbouring chunk rebuilds the identical pad and clipping stays
+/// generation-order independent. Runs before the structure's own blocks
+/// are stamped. Bounded: O(footprint ∩ chunk × 5) writes.
+#[allow(clippy::too_many_arguments)]
+fn adapt_foundation(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    centre_wx: i32,
+    centre_wz: i32,
+    half_x: i32,
+    half_z: i32,
+    foundation_y: i32,
+    foundation: u16,
+    palette: &StructurePalette,
+) {
+    for wx in (centre_wx - half_x)..=(centre_wx + half_x) {
+        for wz in (centre_wz - half_z)..=(centre_wz + half_z) {
+            let (lx, lz) = (wx - cx * 16, wz - cz * 16);
+            if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+                continue;
+            }
+            for dy in -2i32..=2 {
+                let wy = foundation_y + dy;
+                if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&wy) {
+                    continue;
+                }
+                let cur = col.get_block(lx as usize, wy, lz as usize);
+                if cur == palette.bedrock {
+                    continue;
+                }
+                let block = if dy < 0 { foundation } else { palette.air };
+                col.set_block(lx as usize, wy, lz as usize, block);
+            }
+        }
+    }
+}
+
 /// Procedural desert pyramid: stepped sandstone mass (21 wide, 12 high)
 /// with chiseled accents, a south entrance tunnel, and a buried treasure
 /// chamber with four chests around a TNT block.
@@ -893,6 +1541,798 @@ fn build_swamp_hut(
     set_world(col, cx, cz, wx, base_y + 9, wz, palette.dark_oak_planks);
 }
 
+/// Procedural ruined portal fragment: a partial obsidian frame (5 wide,
+/// up to 4 high) with a 2×2 opening, crying-obsidian flecks, a lava pool
+/// beneath, rubble and one chest. Used when no ruined-portal template
+/// resolves; variant flavour (desert/jungle/…) is chosen by the caller
+/// through template preference and is not modelled in the fallback
+/// geometry beyond rubble material.
+#[allow(clippy::too_many_arguments)]
+fn build_ruined_portal(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    // Lava pool under the fragment.
+    for dx in -3..=3_i32 {
+        for dz in -2..=2_i32 {
+            set_world(col, cx, cz, wx + dx, base_y - 1, wz + dz, palette.lava);
+        }
+    }
+    // Back wall with opening; heights erode toward the ends.
+    for dx in -2..=2_i32 {
+        let top = 4 - dx.abs();
+        for dy in 0..top {
+            let opening = (-1..=0).contains(&dx) && (1..=2).contains(&dy);
+            if opening {
+                continue;
+            }
+            let block = if rng.next_float() < 0.12 {
+                palette.crying_obsidian
+            } else {
+                palette.obsidian
+            };
+            set_world(col, cx, cz, wx + dx, base_y + dy, wz - 2, block);
+        }
+    }
+    // Broken side stubs.
+    for dz in -1..=1_i32 {
+        set_world(col, cx, cz, wx - 2, base_y, wz + dz, palette.obsidian);
+        if dz <= 0 {
+            set_world(col, cx, cz, wx + 2, base_y, wz + dz, palette.obsidian);
+        }
+    }
+    set_world(col, cx, cz, wx + 3, base_y, wz + 1, palette.chest);
+    for (dx, dz) in [(3, -2), (-3, 1), (2, 3), (-2, 3)] {
+        set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.cobblestone);
+    }
+}
+
+/// Procedural shipwreck: a 13×5 oak hull, raised bow/stern, broken mast
+/// and one chest. The beached variant buries the hull two blocks deeper
+/// (caller passes a lowered `base_y`), shortens the mast and piles sand
+/// over the gunwales.
+#[allow(clippy::too_many_arguments)]
+fn build_shipwreck(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+    beached: bool,
+) {
+    let plank = |rng: &mut Xoroshiro128PlusPlus| {
+        if rng.next_float() < 0.25 {
+            palette.dark_oak_planks
+        } else {
+            palette.oak_planks
+        }
+    };
+    for dx in -6..=6_i32 {
+        let half_w = if dx.abs() >= 5 { 1 } else { 2 };
+        for dz in -half_w..=half_w {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, plank(rng));
+            if dz.abs() == half_w {
+                let rise = if dx.abs() >= 5 { 2 } else { 1 };
+                for dy in 1..=rise {
+                    set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, plank(rng));
+                }
+                if beached {
+                    set_world(col, cx, cz, wx + dx, base_y + 2, wz + dz, palette.sand);
+                }
+            }
+        }
+    }
+    // Stern castle.
+    for dx in -6..=-4_i32 {
+        for dz in -1..=1_i32 {
+            set_world(col, cx, cz, wx + dx, base_y + 2, wz + dz, plank(rng));
+        }
+    }
+    // Broken mast (beached wrecks lose the top section).
+    let mast_top = if beached { 2 } else { 5 };
+    for dy in 0..=mast_top {
+        set_world(col, cx, cz, wx + 1, base_y + dy, wz, palette.oak_log);
+    }
+    if !beached {
+        for dz in -1..=1_i32 {
+            set_world(col, cx, cz, wx + 1, base_y + 4, wz + dz, palette.oak_planks);
+        }
+    }
+    set_world(col, cx, cz, wx + 4, base_y + 1, wz, palette.chest);
+}
+
+/// Procedural ocean ruin: broken stone-brick walls (cold: cobble/mossy;
+/// warm: sand-dusted) around a chest. Heights/damage come from the
+/// caller-seeded `rng`, so chunk rebuilds are identical.
+#[allow(clippy::too_many_arguments)]
+fn build_ocean_ruin(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+    cold: bool,
+) {
+    let (wall_main, wall_alt, accent) = if cold {
+        (
+            palette.cobblestone,
+            palette.mossy_cobblestone,
+            palette.stone_bricks,
+        )
+    } else {
+        (palette.stone_bricks, palette.cobblestone, palette.sand)
+    };
+    for dx in -6..=6_i32 {
+        for dz in -5..=5_i32 {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.stone_bricks);
+        }
+    }
+    for dx in -6..=6_i32 {
+        for dz in -5..=5_i32 {
+            let edge = dx.abs() == 6 || dz.abs() == 5;
+            if !edge {
+                continue;
+            }
+            let height = 1 + (rng.next_int_bounded(3) as i32);
+            for dy in 1..=height {
+                let block = if rng.next_float() < 0.3 {
+                    wall_alt
+                } else if rng.next_float() < 0.15 {
+                    accent
+                } else {
+                    wall_main
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    // One taller broken corner tower.
+    for dx in 5..=6_i32 {
+        for dz in -5..=-4_i32 {
+            for dy in 1..=4 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, wall_main);
+            }
+        }
+    }
+    set_world(col, cx, cz, wx, base_y + 1, wz, palette.chest);
+}
+
+/// Procedural pillager outpost watchtower fallback (used when no
+/// watchtower template resolves): stone-brick tower, plank floors,
+/// stepped dark-oak roof and a chest.
+fn build_pillager_outpost(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    for dy in 0..10 {
+        for dx in -3..=3_i32 {
+            for dz in -3..=3_i32 {
+                let edge = dx.abs() == 3 || dz.abs() == 3;
+                if edge {
+                    set_world(
+                        col,
+                        cx,
+                        cz,
+                        wx + dx,
+                        base_y + dy,
+                        wz + dz,
+                        palette.stone_bricks,
+                    );
+                } else if dy == 0 || dy == 5 || dy == 9 {
+                    set_world(
+                        col,
+                        cx,
+                        cz,
+                        wx + dx,
+                        base_y + dy,
+                        wz + dz,
+                        palette.oak_planks,
+                    );
+                }
+            }
+        }
+    }
+    for (dy, half) in [(10, 3), (11, 2), (12, 1)] {
+        for dx in -half..=half {
+            for dz in -half..=half {
+                set_world(
+                    col,
+                    cx,
+                    cz,
+                    wx + dx,
+                    base_y + dy,
+                    wz + dz,
+                    palette.dark_oak_planks,
+                );
+            }
+        }
+    }
+    // Door gap in the south wall, cage nook and loot chests.
+    for dy in 1..=2 {
+        set_world(col, cx, cz, wx, base_y + dy, wz + 3, palette.air);
+    }
+    set_world(col, cx, cz, wx - 2, base_y + 6, wz - 2, palette.chest);
+    set_world(col, cx, cz, wx + 2, base_y + 1, wz + 2, palette.chest);
+}
+
+/// One building slot of a jigsaw-lite village assembly: offset from the
+/// village origin plus the deterministic template/transform draws.
+#[derive(Debug, Clone, Copy)]
+struct VillageBuilding {
+    offset_x: i32,
+    offset_z: i32,
+    template_draw: u64,
+    rotation: u32,
+    mirror: u32,
+}
+
+/// Deterministic village layout (jigsaw-lite, spec §7 agent-1 scope
+/// note): a well at the origin street crossing plus 3–5 buildings in
+/// fixed slots flanking two streets. Slot subset and per-building draws
+/// come from a dedicated salt stream, so adding slots never disturbs
+/// placement/template-choice streams elsewhere.
+fn village_layout(seed: i64, rx: i32, rz: i32) -> Vec<VillageBuilding> {
+    const SLOTS: [(i32, i32); 6] = [
+        (-18, -10),
+        (-18, 10),
+        (18, -10),
+        (18, 10),
+        (0, -22),
+        (0, 22),
+    ];
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(
+            region_seed(seed, rx, rz, STRUCTURE_VILLAGE_ASSEMBLY_SALT) as i64
+        );
+    let mut order: Vec<(i32, i32)> = SLOTS.to_vec();
+    // Fisher–Yates with the layout stream.
+    for i in (1..order.len()).rev() {
+        let j = rng.next_int_bounded((i + 1) as u32) as usize;
+        order.swap(i, j);
+    }
+    let extras = 2 + rng.next_int_bounded(3) as usize; // 2..=4 of 6 slots
+    let mut buildings = vec![VillageBuilding {
+        offset_x: 0,
+        offset_z: 0,
+        template_draw: rng.next_long(),
+        rotation: rng.next_int_bounded(4),
+        mirror: rng.next_int_bounded(3),
+    }];
+    for &(ox, oz) in order.iter().take(extras) {
+        buildings.push(VillageBuilding {
+            offset_x: ox,
+            offset_z: oz,
+            template_draw: rng.next_long(),
+            rotation: rng.next_int_bounded(4),
+            mirror: rng.next_int_bounded(3),
+        });
+    }
+    buildings
+}
+
+/// Public layout probe: building offsets (blocks from the village
+/// origin) for the village starting in region `(rx, rz)`. Always ≥3
+/// buildings (origin house + at least two street houses).
+#[must_use]
+pub fn village_building_offsets(seed: i64, rx: i32, rz: i32) -> Vec<(i32, i32)> {
+    village_layout(seed, rx, rz)
+        .iter()
+        .map(|b| (b.offset_x, b.offset_z))
+        .collect()
+}
+
+/// Village well: cobble ring, corner posts and a plank cap at the origin.
+fn build_village_well(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    for dx in -1..=1_i32 {
+        for dz in -1..=1_i32 {
+            if dx == 0 && dz == 0 {
+                set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.air);
+                continue;
+            }
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.cobblestone);
+        }
+    }
+    for (dx, dz) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+        for dy in 1..=2 {
+            set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.oak_log);
+        }
+    }
+    for dx in -1..=1_i32 {
+        set_world(col, cx, cz, wx + dx, base_y + 3, wz, palette.oak_planks);
+        set_world(col, cx, cz, wx, base_y + 3, wz + dx, palette.oak_planks);
+    }
+}
+
+/// One code-built village house (9×7): plank floor, walled shell with a
+/// door facing the village centre, stepped roof, and a crafting table
+/// (furnace in alternate houses) so houses are probeable in tests.
+/// Materials follow the village folder.
+#[allow(clippy::too_many_arguments)]
+fn build_village_house(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    folder: &str,
+    door_toward_origin: (i32, i32),
+    with_furnace: bool,
+) {
+    let (wall, roof, log) = match folder {
+        "desert" => (palette.sandstone, palette.sandstone, palette.oak_log),
+        "snowy" => (palette.spruce_log, palette.snow_block, palette.spruce_log),
+        "taiga" => (
+            palette.spruce_log,
+            palette.dark_oak_planks,
+            palette.spruce_log,
+        ),
+        "savanna" => (palette.oak_planks, palette.dark_oak_planks, palette.oak_log),
+        _ => (palette.oak_planks, palette.dark_oak_planks, palette.oak_log),
+    };
+    let (hx, hz) = (4_i32, 3_i32);
+    for dx in -hx..=hx {
+        for dz in -hz..=hz {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.oak_planks);
+        }
+    }
+    for dy in 1..=3 {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                let edge = dx.abs() == hx || dz.abs() == hz;
+                if !edge {
+                    continue;
+                }
+                let corner = dx.abs() == hx && dz.abs() == hz;
+                // Door wall faces the village centre: the wall whose
+                // offset has the same sign as the toward-origin vector,
+                // at its centre column.
+                let on_door_wall =
+                    door_toward_origin.0.signum() * dx + door_toward_origin.1.signum() * dz > 0
+                        && (if door_toward_origin.0 != 0 {
+                            dz == 0
+                        } else {
+                            dx == 0
+                        });
+                let door = on_door_wall && dy <= 2;
+                let window = dy == 2 && !corner && !door && (dx == 0 || dz == 0);
+                if door {
+                    continue;
+                }
+                let block = if window {
+                    palette.glass
+                } else if corner {
+                    log
+                } else {
+                    wall
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    for (dy, (ix, iz)) in [(4, (hx + 1, hz + 1)), (5, (hx, hz)), (6, (hx - 2, hz - 1))] {
+        for dx in -ix..=ix {
+            for dz in -iz..=iz {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, roof);
+            }
+        }
+    }
+    set_world(
+        col,
+        cx,
+        cz,
+        wx - hx + 1,
+        base_y + 1,
+        wz - hz + 1,
+        palette.crafting_table,
+    );
+    if with_furnace {
+        set_world(
+            col,
+            cx,
+            cz,
+            wx + hx - 1,
+            base_y + 1,
+            wz - hz + 1,
+            palette.furnace,
+        );
+    }
+    set_world(
+        col,
+        cx,
+        cz,
+        wx + hx - 1,
+        base_y + 1,
+        wz + hz - 1,
+        palette.chest,
+    );
+}
+
+/// Procedural woodland mansion shell: two-floor dark-oak/stone-brick
+/// hall (33×25) with partitioned rooms, glass windows, loot chests and
+/// a crafting table. Vanilla-scale jigsaw assembly is out of scope; this
+/// is the bounded shell+loot increment (spec §1 nice-to-have).
+fn build_woodland_mansion(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    let (hx, hz) = (16_i32, 12_i32);
+    // Carve interior, then floors.
+    for dy in 1..=9 {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dx in -hx..=hx {
+        for dz in -hz..=hz {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y,
+                wz + dz,
+                palette.dark_oak_planks,
+            );
+            if !(dx == 2 && dz == 2) {
+                // Ladder hole in the mid floor.
+                set_world(
+                    col,
+                    cx,
+                    cz,
+                    wx + dx,
+                    base_y + 5,
+                    wz + dz,
+                    palette.dark_oak_planks,
+                );
+            }
+        }
+    }
+    // Perimeter walls with corner logs and window bands.
+    for dy in 1..=9 {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                let edge = dx.abs() == hx || dz.abs() == hz;
+                if !edge {
+                    continue;
+                }
+                let corner = dx.abs() == hx && dz.abs() == hz;
+                let door = dz == hz && (-1..=0).contains(&dx) && dy <= 2;
+                if door {
+                    continue;
+                }
+                let window = (dy == 3 || dy == 7) && !corner && (dx % 8 == 0 || dz % 8 == 0);
+                let block = if window {
+                    palette.glass
+                } else if corner {
+                    palette.dark_oak_log
+                } else if dy % 5 == 0 {
+                    palette.stone_bricks
+                } else {
+                    palette.dark_oak_planks
+                };
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+            }
+        }
+    }
+    // Interior partitions with door gaps (ground and upper floor).
+    for dy in [1_i32, 6] {
+        for dz in -hz..=hz {
+            if dz == 0 {
+                continue;
+            }
+            set_world(
+                col,
+                cx,
+                cz,
+                wx,
+                base_y + dy,
+                wz + dz,
+                palette.dark_oak_planks,
+            );
+            set_world(
+                col,
+                cx,
+                cz,
+                wx,
+                base_y + dy + 1,
+                wz + dz,
+                palette.dark_oak_planks,
+            );
+        }
+        for dx in -hx..=hx {
+            if dx == 0 {
+                continue;
+            }
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + dy,
+                wz,
+                palette.dark_oak_planks,
+            );
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + dy + 1,
+                wz,
+                palette.dark_oak_planks,
+            );
+        }
+    }
+    // Stepped roof.
+    for (dy, (ix, iz)) in [
+        (10, (hx + 1, hz + 1)),
+        (11, (hx - 2, hz - 1)),
+        (12, (hx - 5, hz - 3)),
+    ] {
+        for dx in -ix..=ix {
+            for dz in -iz..=iz {
+                set_world(
+                    col,
+                    cx,
+                    cz,
+                    wx + dx,
+                    base_y + dy,
+                    wz + dz,
+                    palette.dark_oak_planks,
+                );
+            }
+        }
+    }
+    for (dx, dz) in [(-12, -8), (12, -8), (-12, 8), (12, 8)] {
+        set_world(col, cx, cz, wx + dx, base_y + 1, wz + dz, palette.chest);
+    }
+    set_world(
+        col,
+        cx,
+        cz,
+        wx - 8,
+        base_y + 6,
+        wz + 8,
+        palette.crafting_table,
+    );
+}
+
+/// Procedural trail ruins: a partially buried stone-brick tower ruin
+/// (19×15) — walls rise from below grade, erode with height, and the
+/// floor holds rubble and one chest.
+#[allow(clippy::too_many_arguments)]
+fn build_trail_ruins(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let (hx, hz) = (9_i32, 7_i32);
+    for dx in -hx..=hx {
+        for dz in -hz..=hz {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.cobblestone);
+            set_world(col, cx, cz, wx + dx, base_y + 1, wz + dz, palette.air);
+            if dx.abs() == hx || dz.abs() == hz {
+                let height = 3 + (rng.next_int_bounded(4) as i32);
+                for dy in 1..=height {
+                    let block = if rng.next_float() < 0.35 {
+                        palette.mossy_cobblestone
+                    } else {
+                        palette.stone_bricks
+                    };
+                    set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+                }
+            }
+        }
+    }
+    for (dx, dz) in [(3, 2), (-4, -1), (0, 5)] {
+        set_world(
+            col,
+            cx,
+            cz,
+            wx + dx,
+            base_y + 1,
+            wz + dz,
+            palette.cobblestone,
+        );
+    }
+    set_world(col, cx, cz, wx, base_y + 1, wz, palette.chest);
+}
+
+/// Procedural trial-chamber shell: buried stone-brick hall (33×25×7)
+/// with pillars, spawner blocks (stand-ins until a `trial_spawner`
+/// palette state exists), vault gold accents and chests. Carved out of
+/// the rock like the stronghold portal room.
+fn build_trial_chambers(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+) {
+    let (hx, hz) = (16_i32, 12_i32);
+    for dy in 0..=6 {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    // South corridor stub.
+    for dz in 13..=18 {
+        for dx in -1..=1 {
+            for dy in 0..=3 {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dx in -hx..=hx {
+        for dz in -hz..=hz {
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, palette.stone_bricks);
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + 6,
+                wz + dz,
+                palette.stone_bricks,
+            );
+            let edge = dx.abs() == hx || dz.abs() == hz;
+            if edge {
+                for dy in 1..=5 {
+                    if dz == hz && dx == 0 && dy <= 2 {
+                        continue;
+                    }
+                    set_world(
+                        col,
+                        cx,
+                        cz,
+                        wx + dx,
+                        base_y + dy,
+                        wz + dz,
+                        palette.stone_bricks,
+                    );
+                }
+            }
+        }
+    }
+    for (dx, dz) in [(-8, -6), (8, -6), (-8, 6), (8, 6), (-8, 0), (8, 0)] {
+        for dy in 1..=5 {
+            set_world(
+                col,
+                cx,
+                cz,
+                wx + dx,
+                base_y + dy,
+                wz + dz,
+                palette.cobblestone,
+            );
+        }
+    }
+    set_world(col, cx, cz, wx, base_y + 1, wz, palette.spawner);
+    set_world(col, cx, cz, wx - 8, base_y + 1, wz, palette.spawner);
+    set_world(col, cx, cz, wx + 8, base_y + 1, wz, palette.spawner);
+    for (dx, dz) in [(-14, -10), (14, -10), (-14, 10), (14, 10)] {
+        set_world(
+            col,
+            cx,
+            cz,
+            wx + dx,
+            base_y + 1,
+            wz + dz,
+            palette.gold_block,
+        );
+    }
+    set_world(col, cx, cz, wx - 4, base_y + 1, wz - 10, palette.chest);
+    set_world(col, cx, cz, wx + 4, base_y + 1, wz + 10, palette.chest);
+}
+
+/// Procedural ancient-city shell: deep sculk-floored hall (41×33×8) with
+/// deepslate/stone-brick walls, sculk accents in lieu of sensor/shrieker
+/// states (none exist in the worldgen palette yet), a spawner and two
+/// chests.
+#[allow(clippy::too_many_arguments)]
+fn build_ancient_city(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    base_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let (hx, hz) = (20_i32, 16_i32);
+    for dy in 0..=7 {
+        for dx in -hx..=hx {
+            for dz in -hz..=hz {
+                set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, palette.air);
+            }
+        }
+    }
+    for dx in -hx..=hx {
+        for dz in -hz..=hz {
+            let floor = if rng.next_float() < 0.25 {
+                palette.sculk
+            } else {
+                palette.deepslate
+            };
+            set_world(col, cx, cz, wx + dx, base_y, wz + dz, floor);
+            set_world(col, cx, cz, wx + dx, base_y + 7, wz + dz, palette.deepslate);
+            let edge = dx.abs() == hx || dz.abs() == hz;
+            if edge {
+                for dy in 1..=6 {
+                    if dz == hz && (-1..=0).contains(&dx) && dy <= 2 {
+                        continue;
+                    }
+                    let block = if rng.next_float() < 0.2 {
+                        palette.sculk
+                    } else {
+                        palette.deepslate
+                    };
+                    set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+                }
+            }
+        }
+    }
+    // Pillars with sculk caps.
+    for (dx, dz) in [(-12, -9), (12, -9), (-12, 9), (12, 9), (0, -9), (0, 9)] {
+        for dy in 1..=6 {
+            let block = if dy == 6 {
+                palette.sculk
+            } else {
+                palette.stone_bricks
+            };
+            set_world(col, cx, cz, wx + dx, base_y + dy, wz + dz, block);
+        }
+    }
+    set_world(col, cx, cz, wx, base_y + 1, wz, palette.spawner);
+    set_world(col, cx, cz, wx, base_y + 1, wz - 1, palette.sculk);
+    set_world(col, cx, cz, wx - 15, base_y + 1, wz + 12, palette.chest);
+    set_world(col, cx, cz, wx + 15, base_y + 1, wz - 12, palette.chest);
+}
+
 /// Salt for the mineshaft frequency roll (spacing-1 set).
 const STRUCTURE_MINESHAFT_SALT: u64 = 0x5354_5255_4354_0006;
 
@@ -919,10 +2359,11 @@ fn carve_mineshaft_cell(
 /// Procedural mineshaft: a 3-wide, 3-high main corridor with oak support
 /// pillars and beams every five blocks, two side branches, and an
 /// occasional chest at a branch end. Rails and fences are not modelled.
-/// Tunnels carve through any non-bedrock block, clipped to the generating
-/// chunk like template stamps; a shaft whose origin is in this chunk does
-/// not deterministically continue into neighbours (documented
-/// approximation — vanilla shafts are generated per-region).
+/// The mesa variant swaps oak supports for spruce and adds orange
+/// terracotta beams. Tunnels carve through any non-bedrock block, clipped
+/// to the generating chunk like template stamps; a shaft whose origin is
+/// in this chunk does not deterministically continue into neighbours
+/// (documented approximation — vanilla shafts are generated per-region).
 #[allow(clippy::too_many_arguments)]
 fn build_mineshaft(
     col: &mut ChunkColumn,
@@ -933,7 +2374,13 @@ fn build_mineshaft(
     wz: i32,
     palette: &StructurePalette,
     rng: &mut Xoroshiro128PlusPlus,
+    mesa: bool,
 ) {
+    let (support_log, beam) = if mesa {
+        (palette.spruce_log, palette.orange_terracotta)
+    } else {
+        (palette.oak_log, palette.oak_planks)
+    };
     let along_x = rng.next_float() < 0.5;
     let at = |along: i32, perp: i32| {
         if along_x {
@@ -954,12 +2401,12 @@ fn build_mineshaft(
         for side in [-1, 1] {
             let (x, z) = at(t, side);
             for dy in 0..3 {
-                set_world(col, cx, cz, x, base_y + dy, z, palette.oak_log);
+                set_world(col, cx, cz, x, base_y + dy, z, support_log);
             }
         }
         for p in -1..=1 {
             let (x, z) = at(t, p);
-            set_world(col, cx, cz, x, base_y + 2, z, palette.oak_planks);
+            set_world(col, cx, cz, x, base_y + 2, z, beam);
         }
     }
     for _ in 0..2 {
@@ -1289,18 +2736,20 @@ fn build_stronghold_portal_room(
 /// Places structures in chunk `(cx, cz)`, using datapack templates and
 /// procedural builders.
 ///
-/// Each entry of `PLACEMENT_SETS` is evaluated on its own vanilla
-/// random-spread grid (`spacing`/`separation`/`salt`): the candidate chunk
-/// for every neighbouring region is computed, and a structure is placed only
-/// when the candidate lies in or next to this chunk, the biome at the origin
-/// passes the kind's gate, and a matching template exists. Kinds without a
-/// whole-structure template place nothing — there is no placeholder
-/// geometry. `PROCEDURAL_SETS` (desert/jungle pyramids, swamp huts) are
-/// built block by block instead, buried treasures use their spacing-1
-/// frequency set, mineshafts a per-chunk roll, and strongholds get a
-/// procedural portal room at each of the 128 ring-start chunks. Origin biome and
-/// origin height both come from chunk-independent samplers, so a structure
-/// spilling across a chunk border uses one decision and one base Y.
+/// Decision layer: [`structure_candidates_with_count`] resolves the
+/// chunk's structure *references* (starts whose bounding box touches this
+/// chunk) from the pure [`structure_start_for_chunk`] determination —
+/// per-kind random-spread grids, spacing-1 frequency rolls, and the
+/// stronghold ring index. This function only *stamps* the referenced
+/// starts: templates from the resolved datapack when available, the
+/// code-built procedural builders otherwise (pyramids, swamp hut,
+/// monument, mansion, trail ruins, trial chambers, ancient city,
+/// village assembly, ruined portal / shipwreck / ocean-ruin fallbacks).
+/// Origin biome and origin height both come from chunk-independent
+/// samplers, so a structure spilling across a chunk border uses one
+/// decision and one base Y in every chunk that rebuilds it, and the
+/// rebuild window is the start's own bounding-box reach
+/// ([`structure_reach_chunks`]) rather than a fixed ±1/±2 scan.
 #[allow(clippy::too_many_arguments)]
 pub fn place_structures_in_chunk_with_templates(
     seed: i64,
@@ -1312,195 +2761,306 @@ pub fn place_structures_in_chunk_with_templates(
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
 ) {
-    // Buried treasure (spacing-1 set, frequency 0.01, locate offset [9,0,9]):
-    // a chest buried two blocks under a sand patch on beach/stony shores.
-    {
-        let wx = cx * 16 + 9;
-        let wz = cz * 16 + 9;
-        let biome_name = biome_at(wx, wz);
-        let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
-        if structure_biome_allowed(StructureKind::BuriedTreasure, bare) {
+    let (candidates, _examined) = structure_candidates_with_count(seed, cx, cz, biome_at);
+    for candidate in &candidates {
+        place_candidate(
+            seed, cx, cz, col, biome_at, height_at, palette, templates, candidate,
+        );
+    }
+}
+
+/// Stamps one referenced start, clipped to chunk `(cx, cz)`.
+#[allow(clippy::too_many_arguments)]
+fn place_candidate(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+    height_at: &dyn Fn(i32, i32) -> i32,
+    palette: &StructurePalette,
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    candidate: &CandidateStart,
+) {
+    let start = &candidate.start;
+    let (scx, scz) = (start.chunk_x, start.chunk_z);
+    let wx = scx * 16 + 8;
+    let wz = scz * 16 + 8;
+    let (rx, rz) = (candidate.region_x, candidate.region_z);
+    let surface_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+    let transform_rng =
+        |salt: u64| Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, salt) as i64);
+    match start.kind {
+        StructureKind::BuriedTreasure => {
+            // Spacing-1 set, locate offset [9,0,9] in the start chunk:
+            // chest two blocks under a sand patch.
+            let (tx, tz) = (cx * 16 + 9, cz * 16 + 9);
+            let sy = height_at(tx, tz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    if dx * dx + dz * dz <= 4 {
+                        set_world(col, cx, cz, tx + dx, sy, tz + dz, palette.sand);
+                    }
+                }
+            }
+            set_world(col, cx, cz, tx, sy - 2, tz, palette.chest);
+        }
+        StructureKind::Mineshaft | StructureKind::MineshaftMesa => {
+            // Reproduce the start roll's stream position, then draw the
+            // shaft depth exactly as before this refactor.
             let mut rng =
                 Xoroshiro128PlusPlus::from_seed(
-                    region_seed(seed, cx, cz, STRUCTURE_TREASURE_SALT) as i64
+                    region_seed(seed, cx, cz, STRUCTURE_MINESHAFT_SALT) as i64,
                 );
-            if rng.next_double() < 0.01 {
-                let sy = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
-                for dx in -2i32..=2 {
-                    for dz in -2i32..=2 {
-                        if dx * dx + dz * dz <= 4 {
-                            set_world(col, cx, cz, wx + dx, sy, wz + dz, palette.sand);
-                        }
-                    }
-                }
-                set_world(col, cx, cz, wx, sy - 2, wz, palette.chest);
-            }
-        }
-    }
-    // Mineshafts (spacing-1 set, frequency 0.004, approximated as a
-    // per-chunk Bernoulli roll).
-    {
-        let mut rng =
-            Xoroshiro128PlusPlus::from_seed(
-                region_seed(seed, cx, cz, STRUCTURE_MINESHAFT_SALT) as i64
-            );
-        if rng.next_double() < 0.004 {
-            let wx = cx * 16 + 8;
-            let wz = cz * 16 + 8;
-            let top = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
-            let base_y = (top - 10 - rng.next_int_bounded(16) as i32)
+            let _ = rng.next_double();
+            let base_y = (surface_y - 10 - rng.next_int_bounded(16) as i32)
                 .clamp(MIN_WORLD_Y + 3, MAX_WORLD_Y_MINUS_1 - 3);
-            build_mineshaft(col, cx, cz, wx, base_y, wz, palette, &mut rng);
+            build_mineshaft(
+                col,
+                cx,
+                cz,
+                wx,
+                base_y,
+                wz,
+                palette,
+                &mut rng,
+                start.kind == StructureKind::MineshaftMesa,
+            );
         }
-    }
-    // Stronghold portal rooms at the 128 ring-start chunks (see
-    // `stronghold_chunks`). Neighbouring chunks rebuild the same room
-    // from the ring chunk's centre so border spill is clipped
-    // consistently; the chamber sits below the surface sampler height.
-    for &(scx, scz) in &stronghold_chunks(seed) {
-        if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
-            continue;
+        StructureKind::Stronghold => {
+            let base_y = (surface_y - 24).clamp(MIN_WORLD_Y + 4, MAX_WORLD_Y_MINUS_1 - 7);
+            build_stronghold_portal_room(col, cx, cz, wx, base_y, wz, palette);
         }
-        let wx = scx * 16 + 8;
-        let wz = scz * 16 + 8;
-        let surface = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
-        let base_y = (surface - 24).clamp(MIN_WORLD_Y + 4, MAX_WORLD_Y_MINUS_1 - 7);
-        build_stronghold_portal_room(col, cx, cz, wx, base_y, wz, palette);
-    }
-    for set in PLACEMENT_SETS {
-        let rx0 = cx.div_euclid(set.spacing);
-        let rz0 = cz.div_euclid(set.spacing);
-        for drx in -1..=1 {
-            for drz in -1..=1 {
-                let (rx, rz) = (rx0 + drx, rz0 + drz);
-                let (scx, scz) =
-                    region_structure_chunk(seed, rx, rz, set.spacing, set.separation, set.salt);
-                if (scx - cx).abs() > 1 || (scz - cz).abs() > 1 {
-                    continue;
-                }
-                let wx = scx * 16 + 8;
-                let wz = scz * 16 + 8;
-                // Biome gate/template choice use the ORIGIN biome (sampled
-                // chunk-independently), never the generating chunk's clamped
-                // column, so neighbouring chunks make the same decision for
-                // a structure that spills across their border.
-                let biome_name = biome_at(wx, wz);
-                let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
-                if !structure_biome_allowed(set.kind, bare) {
-                    continue;
-                }
-                if set.kind == StructureKind::PillagerOutpost {
-                    // legacy_type_1 frequency ≈ 0.2, approximated as a
-                    // per-candidate Bernoulli roll.
-                    let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
-                        seed,
-                        rx,
-                        rz,
-                        STRUCTURE_OUTPOST_FREQ_SALT,
-                    ) as i64);
-                    if rng.next_double() >= 0.2 {
-                        continue;
-                    }
-                }
-                let Some(template) =
-                    template_for_kind(templates, set.kind, biome_name, seed, rx, rz)
-                else {
-                    continue;
-                };
+        StructureKind::Village => {
+            place_village(
+                seed, cx, cz, col, biome_at, wx, surface_y, wz, palette, templates, rx, rz,
+            );
+        }
+        StructureKind::Igloo => {
+            let biome_name = biome_at(wx, wz);
+            if let Some(template) =
+                template_for_kind(templates, StructureKind::Igloo, biome_name, seed, rx, rz)
+                && let (Some(middle), Some(top)) =
+                    (templates.get("igloo/middle"), templates.get("igloo/top"))
+            {
                 let (rotation, mirror) = structure_transform_at(seed, rx, rz);
-                let origin_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
-                if set.kind == StructureKind::Igloo {
-                    // Igloos are three stacked templates sharing one
-                    // transform; place all three or nothing.
-                    if let (Some(middle), Some(top)) =
-                        (templates.get("igloo/middle"), templates.get("igloo/top"))
-                    {
-                        place_template_clipped(
-                            col,
-                            cx,
-                            cz,
-                            [wx, origin_y, wz],
-                            template,
-                            rotation,
-                            mirror,
-                        );
-                        let mid_y = origin_y + template.size[1];
-                        place_template_clipped(
-                            col,
-                            cx,
-                            cz,
-                            [wx, mid_y, wz],
-                            middle,
-                            rotation,
-                            mirror,
-                        );
-                        let top_y = mid_y + middle.size[1];
-                        place_template_clipped(col, cx, cz, [wx, top_y, wz], top, rotation, mirror);
-                    }
-                    continue;
-                }
-                place_template_clipped(col, cx, cz, [wx, origin_y, wz], template, rotation, mirror);
+                place_template_clipped(
+                    col,
+                    cx,
+                    cz,
+                    [wx, surface_y, wz],
+                    template,
+                    rotation,
+                    mirror,
+                );
+                let mid_y = surface_y + template.size[1];
+                place_template_clipped(col, cx, cz, [wx, mid_y, wz], middle, rotation, mirror);
+                let top_y = mid_y + middle.size[1];
+                place_template_clipped(col, cx, cz, [wx, top_y, wz], top, rotation, mirror);
             }
+        }
+        StructureKind::DesertPyramid => {
+            build_desert_pyramid(col, cx, cz, wx, surface_y, wz, palette);
+        }
+        StructureKind::JunglePyramid => {
+            let mut rng = transform_rng(STRUCTURE_TRANSFORM_SALT);
+            build_jungle_pyramid(col, cx, cz, wx, surface_y, wz, palette, &mut rng);
+        }
+        StructureKind::SwampHut => {
+            build_swamp_hut(col, cx, cz, wx, surface_y, wz, palette);
+        }
+        StructureKind::OceanMonument => {
+            build_ocean_monument(col, cx, cz, wx, surface_y, wz, palette);
+        }
+        StructureKind::WoodlandMansion => {
+            adapt_foundation(
+                col,
+                cx,
+                cz,
+                wx,
+                wz,
+                17,
+                13,
+                surface_y,
+                palette.cobblestone,
+                palette,
+            );
+            build_woodland_mansion(col, cx, cz, wx, surface_y, wz, palette);
+        }
+        StructureKind::TrailRuins => {
+            let mut rng = transform_rng(STRUCTURE_TRANSFORM_SALT);
+            build_trail_ruins(col, cx, cz, wx, surface_y - 4, wz, palette, &mut rng);
+        }
+        StructureKind::TrialChambers => {
+            let base_y = (surface_y - 20).clamp(MIN_WORLD_Y + 4, MAX_WORLD_Y_MINUS_1 - 8);
+            build_trial_chambers(col, cx, cz, wx, base_y, wz, palette);
+        }
+        StructureKind::AncientCity => {
+            let base_y = (surface_y - 48).clamp(MIN_WORLD_Y + 4, MAX_WORLD_Y_MINUS_1 - 10);
+            let mut rng = transform_rng(STRUCTURE_TRANSFORM_SALT);
+            build_ancient_city(col, cx, cz, wx, base_y, wz, palette, &mut rng);
+        }
+        // Template-first kinds with procedural fallbacks (and the
+        // template-only abandoned camp).
+        StructureKind::RuinedPortal
+        | StructureKind::PillagerOutpost
+        | StructureKind::Shipwreck
+        | StructureKind::ShipwreckBeached
+        | StructureKind::OceanRuin
+        | StructureKind::OceanRuinWarm
+        | StructureKind::OceanRuinCold
+        | StructureKind::AbandonedCamp => {
+            place_template_kind(
+                seed, cx, cz, col, biome_at, wx, surface_y, wz, palette, templates, rx, rz,
+                start.kind,
+            );
         }
     }
-    for set in PROCEDURAL_SETS {
-        let rx0 = cx.div_euclid(set.spacing);
-        let rz0 = cz.div_euclid(set.spacing);
-        // Ocean monuments span 57 blocks, so chunks up to two away from
-        // the candidate chunk must rebuild (and clip) their share.
-        let reach = if set.kind == StructureKind::OceanMonument {
-            2
-        } else {
-            1
-        };
-        for drx in -1..=1 {
-            for drz in -1..=1 {
-                let (rx, rz) = (rx0 + drx, rz0 + drz);
-                let (scx, scz) =
-                    region_structure_chunk(seed, rx, rz, set.spacing, set.separation, set.salt);
-                if (scx - cx).abs() > reach || (scz - cz).abs() > reach {
-                    continue;
-                }
-                let wx = scx * 16 + 8;
-                let wz = scz * 16 + 8;
-                let biome_name = biome_at(wx, wz);
-                let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
-                if !structure_biome_allowed(set.kind, bare) {
-                    continue;
-                }
-                let origin_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
-                match set.kind {
-                    StructureKind::DesertPyramid => {
-                        build_desert_pyramid(col, cx, cz, wx, origin_y, wz, palette)
-                    }
-                    StructureKind::JunglePyramid => {
-                        let mut rng = Xoroshiro128PlusPlus::from_seed(region_seed(
-                            seed,
-                            rx,
-                            rz,
-                            STRUCTURE_TRANSFORM_SALT,
-                        )
-                            as i64);
-                        build_jungle_pyramid(col, cx, cz, wx, origin_y, wz, palette, &mut rng)
-                    }
-                    StructureKind::SwampHut => {
-                        build_swamp_hut(col, cx, cz, wx, origin_y, wz, palette)
-                    }
-                    StructureKind::OceanMonument => {
-                        build_ocean_monument(col, cx, cz, wx, origin_y, wz, palette)
-                    }
-                    _ => {}
-                }
-            }
+}
+
+/// Stamps a village referenced at origin `(wx, wz)`: terrain-adapted
+/// foundation, central well, then the multi-building assembly — either
+/// house templates along the streets (jigsaw-lite) when the variant's
+/// templates resolve, or code-built houses otherwise.
+#[allow(clippy::too_many_arguments)]
+fn place_village(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+    wx: i32,
+    origin_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    rx: i32,
+    rz: i32,
+) {
+    let biome_name = biome_at(wx, wz);
+    let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+    let Some(folder) = village_folder(bare) else {
+        return;
+    };
+    adapt_foundation(
+        col,
+        cx,
+        cz,
+        wx,
+        wz,
+        30,
+        30,
+        origin_y,
+        palette.cobblestone,
+        palette,
+    );
+    build_village_well(col, cx, cz, wx, origin_y, wz, palette);
+    let layout = village_layout(seed, rx, rz);
+    let house_keys = village_house_template_keys(templates, bare);
+    if house_keys.is_empty() {
+        for (index, building) in layout.iter().enumerate() {
+            let door_toward_origin = if building.offset_x == 0 && building.offset_z == 0 {
+                (0, 1)
+            } else if building.offset_x.abs() >= building.offset_z.abs() {
+                (-building.offset_x.signum(), 0)
+            } else {
+                (0, -building.offset_z.signum())
+            };
+            build_village_house(
+                col,
+                cx,
+                cz,
+                wx + building.offset_x,
+                origin_y,
+                wz + building.offset_z,
+                palette,
+                folder,
+                door_toward_origin,
+                index % 2 == 1,
+            );
         }
+        return;
+    }
+    for building in &layout {
+        let key = house_keys[(building.template_draw % house_keys.len() as u64) as usize];
+        let Some(template) = templates.get(key.as_str()) else {
+            continue;
+        };
+        let rotation = Rotation::ALL[(building.rotation % 4) as usize];
+        let mirror = Mirror::ALL[(building.mirror % 3) as usize];
+        place_template_clipped(
+            col,
+            cx,
+            cz,
+            [wx + building.offset_x, origin_y, wz + building.offset_z],
+            template,
+            rotation,
+            mirror,
+        );
+    }
+}
+
+/// Stamps a template-first kind, falling back to its procedural builder
+/// when no template resolves. `AbandonedCamp` is template-only.
+#[allow(clippy::too_many_arguments)]
+fn place_template_kind(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+    wx: i32,
+    origin_y: i32,
+    wz: i32,
+    palette: &StructurePalette,
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    rx: i32,
+    rz: i32,
+    kind: StructureKind,
+) {
+    let biome_name = biome_at(wx, wz);
+    let template = template_for_kind(templates, kind, biome_name, seed, rx, rz);
+    let beached = kind == StructureKind::ShipwreckBeached;
+    if beached {
+        // Beach wrecks sit half-buried in a sand pad.
+        adapt_foundation(col, cx, cz, wx, wz, 10, 6, origin_y, palette.sand, palette);
+    }
+    if let Some(template) = template {
+        let (rotation, mirror) = structure_transform_at(seed, rx, rz);
+        let y = if beached { origin_y - 2 } else { origin_y };
+        place_template_clipped(col, cx, cz, [wx, y, wz], template, rotation, mirror);
+        return;
+    }
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, STRUCTURE_TRANSFORM_SALT) as i64);
+    match kind {
+        StructureKind::RuinedPortal => {
+            build_ruined_portal(col, cx, cz, wx, origin_y, wz, palette, &mut rng);
+        }
+        StructureKind::PillagerOutpost => {
+            build_pillager_outpost(col, cx, cz, wx, origin_y, wz, palette);
+        }
+        StructureKind::Shipwreck => {
+            build_shipwreck(col, cx, cz, wx, origin_y - 2, wz, palette, &mut rng, false);
+        }
+        StructureKind::ShipwreckBeached => {
+            build_shipwreck(col, cx, cz, wx, origin_y - 2, wz, palette, &mut rng, true);
+        }
+        StructureKind::OceanRuinCold => {
+            build_ocean_ruin(col, cx, cz, wx, origin_y, wz, palette, &mut rng, true);
+        }
+        StructureKind::OceanRuinWarm | StructureKind::OceanRuin => {
+            build_ocean_ruin(col, cx, cz, wx, origin_y, wz, palette, &mut rng, false);
+        }
+        _ => {}
     }
 }
 
 /// Places structures in chunk `(cx, cz)` without any datapack templates.
 ///
-/// With no templates resolved this is a no-op: structures only appear when
-/// the generator was built from the datapack (see
-/// [`place_structures_in_chunk_with_templates`]).
+/// Procedural builders (pyramids, mineshafts, villages, mansions, …)
+/// still appear; template-only kinds (abandoned camp) place nothing.
+/// See [`place_structures_in_chunk_with_templates`].
 pub fn place_structures_in_chunk(
     seed: i64,
     cx: i32,
@@ -1753,15 +3313,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_template_map_places_nothing() {
+    fn empty_template_map_places_nothing_without_references() {
+        // Procedural builders run without templates, so "places nothing"
+        // is now asserted on a chunk with no structure references at all
+        // (found deterministically through the starts/references API).
         let palette = StructurePalette::default();
+        let seed = 7;
+        let (cx, cz) = (0..64)
+            .flat_map(|i| (0..64).map(move |j| (i, j)))
+            .find(|&(x, z)| {
+                structure_references_for_chunk(seed, x, z, &|_, _| "minecraft:plains").is_empty()
+            })
+            .expect("a chunk with no structure references");
         let mut legacy = ChunkColumn::flat();
-        place_structures_in_chunk(7, 0, 0, &mut legacy, &palette);
+        place_structures_in_chunk(seed, cx, cz, &mut legacy, &palette);
         let mut wrapped = ChunkColumn::flat();
         place_structures_in_chunk_with_templates(
-            7,
-            0,
-            0,
+            seed,
+            cx,
+            cz,
             &mut wrapped,
             &|_, _| "minecraft:plains",
             &|_, _| STRUCTURE_TEMPLATE_ORIGIN_Y,
@@ -1946,14 +3516,15 @@ mod tests {
             &palette,
             &templates,
         );
-        let flat = ChunkColumn::flat();
+        // Ocean-legal kinds (ruins/shipwrecks) may stamp procedurally,
+        // but the village template state must never appear here.
         for x in 0..16 {
             for z in 0..16 {
                 for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
-                    assert_eq!(
+                    assert_ne!(
                         col.get_block(x, y, z),
-                        flat.get_block(x, y, z),
-                        "ocean biome gate leaked at ({x}, {y}, {z})"
+                        77,
+                        "ocean biome gate leaked a village template at ({x}, {y}, {z})"
                     );
                 }
             }
@@ -2106,7 +3677,7 @@ mod tests {
         for seed in 0..50i64 {
             let mut col = ChunkColumn::flat();
             let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
-            build_mineshaft(&mut col, 0, 0, 8, 56, 8, &palette, &mut rng);
+            build_mineshaft(&mut col, 0, 0, 8, 56, 8, &palette, &mut rng, false);
             assert_eq!(col.get_block(8, 57, 8), palette.air, "tunnel not carved");
             let mut logs = 0;
             let mut chests = 0;
@@ -2324,6 +3895,374 @@ mod tests {
         assert_eq!(
             clamped.get_block(14, MAX_WORLD_Y_MINUS_1 - 3, 14),
             palette.sea_lantern
+        );
+    }
+
+    /// FNV-1a hash over every block state in the column (test helper).
+    fn chunk_hash(col: &ChunkColumn) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    hash ^= u64::from(col.get_block(x, y, z));
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
+    fn count_state(col: &ChunkColumn, state: u16) -> usize {
+        let mut n = 0;
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                    if col.get_block(x, y, z) == state {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn starts_are_pure_and_reference_scan_is_bounded() {
+        // Pure start determination: candidate chunk of region (0,0) is a
+        // start in its biome and not in a wrong biome.
+        let (mcx, mcz) = region_structure_chunk(99, 0, 0, 80, 20, 10387319);
+        assert!(
+            structure_start_for_chunk(
+                StructureKind::WoodlandMansion,
+                99,
+                mcx,
+                mcz,
+                "minecraft:dark_forest"
+            )
+            .is_some()
+        );
+        assert!(
+            structure_start_for_chunk(
+                StructureKind::WoodlandMansion,
+                99,
+                mcx,
+                mcz,
+                "minecraft:plains"
+            )
+            .is_none()
+        );
+        // References are deterministic and the candidate count is bounded
+        // by the fixed scan (spec §5): 9 regions per grid kind + O(1).
+        let biome_at = |_, _| "minecraft:plains";
+        let (first, examined) = structure_starts_with_count(42, 5, -3, &biome_at);
+        let (second, examined2) = structure_starts_with_count(42, 5, -3, &biome_at);
+        let keys = |v: &Vec<StructureStart>| {
+            v.iter()
+                .map(|s| (s.kind, s.chunk_x, s.chunk_z))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&first), keys(&second));
+        assert_eq!(examined, examined2);
+        assert!(
+            examined <= 9 * GRID_KINDS.len() + 12,
+            "candidates examined {examined} exceeded the bounded scan"
+        );
+    }
+
+    #[test]
+    fn new_kinds_have_seeded_starts_in_their_biomes_only() {
+        // Presence probes (spec §1/§6.2): the region-(0,0) candidate of
+        // each new set is a start in its home biome, and not in a
+        // wrong biome where the split is meaningful.
+        let probes: &[(StructureKind, &str, &str)] = &[
+            (
+                StructureKind::WoodlandMansion,
+                "minecraft:dark_forest",
+                "minecraft:plains",
+            ),
+            (
+                StructureKind::TrailRuins,
+                "minecraft:plains",
+                "minecraft:desert",
+            ),
+            (
+                StructureKind::TrialChambers,
+                "minecraft:plains",
+                "minecraft:ocean",
+            ),
+            (
+                StructureKind::AncientCity,
+                "minecraft:deep_dark",
+                "minecraft:plains",
+            ),
+            (
+                StructureKind::OceanRuinCold,
+                "minecraft:cold_ocean",
+                "minecraft:warm_ocean",
+            ),
+            (
+                StructureKind::OceanRuinWarm,
+                "minecraft:warm_ocean",
+                "minecraft:cold_ocean",
+            ),
+            (
+                StructureKind::ShipwreckBeached,
+                "minecraft:beach",
+                "minecraft:deep_ocean",
+            ),
+            (
+                StructureKind::RuinedPortal,
+                "minecraft:desert",
+                "minecraft:desert",
+            ),
+        ];
+        for &(kind, home, wrong) in probes {
+            let (spacing, separation, salt, _) =
+                placement_for(kind).expect("grid placement for probe kind");
+            let (scx, scz) = region_structure_chunk(12345, 0, 0, spacing, separation, salt);
+            let start = structure_start_for_chunk(kind, 12345, scx, scz, home)
+                .unwrap_or_else(|| panic!("{kind:?} must start at its region candidate in {home}"));
+            assert_eq!((start.chunk_x, start.chunk_z), (scx, scz));
+            if wrong != home {
+                assert!(
+                    structure_start_for_chunk(kind, 12345, scx, scz, wrong).is_none(),
+                    "{kind:?} must not start in {wrong}"
+                );
+            }
+        }
+        assert_eq!(ruined_portal_variant("desert"), "desert");
+        assert_eq!(ruined_portal_variant("jungle"), "jungle");
+        assert_eq!(ruined_portal_variant("swamp"), "swamp");
+        assert_eq!(ruined_portal_variant("warm_ocean"), "ocean");
+        assert_eq!(ruined_portal_variant("jagged_peaks"), "mountain");
+        assert_eq!(ruined_portal_variant("plains"), "standard");
+    }
+
+    #[test]
+    fn village_assembly_has_multiple_buildings() {
+        for seed in 0..20 {
+            let offsets = village_building_offsets(seed, 0, 0);
+            assert!(
+                offsets.len() >= 3,
+                "seed {seed}: only {} buildings",
+                offsets.len()
+            );
+            let distinct: std::collections::BTreeSet<(i32, i32)> =
+                offsets.iter().copied().collect();
+            assert_eq!(
+                distinct.len(),
+                offsets.len(),
+                "seed {seed}: duplicate slots"
+            );
+        }
+        // Block probe: procedural houses each place a crafting table, so
+        // generating the 3×3 around a village origin finds ≥2 houses.
+        let palette = StructurePalette::default();
+        let seed = 42;
+        let (vcx, vcz) = region_structure_chunk(seed, 0, 0, 34, 8, 10387312);
+        let mut tables = 0;
+        for dx in -1..=1i32 {
+            for dz in -1..=1i32 {
+                let mut col = ChunkColumn::flat();
+                place_structures_in_chunk_with_templates(
+                    seed,
+                    vcx + dx,
+                    vcz + dz,
+                    &mut col,
+                    &|_, _| "minecraft:plains",
+                    &|_, _| 70,
+                    &palette,
+                    &BTreeMap::new(),
+                );
+                tables += count_state(&col, palette.crafting_table);
+            }
+        }
+        assert!(
+            tables >= 2,
+            "expected ≥2 village houses, found {tables} crafting tables"
+        );
+    }
+
+    #[test]
+    fn structure_chunks_hash_equal_across_generations_and_order() {
+        let palette = StructurePalette::default();
+        let seed = 42;
+        let (vcx, vcz) = region_structure_chunk(seed, 0, 0, 34, 8, 10387312);
+        let generate = |cx: i32, cz: i32| {
+            let mut col = ChunkColumn::flat();
+            place_structures_in_chunk_with_templates(
+                seed,
+                cx,
+                cz,
+                &mut col,
+                &|_, _| "minecraft:plains",
+                &|_, _| 70,
+                &palette,
+                &BTreeMap::new(),
+            );
+            chunk_hash(&col)
+        };
+        let chunks: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dz| (vcx + dx, vcz + dz)))
+            .collect();
+        let forward: Vec<u64> = chunks.iter().map(|&(cx, cz)| generate(cx, cz)).collect();
+        let mut reversed: Vec<u64> = chunks
+            .iter()
+            .rev()
+            .map(|&(cx, cz)| generate(cx, cz))
+            .collect();
+        reversed.reverse();
+        assert_eq!(forward, reversed, "generation order changed chunk output");
+        // Dropped-and-regenerated: the centre chunk is identical again.
+        assert_eq!(generate(vcx, vcz), forward[4]);
+    }
+
+    #[test]
+    fn terrain_adaptation_flattens_foundation_and_preserves_bedrock() {
+        let palette = StructurePalette::default();
+        let mut col = ChunkColumn::flat();
+        // Hill blocks above the foundation and a bedrock floor.
+        col.set_block(8, 71, 8, palette.cobblestone);
+        col.set_block(8, 69, 8, palette.bedrock);
+        adapt_foundation(
+            &mut col,
+            0,
+            0,
+            8,
+            8,
+            4,
+            4,
+            70,
+            palette.stone_bricks,
+            &palette,
+        );
+        assert_eq!(col.get_block(8, 71, 8), palette.air, "hill must be cleared");
+        assert_eq!(
+            col.get_block(8, 69, 8),
+            palette.bedrock,
+            "bedrock is never adapted"
+        );
+        assert_eq!(
+            col.get_block(7, 68, 8),
+            palette.stone_bricks,
+            "pad layer missing"
+        );
+        assert_eq!(
+            col.get_block(12, 72, 12),
+            palette.air,
+            "footprint edge must clear"
+        );
+    }
+
+    #[test]
+    fn trial_and_ancient_shells_place_spawner_chests_and_sculk() {
+        let palette = StructurePalette::default();
+        let mut spawners = 0;
+        let mut chests = 0;
+        let mut golds = 0;
+        for cx in -1..=1i32 {
+            for cz in -1..=1i32 {
+                let mut col = ChunkColumn::flat();
+                build_trial_chambers(&mut col, cx, cz, 8, 30, 8, &palette);
+                spawners += count_state(&col, palette.spawner);
+                chests += count_state(&col, palette.chest);
+                golds += count_state(&col, palette.gold_block);
+            }
+        }
+        assert_eq!(spawners, 3, "trial spawner stand-ins");
+        assert_eq!(chests, 2, "trial vault chests");
+        assert_eq!(golds, 4, "trial vault gold accents");
+
+        let mut sculk = 0;
+        let mut city_spawners = 0;
+        for cx in -2..=2i32 {
+            for cz in -2..=2i32 {
+                let mut col = ChunkColumn::flat();
+                let mut rng = Xoroshiro128PlusPlus::from_seed(5);
+                build_ancient_city(&mut col, cx, cz, 8, 10, 8, &palette, &mut rng);
+                sculk += count_state(&col, palette.sculk);
+                city_spawners += count_state(&col, palette.spawner);
+            }
+        }
+        assert!(sculk > 0, "ancient city must have sculk");
+        assert_eq!(city_spawners, 1, "ancient city spawner");
+    }
+
+    #[test]
+    fn mesa_mineshaft_uses_spruce_and_terracotta_supports() {
+        let palette = StructurePalette::default();
+        let mesa = |mesa: bool| {
+            let mut col = ChunkColumn::flat();
+            let mut rng = Xoroshiro128PlusPlus::from_seed(3);
+            build_mineshaft(&mut col, 0, 0, 8, 56, 8, &palette, &mut rng, mesa);
+            (
+                count_state(&col, palette.spruce_log),
+                count_state(&col, palette.orange_terracotta),
+            )
+        };
+        let (spruce, terracotta) = mesa(true);
+        assert!(spruce > 0 && terracotta > 0, "mesa supports missing");
+        let (spruce_plain, _) = mesa(false);
+        assert_eq!(spruce_plain, 0, "plain mineshaft must not use spruce");
+    }
+
+    #[test]
+    fn ocean_ruin_cold_warm_material_split() {
+        let palette = StructurePalette::default();
+        let build = |cold: bool| {
+            let mut mossy = 0;
+            let mut sand = 0;
+            for cx in -1..=1i32 {
+                for cz in -1..=1i32 {
+                    let mut col = ChunkColumn::flat();
+                    let mut rng = Xoroshiro128PlusPlus::from_seed(9);
+                    build_ocean_ruin(&mut col, cx, cz, 8, 40, 8, &palette, &mut rng, cold);
+                    mossy += count_state(&col, palette.mossy_cobblestone);
+                    sand += count_state(&col, palette.sand);
+                }
+            }
+            (mossy, sand)
+        };
+        let (cold_mossy, _) = build(true);
+        let (warm_mossy, warm_sand) = build(false);
+        assert!(cold_mossy > 0, "cold ruin must use mossy cobble");
+        assert_eq!(warm_mossy, 0, "warm ruin must not use mossy cobble");
+        assert!(warm_sand > 0, "warm ruin must be sand-dusted");
+    }
+
+    #[test]
+    fn ruined_portal_and_beached_wreck_fallbacks_place_signature_blocks() {
+        let palette = StructurePalette::default();
+        // Ruined portal: obsidian always; crying obsidian appears for
+        // some seeds (0.12 per wall block).
+        let mut any_crying = false;
+        for seed in 0..20i64 {
+            let mut col = ChunkColumn::flat();
+            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+            build_ruined_portal(&mut col, 0, 0, 8, 70, 8, &palette, &mut rng);
+            assert!(count_state(&col, palette.obsidian) > 0);
+            assert!(count_state(&col, palette.lava) > 0);
+            assert!(count_state(&col, palette.chest) > 0);
+            if count_state(&col, palette.crying_obsidian) > 0 {
+                any_crying = true;
+            }
+        }
+        assert!(any_crying, "no seed produced crying obsidian");
+        // Beached wreck: sand piled on the hull, chest aboard.
+        let mut sand = 0;
+        let mut chests = 0;
+        for cx in -1..=1i32 {
+            for cz in -1..=1i32 {
+                let mut col = ChunkColumn::flat();
+                let mut rng = Xoroshiro128PlusPlus::from_seed(4);
+                build_shipwreck(&mut col, cx, cz, 8, 68, 8, &palette, &mut rng, true);
+                sand += count_state(&col, palette.sand);
+                chests += count_state(&col, palette.chest);
+            }
+        }
+        assert!(
+            sand > 0 && chests == 1,
+            "beached wreck sand={sand} chests={chests}"
         );
     }
 
