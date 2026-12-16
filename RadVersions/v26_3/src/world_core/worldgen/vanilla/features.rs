@@ -3333,18 +3333,24 @@ pub struct ResolvedOreFeature {
 pub struct VanillaFeatureSet {
     /// Ordered resolved ore features keyed by `minecraft:<biome>` name.
     pub by_biome: BTreeMap<String, Vec<ResolvedOreFeature>>,
+    /// Placed-feature references left to the heuristic path, keyed by
+    /// `minecraft:<biome>`. Quarantined explicitly (W6): a reference is
+    /// either resolved as an ore or listed here, never silently skipped.
+    pub quarantined_by_biome: BTreeMap<String, Vec<String>>,
+    /// Total biome feature references examined by [`Self::resolve`].
+    pub total_references: usize,
 }
 
 impl VanillaFeatureSet {
     /// Resolves the biome feature lists of `pack` against `provider`.
     ///
     /// Only `minecraft:ore` and `minecraft:scattered_ore` configured features
-    /// are resolved for now; every other placed feature stays on the heuristic
-    /// path. Block tags come from
+    /// are resolved for now; every other placed feature is recorded in
+    /// [`Self::quarantined_by_biome`] so the heuristic path's coverage is
+    /// explicit. Block tags come from
     /// the provider when it exposes any, otherwise from the datapack's
-    /// `tags/block` JSON. Returns an empty set when neither source has tags or
-    /// the pack has no biome feature lists, so the heuristic ore decoration
-    /// stays active.
+    /// `tags/block` JSON. When no tags or no biome feature lists exist the
+    /// resolved set stays empty and the heuristic ore decoration stays active.
     #[must_use]
     pub fn resolve(pack: &VanillaDatapack, provider: &dyn RegistryProvider) -> Self {
         let provider_tags: BTreeMap<String, Vec<String>> = provider
@@ -3360,31 +3366,43 @@ impl VanillaFeatureSet {
         } else {
             provider_tags
         };
-        if raw_tags.is_empty() {
-            return Self::default();
-        }
-        let tags = resolve_block_tags(&raw_tags, provider);
-        if tags.is_empty() {
-            return Self::default();
-        }
+        let tags = if raw_tags.is_empty() {
+            BTreeMap::new()
+        } else {
+            resolve_block_tags(&raw_tags, provider)
+        };
         let mut by_biome = BTreeMap::new();
+        let mut quarantined_by_biome = BTreeMap::new();
+        let mut total_references = 0usize;
         for (name, biome) in &pack.biomes {
             let mut resolved = Vec::new();
+            let mut quarantined = Vec::new();
             for step in &biome.features {
                 for reference in step {
+                    total_references += 1;
                     let Some(placed) = lookup_placed_feature(pack, reference) else {
+                        quarantined.push(format!("{reference} (missing placed feature)"));
                         continue;
                     };
                     if let Some(feature) = resolve_placed_feature(pack, placed, &tags, provider) {
                         resolved.push(feature);
+                    } else {
+                        quarantined.push(reference.clone());
                     }
                 }
             }
             if !resolved.is_empty() {
                 by_biome.insert(resource_name(name), resolved);
             }
+            if !quarantined.is_empty() {
+                quarantined_by_biome.insert(resource_name(name), quarantined);
+            }
         }
-        Self { by_biome }
+        Self {
+            by_biome,
+            quarantined_by_biome,
+            total_references,
+        }
     }
 
     /// Whether no biome has a resolved ore feature.
@@ -3397,6 +3415,31 @@ impl VanillaFeatureSet {
     #[must_use]
     pub fn len(&self) -> usize {
         self.by_biome.len()
+    }
+
+    /// Number of biome placed-feature references quarantined on the
+    /// heuristic path.
+    #[must_use]
+    pub fn quarantined_len(&self) -> usize {
+        self.quarantined_by_biome.values().map(Vec::len).sum()
+    }
+
+    /// Sorted, deduplicated placed-feature references that are quarantined.
+    #[must_use]
+    pub fn quarantined_feature_ids(&self) -> std::collections::BTreeSet<String> {
+        self.quarantined_by_biome
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether every examined biome reference is either a resolved ore or
+    /// explicitly quarantined (the W6 "no silent skip" invariant).
+    #[must_use]
+    pub fn accounts_for_every_reference(&self) -> bool {
+        let resolved: usize = self.by_biome.values().map(Vec::len).sum();
+        resolved + self.quarantined_len() == self.total_references
     }
 }
 
@@ -5652,6 +5695,49 @@ mod tests {
             .placement
             .push(serde_json::json!({"type": "minecraft:unknown_modifier"}));
         assert!(VanillaFeatureSet::resolve(&pack, &provider).is_empty());
+    }
+
+    #[test]
+    fn unresolved_placed_features_are_quarantined_not_silently_skipped() {
+        let provider = OreTestProvider::new(true);
+        let mut pack = ore_pack();
+        pack.biomes.get_mut("plains").unwrap().features.push(vec![
+            "minecraft:tree_test".to_owned(),
+            "minecraft:unknown_test".to_owned(),
+            "minecraft:missing_test".to_owned(),
+        ]);
+        pack.placed_features.insert(
+            "tree_test".to_owned(),
+            PlacedFeatureDef {
+                feature: serde_json::json!({"type": "minecraft:tree", "config": {}}),
+                placement: Vec::new(),
+            },
+        );
+        pack.placed_features.insert(
+            "unknown_test".to_owned(),
+            PlacedFeatureDef {
+                feature: serde_json::json!({"type": "minecraft:unknown", "config": {}}),
+                placement: Vec::new(),
+            },
+        );
+        let set = VanillaFeatureSet::resolve(&pack, &provider);
+        assert!(
+            set.accounts_for_every_reference(),
+            "every reference must be a resolved ore or explicitly quarantined"
+        );
+        assert_eq!(set.total_references, 4);
+        assert_eq!(set.quarantined_len(), 3);
+        let quarantined = set.quarantined_feature_ids();
+        assert!(quarantined.contains("minecraft:tree_test"));
+        assert!(quarantined.contains("minecraft:unknown_test"));
+        assert!(
+            quarantined
+                .iter()
+                .any(|id| id.contains("missing_test") && id.contains("missing placed feature"))
+        );
+        assert!(!set.is_empty(), "the ore in the same biome still resolves");
+        // Quarantine is per biome and deterministic across resolutions.
+        assert_eq!(set, VanillaFeatureSet::resolve(&pack, &provider));
     }
 
     #[test]

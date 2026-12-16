@@ -1134,6 +1134,23 @@ pub const WORM_BASE_RADIUS: f32 = 1.3;
 /// coordinates and stamped into the target chunk.
 pub const WORM_NEIGHBOR_RADIUS: i32 = 4;
 
+/// Steps between cheese-room widenings inside one worm system.
+///
+/// Vanilla cave systems widen into "rooms" (cheese caverns) along the tunnel,
+/// bounded here to `WORM_STEPS / ROOM_INTERVAL` rooms per system so the cost
+/// stays inside the gated statistical budget.
+pub const ROOM_INTERVAL: u32 = 32;
+
+/// Deterministic work counters for one statistical carve (perf asserts use
+/// these instead of elapsed time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarverWorkCounters {
+    /// Ellipsoids stamped (tunnel steps + cheese rooms + canyon slices).
+    pub ellipsoids: u64,
+    /// Carving-mask cells set by those stamps.
+    pub cells_set: u64,
+}
+
 /// Builds the carving mask of one chunk from a *statistical* worm model.
 ///
 /// This is deliberately gated: the seed chain that decides vanilla start
@@ -1181,8 +1198,22 @@ pub fn statistical_worm_mask_with_steps(
     carvers: &[ConfiguredCarver],
     worm_steps: u32,
 ) -> CarvingMask {
+    statistical_worm_mask_counted(world_seed, chunk_x, chunk_z, carvers, worm_steps).0
+}
+
+/// [`statistical_worm_mask_with_steps`] plus deterministic work counters
+/// (ellipsoids stamped, cells set) for cost asserts that never read a clock.
+#[must_use]
+pub fn statistical_worm_mask_counted(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+    worm_steps: u32,
+) -> (CarvingMask, CarverWorkCounters) {
     let worm_steps = worm_steps.clamp(1, WORM_STEPS);
     let mut mask = CarvingMask::new();
+    let mut counters = CarverWorkCounters::default();
     let starts_model = CarverRng::new(world_seed);
     for (carver_index, carver) in carvers.iter().enumerate() {
         for dcx in -WORM_NEIGHBOR_RADIUS..=WORM_NEIGHBOR_RADIUS {
@@ -1201,7 +1232,14 @@ pub fn statistical_worm_mask_with_steps(
                             );
                             let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
                             carve_worm_system(
-                                &mut mask, chunk_x, chunk_z, cave, start, &mut rng, worm_steps,
+                                &mut mask,
+                                chunk_x,
+                                chunk_z,
+                                cave,
+                                start,
+                                &mut rng,
+                                worm_steps,
+                                &mut counters,
                             );
                         }
                     }
@@ -1213,7 +1251,14 @@ pub fn statistical_worm_mask_with_steps(
                                 worm_system_seed(world_seed, ncx, ncz, carver_index as i64, 0);
                             let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
                             carve_canyon_system(
-                                &mut mask, chunk_x, chunk_z, canyon, &start, &mut rng, worm_steps,
+                                &mut mask,
+                                chunk_x,
+                                chunk_z,
+                                canyon,
+                                &start,
+                                &mut rng,
+                                worm_steps,
+                                &mut counters,
                             );
                         }
                     }
@@ -1221,7 +1266,7 @@ pub fn statistical_worm_mask_with_steps(
             }
         }
     }
-    mask
+    (mask, counters)
 }
 
 /// Walk-length ratio between canyon and cave worms at the same budget.
@@ -1252,6 +1297,7 @@ fn canyon_start(
 /// Walks one canyon: a long, near-straight ravine stamped with tall,
 /// narrow ellipsoids. `vertical_rotation` drifts the pitch; the trench
 /// is carved through its full vertical radius (floor cutoff at -1).
+#[allow(clippy::too_many_arguments)]
 fn carve_canyon_system(
     mask: &mut CarvingMask,
     chunk_x: i32,
@@ -1260,6 +1306,7 @@ fn carve_canyon_system(
     start: &CarverStart,
     rng: &mut Xoroshiro128PlusPlus,
     worm_steps: u32,
+    counters: &mut CarverWorkCounters,
 ) {
     let steps = worm_steps.saturating_mul(CANYON_STEPS_PER_WORM_STEP).max(1);
     let distance = canyon
@@ -1267,7 +1314,9 @@ fn carve_canyon_system(
         .distance_factor
         .sample_with(rng)
         .clamp(0.5, 1.5);
-    let horizontal = (1.2 * canyon.shape.horizontal_radius_factor.sample_with(rng)).clamp(0.6, 4.0);
+    let thickness = canyon.shape.thickness.sample_with(rng);
+    let horizontal = (1.2 * canyon.shape.horizontal_radius_factor.sample_with(rng)).clamp(0.6, 4.0)
+        * (0.7 + 0.15 * thickness).clamp(0.5, 1.6);
     let vertical =
         (canyon.shape.y_scale * canyon.shape.vertical_radius_default_factor).clamp(2.0, 10.0);
     let rotation = canyon
@@ -1278,7 +1327,8 @@ fn carve_canyon_system(
     let mut pitch = rotation;
     let (mut px, mut py, mut pz) = (start.x as f32, start.y as f32, start.z as f32);
     for _ in 0..steps {
-        stamp_ellipsoid(
+        counters.ellipsoids += 1;
+        counters.cells_set += stamp_ellipsoid(
             mask, chunk_x, chunk_z, px, py, pz, horizontal, vertical, -1.0,
         );
         pitch = (pitch + rotation * 0.02).clamp(-0.45, 0.45);
@@ -1306,6 +1356,16 @@ fn worm_system_seed(
 }
 
 /// Walks one worm system from `start`, stamping ellipsoids into `mask`.
+///
+/// Shape fidelity within the gated statistical model: the configured
+/// `thickness` scales the tunnel radius (thin "spaghetti" vs wide "noodle"),
+/// `vertical_radius_multiplier`/`horizontal_radius_multiplier` set the
+/// cross-section, `start_vertical_radius_multiplier` widens the first few
+/// steps, and a cheese room widened by
+/// `room_vertical_radius_multiplier` is stamped every [`ROOM_INTERVAL`]
+/// steps. Every stamp is counted in `counters`; the walk length is fixed by
+/// `worm_steps`, so cost stays bounded and deterministic.
+#[allow(clippy::too_many_arguments)]
 fn carve_worm_system(
     mask: &mut CarvingMask,
     chunk_x: i32,
@@ -1314,11 +1374,21 @@ fn carve_worm_system(
     start: &CarverStart,
     rng: &mut Xoroshiro128PlusPlus,
     worm_steps: u32,
+    counters: &mut CarverWorkCounters,
 ) {
-    let horizontal = cave.horizontal_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
-    let vertical = cave.vertical_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
+    let thickness = cave.thickness.sample_with(rng);
+    // Thin tunnels ("spaghetti") vs fat ones ("noodle"): a bounded
+    // thickness response around the calibrated base radius.
+    let thickness_scale = (0.6 + 0.2 * thickness).clamp(0.5, 1.8);
+    let horizontal =
+        cave.horizontal_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS * thickness_scale;
+    let vertical =
+        cave.vertical_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS * thickness_scale;
+    let start_vertical_multiplier = cave
+        .start_vertical_radius_multiplier
+        .map_or(1.0, |provider| provider.sample_with(rng).clamp(0.5, 8.0));
+    let room_multiplier = cave.room_vertical_radius_multiplier.sample_with(rng);
     let floor = cave.floor_level.sample_with(rng);
-    let _thickness = cave.thickness.sample_with(rng);
     let mut yaw = rng.next_float() * std::f32::consts::TAU;
     let mut pitch = (rng.next_float() - 0.5) * 0.2;
     let (mut px, mut py, mut pz) = (start.x as f32, start.y as f32, start.z as f32);
@@ -1326,8 +1396,33 @@ fn carve_worm_system(
         let t = step as f32 / worm_steps.max(1) as f32;
         // Effective radius grows along the walk: r_eff(t) ~ r0 (1 + 0.30 t).
         let grow = 1.0 + 0.30 * t;
-        let (rh, rv) = (horizontal * grow, vertical * grow);
-        stamp_ellipsoid(mask, chunk_x, chunk_z, px, py, pz, rh, rv, floor);
+        let start_boost = if step < 4 {
+            start_vertical_multiplier
+        } else {
+            1.0
+        };
+        let (rh, rv) = (horizontal * grow, vertical * grow * start_boost);
+        counters.ellipsoids += 1;
+        counters.cells_set += stamp_ellipsoid(mask, chunk_x, chunk_z, px, py, pz, rh, rv, floor);
+        // Cheese room at every room interval: a wider, mostly horizontal
+        // cavern centred on the tunnel, with the vertical radius driven by
+        // the configured room multiplier (never carving below the floor).
+        if step > 0 && step % ROOM_INTERVAL == 0 {
+            let room_h = (rh * 2.4).max(2.0);
+            let room_v = (rv * room_multiplier.max(0.1) * 2.4).max(1.2);
+            counters.ellipsoids += 1;
+            counters.cells_set += stamp_ellipsoid(
+                mask,
+                chunk_x,
+                chunk_z,
+                px,
+                py,
+                pz,
+                room_h,
+                room_v,
+                floor.min(-0.25),
+            );
+        }
         // Advance one block along the heading, then jitter the heading:
         // yaw wanders freely, pitch stays shallow and mean-reverts.
         pitch = (pitch + (rng.next_float() - 0.5) * 0.25).clamp(-0.45, 0.45);
@@ -1342,6 +1437,8 @@ fn carve_worm_system(
 }
 
 /// Stamps one ellipsoid step into the mask, honouring the floor cutoff.
+/// Returns the number of mask cells newly set (already-set cells are not
+/// double counted, so counters remain deterministic and additive).
 #[allow(clippy::too_many_arguments)]
 fn stamp_ellipsoid(
     mask: &mut CarvingMask,
@@ -1353,11 +1450,12 @@ fn stamp_ellipsoid(
     rh: f32,
     rv: f32,
     floor_level: f32,
-) {
+) -> u64 {
     let (rx, ry, rz) = (rh.ceil() as i32, rv.ceil() as i32, rh.ceil() as i32);
     let (icx, icy, icz) = (cx.round() as i32, cy.round() as i32, cz.round() as i32);
     // Vertical cutoff: only cells at or above centre + floor * r_v are carved.
     let cutoff_y = cy + floor_level * rv;
+    let mut set = 0u64;
     for dx in -rx..=rx {
         for dz in -rz..=rz {
             for dy in -ry..=ry {
@@ -1375,13 +1473,15 @@ fn stamp_ellipsoid(
                 if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
                     continue;
                 }
-                let my = wy + 64;
+                let my = wy - crate::world_core::anvil::MIN_WORLD_Y;
                 if (0..384).contains(&my) {
                     mask.set(lx as usize, my as usize, lz as usize);
+                    set += 1;
                 }
             }
         }
     }
+    set
 }
 
 /// `java.util.Random.nextLong()` composed from the available 32-bit draws.
@@ -1395,6 +1495,11 @@ fn next_legacy_long(rng: &mut LegacyRandom) -> i64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Pinned self-golden: cave mask hash at seed 5, chunk (1, 1), full walk.
+    const CAVE_MASK_FIXTURE_HASH: u64 = 17325336207932965118;
+    /// Pinned self-golden: canyon mask hash at seed 5, chunk (1, 1), full walk.
+    const CANYON_MASK_FIXTURE_HASH: u64 = 15935940263558035369;
 
     /// Locates the extracted vanilla datapack used by the integration tests.
     ///
@@ -1935,5 +2040,143 @@ mod tests {
             vertical_rotation: None,
         });
         assert!(CarverRng::new(7).starts(0, 0, &canyon, -64, 384).is_empty());
+    }
+
+    /// FNV-1a over the mask words plus the popcount: a stable fixture hash
+    /// that changes when any carved cell moves.
+    fn mask_hash(mask: &CarvingMask) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for word in mask.words.iter() {
+            hash ^= *word;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= mask.count() as u64;
+        hash.wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
+    /// Cave config exercised by the pinned mask fixtures.
+    fn fixture_cave() -> ConfiguredCarver {
+        ConfiguredCarver::Cave(test_cave(
+            0.15,
+            IntProvider::VeryBiasedToBottom {
+                min_inclusive: 0,
+                max_inclusive: 14,
+            },
+            HeightProvider::Uniform {
+                min_inclusive: VerticalAnchor::AboveBottom(8),
+                max_inclusive: VerticalAnchor::Absolute(180),
+            },
+        ))
+    }
+
+    /// Canyon config exercised by the pinned mask fixtures.
+    fn fixture_canyon() -> ConfiguredCarver {
+        ConfiguredCarver::Canyon(CanyonCarverConfig {
+            probability: 0.5,
+            y: HeightProvider::Uniform {
+                min_inclusive: VerticalAnchor::Absolute(10),
+                max_inclusive: VerticalAnchor::Absolute(67),
+            },
+            lava_level: None,
+            shape: CanyonShapeConfig {
+                distance_factor: FloatProvider::Constant(0.85),
+                horizontal_radius_factor: FloatProvider::Constant(0.9),
+                thickness: FloatProvider::Constant(2.0),
+                vertical_radius_center_factor: 0.0,
+                vertical_radius_default_factor: 1.0,
+                width_smoothness: 3,
+                y_scale: 3.0,
+            },
+            vertical_rotation: Some(FloatProvider::Constant(0.05)),
+        })
+    }
+
+    #[test]
+    fn carver_masks_match_pinned_fixture_hashes() {
+        // Self-goldens: pinned from this implementation at the Wave 22
+        // fixture seed so any mask change is a loud diff. Update together
+        // with an intended shape change, never silently.
+        let (cave_mask, _) = statistical_worm_mask_counted(
+            5,
+            1,
+            1,
+            std::slice::from_ref(&fixture_cave()),
+            WORM_STEPS,
+        );
+        assert_eq!(mask_hash(&cave_mask), CAVE_MASK_FIXTURE_HASH);
+        let (canyon_mask, _) = statistical_worm_mask_counted(
+            5,
+            1,
+            1,
+            std::slice::from_ref(&fixture_canyon()),
+            WORM_STEPS,
+        );
+        assert_eq!(mask_hash(&canyon_mask), CANYON_MASK_FIXTURE_HASH);
+        // Bounded step budget hashes are distinct from the full walk.
+        let (short_mask, _) =
+            statistical_worm_mask_counted(5, 1, 1, std::slice::from_ref(&fixture_cave()), 8);
+        assert_ne!(mask_hash(&short_mask), CAVE_MASK_FIXTURE_HASH);
+    }
+
+    #[test]
+    fn carver_work_counters_are_deterministic_and_bounded() {
+        let carver = fixture_cave();
+        let (first, counters) =
+            statistical_worm_mask_counted(5, 1, 1, std::slice::from_ref(&carver), WORM_STEPS);
+        let (second, again) =
+            statistical_worm_mask_counted(5, 1, 1, std::slice::from_ref(&carver), WORM_STEPS);
+        assert_eq!(first, second);
+        assert_eq!(counters, again, "counters must be deterministic");
+        assert!(counters.ellipsoids > 0);
+        assert!(
+            counters.cells_set >= first.count() as u64,
+            "stamp count includes overlaps, so it is at least the unique mask size"
+        );
+        // 81 start chunks x at most 14 starts x (steps + rooms).
+        let per_system = u64::from(WORM_STEPS + WORM_STEPS / ROOM_INTERVAL);
+        assert!(counters.ellipsoids <= 81 * 14 * per_system);
+        // Generation order cannot change the mask or the counters.
+        let _ = statistical_worm_mask(5, -3, 7, std::slice::from_ref(&carver));
+        let (third, third_counters) =
+            statistical_worm_mask_counted(5, 1, 1, std::slice::from_ref(&carver), WORM_STEPS);
+        assert_eq!(first, third);
+        assert_eq!(counters, third_counters);
+    }
+
+    #[test]
+    fn thickness_and_room_multipliers_widen_the_carved_volume() {
+        let base = test_cave(
+            0.15,
+            IntProvider::Constant(4),
+            HeightProvider::Constant(VerticalAnchor::Absolute(80)),
+        );
+        let carve = |cave: &CaveCarverConfig| {
+            statistical_worm_mask_counted(
+                11,
+                0,
+                0,
+                std::slice::from_ref(&ConfiguredCarver::Cave(cave.clone())),
+                WORM_STEPS,
+            )
+            .1
+            .cells_set
+        };
+        let mut thin = base.clone();
+        thin.thickness = FloatProvider::Constant(0.0);
+        let mut thick = base.clone();
+        thick.thickness = FloatProvider::Constant(6.0);
+        assert!(
+            carve(&thick) > carve(&thin),
+            "thicker tunnels must set more cells"
+        );
+
+        let mut small_rooms = base.clone();
+        small_rooms.room_vertical_radius_multiplier = FloatProvider::Constant(0.1);
+        let mut large_rooms = base;
+        large_rooms.room_vertical_radius_multiplier = FloatProvider::Constant(1.0);
+        assert!(
+            carve(&large_rooms) > carve(&small_rooms),
+            "room multiplier must widen cheese rooms"
+        );
     }
 }

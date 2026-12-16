@@ -507,13 +507,64 @@ pub fn loot_rng(seed: i64, kind: LootKind, x: i32, y: i32, z: i32) -> Xoroshiro1
     base.fork_positional(x, y, z)
 }
 
+/// The vanilla loot-table id a generated chest carries in its `LootTable`
+/// tag (W5/W9). Names are the canonical 26.3 tables for the structure the
+/// pool approximates; two RadByte pools that share one vanilla table
+/// (end-city tower and ship) map to the same id, which is why decoding
+/// takes the expected [`LootKind`] back from the caller.
+#[must_use]
+pub fn loot_table_id(kind: LootKind) -> &'static str {
+    match kind {
+        LootKind::Village => "minecraft:chests/village/village_plains_house",
+        LootKind::Dungeon => "minecraft:chests/simple_dungeon",
+        LootKind::Fortress => "minecraft:chests/nether_bridge",
+        LootKind::Bastion => "minecraft:chests/bastion_other",
+        LootKind::BastionTreasure => "minecraft:chests/bastion_treasure",
+        LootKind::EndCityTower | LootKind::EndCityShip => "minecraft:chests/end_city_treasure",
+        LootKind::WoodlandMansion => "minecraft:chests/woodland_mansion",
+        LootKind::TrialChambers => "minecraft:chests/trial_chambers/reward",
+        LootKind::AncientCity => "minecraft:chests/ancient_city",
+        LootKind::DesertPyramid => "minecraft:chests/desert_pyramid",
+        LootKind::JunglePyramid => "minecraft:chests/jungle_temple",
+        LootKind::RuinedPortal => "minecraft:chests/ruined_portal",
+        LootKind::PillagerOutpost => "minecraft:chests/pillager_outpost",
+        LootKind::Shipwreck => "minecraft:chests/shipwreck_treasure",
+        LootKind::OceanRuin => "minecraft:chests/underwater_ruin_big",
+        LootKind::BuriedTreasure => "minecraft:chests/buried_treasure",
+        LootKind::Mineshaft => "minecraft:chests/abandoned_mineshaft",
+        LootKind::TrailRuins => "minecraft:chests/trail_ruins_rare",
+        LootKind::Igloo => "minecraft:chests/igloo_chest",
+        LootKind::AbandonedCamp => "minecraft:chests/abandoned_camp",
+    }
+}
+
+/// Deterministic per-chest seed stored as `LootTableSeed` (W5/W9): derived
+/// from the world seed, the loot stream and the chest position only, and
+/// normalised to a non-zero value (`0` means "roll a random seed" in
+/// vanilla). The chest's `Items` are [`loot_for_chest_seed`] of this seed,
+/// so the stored metadata reproduces the contents exactly.
+#[must_use]
+pub fn chest_seed(world_seed: i64, kind: LootKind, x: i32, y: i32, z: i32) -> i64 {
+    let mut base = Xoroshiro128PlusPlus::from_seed(world_seed)
+        .fork_with_name("loot:chest_seed")
+        .fork_with_name(kind.stream_name());
+    let seed = base.fork_positional(x, y, z).next_long() as i64;
+    if seed == 0 { 1 } else { seed }
+}
+
+/// Rolls one chest's contents from its stored `LootTableSeed`.
+#[must_use]
+pub fn loot_for_chest_seed(kind: LootKind, chest_seed: i64) -> Vec<LootItem> {
+    loot_for_structure_with_rng(kind, &mut Xoroshiro128PlusPlus::from_seed(chest_seed))
+}
+
 /// Generates the contents of one chest of `kind` at world `(x, y, z)` in
 /// the world seeded by `seed`. Same inputs always produce the same items.
 /// Bounded: at most [`LootKind::roll_range`].1 stacks (≤6), so generation
 /// cost is trivial and confined to structure chests.
 #[must_use]
 pub fn loot_for_structure(kind: LootKind, seed: i64, x: i32, y: i32, z: i32) -> Vec<LootItem> {
-    loot_for_structure_with_rng(kind, &mut loot_rng(seed, kind, x, y, z))
+    loot_for_chest_seed(kind, chest_seed(seed, kind, x, y, z))
 }
 
 /// [`loot_for_structure`] with an explicit RNG (for callers that already
@@ -580,9 +631,19 @@ pub fn loot_for_structure_with_provider(
 
 /// Builds the chest block-entity NBT compound for `items` at `(x, y, z)`,
 /// in the exact shape `net/mod.rs` persists/reloads: `id`, `x`, `y`, `z`,
-/// and `Items` = list of `{Slot: byte, id: string, count: int}`.
+/// and `Items` = list of `{Slot: byte, id: string, count: int}`. Generated
+/// chests additionally carry vanilla loot metadata (W5/W9): `LootTable` =
+/// [`loot_table_id`] and `LootTableSeed` = [`chest_seed`], so the contents
+/// can be re-derived from the stored table+seed alone.
 #[must_use]
-pub fn chest_block_entity(x: i32, y: i32, z: i32, items: &[LootItem]) -> BTreeMap<String, NbtTag> {
+pub fn chest_block_entity(
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: LootKind,
+    world_seed: i64,
+    items: &[LootItem],
+) -> BTreeMap<String, NbtTag> {
     let item_tags: Vec<NbtTag> = items
         .iter()
         .map(|item| {
@@ -601,8 +662,38 @@ pub fn chest_block_entity(x: i32, y: i32, z: i32, items: &[LootItem]) -> BTreeMa
     be.insert("x".to_string(), NbtTag::Int(x));
     be.insert("y".to_string(), NbtTag::Int(y));
     be.insert("z".to_string(), NbtTag::Int(z));
+    be.insert(
+        "LootTable".to_string(),
+        NbtTag::String(loot_table_id(kind).to_string()),
+    );
+    be.insert(
+        "LootTableSeed".to_string(),
+        NbtTag::Long(chest_seed(world_seed, kind, x, y, z)),
+    );
     be.insert("Items".to_string(), NbtTag::List(item_tags));
     be
+}
+
+/// Re-rolls a generated chest's contents from its stored `LootTable` /
+/// `LootTableSeed` (W9 roundtrip). `expected_kind` supplies the pool for
+/// table ids shared by two RadByte kinds (end-city tower/ship); the seed
+/// alone reproduces the exact stacks. Returns `None` when the block entity
+/// is not a generated chest or its metadata is missing.
+#[must_use]
+pub fn chest_loot_from_block_entity(
+    be: &BTreeMap<String, NbtTag>,
+    expected_kind: LootKind,
+) -> Option<Vec<LootItem>> {
+    let Some(NbtTag::String(table)) = be.get("LootTable") else {
+        return None;
+    };
+    if table != loot_table_id(expected_kind) {
+        return None;
+    }
+    let Some(NbtTag::Long(seed)) = be.get("LootTableSeed") else {
+        return None;
+    };
+    Some(loot_for_chest_seed(expected_kind, *seed))
 }
 
 /// Inserts `be` into `col.block_entities`, replacing any existing entity
@@ -654,7 +745,12 @@ pub fn place_loot_chest_entity(
     z: i32,
 ) -> bool {
     let items = loot_for_structure(kind, seed, x, y, z);
-    upsert_block_entity(col, chunk_x, chunk_z, chest_block_entity(x, y, z, &items))
+    upsert_block_entity(
+        col,
+        chunk_x,
+        chunk_z,
+        chest_block_entity(x, y, z, kind, seed, &items),
+    )
 }
 
 /// Where a spawner block's mob comes from; determines its entity binding.
@@ -943,7 +1039,7 @@ mod tests {
     #[test]
     fn chest_and_spawner_block_entity_formats_match_server_readers() {
         let items = loot_for_structure(LootKind::Dungeon, 9, 16, 40, 32);
-        let be = chest_block_entity(16, 40, 32, &items);
+        let be = chest_block_entity(16, 40, 32, LootKind::Dungeon, 9, &items);
         assert_eq!(
             be.get("id"),
             Some(&NbtTag::String("minecraft:chest".to_string()))
@@ -951,6 +1047,16 @@ mod tests {
         assert_eq!(be.get("x"), Some(&NbtTag::Int(16)));
         assert_eq!(be.get("y"), Some(&NbtTag::Int(40)));
         assert_eq!(be.get("z"), Some(&NbtTag::Int(32)));
+        assert_eq!(
+            be.get("LootTable"),
+            Some(&NbtTag::String(
+                "minecraft:chests/simple_dungeon".to_string()
+            ))
+        );
+        assert!(
+            matches!(be.get("LootTableSeed"), Some(NbtTag::Long(seed)) if *seed != 0),
+            "generated chest must carry a non-zero LootTableSeed"
+        );
         let Some(NbtTag::List(entries)) = be.get("Items") else {
             panic!("chest BE must carry an Items list");
         };
@@ -979,6 +1085,36 @@ mod tests {
             entity.get("id"),
             Some(&NbtTag::String("minecraft:blaze".to_string()))
         );
+    }
+
+    #[test]
+    fn stored_loot_table_and_seed_reproduce_chest_items() {
+        // W9: generate -> (save/reload is identity for the BE map) -> the
+        // stored table+seed reproduce exactly the Items written at
+        // generation time, for every pool and several positions.
+        for &kind in ALL_KINDS {
+            for (x, y, z) in [(0, 40, 0), (128, 64, -256), (-33, 12, 77)] {
+                let items = loot_for_structure(kind, 42, x, y, z);
+                let be = chest_block_entity(x, y, z, kind, 42, &items);
+                let replayed = chest_loot_from_block_entity(&be, kind)
+                    .unwrap_or_else(|| panic!("{kind:?}: stored metadata must decode"));
+                assert_eq!(replayed, items, "{kind:?} at ({x}, {y}, {z})");
+            }
+        }
+        // The seed is per chest, not a constant: two positions differ.
+        assert_ne!(
+            chest_seed(42, LootKind::Dungeon, 0, 40, 0),
+            chest_seed(42, LootKind::Dungeon, 16, 40, 0)
+        );
+        // A different world seed changes the stored seed (and the items).
+        assert_ne!(
+            chest_seed(42, LootKind::Dungeon, 0, 40, 0),
+            chest_seed(43, LootKind::Dungeon, 0, 40, 0)
+        );
+        // Missing metadata decodes to None instead of panicking.
+        let mut bare = chest_block_entity(0, 40, 0, LootKind::Dungeon, 42, &[]);
+        bare.remove("LootTable");
+        assert_eq!(chest_loot_from_block_entity(&bare, LootKind::Dungeon), None);
     }
 
     #[test]
