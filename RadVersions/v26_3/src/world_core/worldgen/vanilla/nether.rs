@@ -1,4 +1,18 @@
 //! Vanilla Nether (`minecraft:the_nether`, `Y = 0..128`) generator.
+//!
+//! Structures (Wave 20 Agent 2, clean-room per
+//! `docs/plans/CLEAN_ROOM_WORLDGEN_SPEC.md` §1.2/§7): code-built Nether
+//! fortress, bastion remnant (4 variants), nether fossil and nether
+//! ruined portal. Placement is a pure function of
+//! `(seed, start_chunk)` via [`region_structure_chunk`]; per chunk only
+//! the few regions that can reach the chunk are examined, and every
+//! block is clipped to the chunk being generated, so generation order
+//! cannot affect the result. The same structure pass runs on the
+//! heuristic and datapack terrain paths. Fortress Y sits at 56..76,
+//! inside the heuristic `0..128` window and the `0..256` dimension
+//! window. Loot/spawner *contents and entity spawns* are not wired
+//! here (chunk generation returns blocks only); spawner/chest blocks
+//! are placed and their positions are pure functions of the start.
 
 use std::collections::BTreeMap;
 
@@ -50,6 +64,23 @@ pub struct NetherBlockPalette {
     pub glowstone: u16,
     /// Gravel state ID (nether-wastes surface patches).
     pub gravel: u16,
+    /// Chest / spawner / obsidian-family states used by the procedural
+    /// structures. `from_worldgen` maps those the shared
+    /// [`crate::world_core::worldgen::WorldgenPalette`] already resolves;
+    /// states it does not carry yet (bone, wart, magma, polished
+    /// blackstone) fall back to a thematically nearest resolved state
+    /// there — extending `WorldgenPalette` is coordinator scope, the
+    /// `Default` palette carries distinct IDs for every one.
+    pub chest: u16,
+    pub spawner: u16,
+    pub obsidian: u16,
+    pub crying_obsidian: u16,
+    pub gold_block: u16,
+    pub bone_block: u16,
+    pub nether_wart: u16,
+    pub magma_block: u16,
+    pub polished_blackstone_bricks: u16,
+    pub polished_blackstone: u16,
     /// Biome registry IDs for the Nether dimension.
     pub biomes: super::biome_ids::BiomeIds,
 }
@@ -72,6 +103,16 @@ impl Default for NetherBlockPalette {
             nether_bricks: 48,
             glowstone: 52,
             gravel: 53,
+            chest: 60,
+            spawner: 61,
+            obsidian: 62,
+            crying_obsidian: 63,
+            gold_block: 64,
+            bone_block: 65,
+            nether_wart: 66,
+            magma_block: 67,
+            polished_blackstone_bricks: 68,
+            polished_blackstone: 69,
             biomes: super::biome_ids::BiomeIds::default(),
         }
     }
@@ -96,7 +137,703 @@ impl NetherBlockPalette {
             nether_bricks: pal.nether_bricks,
             glowstone: pal.glowstone,
             gravel: pal.gravel,
+            chest: pal.chest,
+            spawner: pal.spawner,
+            obsidian: pal.obsidian,
+            crying_obsidian: pal.crying_obsidian,
+            gold_block: pal.gold_block,
+            // Not yet in WorldgenPalette: nearest resolved stand-ins
+            // (documented in the field docs above).
+            bone_block: pal.basalt,
+            nether_wart: pal.crimson_nylium,
+            magma_block: pal.blackstone,
+            polished_blackstone_bricks: pal.blackstone,
+            polished_blackstone: pal.blackstone,
             biomes: pal.biomes,
+        }
+    }
+}
+
+/// Nether structure kinds placed by this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetherStructureKind {
+    Fortress,
+    Bastion,
+    Fossil,
+    RuinedPortal,
+}
+
+/// The four bastion-remnant start-pool variants (discriminated by
+/// [`bastion_variant_for_start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BastionVariant {
+    Units,
+    HoglinStable,
+    Treasure,
+    Bridge,
+}
+
+struct NetherPlacement {
+    kind: NetherStructureKind,
+    spacing: i32,
+    separation: i32,
+    salt: u64,
+    /// How many chunks away a start may sit yet still touch this chunk.
+    radius: i32,
+}
+
+// Fortress spacing/salt keep the pre-Wave-20 placeholder grid so seeded
+// fortress regions did not move; the other sets use distinct salts on
+// vanilla-shaped grids (fossil is a spacing-1-style frequent set in
+// vanilla — 15/4 keeps it findable in soul-sand valleys without
+// stamping a fossil into every generated valley chunk).
+const NETHER_PLACEMENTS: &[NetherPlacement] = &[
+    NetherPlacement {
+        kind: NetherStructureKind::Fortress,
+        spacing: 27,
+        separation: 4,
+        salt: 30084232,
+        radius: 4,
+    },
+    NetherPlacement {
+        kind: NetherStructureKind::Bastion,
+        spacing: 33,
+        separation: 8,
+        salt: 30084233,
+        radius: 3,
+    },
+    NetherPlacement {
+        kind: NetherStructureKind::RuinedPortal,
+        spacing: 40,
+        separation: 15,
+        salt: 34222642,
+        radius: 2,
+    },
+    NetherPlacement {
+        kind: NetherStructureKind::Fossil,
+        spacing: 15,
+        separation: 4,
+        salt: 14357397,
+        radius: 3,
+    },
+];
+
+fn nether_placement(kind: NetherStructureKind) -> &'static NetherPlacement {
+    NETHER_PLACEMENTS
+        .iter()
+        .find(|p| p.kind == kind)
+        .expect("placement table covers every kind")
+}
+
+/// Pure start chunk for one region of `kind`'s grid.
+#[must_use]
+pub fn nether_structure_start_for_region(
+    seed: i64,
+    kind: NetherStructureKind,
+    rx: i32,
+    rz: i32,
+) -> (i32, i32) {
+    let p = nether_placement(kind);
+    region_structure_chunk(seed, rx, rz, p.spacing, p.separation, p.salt)
+}
+
+/// Per-start positional stream: every layout choice of a structure is
+/// drawn from here, so a start's shape is a pure function of
+/// `(seed, start_chunk)`.
+fn nether_start_rng(seed: i64, kind_salt: u64, scx: i32, scz: i32) -> Xoroshiro128PlusPlus {
+    Xoroshiro128PlusPlus::from_seed(seed ^ kind_salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64)
+        .fork_positional(scx, 17_171, scz)
+}
+
+/// World anchor `(x, z, base_y)` inside the start chunk (4..12 local).
+fn nether_anchor(seed: i64, kind: NetherStructureKind, scx: i32, scz: i32) -> (i32, i32, i32) {
+    let p = nether_placement(kind);
+    let mut rng = nether_start_rng(seed, p.salt, scx, scz);
+    let wx = scx * 16 + 4 + rng.next_int_bounded(9) as i32;
+    let wz = scz * 16 + 4 + rng.next_int_bounded(9) as i32;
+    let base_y = 56 + rng.next_int_bounded(13) as i32;
+    (wx, wz, base_y)
+}
+
+/// Bastion variant for a start: pure function of `(seed, start_chunk)`.
+#[must_use]
+pub fn bastion_variant_for_start(seed: i64, scx: i32, scz: i32) -> BastionVariant {
+    let mut rng = nether_start_rng(seed, 30084233, scx, scz);
+    // Consume the anchor draws first so variant is not correlated with them.
+    let _ = rng.next_int_bounded(9);
+    let _ = rng.next_int_bounded(9);
+    let _ = rng.next_int_bounded(13);
+    match rng.next_int_bounded(4) {
+        0 => BastionVariant::Units,
+        1 => BastionVariant::HoglinStable,
+        2 => BastionVariant::Treasure,
+        _ => BastionVariant::Bridge,
+    }
+}
+
+/// Clipped world-space block write into the chunk being generated.
+fn set_world_nether(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    block: u16,
+) {
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    if (0..16).contains(&lx) && (0..16).contains(&lz) && (-64..320).contains(&wy) {
+        col.set_block(lx as usize, wy, lz as usize, block);
+    }
+}
+
+/// Axis mapping for a structure laid along `u` with cross-axis `v`.
+#[derive(Clone, Copy)]
+struct Axis(bool);
+impl Axis {
+    fn pt(self, ax: i32, az: i32, u: i32, v: i32) -> (i32, i32) {
+        if self.0 {
+            (ax + u, az + v)
+        } else {
+            (ax + v, az + u)
+        }
+    }
+    fn from_rng(rng: &mut Xoroshiro128PlusPlus) -> Self {
+        Axis(rng.next_int_bounded(2) == 0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_nether(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    axis: Axis,
+    ax: i32,
+    az: i32,
+    u0: i32,
+    u1: i32,
+    v0: i32,
+    v1: i32,
+    y: i32,
+    block: u16,
+) {
+    for u in u0..=u1 {
+        for v in v0..=v1 {
+            let (wx, wz) = axis.pt(ax, az, u, v);
+            set_world_nether(col, cx, cz, wx, y, wz, block);
+        }
+    }
+}
+
+/// Hollow box room: floor at `y0`, walls `y0+1..=y1-1`, roof at `y1`,
+/// interior cleared to air. Returns nothing; callers add furniture.
+#[allow(clippy::too_many_arguments)]
+fn room_nether(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    axis: Axis,
+    ax: i32,
+    az: i32,
+    u0: i32,
+    u1: i32,
+    v0: i32,
+    v1: i32,
+    y0: i32,
+    y1: i32,
+    wall: u16,
+    floor: u16,
+    roof: u16,
+    air: u16,
+) {
+    box_nether(col, cx, cz, axis, ax, az, u0, u1, v0, v1, y0, floor);
+    box_nether(col, cx, cz, axis, ax, az, u0, u1, v0, v1, y1, roof);
+    for y in (y0 + 1)..y1 {
+        for u in u0..=u1 {
+            for v in v0..=v1 {
+                if u == u0 || u == u1 || v == v0 || v == v1 {
+                    let (wx, wz) = axis.pt(ax, az, u, v);
+                    set_world_nether(col, cx, cz, wx, y, wz, wall);
+                } else {
+                    let (wx, wz) = axis.pt(ax, az, u, v);
+                    set_world_nether(col, cx, cz, wx, y, wz, air);
+                }
+            }
+        }
+    }
+}
+
+/// Fortress: bridge corridor along an axis with an intersection hall,
+/// a blaze-spawner end room, a nether-wart farm side room, corner
+/// stair towers and loot chests. Spans ~49 blocks along its axis.
+fn build_fortress(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &NetherBlockPalette,
+) {
+    let (ax, az, base) = nether_anchor(seed, NetherStructureKind::Fortress, scx, scz);
+    let mut rng = nether_start_rng(seed, 30084232, scx, scz);
+    let _ = (
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(13),
+    );
+    let axis = Axis::from_rng(&mut rng);
+    let b = palette.nether_bricks;
+    // Main corridor floor + supports reaching down.
+    box_nether(col, cx, cz, axis, ax, az, -10, 38, -2, 2, base, b);
+    for u in (-8..=36).step_by(8) {
+        box_nether(col, cx, cz, axis, ax, az, u, u + 1, -1, 1, base - 1, b);
+        box_nether(col, cx, cz, axis, ax, az, u, u + 1, -1, 1, base - 2, b);
+    }
+    // Corridor walls/roof with window gaps, interior cleared.
+    room_nether(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -10,
+        38,
+        -2,
+        2,
+        base,
+        base + 4,
+        b,
+        b,
+        b,
+        palette.air,
+    );
+    for u in (-6..=34).step_by(4) {
+        for v in [-2, 2] {
+            let (wx, wz) = axis.pt(ax, az, u, v);
+            set_world_nether(col, cx, cz, wx, base + 2, wz, palette.air);
+        }
+    }
+    // Intersection hall (wider, taller) at u 12..20.
+    room_nether(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        12,
+        20,
+        -4,
+        4,
+        base,
+        base + 5,
+        b,
+        b,
+        b,
+        palette.air,
+    );
+    // Blaze spawner room at the far end, replacing corridor segment.
+    room_nether(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        24,
+        33,
+        -4,
+        4,
+        base,
+        base + 5,
+        b,
+        b,
+        b,
+        palette.air,
+    );
+    let (sx, sz) = axis.pt(ax, az, 28, 0);
+    set_world_nether(col, cx, cz, sx, base + 1, sz, b);
+    set_world_nether(col, cx, cz, sx, base + 2, sz, palette.spawner);
+    // Nether-wart farm side room (north side, v -10..-4), soul-sand beds.
+    room_nether(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        2,
+        11,
+        -10,
+        -3,
+        base,
+        base + 4,
+        b,
+        b,
+        b,
+        palette.air,
+    );
+    for u in 3..=10 {
+        for v in [-8, -6, -4] {
+            let (wx, wz) = axis.pt(ax, az, u, v);
+            set_world_nether(col, cx, cz, wx, base + 1, wz, palette.soul_sand);
+            set_world_nether(col, cx, cz, wx, base + 2, wz, palette.nether_wart);
+        }
+    }
+    // Door opening from corridor into farm room.
+    let (dx, dz) = axis.pt(ax, az, 6, -3);
+    set_world_nether(col, cx, cz, dx, base + 1, dz, palette.air);
+    set_world_nether(col, cx, cz, dx, base + 2, dz, palette.air);
+    // Corner stair towers: solid 5x5 stacks with a top platform.
+    for tu in [-8, 32] {
+        for dy in 0..9 {
+            box_nether(col, cx, cz, axis, ax, az, tu, tu + 4, -6, -2, base + dy, b);
+        }
+        box_nether(
+            col,
+            cx,
+            cz,
+            axis,
+            ax,
+            az,
+            tu - 1,
+            tu + 5,
+            -7,
+            -1,
+            base + 9,
+            b,
+        );
+    }
+    // Loot chests: hall, blaze room, farm room, corridor end.
+    for (u, v, y) in [
+        (13, 3, base + 1),
+        (25, 3, base + 1),
+        (3, -4, base + 1),
+        (36, 0, base + 1),
+    ] {
+        let (wx, wz) = axis.pt(ax, az, u, v);
+        set_world_nether(col, cx, cz, wx, y, wz, palette.chest);
+    }
+}
+
+/// Bastion remnant: blackstone shell whose interior layout differs per
+/// [`BastionVariant`] (treasure vault / hoglin pens / barracks / bridge).
+fn build_bastion(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &NetherBlockPalette,
+) {
+    let (ax, az, base) = nether_anchor(seed, NetherStructureKind::Bastion, scx, scz);
+    let mut rng = nether_start_rng(seed, 30084233, scx, scz);
+    let _ = (
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(13),
+    );
+    let axis = Axis::from_rng(&mut rng);
+    let variant = bastion_variant_for_start(seed, scx, scz);
+    let wall = palette.polished_blackstone_bricks;
+    let floor = palette.blackstone;
+    room_nether(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -11,
+        11,
+        -8,
+        8,
+        base,
+        base + 7,
+        wall,
+        floor,
+        palette.polished_blackstone,
+        palette.air,
+    );
+    // Crenellated roof rim + corner pillars.
+    for u in (-11..=11).step_by(2) {
+        for v in [-8, 8] {
+            let (wx, wz) = axis.pt(ax, az, u, v);
+            set_world_nether(col, cx, cz, wx, base + 8, wz, wall);
+        }
+    }
+    match variant {
+        BastionVariant::Treasure => {
+            box_nether(
+                col,
+                cx,
+                cz,
+                axis,
+                ax,
+                az,
+                -3,
+                3,
+                -3,
+                3,
+                base + 1,
+                palette.gold_block,
+            );
+            for u in [-2, 0, 2] {
+                let (wx, wz) = axis.pt(ax, az, u, 0);
+                set_world_nether(col, cx, cz, wx, base + 2, wz, palette.gold_block);
+            }
+            for (u, v) in [(-9, 6), (9, 6), (-9, -6), (9, -6)] {
+                let (wx, wz) = axis.pt(ax, az, u, v);
+                set_world_nether(col, cx, cz, wx, base + 1, wz, palette.chest);
+            }
+            for u in [-5, 5] {
+                let (wx, wz) = axis.pt(ax, az, u, 0);
+                set_world_nether(col, cx, cz, wx, base + 1, wz, palette.magma_block);
+            }
+        }
+        BastionVariant::HoglinStable => {
+            // Two pens in the east half on soul-sand floors.
+            for v in [-6, 0, 6] {
+                let (wx, wz) = axis.pt(ax, az, 4, v);
+                for dy in 1..=2 {
+                    set_world_nether(col, cx, cz, wx, base + dy, wz, wall);
+                }
+            }
+            box_nether(
+                col,
+                cx,
+                cz,
+                axis,
+                ax,
+                az,
+                5,
+                10,
+                -7,
+                -1,
+                base + 1,
+                palette.soul_sand,
+            );
+            box_nether(
+                col,
+                cx,
+                cz,
+                axis,
+                ax,
+                az,
+                5,
+                10,
+                1,
+                7,
+                base + 1,
+                palette.soul_sand,
+            );
+            let (wx, wz) = axis.pt(ax, az, -9, 0);
+            set_world_nether(col, cx, cz, wx, base + 1, wz, palette.chest);
+            let (wx, wz) = axis.pt(ax, az, -9, 6);
+            set_world_nether(col, cx, cz, wx, base + 1, wz, palette.gold_block);
+        }
+        BastionVariant::Units => {
+            // Barracks partitions making three cells along the west wall.
+            for v in [-3, 3] {
+                box_nether(col, cx, cz, axis, ax, az, -10, -4, v, v, base + 3, wall);
+            }
+            for (u, v) in [(-9, -6), (-9, 0), (-9, 6), (9, 0)] {
+                let (wx, wz) = axis.pt(ax, az, u, v);
+                set_world_nether(col, cx, cz, wx, base + 1, wz, palette.chest);
+            }
+            let (wx, wz) = axis.pt(ax, az, 0, 0);
+            set_world_nether(col, cx, cz, wx, base + 1, wz, palette.spawner);
+        }
+        BastionVariant::Bridge => {
+            // Causeway eastward out of the shell, low parapets.
+            box_nether(col, cx, cz, axis, ax, az, 12, 30, -1, 1, base + 1, floor);
+            for u in 12..=30 {
+                for v in [-2, 2] {
+                    let (wx, wz) = axis.pt(ax, az, u, v);
+                    set_world_nether(col, cx, cz, wx, base + 2, wz, wall);
+                }
+            }
+            let (wx, wz) = axis.pt(ax, az, 29, 0);
+            set_world_nether(col, cx, cz, wx, base + 2, wz, palette.chest);
+            let (wx, wz) = axis.pt(ax, az, -9, 0);
+            set_world_nether(col, cx, cz, wx, base + 1, wz, palette.chest);
+        }
+    }
+}
+
+/// Nether fossil: bone-block ribcage arcs along a spine with a skull
+/// block at the head end. Gated to soul-sand valleys by the caller.
+fn build_fossil(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &NetherBlockPalette,
+) {
+    let (ax, az, _) = nether_anchor(seed, NetherStructureKind::Fossil, scx, scz);
+    let mut rng = nether_start_rng(seed, 14357397, scx, scz);
+    let _ = (
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(13),
+    );
+    let axis = Axis::from_rng(&mut rng);
+    let base = 34 + rng.next_int_bounded(13) as i32;
+    let bone = palette.bone_block;
+    let put = |col: &mut ChunkColumn, u: i32, v: i32, dy: i32| {
+        let (wx, wz) = axis.pt(ax, az, u, v);
+        set_world_nether(col, cx, cz, wx, base + dy, wz, bone);
+    };
+    // Spine and tapering tail.
+    for u in -16..=10 {
+        put(col, u, 0, 2);
+    }
+    for u in -18..=-17 {
+        put(col, u, 0, 1);
+    }
+    // Rib arcs: parabola-ish rungs rising from the ground to the spine.
+    for u in [-12, -8, -4, 0, 4, 8] {
+        for v in -5i32..=5 {
+            let dy = 2 + (5 - v.abs());
+            put(col, u, v, dy);
+            if v.abs() >= 4 {
+                put(col, u, v, 1);
+            }
+        }
+    }
+    // Skull: 3x2x3 hollow block at the head end.
+    for u in 12..=14 {
+        for v in -1..=1 {
+            for dy in 1..=3 {
+                if dy == 2 && v == 0 && u == 13 {
+                    continue;
+                }
+                put(col, u, v, dy);
+            }
+        }
+    }
+    put(col, 13, 0, 0);
+    put(col, 14, 0, 0);
+}
+
+/// Nether ruined portal: broken obsidian frame fragment on a
+/// netherrack mound with crying obsidian and a chest.
+fn build_nether_ruined_portal(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &NetherBlockPalette,
+) {
+    let (ax, az, base) = nether_anchor(seed, NetherStructureKind::RuinedPortal, scx, scz);
+    let mut rng = nether_start_rng(seed, 34222642, scx, scz);
+    let _ = (
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(13),
+    );
+    let axis = Axis::from_rng(&mut rng);
+    // Mound disc.
+    for u in -5..=5 {
+        for v in -5..=5 {
+            if u * u + v * v <= 20 {
+                let (wx, wz) = axis.pt(ax, az, u, v);
+                set_world_nether(col, cx, cz, wx, base - 1, wz, palette.netherrack);
+                set_world_nether(col, cx, cz, wx, base, wz, palette.netherrack);
+            }
+        }
+    }
+    // Frame fragment at v=0: sides u=-2 and u=2, top partial, bottom row.
+    let frame: [(i32, i32); 12] = [
+        (-2, 1),
+        (-2, 2),
+        (-2, 3),
+        (-2, 4),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (-1, 4),
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+    ];
+    for (i, &(u, dy)) in frame.iter().enumerate() {
+        // Deterministic breakage: two cells of the fragment are missing.
+        if i == 3 || i == 8 {
+            continue;
+        }
+        let block = if i % 3 == 2 {
+            palette.crying_obsidian
+        } else {
+            palette.obsidian
+        };
+        let (wx, wz) = axis.pt(ax, az, u, 0);
+        set_world_nether(col, cx, cz, wx, base + dy, wz, block);
+    }
+    // Clear the portal interior.
+    for u in -1..=1 {
+        for dy in 1..=3 {
+            let (wx, wz) = axis.pt(ax, az, u, 0);
+            set_world_nether(col, cx, cz, wx, base + dy, wz, palette.air);
+        }
+    }
+    let (wx, wz) = axis.pt(ax, az, 3, 2);
+    set_world_nether(col, cx, cz, wx, base + 1, wz, palette.chest);
+    let (wx, wz) = axis.pt(ax, az, -3, -2);
+    set_world_nether(col, cx, cz, wx, base + 1, wz, palette.crying_obsidian);
+}
+
+/// Runs every nether structure pass whose start can touch this chunk.
+/// Per chunk this examines O(1) regions per kind (at most 2x2 grids);
+/// block writes are clipped to this chunk, so the result is
+/// generation-order independent.
+fn place_nether_structures(
+    generator: &VanillaNetherGenerator,
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    palette: &NetherBlockPalette,
+) {
+    for p in NETHER_PLACEMENTS {
+        let rx0 = (cx - p.radius).div_euclid(p.spacing);
+        let rx1 = (cx + p.radius).div_euclid(p.spacing);
+        let rz0 = (cz - p.radius).div_euclid(p.spacing);
+        let rz1 = (cz + p.radius).div_euclid(p.spacing);
+        for rx in rx0..=rx1 {
+            for rz in rz0..=rz1 {
+                let (scx, scz) =
+                    region_structure_chunk(generator.seed, rx, rz, p.spacing, p.separation, p.salt);
+                if (scx - cx).abs() > p.radius || (scz - cz).abs() > p.radius {
+                    continue;
+                }
+                match p.kind {
+                    NetherStructureKind::Fortress => {
+                        build_fortress(col, cx, cz, generator.seed, scx, scz, palette)
+                    }
+                    NetherStructureKind::Bastion => {
+                        build_bastion(col, cx, cz, generator.seed, scx, scz, palette)
+                    }
+                    NetherStructureKind::RuinedPortal => {
+                        build_nether_ruined_portal(col, cx, cz, generator.seed, scx, scz, palette)
+                    }
+                    NetherStructureKind::Fossil => {
+                        let (ax, az, _) = nether_anchor(generator.seed, p.kind, scx, scz);
+                        if generator.biome_at(ax, az) == NetherBiome::SoulSandValley {
+                            build_fossil(col, cx, cz, generator.seed, scx, scz, palette);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -362,21 +1099,7 @@ impl VanillaNetherGenerator {
         self.decorate_biome_surfaces(&mut col, cx, cz, palette);
         place_glowstone_clusters(&mut col, self.seed, cx, cz, palette);
 
-        let (fcx, fcz) = region_structure_chunk(
-            self.seed,
-            cx.div_euclid(27),
-            cz.div_euclid(27),
-            27,
-            4,
-            30084232,
-        );
-        if fcx == cx && fcz == cz {
-            for lx in 4..12 {
-                for lz in 4..12 {
-                    col.set_block(lx, 64, lz, palette.nether_bricks);
-                }
-            }
-        }
+        place_nether_structures(self, &mut col, cx, cz, palette);
 
         col
     }
@@ -583,6 +1306,9 @@ impl VanillaNetherGenerator {
         // all-bedrock datapack fixtures) untouched.
         place_glowstone_clusters(&mut col, self.seed, cx, cz, palette);
         place_nether_ore_veins(&mut col, self.seed, cx, cz, palette);
+        // Wave 20: the datapack path runs the same structure pass as
+        // the heuristic path (previously it had none).
+        place_nether_structures(self, &mut col, cx, cz, palette);
         col
     }
 }
@@ -874,6 +1600,190 @@ mod tests {
         assert!(glow > 0, "no glowstone clusters generated");
         assert!(quartz > 0, "no nether quartz ore generated");
         assert!(debris > 0, "no ancient debris generated");
+    }
+
+    /// Counts `want` over the `(2r+1)x(2r+1)` neighbourhood of a chunk.
+    fn neighbourhood_count(
+        generator: &VanillaNetherGenerator,
+        palette: &NetherBlockPalette,
+        scx: i32,
+        scz: i32,
+        r: i32,
+        want: u16,
+    ) -> usize {
+        let mut total = 0;
+        for cx in scx - r..=scx + r {
+            for cz in scz - r..=scz + r {
+                total += count_block(&generator.generate_chunk(cx, cz, palette), want);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn fortress_start_generates_corridor_spawner_wart_and_chests() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let (scx, scz) = nether_structure_start_for_region(42, NetherStructureKind::Fortress, 0, 0);
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.nether_bricks) > 200,
+            "fortress brickwork too sparse"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.spawner) >= 1,
+            "blaze spawner room missing"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.nether_wart) >= 1,
+            "nether wart farm missing"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.chest) >= 1,
+            "fortress loot chest missing"
+        );
+    }
+
+    #[test]
+    fn bastion_all_four_variants_generate_shell_and_chest() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let mut seen = [false; 4];
+        let mut remaining = 4;
+        'outer: for rx in -12..12 {
+            for rz in -12..12 {
+                let (scx, scz) =
+                    nether_structure_start_for_region(42, NetherStructureKind::Bastion, rx, rz);
+                let idx = match bastion_variant_for_start(42, scx, scz) {
+                    BastionVariant::Units => 0,
+                    BastionVariant::HoglinStable => 1,
+                    BastionVariant::Treasure => 2,
+                    BastionVariant::Bridge => 3,
+                };
+                if seen[idx] {
+                    continue;
+                }
+                seen[idx] = true;
+                remaining -= 1;
+                assert!(
+                    neighbourhood_count(
+                        &generator,
+                        &palette,
+                        scx,
+                        scz,
+                        2,
+                        palette.polished_blackstone_bricks
+                    ) > 50,
+                    "bastion shell missing for variant {idx}"
+                );
+                assert!(
+                    neighbourhood_count(&generator, &palette, scx, scz, 2, palette.chest) >= 1,
+                    "bastion chest missing for variant {idx}"
+                );
+                if remaining == 0 {
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(
+            remaining, 0,
+            "not all four bastion variants found in region sweep: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn fossil_generates_bone_blocks_in_soul_sand_valley() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let mut found = None;
+        'outer: for rx in -20..20 {
+            for rz in -20..20 {
+                let (scx, scz) =
+                    nether_structure_start_for_region(42, NetherStructureKind::Fossil, rx, rz);
+                let (ax, az, _) = nether_anchor(42, NetherStructureKind::Fossil, scx, scz);
+                if generator.biome_at(ax, az) == NetherBiome::SoulSandValley {
+                    found = Some((scx, scz));
+                    break 'outer;
+                }
+            }
+        }
+        let (scx, scz) = found.expect("no soul-sand-valley fossil start in sweep");
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.bone_block) > 10,
+            "fossil bone blocks missing"
+        );
+    }
+
+    #[test]
+    fn nether_ruined_portal_generates_broken_frame_and_chest() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let (scx, scz) =
+            nether_structure_start_for_region(42, NetherStructureKind::RuinedPortal, 0, 0);
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 1, palette.obsidian) >= 3,
+            "ruined portal obsidian missing"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 1, palette.crying_obsidian) >= 1,
+            "crying obsidian missing"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 1, palette.chest) >= 1,
+            "ruined portal chest missing"
+        );
+    }
+
+    #[test]
+    fn nether_structure_chunks_are_order_independent_and_deterministic() {
+        let palette = NetherBlockPalette::default();
+        let generator = VanillaNetherGenerator::new(42);
+        let (scx, scz) = nether_structure_start_for_region(42, NetherStructureKind::Fortress, 0, 0);
+        let mut forward = Vec::new();
+        for cx in scx - 1..=scx + 1 {
+            for cz in scz - 1..=scz + 1 {
+                forward.push((
+                    (cx, cz),
+                    chunk_hash(&generator.generate_chunk(cx, cz, &palette)),
+                ));
+            }
+        }
+        // Reverse generation order must not change any chunk hash.
+        for &(coord, hash) in forward.iter().rev() {
+            assert_eq!(
+                chunk_hash(&generator.generate_chunk(coord.0, coord.1, &palette)),
+                hash,
+                "order-dependent chunk {coord:?}"
+            );
+        }
+        // A fresh generator instance reproduces the start chunk hash.
+        let fresh = VanillaNetherGenerator::new(42).generate_chunk(scx, scz, &palette);
+        assert_eq!(
+            chunk_hash(&fresh),
+            forward
+                .iter()
+                .find(|&&(c, _)| c == (scx, scz))
+                .map(|&(_, h)| h)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn datapack_path_runs_nether_structure_pass() {
+        // Constant-density all-bedrock pack: no fortress can be at
+        // region (0,0) for seed 5 interfering with (0,64,0) unless the
+        // structure pass stamps that chunk — assert instead that a
+        // fortress start chunk on this path contains nether bricks
+        // (placeholders never reached the datapack path before).
+        let provider = synthetic_26_3_test_provider();
+        let generator =
+            VanillaNetherGenerator::from_datapack_checked(42, &synthetic_pack(), &provider)
+                .expect("resolved datapack nether generator");
+        let palette = NetherBlockPalette::default();
+        let (scx, scz) = nether_structure_start_for_region(42, NetherStructureKind::Fortress, 0, 0);
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.nether_bricks) > 200,
+            "datapack path has no fortress pass"
+        );
     }
 
     #[test]

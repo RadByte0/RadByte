@@ -1,4 +1,18 @@
 //! Vanilla End (`minecraft:the_end`, density `Y = 0..128`) generator.
+//!
+//! Structures (Wave 20 Agent 2, clean-room per
+//! `docs/plans/CLEAN_ROOM_WORLDGEN_SPEC.md` §1.3/§7): code-built End
+//! City tower (+ shulker spawner room, loot chest, chorus terraces),
+//! End ship variant (dragon-head bow, cabin, elytra frame marker),
+//! gateway portal frame blocks (placement only — teleport logic is the
+//! portals sibling's scope), denser branching chorus trees, and an
+//! outer-island terrain supplement on the datapack path. Placement is
+//! a pure function of `(seed, start_chunk)`; per chunk only O(1)
+//! candidate regions are examined and writes are clipped to the chunk
+//! being generated, so generation order cannot affect the result.
+//! The elytra *item entity* is exposed as the pure hand-off
+//! [`end_ship_elytra_position`] (chunk generation returns blocks only,
+//! like [`pillar_crystal_positions`]).
 
 use std::collections::BTreeMap;
 
@@ -32,6 +46,22 @@ pub struct EndBlockPalette {
     pub chorus_plant: u16,
     /// End portal frame state ID (return-portal ring on the main island).
     pub end_portal_frame: u16,
+    /// Structure states added in Wave 20. `from_worldgen` maps the ones
+    /// the shared `WorldgenPalette` resolves (chest/spawner) and falls
+    /// back to the nearest resolved state for the rest (documented in
+    /// [`EndBlockPalette::from_worldgen`]); the `Default` palette
+    /// carries a distinct ID for every one.
+    pub end_stone_bricks: u16,
+    pub purpur_pillar: u16,
+    pub chest: u16,
+    pub spawner: u16,
+    pub shulker_box: u16,
+    pub dragon_head: u16,
+    /// Item-frame block marking the elytra mount inside an end ship.
+    pub item_frame: u16,
+    /// Gateway portal block (frame placement only; no teleport here).
+    pub end_gateway: u16,
+    pub chorus_flower: u16,
     /// Biome registry IDs for the End dimension.
     pub biomes: super::biome_ids::BiomeIds,
 }
@@ -115,6 +145,15 @@ impl Default for EndBlockPalette {
             purpur_block: 50,
             chorus_plant: 51,
             end_portal_frame: 54,
+            end_stone_bricks: 60,
+            purpur_pillar: 61,
+            chest: 62,
+            spawner: 63,
+            shulker_box: 64,
+            dragon_head: 65,
+            item_frame: 66,
+            end_gateway: 67,
+            chorus_flower: 68,
             biomes: super::biome_ids::BiomeIds::default(),
         }
     }
@@ -131,9 +170,612 @@ impl EndBlockPalette {
             purpur_block: pal.purpur_block,
             chorus_plant: pal.chorus_plant,
             end_portal_frame: pal.end_portal_frame,
+            // Not yet in WorldgenPalette: nearest resolved stand-ins.
+            end_stone_bricks: pal.end_stone,
+            purpur_pillar: pal.purpur_block,
+            chest: pal.chest,
+            spawner: pal.spawner,
+            shulker_box: pal.purpur_block,
+            dragon_head: pal.purpur_block,
+            item_frame: pal.oak_planks,
+            end_gateway: pal.end_portal_frame,
+            chorus_flower: pal.chorus_plant,
             biomes: pal.biomes,
         }
     }
+}
+
+/// End-city placement grid (vanilla-shaped 20/11; salt chosen distinct
+/// from the nether fortress grid this module previously borrowed).
+pub const END_CITY_SPACING: i32 = 20;
+pub const END_CITY_SEPARATION: i32 = 11;
+pub const END_CITY_SALT: u64 = 30084232;
+/// Chunk radius within which a city start (tower + annex + ship, the
+/// ship sitting up to ~36 blocks away) can touch the current chunk.
+const END_CITY_RADIUS: i32 = 5;
+/// World Y of gateway portal blocks.
+pub const END_GATEWAY_Y: i32 = 72;
+/// Radius of the gateway ring around the origin island.
+pub const END_GATEWAY_RADIUS: i32 = 1100;
+
+/// Pure End-city start chunk for one region of the city grid.
+#[must_use]
+pub fn end_city_start_for_region(seed: i64, rx: i32, rz: i32) -> (i32, i32) {
+    super::structures::region_structure_chunk(
+        seed,
+        rx,
+        rz,
+        END_CITY_SPACING,
+        END_CITY_SEPARATION,
+        END_CITY_SALT,
+    )
+}
+
+fn end_city_rng(seed: i64, scx: i32, scz: i32) -> Xoroshiro128PlusPlus {
+    Xoroshiro128PlusPlus::from_seed(seed ^ END_CITY_SALT.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64)
+        .fork_positional(scx, 19_991, scz)
+}
+
+/// City anchor `(x, z)` inside the start chunk.
+fn end_city_anchor(seed: i64, scx: i32, scz: i32) -> (i32, i32) {
+    let mut rng = end_city_rng(seed, scx, scz);
+    (
+        scx * 16 + 4 + rng.next_int_bounded(9) as i32,
+        scz * 16 + 4 + rng.next_int_bounded(9) as i32,
+    )
+}
+
+/// Whether the city at this start carries an end ship (~1/3 of cities).
+#[must_use]
+pub fn end_city_has_ship(seed: i64, scx: i32, scz: i32) -> bool {
+    let mut rng = end_city_rng(seed, scx, scz);
+    let _ = (rng.next_int_bounded(9), rng.next_int_bounded(9));
+    rng.next_int_bounded(3) == 0
+}
+
+/// Ship layout derived from a city start: `(origin_x, origin_z, along_x)`.
+/// The ship floats 28..38 blocks from the city anchor in a cardinal
+/// direction; `along_x` selects its long-axis orientation.
+fn end_ship_layout(seed: i64, scx: i32, scz: i32) -> Option<(i32, i32, bool, i32)> {
+    if !end_city_has_ship(seed, scx, scz) {
+        return None;
+    }
+    let (ax, az) = end_city_anchor(seed, scx, scz);
+    let mut rng = end_city_rng(seed, scx, scz);
+    let _ = (
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(9),
+        rng.next_int_bounded(3),
+    );
+    let dist = 28 + rng.next_int_bounded(11) as i32;
+    let dir = rng.next_int_bounded(4);
+    let along_x = rng.next_int_bounded(2) == 0;
+    let base_y = 58 + rng.next_int_bounded(7) as i32;
+    let (ox, oz) = match dir {
+        0 => (ax + dist, az),
+        1 => (ax - dist, az),
+        2 => (ax, az + dist),
+        _ => (ax, az - dist),
+    };
+    Some((ox, oz, along_x, base_y))
+}
+
+/// World position of the end-ship elytra marker (the item-frame block
+/// inside the ship cabin): the pure hand-off for whichever layer
+/// materialises the elytra item entity, mirroring
+/// [`pillar_crystal_positions`]. `None` when this city has no ship.
+#[must_use]
+pub fn end_ship_elytra_position(seed: i64, scx: i32, scz: i32) -> Option<(i32, i32, i32)> {
+    let (ox, oz, along_x, base_y) = end_ship_layout(seed, scx, scz)?;
+    // Cabin sits at the stern (u = -8..-4); frame on its inner wall.
+    Some(if along_x {
+        (ox - 6, base_y + 3, oz)
+    } else {
+        (ox, base_y + 3, oz - 6)
+    })
+}
+
+/// The 20 gateway positions on the ring at [`END_GATEWAY_RADIUS`]:
+/// `(x, y, z)`. Portal *travel* through these blocks is not implemented
+/// in generation (placement only; teleport logic lives in the portals
+/// layer, out of this module's scope).
+#[must_use]
+pub fn end_gateway_positions() -> [(i32, i32, i32); 20] {
+    let mut out = [(0, 0, 0); 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let a = (i as f64 / 20.0) * std::f64::consts::TAU;
+        *slot = (
+            (f64::from(END_GATEWAY_RADIUS) * a.cos()).round() as i32,
+            END_GATEWAY_Y,
+            (f64::from(END_GATEWAY_RADIUS) * a.sin()).round() as i32,
+        );
+    }
+    out
+}
+
+fn set_world_end(col: &mut ChunkColumn, cx: i32, cz: i32, wx: i32, wy: i32, wz: i32, block: u16) {
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    if (0..16).contains(&lx) && (0..16).contains(&lz) && (-64..320).contains(&wy) {
+        col.set_block(lx as usize, wy, lz as usize, block);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EndAxis(bool);
+impl EndAxis {
+    fn pt(self, ax: i32, az: i32, u: i32, v: i32) -> (i32, i32) {
+        if self.0 {
+            (ax + u, az + v)
+        } else {
+            (ax + v, az + u)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_end(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    axis: EndAxis,
+    ax: i32,
+    az: i32,
+    u0: i32,
+    u1: i32,
+    v0: i32,
+    v1: i32,
+    y: i32,
+    block: u16,
+) {
+    for u in u0..=u1 {
+        for v in v0..=v1 {
+            let (wx, wz) = axis.pt(ax, az, u, v);
+            set_world_end(col, cx, cz, wx, y, wz, block);
+        }
+    }
+}
+
+/// One branching chorus plant at a world column: trunk of `height`
+/// chorus-plant blocks, a horizontal branch near the top stepping up
+/// once more, and a chorus-flower cap. Writes are clipped to `col`'s
+/// chunk via the caller-visible world coordinates passed in.
+#[allow(clippy::too_many_arguments)]
+fn chorus_tree_at(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    wx: i32,
+    surface_y: i32,
+    wz: i32,
+    palette: &EndBlockPalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    let height = 3 + rng.next_int_bounded(4) as i32;
+    for dy in 1..=height {
+        set_world_end(col, cx, cz, wx, surface_y + dy, wz, palette.chorus_plant);
+    }
+    let (bdx, bdz) = match rng.next_int_bounded(4) {
+        0 => (1, 0),
+        1 => (-1, 0),
+        2 => (0, 1),
+        _ => (0, -1),
+    };
+    set_world_end(
+        col,
+        cx,
+        cz,
+        wx + bdx,
+        surface_y + height,
+        wz + bdz,
+        palette.chorus_plant,
+    );
+    set_world_end(
+        col,
+        cx,
+        cz,
+        wx + bdx,
+        surface_y + height + 1,
+        wz + bdz,
+        palette.chorus_flower,
+    );
+    set_world_end(
+        col,
+        cx,
+        cz,
+        wx,
+        surface_y + height + 1,
+        wz,
+        palette.chorus_flower,
+    );
+}
+
+/// End city: tapered main tower (end-stone-brick walls, purpur pillar
+/// corners, window gaps, purpur balconies, loot chest in the top room,
+/// chorus terraces), a shulker-spawner annex at its base, and a
+/// smaller side tower joined by a bridge.
+fn build_end_city(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &EndBlockPalette,
+) {
+    let (ax, az) = end_city_anchor(seed, scx, scz);
+    let mut rng = end_city_rng(seed, scx, scz);
+    let _ = (rng.next_int_bounded(9), rng.next_int_bounded(9));
+    let base = 56;
+    let axis = EndAxis(true);
+    // Foundation platform.
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -6,
+        6,
+        -6,
+        6,
+        base,
+        palette.end_stone_bricks,
+    );
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -6,
+        6,
+        -6,
+        6,
+        base - 1,
+        palette.end_stone,
+    );
+    // Main tower: 19 levels, tapering halfway up.
+    for level in 0..19i32 {
+        let y = base + 1 + level;
+        let half: i32 = if level < 10 { 4 } else { 3 };
+        for u in -half..=half {
+            for v in -half..=half {
+                let edge = u.abs() == half || v.abs() == half;
+                if !edge {
+                    set_world_end(col, cx, cz, ax + u, y, az + v, palette.air);
+                    continue;
+                }
+                // Window gaps on alternating levels.
+                let window = level % 4 == 2 && u == 0 && v.abs() == half;
+                if window {
+                    continue;
+                }
+                let corner = u.abs() == half && v.abs() == half;
+                let block = if corner {
+                    palette.purpur_pillar
+                } else {
+                    palette.end_stone_bricks
+                };
+                set_world_end(col, cx, cz, ax + u, y, az + v, block);
+            }
+        }
+        // Balcony slabs.
+        if level % 6 == 5 {
+            box_end(
+                col,
+                cx,
+                cz,
+                axis,
+                ax,
+                az,
+                -half,
+                half,
+                -half,
+                half,
+                y + 1,
+                palette.purpur_block,
+            );
+        }
+    }
+    // Crown platform + top-room chest; chorus on the crown corners.
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -3,
+        3,
+        -3,
+        3,
+        base + 20,
+        palette.purpur_block,
+    );
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -3,
+        3,
+        -3,
+        3,
+        base + 21,
+        palette.end_stone_bricks,
+    );
+    set_world_end(col, cx, cz, ax, base + 21, az, palette.chest);
+    for (cu, cv) in [(-3, -3), (3, 3)] {
+        chorus_tree_at(col, cx, cz, ax + cu, base + 21, az + cv, palette, &mut rng);
+    }
+    // Shulker spawner annex south of the tower (v 6..12).
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -3,
+        3,
+        6,
+        12,
+        base,
+        palette.end_stone_bricks,
+    );
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        -3,
+        3,
+        6,
+        12,
+        base + 5,
+        palette.purpur_block,
+    );
+    for y in base + 1..base + 5 {
+        for u in -3i32..=3 {
+            for v in 6..=12 {
+                if u == -3 || u == 3 || v == 6 || v == 12 {
+                    let block = if u.abs() == 3 && (v == 6 || v == 12) {
+                        palette.purpur_pillar
+                    } else {
+                        palette.end_stone_bricks
+                    };
+                    set_world_end(col, cx, cz, ax + u, y, az + v, block);
+                } else {
+                    set_world_end(col, cx, cz, ax + u, y, az + v, palette.air);
+                }
+            }
+        }
+    }
+    set_world_end(col, cx, cz, ax, base + 1, az + 9, palette.purpur_pillar);
+    set_world_end(col, cx, cz, ax, base + 2, az + 9, palette.spawner);
+    for (u, v) in [(-2, 7), (2, 11)] {
+        set_world_end(col, cx, cz, ax + u, base + 1, az + v, palette.shulker_box);
+    }
+    set_world_end(col, cx, cz, ax - 2, base + 1, az + 11, palette.chest);
+    // Side tower east (u 12..16), joined by a bridge at base+5.
+    for level in 0..12i32 {
+        let y = base + 1 + level;
+        for u in 12..=16 {
+            for v in -2..=2 {
+                let edge = u == 12 || u == 16 || v == -2 || v == 2;
+                let block = if edge {
+                    palette.end_stone_bricks
+                } else {
+                    palette.air
+                };
+                set_world_end(col, cx, cz, ax + u, y, az + v, block);
+            }
+        }
+    }
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        12,
+        16,
+        -2,
+        2,
+        base + 13,
+        palette.purpur_block,
+    );
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ax,
+        az,
+        5,
+        11,
+        -1,
+        1,
+        base + 5,
+        palette.purpur_block,
+    );
+    set_world_end(col, cx, cz, ax + 14, base + 13, az, palette.chest);
+}
+
+/// End ship floating near its city: tapered purpur hull, deck, stern
+/// cabin with loot chest and the elytra item frame, mast, and a
+/// dragon head mounted at the bow.
+fn build_end_ship(
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    seed: i64,
+    scx: i32,
+    scz: i32,
+    palette: &EndBlockPalette,
+) {
+    let Some((ox, oz, along_x, base)) = end_ship_layout(seed, scx, scz) else {
+        return;
+    };
+    let axis = EndAxis(along_x);
+    // Hull: length u -10..10, width tapering at bow/stern.
+    for u in -10i32..=10 {
+        let half = if u.abs() <= 6 {
+            3
+        } else if u.abs() <= 8 {
+            2
+        } else {
+            1
+        };
+        box_end(
+            col,
+            cx,
+            cz,
+            axis,
+            ox,
+            oz,
+            u,
+            u,
+            -half,
+            half,
+            base,
+            palette.purpur_block,
+        );
+        box_end(
+            col,
+            cx,
+            cz,
+            axis,
+            ox,
+            oz,
+            u,
+            u,
+            -half,
+            half,
+            base + 1,
+            palette.end_stone_bricks,
+        );
+        // Hollow the deck interior, keep hull walls.
+        for v in -(half - 1)..=(half - 1) {
+            let (wx, wz) = axis.pt(ox, oz, u, v);
+            set_world_end(col, cx, cz, wx, base + 2, wz, palette.air);
+        }
+        for v in [-half, half] {
+            let (wx, wz) = axis.pt(ox, oz, u, v);
+            set_world_end(col, cx, cz, wx, base + 2, wz, palette.end_stone_bricks);
+        }
+    }
+    // Deck walkway.
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ox,
+        oz,
+        -4,
+        9,
+        0,
+        0,
+        base + 2,
+        palette.purpur_block,
+    );
+    // Stern cabin (u -9..-5): walls, roof, chest, elytra frame.
+    for y in base + 2..=base + 5 {
+        for u in -9..=-5 {
+            for v in -2..=2 {
+                let edge = u == -9 || u == -5 || v == -2 || v == 2;
+                let block = if edge {
+                    palette.purpur_pillar
+                } else {
+                    palette.air
+                };
+                let (wx, wz) = axis.pt(ox, oz, u, v);
+                set_world_end(col, cx, cz, wx, y, wz, block);
+            }
+        }
+    }
+    box_end(
+        col,
+        cx,
+        cz,
+        axis,
+        ox,
+        oz,
+        -10,
+        -4,
+        -3,
+        3,
+        base + 6,
+        palette.purpur_block,
+    );
+    let (wx, wz) = axis.pt(ox, oz, -8, 0);
+    set_world_end(col, cx, cz, wx, base + 2, wz, palette.chest);
+    if let Some((ex, ey, ez)) = end_ship_elytra_position(seed, scx, scz) {
+        set_world_end(col, cx, cz, ex, ey, ez, palette.item_frame);
+    }
+    // Mast amidships + dragon head at the bow (u = 10).
+    for dy in 2..=8 {
+        let (wx, wz) = axis.pt(ox, oz, 2, 0);
+        set_world_end(col, cx, cz, wx, base + dy, wz, palette.purpur_pillar);
+    }
+    let (wx, wz) = axis.pt(ox, oz, 10, 0);
+    set_world_end(col, cx, cz, wx, base + 3, wz, palette.dragon_head);
+    set_world_end(col, cx, cz, wx, base + 2, wz, palette.purpur_pillar);
+}
+
+/// Places gateway blocks whose ring position falls in this chunk
+/// (placement only — see [`end_gateway_positions`]).
+fn place_end_gateways(col: &mut ChunkColumn, cx: i32, cz: i32, palette: &EndBlockPalette) {
+    if palette.end_gateway == palette.air {
+        return;
+    }
+    for &(gx, gy, gz) in &end_gateway_positions() {
+        if gx >= cx * 16 && gx < cx * 16 + 16 && gz >= cz * 16 && gz < cz * 16 + 16 {
+            set_world_end(col, cx, cz, gx, gy - 1, gz, palette.bedrock);
+            set_world_end(col, cx, cz, gx, gy, gz, palette.end_gateway);
+        }
+    }
+}
+
+/// End-city pass for one chunk: examine the O(1) regions whose start
+/// can touch this chunk, gate to outer-island highlands/midlands,
+/// stamp city (+ ship) clipped to this chunk.
+fn place_end_structures(
+    generator: &VanillaEndGenerator,
+    col: &mut ChunkColumn,
+    cx: i32,
+    cz: i32,
+    palette: &EndBlockPalette,
+) {
+    let rx0 = (cx - END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rx1 = (cx + END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rz0 = (cz - END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rz1 = (cz + END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    for rx in rx0..=rx1 {
+        for rz in rz0..=rz1 {
+            let (scx, scz) = end_city_start_for_region(generator.seed, rx, rz);
+            if (scx - cx).abs() > END_CITY_RADIUS || (scz - cz).abs() > END_CITY_RADIUS {
+                continue;
+            }
+            let (ax, az) = end_city_anchor(generator.seed, scx, scz);
+            match generator.biome_at(ax, az) {
+                EndBiome::EndHighlands | EndBiome::EndMidlands => {}
+                _ => continue,
+            }
+            build_end_city(col, cx, cz, generator.seed, scx, scz, palette);
+            build_end_ship(col, cx, cz, generator.seed, scx, scz, palette);
+        }
+    }
+    place_end_gateways(col, cx, cz, palette);
 }
 
 /// Datapack-resolved data for the End terrain path.
@@ -176,8 +818,10 @@ impl VanillaEndGenerator {
     ///
     /// Caveats (documented, not hidden): `legacy_random_source=true` means
     /// noise permutations are modern-seeded until the legacy derivation is
-    /// proven (shape-correct, not seed-identical); `end_outer_islands` is a
-    /// stub constant, so only the main island generates; biome assignment
+    /// proven (shape-correct, not seed-identical); the `end_outer_islands`
+    /// density node is still stubbed in `density.rs`, so outer islands on
+    /// this path come from [`Self::place_outer_island_supplement`], which
+    /// mirrors the heuristic band and only fills air; biome assignment
     /// stays the heuristic [`Self::biome_at`] (`TheEndBiomeSource` spans are
     /// hardcoded in Java, not in the datapack).
     pub fn from_datapack_checked(
@@ -338,6 +982,7 @@ impl VanillaEndGenerator {
 
         place_obsidian_pillars(&mut col, cx, cz, palette);
         place_end_portal_frame(&mut col, cx, cz, palette);
+        place_end_structures(self, &mut col, cx, cz, palette);
         place_chorus(&mut col, self.seed, cx, cz, palette);
 
         col
@@ -467,8 +1112,52 @@ impl VanillaEndGenerator {
         }
         place_obsidian_pillars(&mut col, cx, cz, palette);
         place_end_portal_frame(&mut col, cx, cz, palette);
+        self.place_outer_island_supplement(&mut col, cx, cz, palette);
+        place_end_structures(self, &mut col, cx, cz, palette);
         place_chorus(&mut col, self.seed, cx, cz, palette);
         col
+    }
+
+    /// Outer-island terrain on the datapack path. The datapack density
+    /// node's `end_outer_islands` is stubbed in `density.rs` (sibling
+    /// file, out of scope here: it evaluates to a very negative
+    /// constant so only the main island generates). Until that node is
+    /// fitted, this generator-level supplement mirrors the heuristic
+    /// path's outer-island band — identical island noise, distance
+    /// gate and thickness — filling only air cells so real datapack
+    /// terrain is never overwritten. When the density node lands, this
+    /// supplement becomes a no-op (no air left to fill at those Y).
+    fn place_outer_island_supplement(
+        &self,
+        col: &mut ChunkColumn,
+        cx: i32,
+        cz: i32,
+        palette: &EndBlockPalette,
+    ) {
+        let base_x = cx * 16;
+        let base_z = cz * 16;
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                let wx = base_x + lx as i32;
+                let wz = base_z + lz as i32;
+                let dist_sq = i64::from(wx) * i64::from(wx) + i64::from(wz) * i64::from(wz);
+                if dist_sq < 1000 * 1000 {
+                    continue;
+                }
+                let n = self
+                    .island_noise
+                    .sample(f64::from(wx) * 0.02, 0.0, f64::from(wz) * 0.02);
+                if n <= 0.0 {
+                    continue;
+                }
+                let thickness = ((n * 24.0).round() as i32).min(20);
+                for wy in 54..=(54 + thickness) {
+                    if col.get_block(lx, wy, lz) == palette.air {
+                        col.set_block_generated(lx, wy, lz, palette.end_stone);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -525,10 +1214,12 @@ fn place_end_portal_frame(col: &mut ChunkColumn, cx: i32, cz: i32, palette: &End
     }
 }
 
-/// Scatters short chorus stalks on outer-island columns (world
+/// Scatters branching chorus trees on outer-island columns (world
 /// distance ≥ 900 from origin, beyond the main-island void ring).
-/// Deterministic per seed via a chunk-positional stream; only grows
-/// where the block above the surface is air.
+/// Densified in Wave 20 (1/28 columns, was 1/128 bare stalks): each
+/// plant is a trunk with a stepped branch and chorus-flower caps via
+/// [`chorus_tree_at`]. Deterministic per seed via a chunk-positional
+/// stream; only grows where the block above the surface is air.
 fn place_chorus(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &EndBlockPalette) {
     if palette.chorus_plant == palette.air {
         return;
@@ -541,7 +1232,7 @@ fn place_chorus(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &En
             let wx = base_x + lx as i32;
             let wz = base_z + lz as i32;
             let dist_sq = i64::from(wx) * i64::from(wx) + i64::from(wz) * i64::from(wz);
-            if dist_sq < 900 * 900 || rng.next_int_bounded(128) != 0 {
+            if dist_sq < 900 * 900 || rng.next_int_bounded(28) != 0 {
                 continue;
             }
             let Some(surface_y) = (8..120).rev().find(|&y| {
@@ -550,19 +1241,7 @@ fn place_chorus(col: &mut ChunkColumn, seed: i64, cx: i32, cz: i32, palette: &En
             }) else {
                 continue;
             };
-            let height = 2 + rng.next_int_bounded(3) as i32;
-            for dy in 1..=height {
-                col.set_block_generated(lx, surface_y + dy, lz, palette.chorus_plant);
-            }
-            // One horizontal branch near the top, where it fits.
-            let branch = if rng.next_int_bounded(2) == 0 { 1 } else { -1 };
-            let bx = lx as i32 + branch;
-            if (0..16).contains(&bx) {
-                let by = surface_y + height;
-                if col.get_block(bx as usize, by, lz) == palette.air {
-                    col.set_block_generated(bx as usize, by, lz, palette.chorus_plant);
-                }
-            }
+            chorus_tree_at(col, cx, cz, wx, surface_y, wz, palette, &mut rng);
         }
     }
 }
@@ -679,6 +1358,207 @@ mod tests {
             assert_eq!(y, top_y + 2);
             assert!(x.abs() <= 43 && z.abs() <= 43);
         }
+    }
+
+    fn neighbourhood_count(
+        generator: &VanillaEndGenerator,
+        palette: &EndBlockPalette,
+        scx: i32,
+        scz: i32,
+        r: i32,
+        want: u16,
+    ) -> usize {
+        let mut total = 0;
+        for cx in scx - r..=scx + r {
+            for cz in scz - r..=scz + r {
+                let col = generator.generate_chunk(cx, cz, palette);
+                total += (-64..320)
+                    .flat_map(|y| {
+                        (0..16usize).flat_map(move |z| (0..16usize).map(move |x| (x, y, z)))
+                    })
+                    .filter(|&(x, y, z)| col.get_block(x, y, z) == want)
+                    .count();
+            }
+        }
+        total
+    }
+
+    /// First outer-island (highlands/midlands) city start for `seed`.
+    fn first_outer_city(generator: &VanillaEndGenerator, seed: i64) -> (i32, i32) {
+        for rx in 45..85 {
+            for rz in -15..15 {
+                let (scx, scz) = end_city_start_for_region(seed, rx, rz);
+                let (ax, az) = end_city_anchor(seed, scx, scz);
+                if matches!(
+                    generator.biome_at(ax, az),
+                    EndBiome::EndHighlands | EndBiome::EndMidlands
+                ) {
+                    return (scx, scz);
+                }
+            }
+        }
+        panic!("no outer-island city start in sweep for seed {seed}");
+    }
+
+    #[test]
+    fn end_city_tower_spawner_room_and_chest_present() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        let (scx, scz) = first_outer_city(&generator, 42);
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.end_stone_bricks) > 100,
+            "end city tower absent"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.purpur_pillar) >= 1,
+            "purpur pillars absent"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.spawner) >= 1,
+            "shulker spawner room absent"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 2, palette.chest) >= 1,
+            "end city loot chest absent"
+        );
+    }
+
+    #[test]
+    fn end_ship_has_dragon_head_and_elytra_frame() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        let mut ship = None;
+        'outer: for rx in 45..85 {
+            for rz in -15..15 {
+                let (scx, scz) = end_city_start_for_region(42, rx, rz);
+                let (ax, az) = end_city_anchor(42, scx, scz);
+                if !matches!(
+                    generator.biome_at(ax, az),
+                    EndBiome::EndHighlands | EndBiome::EndMidlands
+                ) {
+                    continue;
+                }
+                if let Some(pos) = end_ship_elytra_position(42, scx, scz) {
+                    ship = Some((scx, scz, pos));
+                    break 'outer;
+                }
+            }
+        }
+        let (scx, scz, (ex, ey, ez)) = ship.expect("no end ship city in sweep");
+        let col = generator.generate_chunk(ex.div_euclid(16), ez.div_euclid(16), &palette);
+        assert_eq!(
+            col.get_block(ex.rem_euclid(16) as usize, ey, ez.rem_euclid(16) as usize),
+            palette.item_frame,
+            "elytra frame marker missing at hand-off position"
+        );
+        assert!(
+            neighbourhood_count(
+                &generator,
+                &palette,
+                ex.div_euclid(16),
+                ez.div_euclid(16),
+                2,
+                palette.dragon_head
+            ) >= 1,
+            "end ship dragon head absent"
+        );
+        assert!(
+            neighbourhood_count(&generator, &palette, scx, scz, 3, palette.purpur_block) >= 1,
+            "end ship hull absent"
+        );
+    }
+
+    #[test]
+    fn end_gateway_blocks_placed_on_ring() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        let (gx, gy, gz) = end_gateway_positions()[0];
+        let col = generator.generate_chunk(gx.div_euclid(16), gz.div_euclid(16), &palette);
+        assert_eq!(
+            col.get_block(gx.rem_euclid(16) as usize, gy, gz.rem_euclid(16) as usize),
+            palette.end_gateway
+        );
+        assert_eq!(
+            col.get_block(
+                gx.rem_euclid(16) as usize,
+                gy - 1,
+                gz.rem_euclid(16) as usize
+            ),
+            palette.bedrock
+        );
+    }
+
+    #[test]
+    fn chorus_trees_branch_on_outer_islands() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        // Scan around a known outer-island (highlands/midlands) city
+        // anchor, where the island noise is positive by construction.
+        let (scx, scz) = first_outer_city(&generator, 42);
+        let (mut plants, mut flowers) = (0usize, 0usize);
+        for cx in scx - 4..=scx + 4 {
+            for cz in scz - 4..=scz + 4 {
+                let col = generator.generate_chunk(cx, cz, &palette);
+                plants += (-64..320)
+                    .flat_map(|y| {
+                        (0..16usize).flat_map(move |z| (0..16usize).map(move |x| (x, y, z)))
+                    })
+                    .filter(|&(x, y, z)| col.get_block(x, y, z) == palette.chorus_plant)
+                    .count();
+                flowers += (-64..320)
+                    .flat_map(|y| {
+                        (0..16usize).flat_map(move |z| (0..16usize).map(move |x| (x, y, z)))
+                    })
+                    .filter(|&(x, y, z)| col.get_block(x, y, z) == palette.chorus_flower)
+                    .count();
+            }
+        }
+        assert!(plants > 0, "no chorus plants on outer islands");
+        assert!(flowers > 0, "chorus trees lack flower caps");
+    }
+
+    #[test]
+    fn end_city_chunks_are_order_independent() {
+        let palette = EndBlockPalette::default();
+        let generator = VanillaEndGenerator::new(42);
+        let (scx, scz) = first_outer_city(&generator, 42);
+        let fwd = chunk_hash(&generator.generate_chunk(scx, scz, &palette));
+        let _ = generator.generate_chunk(scx + 3, scz - 2, &palette);
+        let _ = generator.generate_chunk(scx - 2, scz + 3, &palette);
+        assert_eq!(
+            chunk_hash(&generator.generate_chunk(scx, scz, &palette)),
+            fwd
+        );
+        let fresh = VanillaEndGenerator::new(42).generate_chunk(scx, scz, &palette);
+        assert_eq!(chunk_hash(&fresh), fwd);
+    }
+
+    #[test]
+    fn datapack_outer_island_supplement_fills_outer_chunks() {
+        // All-air datapack density: without the supplement an outer
+        // chunk would be pure air (the density node's outer-island
+        // stub); the supplement must lay outer-island end stone.
+        let provider = synthetic_26_3_test_provider();
+        let mut pack = VanillaDatapack::fallback();
+        let settings = pack.noise_settings.get_mut("end").expect("end settings");
+        settings.noise_router.insert(
+            "final_density".to_owned(),
+            json!({"type": "minecraft:constant", "argument": -1.0}),
+        );
+        settings.material_rule = None;
+        let generator = VanillaEndGenerator::from_datapack_checked(42, &pack, &provider)
+            .expect("resolved datapack end generator");
+        let palette = EndBlockPalette::default();
+        // Around a known positive-noise outer-island anchor (the
+        // heuristic generator shares the island noise with this one).
+        let (scx, scz) = first_outer_city(&VanillaEndGenerator::new(42), 42);
+        let mut stone = 0usize;
+        for cx in scx - 2..=scx + 2 {
+            for cz in scz - 2..=scz + 2 {
+                stone += neighbourhood_count(&generator, &palette, cx, cz, 0, palette.end_stone);
+            }
+        }
+        assert!(stone > 0, "datapack outer-island supplement placed nothing");
     }
 
     #[test]
