@@ -804,3 +804,208 @@ methodology input only — RadByte targets remain our own measured baselines.
 *End of spec. Companion inventory evidence: file/line references throughout are to the
 RadByte working tree at time of writing; re-grep before implementing, as Waves 10–12
 code (e.g. `world/sim/state_oracle.rs`, `Checkpoint`) is moving underneath this spec.*
+
+---
+
+## 8. Wave 22 external clean-room study (requirements only)
+
+### 8.1 Source & method (metadata/docs only, no source code accessed)
+
+Source: the public repository `hthoene/soulshale` (Apache-2.0, default branch `main`,
+latest changelog entry `0.1.0-beta.34`, targets Minecraft 26.4), studied read-only on
+2026-12-16 through the GitHub CLI/API (`gh repo view`, `gh api`). Evidence read:
+repository metadata; the recursive git tree (path names only); `README.md`;
+`CHANGELOG.md`; `benchmarks/README.md`; `benchmarks/1c1g/README-1c1g.md`;
+`docs/architecture/README.md`, `docs/architecture/server-and-config.md`,
+`docs/architecture/region-threading.md`, `docs/architecture/world-access.md`;
+`docs/worlds.md`; `docs/development.md`; the manifests/build files `Cargo.toml`,
+`Dockerfile`, `rust-toolchain.toml`, `.cargo/config.toml`; and
+`crates/soulshale-worldgen/tests/goldens/STRUCTURES.md`.
+
+**No `.rs` file was opened, downloaded, quoted, translated or paraphrased.** No private
+function/struct/type name of the reference is recorded in this section; only
+directory/file names, documentation statements, manifest keys and public feature lists.
+No reference binary was downloaded or run, and no CI outcome or benchmark was reproduced
+by us. The reference targets 26.4 while we target 26.3 (protocol 777); 26.4-only items are
+forward-looking (Wave 18), as in §7.
+
+### 8.2 Worldgen/structure/loot gaps → requirements
+
+Reference-side evidence is limited to public path names and docs: `soulshale-worldgen`
+has `behaviour`, `biome`, `carver`, `density`, `feature/kinds/{end,terrain,tree,vegetation}`,
+`generator`, `material`, `noise`, `slot`, `structure/kinds/{jigsaw,ocean_monument,woodland_mansion}`,
+`template`; its golden names include `aquifer`, `base`, `biome`, `carver`, `chunk`,
+`density`, `feature`, `light`, `material`, `noise`, `structure_decoration`,
+`structure_large`, `structure_references`, `structure_starts`, `structure_terrain`. The
+structure-goldens document records 48 structure piece types, at least one start for every
+structure of the 26.4 data pack, and lists stubbed structure types separately. RadByte-side
+evidence: §1–4 plus the file names under
+`RadVersions/v26_3/src/world_core/worldgen/vanilla/` (`aquifer`, `biome`, `biome_ids`,
+`carver`, `datapack`, `density`, `density_json`, `end`, `features`, `loot_functions`, `mod`,
+`nether`, `noise`, `oracle`, `random`, `structures`, `surface`).
+
+Every golden named below is recorded from our pinned 26.3 server jar with our own
+extractor (§6 Q4); no external golden is imported.
+
+| Area | Current RadByte state | Required behaviour (ours) | Acceptance criterion |
+|---|---|---|---|
+| W1 Structure starts/references | Export is template pass-through only; no `StructureStarts`/`References` written or preserved (§2.1 “POI / structure starts”); `poi/*.mca` absent | A chunk saved by us keeps every structure start and reference (and POI when generated) so a Vanilla server reads the same starts; imports preserve them | `structure_starts_references_anvil_roundtrip`: fixture chunk with starts from ≥3 structure sets → save → vanilla-shaped NBT field compare → reload equal; nothing lost over repeated save/load cycles |
+| W2 Structure-set coverage | 14 `StructureKind`s plus procedural mineshaft/stronghold/buried treasure (§3.1); Nether none and End city/gateway absent (§3.2) | Every structure type in our pinned 26.3 data pack has a real generator or a checked-in deferred entry with reason; structure sets select and order starts like Vanilla; no silent skip | `worldgen_structure_coverage`: table-driven over data-pack structure ids; each finds a start in a bounded fixed-seed search or matches a deferred entry; per-type counts > 0 |
+| W3 Jigsaw assembly semantics | Template rotation/mirror exists (§3.1); pools/processors/junctions not evidenced in §0–7 | Jigsaw pools with element types, processors, projection, junctions, rotation/mirror and piece bounding boxes match Vanilla for all jigsaw structures | `structure_golden_<id>` per family: start chunk, bounding box, ordered piece list (type, box, rotation/mirror, junctions) equal to our 26.3 golden |
+| W4 Terrain adaptation | Not covered by §0–7 (verify in code before implementing) | Structures using thin/box/encapsulate/bury adaptation shape terrain exactly, deterministically | `structure_terrain_adaptation_golden` per adaptation kind: post-terrain section block hashes equal golden |
+| W5 Structure decoration | Live block entities sit outside chunks (§2.1); no structure-decoration golden | Containers carry loot-table id + seed, spawners their data, template entities spawn once; decoration is deterministic | `structure_decoration_golden`: sorted block-entity list and entity list per structure equal golden; a seeded chest rolls identical items on open |
+| W6 Biome decoration families | Overworld datapack decoration; tree palette for 9 wood types, ores, geode (§3.1); End features absent (§3.2) | Every feature type the 26.3 data pack places in our target biomes (tree, vegetation, terrain, end families) is implemented or quarantined; placement modifiers (count, rarity, square, height range, biome filter) match; cross-chunk writes update light (§1) | `feature_golden_<family>` over a 3×3 chunk area: decoration counts and section hashes equal golden; `feature_cross_chunk_write_relights` |
+| W7 Carvers | `vanilla/carver.rs` present; no carver parity fixture in §0–7 | Every carver type and configuration used by 26.3 generates bit-exactly, including cross-chunk masking | `carver_golden`: fixed seed/window; block-level hash of carved chunk equal golden; carver work counted |
+| W8 Loot tables (data driven) | Roll of pools/entries plus mcfunction stub (§4.3: `loot_and_clicks.rs`, `loot_functions.rs`) | Full datapack schema: pools/rolls/bonus rolls; entries (item, tag, empty, alternatives, sequence, group); conditions/predicates; functions (set_count, set_components, enchant_randomly, copy_*, explosion_decay, …); number providers; block/entity/chest/gift/fishing sources; `/loot` command | `loot_table_golden_matrix`: N Vanilla tables × fixed seeds → item ids/counts/components equal expected; every condition and function kind exercised by ≥1 fixture; `/loot give/spawn/insert/replace` tests |
+| W9 Loot ↔ world generation | Generated structure chests not synchronised into chunk block entities (§2.1 block-entity merge gap) | A generated container stores table id + seed and is merged into chunk block entities on save, so opening it later yields the intended roll | `generated_chest_loot_seed_roundtrip`: generate → save → reload → open with a fixed player → items equal the direct roll |
+
+### 8.3 Survival/AI/blocks gaps → requirements
+
+Reference-side evidence is limited to public module-family names in `soulshale-game`
+(`block/{container,dispenser,hopper,piston,place,redstone,technical,trial_spawner,update}`,
+`mob/{brain,goals,nav,path,spawn,tame,projectile,combat,attack,boss/{dragon,warden,wither},fam/…}`,
+`survival`, `enchant`, `effect`, `advancements`, `raid`, `poi`, `vehicle`, `riding`,
+`minecart`, `menu/container`, `map`, `scoreboard`), the plugin-ABI snapshot names
+(`advancements`, `ai`, `bossbars`, `loot`, `raids`, `recipes`, `structures`, `trim`,
+`worldgen`, …) and the public parity-scenario names (`redstone_*`, `repeater_chain`,
+`torch_burnout`, `update_order`, `trade_*`, `progress_*`, `player_bed_*`, `projectile_*`,
+`vehicle_*`, `soak_*`). The reference documents these scenarios as tick-by-tick
+comparisons against Vanilla and states that mob AI, path finding and entity behaviour must
+match tick for tick. Mapped onto our §4 gaps:
+
+| Gap (§4) | Current RadByte state | Required behaviour (ours) | Acceptance criterion |
+|---|---|---|---|
+| S1 Profile switch (§4.1) | No `simulation_profile` anywhere | One rule catalogue with a value per profile; every non-Vanilla shortcut is a named rule; precedence env > file > profile; hot reload swaps between ticks | `config_profile_roundtrip` plus `survival_e2e_profile_vanilla_random_ticks_wo_light` vs balanced, proving each named behaviour is actually gated |
+| S2 Redstone/fluids/gravity (§4.2) | Live redstone core; dead helper modules; partial fluids/fire | Vanilla tick-exact redstone including observer, comparator container signal, piston update order and quasi-connectivity; one owner for fluids/fire/gravity; Vanilla `block_ticks` names mapped, never silently dropped | Fixed-tick scenario traces vs our 26.3 goldens (`repeater_chain`, `torch_burnout`, `update_order`, fluid lava/water matrix) plus the §4.2 named tests |
+| S3 Recipes/workstations (§4.3) | Three disjoint recipe systems; trim missing; UI wiring partial | One Vanilla recipe registry (all 9 kinds, tags, mirrored shaped matching), full stonecutter list, smithing transform + trim, data-driven brewing, recipe unlocks | `survival_e2e_vanilla_recipe_registry_counts` with recorded golden counts; per-kind craft tests; trim preserves components |
+| S4 Spawn-by-light (§4.4) | Fabricated light in the live path; three overlapping rule sets | One spawn rule set reading stored sky/block light, biome tables and weights, per-chunk and global caps, despawn sphere; pack spawns | `survival_e2e_spawn_light_gates` (torch/dark/sky-lit pads × category × day/night), `spawn_caps_per_chunk_and_global`, `despawn_distances` |
+| S5 Pathfinding (§4.5) | Two A* implementations with different rules | One pathfinder with Vanilla traversal (step-up, drops, headroom, fences/doors, water), partial path when unreachable, staggered recalculation, zero-allocation reuse | Door/fence/water cost tests, `partial_path_when_goal_unreachable`, expansion counters asserted instead of time |
+| S6 Combat/projectiles (§4.6) | Pure formula helpers plus live bow test | Vanilla damage-type scaling, shield direction/axe disable, crit conditions, projectile collision against block shapes and entities, per-mob knockback resistance | `survival_e2e_combat_formulas_table`, `projectile_gravity_drag_hit` (exact hit tick), `shield_block_and_axe_disable_ticks` |
+| S7 Villagers/trade (§4.7) | Two merchant models, no trade UI, memory-only workstation state | One merchant model: full per-profession/level offers, demand/special prices and reputation discount, restock gating by workstation and schedule, live trade UI, persistence | `villager_trade_full_loop`, `special_price_discount_hero_effect`, `trade_offers_prices_refresh_after_reputation` |
+| S8 Bosses/beacons (§4.8) | Two parallel boss models, neither ticked from gameplay | One ticked boss model: dragon phases/crystal healing/death+respawn, wither charge/armour/skull projectiles, beacon effects and beam, boss-bar broadcast | `boss_dragon_crystal_heal_and_respawn`, `boss_wither_spawn_charge_armour_death_loot`, `beacon_tier_effects` |
+| S9 Advancements/bed (§4.9) | Advancement tracker is a set of 7 ids; sleep helpers unwired | Criteria evaluated from the 26.3 advancement tree at existing event sites, packets synced, progress persisted; sleep state, night skip at the gamerule percentage, Nether/End explosion, spawn persisted | `survival_e2e_advancement_criteria_grants`, `survival_e2e_bed_sleep_skips_night` (2 players, fixed ticks), `bed_explodes_in_nether` |
+
+### 8.4 Memory/footprint & startup requirements (methodology-level)
+
+Methodology observations (concept level, from public docs only; no design is copied and no
+external number is a target):
+
+- **Deployment shape:** the default server is one static (musl) binary on an empty container
+  base; a glibc sidecar and Java runtime exist only for plugins; multi-arch images are
+  cross-built on the build host without emulation.
+- **Ownership shape:** one owner per piece of state; replaceable systems are filled once at
+  startup; no global mutable game state (process-wide statics only immutable tables,
+  caches and per-thread scratch).
+- **Lazy lifecycle:** world generators are built when a world needs them and released when
+  idle; chunks nobody is near stay packed; cached chunk packets are kept compressed;
+  structure templates and advancement data load on demand; memory is given back while the
+  server is empty.
+- **Bounded buffering:** caps on pending saves, packets and connections; view-distance
+  step-down under memory pressure; huge pages off for small budgets; allocator arena
+  strategy sized from the memory budget.
+- **Allocation shape:** a per-tick arena and buffer reuse; no tracing GC, so the risks are
+  leaks, fragmentation and unbounded caches rather than pauses.
+- **Parallel shape:** a world is owned by one thread; parallel work is fork–join with
+  propose/commit (workers read, the owner applies); per-player pure work runs ahead only
+  where the result is provably identical; the tile mode is an explicit rule that is off in
+  the vanilla profile; no lock is shared with lowered-priority workers.
+- **Storage shape:** file I/O on dedicated threads, compression on worker threads,
+  autosave spread over a tick budget, bounded pending writes, a crash-safe region index and
+  read-back verification on conversion.
+- **Startup shape:** data loads in parallel, generators are built in the background, and
+  readiness is defined as answering a status ping; the benchmark measures cold (new world)
+  and warm (restart) start to that point, idle RSS/CPU over 30 s of empty ticking, and a
+  1-core/1-GiB lane.
+- **Measurement shape:** cgroup-pinned fixed hardware, host-load invalidation, identical
+  bots for all servers, “bots are not players”, generated results from machine-readable
+  JSON, and regression thresholds (relative band plus noise floor) instead of one-off
+  claims.
+
+Requirements (ours; R-M ids are normative for Waves 13–17 and the benchmark gate):
+
+- **R-M1 Idle footprint.** An empty, ticking server with zero players stays within its idle
+  budget: RSS over a 30 s window on the standard 4c/8GiB lane (median of 3) and on the
+  1c/1GiB lane. Acceptance: initial ceilings 128 MiB (standard) / 192 MiB (weak); afterwards
+  no >10 % regression against the median of the last 3 recorded runs. The ceilings are ours
+  to review, never copied from another project's headline.
+- **R-M2 Start to ready.** Time from process start to the first successful status ping,
+  cold (new world) and warm (existing world), median of 5. Acceptance: initial ceilings
+  warm ≤ 2 s and cold ≤ 5 s on the standard lane, ≤ 10 s on the weak lane; a >10 %
+  regression gate applies afterwards. The measurement is scripted and reproducible, never
+  hand-observed.
+- **R-M3 Lazy build and release.** No world generator, structure template, advancement
+  data, chunk packet or player data stays resident when nothing needs it, and every lazily
+  built subsystem has an explicit release point. Acceptance: `memory_lazy_release`: start,
+  load and unload a world, wait for autosave, then RSS is within 16 MiB of the post-start
+  baseline; instrumented counters show zero resident advancement/template entries after the
+  release point.
+- **R-M4 Bounded buffering.** Every cross-thread or disk queue (inbound/outbound packets,
+  pending saves, chunk jobs, plugin tasks) has a documented cap and a slow-consumer test.
+  Acceptance: `memory_bounded_queues`: with a stalled disk and a non-reading client, RSS
+  stays under the cap and the server keeps ticking; no queue grows without a bound.
+- **R-M5 Encode once, fan out.** A chunk or entity update is encoded once per (version,
+  client family) and shared by all viewers; caches hold the compressed form with a byte cap
+  and LRU. Acceptance: counter test - N viewers of the same chunk version produce exactly
+  1 encode; cache size never exceeds its cap during a 100-player flight.
+- **R-M6 Hot-path budget.** No heap allocation or lock per block, entity or chunk section
+  inside the tick; scratch buffers are reused. Acceptance: allocation counters over a fixed
+  scenario (1 000 mobs, 10 000 block changes) show zero net allocations beyond bounded
+  per-tick scratch; a lock-order test covers every new lock.
+- **R-M7 Idle CPU and wake.** An empty ticking server uses ≤ 2 % of one core over the 30 s
+  idle window, and no thread spins after waking from sleep. Acceptance: `bench_idle_cpu`
+  plus a 60 s post-join window on the weak lane with CPU < 5 % of one core while no player
+  moves.
+- **R-M8 Weak hardware.** On 1 CPU/1 GiB, one player sprinting and flying through new
+  terrain with movement checks on is never teleported and stays within the cgroup.
+  Acceptance: `weak_hardware_sprint_fly`: 0 server teleports, peak RSS < 90 % of the limit,
+  MSPT p99 < 50 ms; a view-distance step-down may happen but must be logged and restored
+  after several calm minutes.
+- **R-M9 Save and shutdown.** Saves are spread by a tick budget, pending writes are
+  capped, shutdown saves everything. Acceptance: `save_flush_budget`: 10k dirty chunks
+  flush within a documented budget (initial 5 s on the standard lane) without exceeding the
+  pending-write cap; SIGTERM exits after a verified save; every region file reads back with
+  a clean checksum.
+- **R-M10 Pregeneration is flat.** Pregenerating 10 201 chunks must not grow RSS with the
+  area. Acceptance: RSS delta from start ≤ 64 MiB during pregen and back within 16 MiB
+  after the chunks unload; throughput is recorded but not gated initially.
+- **R-M11 Long-run stability.** No monotonic growth under churn. Acceptance: a 2 h soak
+  (chunk load/unload cycles, entity spawn/despawn, periodic saves) shows a post-warm-up RSS
+  slope ≤ 2 MiB/h and a final RSS ≤ start + 32 MiB; repeated with 10 players joining and
+  leaving.
+- **R-M12 Resolve once.** Registries, tags, block-state property handles and similar tables
+  are resolved at load, not per lookup. Acceptance: a lookup micro-benchmark shows no
+  allocation on the hot path, and the loaded data's memory appears in the startup memory
+  report.
+- **R-M13 Startup phase accounting.** Every startup phase (config, data load, world open,
+  spawn preparation, listener) is timed and reported in machine-readable form; the status
+  ping is the single readiness point. Acceptance: `startup_phases_trace` parses the report,
+  asserts phase order, and asserts that no phase waits on a lower-priority worker when the
+  work could run inline (the “busy machine” stall class).
+- **R-M14 Optimisation is a rule.** Every memory/perf shortcut that changes observable
+  behaviour is a rule with a vanilla value; benchmarks run on `balanced`, parity on
+  `vanilla`. Acceptance: the vanilla run of the benchmark suite changes no parity golden.
+
+### 8.5 Open questions / unverified
+
+- **Headline vs generated numbers:** the README states 47 MiB idle and 0.5 s start; the
+  latest generated benchmark tables show 57.6–58.9 MiB idle and 0.48–0.63 s start (5.7 s
+  on the 1c/1GiB lane). 47 MiB appears only as an older history value. None of these were
+  reproduced by us, and they are not our targets.
+- **Methodology only:** with no source opened we cannot verify how any result is produced,
+  nor whether the documentation matches the code.
+- **mmap storage:** not described in the public docs. The documented mechanisms are I/O
+  threads, batching, zstd-compressed own-format records with checksums and two index copies.
+  Treat mmap as unconfirmed.
+- **Structure coverage:** the structure-goldens document says goldens include every
+  structure of the 26.4 data pack but also lists stub structure types separately; runtime
+  generation of every type is not proven, and 26.4 differs from our 26.3 pack.
+- **Loot-table completeness** is inferred from crate directory names and changelog
+  statements; the exact predicate/function set was not verified.
+- **Benchmark environment** (Ryzen 5 5560U, LXC, Linux) differs from our machines; our
+  gates must run on our own pinned lane.
+- **Which state the 47 MiB headline reflects** (paused/sleeping server vs empty ticking) is
+  not stated next to the number; the benchmark window measures empty ticking.
+- **The 0.5 s start** is a start of a fresh/small world without plugins; large worlds, data
+  packs or the plugin/Java layer may differ.
+- **Public issue and release titles** beyond the changelog were not surveyed; no claim here
+  rests on them.
