@@ -746,6 +746,15 @@ impl OverworldBiomeTable {
     /// identical to a linear fitness scan, including insertion-order
     /// tie-breaking. Points with `NaN` or infinite coordinates fall back to the
     /// linear scan.
+    ///
+    /// Biome transitions: assignment is hard per point, which matches the
+    /// vanilla model — biomes are stored per 4x4x4 cell, so borders step at
+    /// 4-block granularity and the climate noises themselves are smooth
+    /// (the nearest-point boundary moves continuously with the sampled
+    /// climate). There is no palette blending to implement: a cell holds
+    /// exactly one biome id, in vanilla and here. Per-section interpolation
+    /// in the generator (`vanilla/mod.rs` cell writing) would only move the
+    /// step, at extra sampling cost, so it is deliberately not done.
     #[must_use]
     pub fn lookup_name(&self, point: ClimatePoint) -> &'static str {
         if self.index.nodes.is_empty() || !point.is_finite() {
@@ -1793,6 +1802,7 @@ impl VanillaBiome {
             }
             "taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => Self::Taiga,
             "forest"
+            | "dappled_forest"
             | "flower_forest"
             | "birch_forest"
             | "dark_forest"

@@ -1,9 +1,21 @@
 //! Data model for vanilla configured carvers (`worldgen/carver/*.json`).
 //!
 //! This module parses and models the datapack JSON (carver configuration,
-//! value providers and the carving mask) and the candidate RNG chain that
-//! decides cave start positions ([`CarverRng`]). No carving is performed here,
-//! so world generation output is unchanged.
+//! value providers and the carving mask), the candidate RNG chain that
+//! decides cave start positions ([`CarverRng`]), and the statistical worm
+//! mask ([`statistical_worm_mask`]) the generator may apply.
+//!
+//! Default-on decision (Wave 20 §2.3/§3): the statistical pass stays
+//! **off by default** ([`STATISTICAL_CARVERS_ENABLED_BY_DEFAULT`]). It
+//! walks worms from an 9x9-chunk neighbourhood (81 start-chunk draws x
+//! [`WORM_STEPS`] ellipsoid stamps per system) and the caller then scans
+//! the full 16x384x16 mask, which does not fit the 2.5 ms/chunk budget
+//! alongside density evaluation. The phase-order slot already exists in
+//! `vanilla/mod.rs` (base terrain -> aquifers -> carvers -> features ->
+//! structures, gated by `with_statistical_carvers`); flipping that default
+//! is a coordinator one-liner to make once a release bench proves the
+//! cost, ideally after the bounded-step variant
+//! ([`statistical_worm_mask_with_steps`]) is measured.
 //!
 //! The JSON shapes mirror the 26.3 vanilla datapack under
 //! `data/minecraft/worldgen/carver/` and the public Minecraft Wiki
@@ -1143,31 +1155,139 @@ pub fn statistical_worm_mask(
     chunk_z: i32,
     carvers: &[ConfiguredCarver],
 ) -> CarvingMask {
+    statistical_worm_mask_with_steps(world_seed, chunk_x, chunk_z, carvers, WORM_STEPS)
+}
+
+/// Whether the statistical carver pass should run by default.
+///
+/// `false` (see the module docs): the pass is deterministic and
+/// order-independent — starts are seeded per start-chunk and worms are
+/// walked in world coordinates — but its cost (81 neighbour chunks x
+/// [`WORM_STEPS`] stamps, plus the caller's full-mask scan) is not yet
+/// proven inside the 2.5 ms/chunk `generate_chunk` budget. The generator
+/// gate (`with_statistical_carvers` in `vanilla/mod.rs`) remains the
+/// switch; this constant records the intended default for that wiring.
+pub const STATISTICAL_CARVERS_ENABLED_BY_DEFAULT: bool = false;
+
+/// Bounded-cost variant of [`statistical_worm_mask`]: `worm_steps` caps
+/// each cave worm's walk (clamped to `1..=WORM_STEPS`); canyon walks use
+/// the same budget scaled by [`CANYON_STEPS_PER_WORM_STEP`]. Deterministic
+/// for a given `(world_seed, chunk, carvers, worm_steps)`.
+#[must_use]
+pub fn statistical_worm_mask_with_steps(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+    worm_steps: u32,
+) -> CarvingMask {
+    let worm_steps = worm_steps.clamp(1, WORM_STEPS);
     let mut mask = CarvingMask::new();
     let starts_model = CarverRng::new(world_seed);
     for (carver_index, carver) in carvers.iter().enumerate() {
-        let ConfiguredCarver::Cave(cave) = carver else {
-            continue;
-        };
         for dcx in -WORM_NEIGHBOR_RADIUS..=WORM_NEIGHBOR_RADIUS {
             for dcz in -WORM_NEIGHBOR_RADIUS..=WORM_NEIGHBOR_RADIUS {
                 let (ncx, ncz) = (chunk_x + dcx, chunk_z + dcz);
-                let starts = starts_model.starts(ncx, ncz, carver, -64, 384);
-                for (system_index, start) in starts.iter().enumerate() {
-                    let seed = worm_system_seed(
-                        world_seed,
-                        ncx,
-                        ncz,
-                        carver_index as i64,
-                        system_index as i64,
-                    );
-                    let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
-                    carve_worm_system(&mut mask, chunk_x, chunk_z, cave, start, &mut rng);
+                match carver {
+                    ConfiguredCarver::Cave(cave) => {
+                        let starts = starts_model.starts(ncx, ncz, carver, -64, 384);
+                        for (system_index, start) in starts.iter().enumerate() {
+                            let seed = worm_system_seed(
+                                world_seed,
+                                ncx,
+                                ncz,
+                                carver_index as i64,
+                                system_index as i64,
+                            );
+                            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+                            carve_worm_system(
+                                &mut mask, chunk_x, chunk_z, cave, start, &mut rng, worm_steps,
+                            );
+                        }
+                    }
+                    ConfiguredCarver::Canyon(canyon) => {
+                        if let Some(start) =
+                            canyon_start(world_seed, ncx, ncz, carver_index as i64, canyon)
+                        {
+                            let seed =
+                                worm_system_seed(world_seed, ncx, ncz, carver_index as i64, 0);
+                            let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+                            carve_canyon_system(
+                                &mut mask, chunk_x, chunk_z, canyon, &start, &mut rng, worm_steps,
+                            );
+                        }
+                    }
                 }
             }
         }
     }
     mask
+}
+
+/// Walk-length ratio between canyon and cave worms at the same budget.
+const CANYON_STEPS_PER_WORM_STEP: u32 = 2;
+
+/// Statistical canyon start for one chunk: the `probability` gate, then
+/// one start (canyons have no `count`). Drawn from the same per-start-chunk
+/// stream family as cave worms, so it is deterministic and reproducible
+/// from any generation order.
+fn canyon_start(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carver_index: i64,
+    canyon: &CanyonCarverConfig,
+) -> Option<CarverStart> {
+    let seed = worm_system_seed(world_seed, chunk_x, chunk_z, carver_index, 0);
+    let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+    if rng.next_float() >= canyon.probability {
+        return None;
+    }
+    let x = chunk_x * 16 + rng.next_int_bounded_java31(16) as i32;
+    let z = chunk_z * 16 + rng.next_int_bounded_java31(16) as i32;
+    let y = canyon.y.sample_with(&mut rng, -64, 384);
+    Some(CarverStart { x, y, z })
+}
+
+/// Walks one canyon: a long, near-straight ravine stamped with tall,
+/// narrow ellipsoids. `vertical_rotation` drifts the pitch; the trench
+/// is carved through its full vertical radius (floor cutoff at -1).
+fn carve_canyon_system(
+    mask: &mut CarvingMask,
+    chunk_x: i32,
+    chunk_z: i32,
+    canyon: &CanyonCarverConfig,
+    start: &CarverStart,
+    rng: &mut Xoroshiro128PlusPlus,
+    worm_steps: u32,
+) {
+    let steps = worm_steps.saturating_mul(CANYON_STEPS_PER_WORM_STEP).max(1);
+    let distance = canyon
+        .shape
+        .distance_factor
+        .sample_with(rng)
+        .clamp(0.5, 1.5);
+    let horizontal = (1.2 * canyon.shape.horizontal_radius_factor.sample_with(rng)).clamp(0.6, 4.0);
+    let vertical =
+        (canyon.shape.y_scale * canyon.shape.vertical_radius_default_factor).clamp(2.0, 10.0);
+    let rotation = canyon
+        .vertical_rotation
+        .map_or(0.0, |provider| provider.sample_with(rng))
+        .clamp(-0.25, 0.25);
+    let mut yaw = rng.next_float() * std::f32::consts::TAU;
+    let mut pitch = rotation;
+    let (mut px, mut py, mut pz) = (start.x as f32, start.y as f32, start.z as f32);
+    for _ in 0..steps {
+        stamp_ellipsoid(
+            mask, chunk_x, chunk_z, px, py, pz, horizontal, vertical, -1.0,
+        );
+        pitch = (pitch + rotation * 0.02).clamp(-0.45, 0.45);
+        yaw += (rng.next_float() - 0.5) * 0.08;
+        let (sy, cy) = pitch.sin_cos();
+        px += yaw.cos() * cy * distance;
+        py = (py + sy * distance).clamp(-58.0, 240.0);
+        pz += yaw.sin() * cy * distance;
+    }
 }
 
 /// Deterministic worm stream seed for one system starting in `(ncx, ncz)`.
@@ -1193,6 +1313,7 @@ fn carve_worm_system(
     cave: &CaveCarverConfig,
     start: &CarverStart,
     rng: &mut Xoroshiro128PlusPlus,
+    worm_steps: u32,
 ) {
     let horizontal = cave.horizontal_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
     let vertical = cave.vertical_radius_multiplier.sample_with(rng) * WORM_BASE_RADIUS;
@@ -1201,8 +1322,8 @@ fn carve_worm_system(
     let mut yaw = rng.next_float() * std::f32::consts::TAU;
     let mut pitch = (rng.next_float() - 0.5) * 0.2;
     let (mut px, mut py, mut pz) = (start.x as f32, start.y as f32, start.z as f32);
-    for step in 0..WORM_STEPS {
-        let t = step as f32 / WORM_STEPS as f32;
+    for step in 0..worm_steps {
+        let t = step as f32 / worm_steps.max(1) as f32;
         // Effective radius grows along the walk: r_eff(t) ~ r0 (1 + 0.30 t).
         let grow = 1.0 + 0.30 * t;
         let (rh, rv) = (horizontal * grow, vertical * grow);
@@ -1453,6 +1574,84 @@ mod tests {
             first.count() > 100,
             "expected neighbour worms to stamp chunk (1,1), got {} cells",
             first.count()
+        );
+    }
+
+    #[test]
+    fn canyon_mask_is_deterministic_and_carves_somewhere() {
+        let canyon_json = json!({
+            "type": "minecraft:canyon",
+            "probability": 0.5,
+            "y": {"type": "minecraft:uniform",
+                  "min_inclusive": {"absolute": 10},
+                  "max_inclusive": {"absolute": 67}},
+            "shape": {
+                "distance_factor": {"type": "minecraft:uniform", "min_inclusive": 0.75, "max_exclusive": 1.0},
+                "horizontal_radius_factor": {"type": "minecraft:uniform", "min_inclusive": 0.75, "max_exclusive": 1.0},
+                "thickness": {"type": "minecraft:trapezoid", "min": 0.0, "max": 6.0, "plateau": 2.0},
+                "vertical_radius_center_factor": 0.0,
+                "vertical_radius_default_factor": 1.0,
+                "width_smoothness": 3,
+                "y_scale": 3.0
+            },
+            "vertical_rotation": {"type": "minecraft:uniform", "min_inclusive": -0.125, "max_exclusive": 0.125}
+        });
+        let carver = parse_configured_carver(&canyon_json).expect("canyon");
+        let mut found = None;
+        'outer: for seed in 0..16_i64 {
+            for (cx, cz) in [(0, 0), (1, 1), (-3, 2)] {
+                let mask = statistical_worm_mask(seed, cx, cz, std::slice::from_ref(&carver));
+                if mask.count() > 0 {
+                    found = Some((seed, cx, cz, mask));
+                    break 'outer;
+                }
+            }
+        }
+        let (seed, cx, cz, mask) = found.expect("canyon carves in some probed chunk");
+        let again = statistical_worm_mask(seed, cx, cz, std::slice::from_ref(&carver));
+        assert_eq!(mask, again, "canyon mask must be deterministic");
+        let bounded =
+            statistical_worm_mask_with_steps(seed, cx, cz, std::slice::from_ref(&carver), 1);
+        assert!(
+            bounded.count() <= mask.count(),
+            "1-step canyon ({}) must not exceed full walk ({})",
+            bounded.count(),
+            mask.count()
+        );
+    }
+
+    #[test]
+    fn bounded_worm_steps_are_monotonic_and_clamped() {
+        let cave_json = json!({
+            "type": "minecraft:cave",
+            "probability": 0.15,
+            "y": {"type": "minecraft:uniform",
+                  "min_inclusive": {"above_bottom": 8},
+                  "max_inclusive": {"absolute": 180}},
+            "count": {"type": "minecraft:very_biased_to_bottom", "min_inclusive": 0, "max_inclusive": 14},
+            "floor_level": {"type": "minecraft:uniform", "min_inclusive": -1.0, "max_exclusive": -0.4},
+            "horizontal_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.7, "max_exclusive": 1.4},
+            "vertical_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.8, "max_exclusive": 1.3},
+            "room_vertical_radius_multiplier": {"type": "minecraft:uniform", "min_inclusive": 0.1, "max_exclusive": 0.9},
+            "thickness": {"type": "minecraft:trapezoid", "min": 0.0, "max": 3.0, "plateau": 1.0},
+            "weird_thickness_bias": true
+        });
+        let carver = parse_configured_carver(&cave_json).expect("cave");
+        let one = statistical_worm_mask_with_steps(5, 1, 1, std::slice::from_ref(&carver), 1);
+        let zero = statistical_worm_mask_with_steps(5, 1, 1, std::slice::from_ref(&carver), 0);
+        let full =
+            statistical_worm_mask_with_steps(5, 1, 1, std::slice::from_ref(&carver), WORM_STEPS);
+        assert_eq!(one, zero, "step budget clamps to at least 1");
+        assert!(
+            one.count() <= full.count(),
+            "bounded walk ({}) must not exceed full walk ({})",
+            one.count(),
+            full.count()
+        );
+        assert_eq!(
+            full,
+            statistical_worm_mask(5, 1, 1, std::slice::from_ref(&carver)),
+            "full budget must reproduce the default mask"
         );
     }
 

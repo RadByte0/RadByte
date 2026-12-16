@@ -16,6 +16,63 @@ const MAX_FEATURE_Y: i32 = 320;
 /// Ordinal of the `underground_ores` decoration step in vanilla generation order.
 const ORE_STEP: u32 = 6;
 
+/// Hard cap on resolved ore positions per feature per chunk (perf bound).
+const MAX_ORE_POSITIONS_PER_FEATURE: usize = 1024;
+
+/// Hard cap on one ore blob's walk length (perf bound; vanilla sizes <= ~64).
+const MAX_ORE_BLOB_SIZE: i32 = 256;
+
+/// Heuristic ore kind for the no-datapack fallback path.
+///
+/// Mirrors the spec §2.2 Y-banded table as a single-kind partition (the
+/// heuristic emits exactly one ore state per noise-threshold cell, unlike
+/// vanilla's overlapping distributions): diamond only in its deep peak
+/// band, redstone only below y=-32, lapis/gold in their shallow bands,
+/// iron/copper mid-depth, coal above, emerald in mountains below sea
+/// level. The stone/deepslate variant choice stays with the caller (it
+/// knows the base cell), so this returns the kind only.
+///
+/// TODO(coordinator): adopt in `vanilla/mod.rs::ore_state_for` (one-line
+/// mapping kind -> normal/deepslate state pair) when the heuristic path is
+/// next touched there; the current hard bands there put redstone at
+/// y=-15..15 and lapis at 16..32, outside the spec ranges this replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeuristicOreKind {
+    /// Coal ore (everywhere, shallow fallback band).
+    Coal,
+    /// Iron ore.
+    Iron,
+    /// Copper ore.
+    Copper,
+    /// Gold ore.
+    Gold,
+    /// Redstone ore (deep only).
+    Redstone,
+    /// Lapis lazuli ore.
+    Lapis,
+    /// Diamond ore (deep only).
+    Diamond,
+    /// Emerald ore (mountains only).
+    Emerald,
+}
+
+/// Spec §2.2-aligned heuristic ore kind for height `wy` (see [`HeuristicOreKind`]).
+#[must_use]
+pub fn heuristic_ore_kind_for_y(wy: i32, mountain: bool) -> HeuristicOreKind {
+    if mountain && wy < 0 {
+        return HeuristicOreKind::Emerald;
+    }
+    match wy {
+        -64..=-49 => HeuristicOreKind::Diamond,
+        -48..=-33 => HeuristicOreKind::Redstone,
+        -32..=-17 => HeuristicOreKind::Lapis,
+        -16..=0 => HeuristicOreKind::Gold,
+        1..=48 => HeuristicOreKind::Iron,
+        49..=80 => HeuristicOreKind::Copper,
+        _ => HeuristicOreKind::Coal,
+    }
+}
+
 /// Block-state palette used by the vegetation decorators.
 #[derive(Debug, Clone, Copy)]
 pub struct FeaturePalette {
@@ -100,6 +157,45 @@ pub struct FeaturePalette {
     pub sugar_cane: u16,
     /// Kelp state ID.
     pub kelp: u16,
+    /// Gravel state ID (ocean-floor substrate checks).
+    pub gravel: u16,
+    /// Packed ice state ID (ice-spike / iceberg cones).
+    pub packed_ice: u16,
+    /// Snow block state ID.
+    pub snow_block: u16,
+    /// Seagrass state ID (provider-resolved; see
+    /// [`FeaturePalette::resolve_provider_blocks`]).
+    pub seagrass: u16,
+    /// Sea pickle state ID (provider-resolved).
+    pub sea_pickle: u16,
+    /// Coral block state ID (provider-resolved, warm oceans).
+    pub coral_block: u16,
+    /// Coral fan state ID (provider-resolved, warm oceans).
+    pub coral_fan: u16,
+    /// Lily pad state ID (provider-resolved).
+    pub lily_pad: u16,
+    /// Vine state ID (provider-resolved).
+    pub vine: u16,
+    /// Glow lichen state ID (provider-resolved).
+    pub glow_lichen: u16,
+    /// Bamboo state ID (provider-resolved).
+    pub bamboo: u16,
+    /// Pumpkin state ID (provider-resolved).
+    pub pumpkin: u16,
+    /// Melon state ID (provider-resolved).
+    pub melon: u16,
+    /// Azure bluet state ID (provider-resolved flower species).
+    pub azure_bluet: u16,
+    /// Blue orchid state ID (provider-resolved flower species).
+    pub blue_orchid: u16,
+    /// Allium state ID (provider-resolved flower species).
+    pub allium: u16,
+    /// Oxeye daisy state ID (provider-resolved flower species).
+    pub oxeye_daisy: u16,
+    /// Cornflower state ID (provider-resolved flower species).
+    pub cornflower: u16,
+    /// Pink tulip state ID (provider-resolved flower species).
+    pub pink_tulip: u16,
     /// Moss block state ID.
     pub moss_block: u16,
     /// Pointed dripstone state ID.
@@ -224,6 +320,29 @@ impl FeaturePalette {
             cactus: pal.cactus,
             sugar_cane: pal.sugar_cane,
             kelp: pal.kelp,
+            gravel: pal.gravel,
+            packed_ice: pal.packed_ice,
+            snow_block: pal.snow_block,
+            // Not carried by `WorldgenPalette`: left at the air marker so
+            // placement stays disabled until `resolve_provider_blocks` runs
+            // (the datapack generator must wire it like `leaf_litter_state`
+            // in `vanilla/mod.rs`; see that method's docs).
+            seagrass: pal.air,
+            sea_pickle: pal.air,
+            coral_block: pal.air,
+            coral_fan: pal.air,
+            lily_pad: pal.air,
+            vine: pal.air,
+            glow_lichen: pal.air,
+            bamboo: pal.air,
+            pumpkin: pal.air,
+            melon: pal.air,
+            azure_bluet: pal.air,
+            blue_orchid: pal.air,
+            allium: pal.air,
+            oxeye_daisy: pal.air,
+            cornflower: pal.air,
+            pink_tulip: pal.air,
             moss_block: pal.moss_block,
             pointed_dripstone: pal.pointed_dripstone,
             sculk: pal.sculk,
@@ -231,6 +350,102 @@ impl FeaturePalette {
             grass_block: pal.grass_block,
             water: pal.water,
         }
+    }
+
+    /// Resolves the provider-only decoration blocks (seagrass, coral, … and
+    /// the extra flower species) that `WorldgenPalette` does not carry.
+    ///
+    /// Blocks the provider does not know keep the air marker, which disables
+    /// their placement. Wiring (coordinator, `vanilla/mod.rs`): call this on
+    /// the feature palette when the generator is built from a datapack,
+    /// exactly like the existing `leaf_litter_state` override; until then
+    /// those decorations stay off on the datapack path while kelp, packed
+    /// ice, gravel and snow block (all carried by `WorldgenPalette`) are live
+    /// through [`Self::from_worldgen`].
+    pub fn resolve_provider_blocks(&mut self, provider: &dyn RegistryProvider) {
+        let opt = |name: &str| -> Option<u16> {
+            provider
+                .block_by_name(name)
+                .map(|entry| entry.default_state)
+        };
+        if let Some(state) = opt("minecraft:seagrass") {
+            self.seagrass = state;
+        }
+        if let Some(state) = opt("minecraft:sea_pickle") {
+            self.sea_pickle = state;
+        }
+        if let Some(state) = opt("minecraft:tube_coral_block") {
+            self.coral_block = state;
+        }
+        if let Some(state) = opt("minecraft:tube_coral_fan") {
+            self.coral_fan = state;
+        }
+        if let Some(state) = opt("minecraft:lily_pad") {
+            self.lily_pad = state;
+        }
+        if let Some(state) = opt("minecraft:vine") {
+            self.vine = state;
+        }
+        if let Some(state) = opt("minecraft:glow_lichen") {
+            self.glow_lichen = state;
+        }
+        if let Some(state) = opt("minecraft:bamboo") {
+            self.bamboo = state;
+        }
+        if let Some(state) = opt("minecraft:pumpkin") {
+            self.pumpkin = state;
+        }
+        if let Some(state) = opt("minecraft:melon") {
+            self.melon = state;
+        }
+        if let Some(state) = opt("minecraft:azure_bluet") {
+            self.azure_bluet = state;
+        }
+        if let Some(state) = opt("minecraft:blue_orchid") {
+            self.blue_orchid = state;
+        }
+        if let Some(state) = opt("minecraft:allium") {
+            self.allium = state;
+        }
+        if let Some(state) = opt("minecraft:oxeye_daisy") {
+            self.oxeye_daisy = state;
+        }
+        if let Some(state) = opt("minecraft:cornflower") {
+            self.cornflower = state;
+        }
+        if let Some(state) = opt("minecraft:pink_tulip") {
+            self.pink_tulip = state;
+        }
+    }
+
+    /// Copies the provider-resolved decoration fields (the exact set
+    /// [`Self::resolve_provider_blocks`] fills) from `resolved` over
+    /// this palette. Used by the datapack generator, whose decoration
+    /// palette comes from the caller-supplied worldgen palette while
+    /// the provider is only available at construction time.
+    pub fn overlay_provider_resolved(&mut self, resolved: &FeaturePalette) {
+        self.seagrass = resolved.seagrass;
+        self.sea_pickle = resolved.sea_pickle;
+        self.coral_block = resolved.coral_block;
+        self.coral_fan = resolved.coral_fan;
+        self.lily_pad = resolved.lily_pad;
+        self.vine = resolved.vine;
+        self.glow_lichen = resolved.glow_lichen;
+        self.bamboo = resolved.bamboo;
+        self.pumpkin = resolved.pumpkin;
+        self.melon = resolved.melon;
+        self.azure_bluet = resolved.azure_bluet;
+        self.blue_orchid = resolved.blue_orchid;
+        self.allium = resolved.allium;
+        self.oxeye_daisy = resolved.oxeye_daisy;
+        self.cornflower = resolved.cornflower;
+        self.pink_tulip = resolved.pink_tulip;
+    }
+
+    /// Whether a provider-resolved block state is usable (not the air marker).
+    #[must_use]
+    pub fn is_resolved(&self, state: u16) -> bool {
+        state != self.air
     }
 }
 
@@ -297,6 +512,25 @@ impl Default for FeaturePalette {
             cactus: 27,
             sugar_cane: 28,
             kelp: 29,
+            gravel: 81,
+            packed_ice: 82,
+            snow_block: 83,
+            seagrass: 84,
+            sea_pickle: 85,
+            coral_block: 86,
+            coral_fan: 87,
+            lily_pad: 88,
+            vine: 89,
+            glow_lichen: 90,
+            bamboo: 91,
+            pumpkin: 92,
+            melon: 93,
+            azure_bluet: 94,
+            blue_orchid: 95,
+            allium: 96,
+            oxeye_daisy: 97,
+            cornflower: 98,
+            pink_tulip: 99,
             moss_block: 30,
             pointed_dripstone: 31,
             sculk: 32,
@@ -354,6 +588,8 @@ const CHERRY_ONLY: &[TreeKind] = &[TreeKind::Cherry];
 const MANGROVE_ONLY: &[TreeKind] = &[TreeKind::Mangrove];
 /// Pale oak-only biome candidates.
 const PALE_OAK_ONLY: &[TreeKind] = &[TreeKind::PaleOak];
+/// No trees: oceans, caves, peaks without a tree feature, beaches, badlands.
+const NO_TREES: &[TreeKind] = &[];
 
 #[must_use]
 pub fn set_decoration_seed(world_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
@@ -397,6 +633,31 @@ fn tree_candidates_for_biome(name: &str) -> &'static [TreeKind] {
         "cherry_grove" => CHERRY_ONLY,
         "mangrove_swamp" => MANGROVE_ONLY,
         "wooded_badlands" => OAK_ONLY,
+        // Explicitly treeless biomes (also wins over the family fallback,
+        // which would otherwise map e.g. `stony_peaks` to spruce).
+        "desert"
+        | "badlands"
+        | "eroded_badlands"
+        | "beach"
+        | "snowy_beach"
+        | "river"
+        | "frozen_river"
+        | "warm_ocean"
+        | "lukewarm_ocean"
+        | "deep_lukewarm_ocean"
+        | "ocean"
+        | "deep_ocean"
+        | "cold_ocean"
+        | "deep_cold_ocean"
+        | "frozen_ocean"
+        | "deep_frozen_ocean"
+        | "mushroom_fields"
+        | "stony_peaks"
+        | "frozen_peaks"
+        | "jagged_peaks"
+        | "lush_caves"
+        | "dripstone_caves"
+        | "deep_dark" => NO_TREES,
         // Family fallback so biomes added by newer versions still receive the
         // tree species of their climate family instead of nothing.
         _ => family_tree_candidates(bare),
@@ -466,6 +727,28 @@ struct BiomeDecoration {
     sugar_cane: f32,
     /// Expected mushrooms per chunk.
     mushrooms: f32,
+    /// Expected kelp stalks per chunk (ocean/river floors).
+    kelp: f32,
+    /// Expected seagrass tufts per chunk (ocean/river floors).
+    seagrass: f32,
+    /// Expected sea pickles per chunk (warm-ocean sand/gravel floors).
+    sea_pickle: f32,
+    /// Expected coral placements per chunk (warm/lukewarm oceans only).
+    coral: f32,
+    /// Expected lily pads per chunk (still water surfaces).
+    lily_pad: f32,
+    /// Expected vines grown on tree logs per chunk (jungle/dark forest).
+    vines: f32,
+    /// Expected bamboo stalks per chunk.
+    bamboo: f32,
+    /// Expected pumpkins per chunk (patch scatter).
+    pumpkin: f32,
+    /// Expected melons per chunk (patch scatter).
+    melon: f32,
+    /// Expected glow lichen patches per chunk (lush caves).
+    glow_lichen: f32,
+    /// Expected ice spikes / iceberg cones per chunk.
+    ice_spikes: f32,
     /// Whether the top layer freezes and snow covers the surface.
     snow: bool,
 }
@@ -483,6 +766,17 @@ impl BiomeDecoration {
             cactus: 0.0,
             sugar_cane: 0.0,
             mushrooms: 0.0,
+            kelp: 0.0,
+            seagrass: 0.0,
+            sea_pickle: 0.0,
+            coral: 0.0,
+            lily_pad: 0.0,
+            vines: 0.0,
+            bamboo: 0.0,
+            pumpkin: 0.0,
+            melon: 0.0,
+            glow_lichen: 0.0,
+            ice_spikes: 0.0,
             snow: false,
         }
     }
@@ -531,6 +825,61 @@ impl BiomeDecoration {
         self.snow = true;
         self
     }
+
+    const fn kelp(mut self, kelp: f32) -> Self {
+        self.kelp = kelp;
+        self
+    }
+
+    const fn seagrass(mut self, seagrass: f32) -> Self {
+        self.seagrass = seagrass;
+        self
+    }
+
+    const fn sea_pickle(mut self, sea_pickle: f32) -> Self {
+        self.sea_pickle = sea_pickle;
+        self
+    }
+
+    const fn coral(mut self, coral: f32) -> Self {
+        self.coral = coral;
+        self
+    }
+
+    const fn lily_pad(mut self, lily_pad: f32) -> Self {
+        self.lily_pad = lily_pad;
+        self
+    }
+
+    const fn vines(mut self, vines: f32) -> Self {
+        self.vines = vines;
+        self
+    }
+
+    const fn bamboo(mut self, bamboo: f32) -> Self {
+        self.bamboo = bamboo;
+        self
+    }
+
+    const fn pumpkin(mut self, pumpkin: f32) -> Self {
+        self.pumpkin = pumpkin;
+        self
+    }
+
+    const fn melon(mut self, melon: f32) -> Self {
+        self.melon = melon;
+        self
+    }
+
+    const fn glow_lichen(mut self, glow_lichen: f32) -> Self {
+        self.glow_lichen = glow_lichen;
+        self
+    }
+
+    const fn ice_spikes(mut self, ice_spikes: f32) -> Self {
+        self.ice_spikes = ice_spikes;
+        self
+    }
 }
 
 /// No vegetation at all.
@@ -553,13 +902,15 @@ const BIRCH_FOREST: BiomeDecoration = BiomeDecoration::trees(10.1).grass(3.0).fl
 const DARK_FOREST: BiomeDecoration = BiomeDecoration::trees(16.0)
     .grass(10.0)
     .flowers(2.0)
-    .mushrooms(6.0);
+    .mushrooms(6.0)
+    .vines(12.0);
 /// Taiga family: `trees_taiga` (10.1/chunk), fern-heavy grass.
 const TAIGA: BiomeDecoration = BiomeDecoration::trees(10.1)
     .grass(180.0)
     .fern(0.8)
     .flowers(2.0)
-    .mushrooms(2.0);
+    .mushrooms(2.0)
+    .pumpkin(1.0);
 /// Old-growth taigas add a second mushroom pass.
 const OLD_GROWTH_TAIGA: BiomeDecoration = BiomeDecoration::trees(10.1)
     .grass(180.0)
@@ -586,7 +937,9 @@ const CHERRY_GROVE: BiomeDecoration = BiomeDecoration::trees(10.1)
 const JUNGLE: BiomeDecoration = BiomeDecoration::trees(50.1)
     .grass(255.0)
     .fern(0.25)
-    .flowers(4.0);
+    .flowers(4.0)
+    .vines(24.0)
+    .melon(2.0);
 /// Sparse jungle: `trees_sparse_jungle` count 2.
 const SPARSE_JUNGLE: BiomeDecoration = BiomeDecoration::trees(2.1)
     .grass(200.0)
@@ -597,7 +950,9 @@ const SPARSE_JUNGLE: BiomeDecoration = BiomeDecoration::trees(2.1)
 const BAMBOO_JUNGLE: BiomeDecoration = BiomeDecoration::trees(2.0)
     .grass(255.0)
     .fern(0.25)
-    .flowers(4.0);
+    .flowers(4.0)
+    .vines(12.0)
+    .bamboo(32.0);
 /// Savanna: `trees_savanna` count 1, tall grass and dense grass.
 const SAVANNA: BiomeDecoration = BiomeDecoration::trees(1.1)
     .grass(250.0)
@@ -608,7 +963,9 @@ const SWAMP: BiomeDecoration = BiomeDecoration::trees(2.1)
     .grass(100.0)
     .flowers(2.0)
     .mushrooms(20.0)
-    .sugar_cane(6.0);
+    .sugar_cane(6.0)
+    .lily_pad(4.0)
+    .melon(1.0);
 /// Mangrove swamp: `trees_mangrove` count 25 of a tree patch.
 const MANGROVE_SWAMP: BiomeDecoration = BiomeDecoration::trees(12.0)
     .grass(100.0)
@@ -637,16 +994,58 @@ const WOODED_BADLANDS: BiomeDecoration = BiomeDecoration::trees(5.1)
 const SNOWY_PLAINS: BiomeDecoration = BiomeDecoration::trees(0.1).grass(5.0).snow();
 /// Peaks and slopes: no vegetation, snow cover.
 const SNOWY_PEAKS: BiomeDecoration = BiomeDecoration::trees(0.0).snow();
+/// Stony peaks: bare steep rock with sparse dry grass, no tree feature.
+const STONY_PEAKS: BiomeDecoration = BiomeDecoration::trees(0.0).grass(5.0).flowers(1.0);
 /// Windswept hills family: `trees_windswept_hills` = 0.1.
 const WINDSWEPT: BiomeDecoration = BiomeDecoration::trees(0.1).grass(20.0).flowers(2.0);
 /// Beach: no vegetation besides occasional cane.
 const BEACH: BiomeDecoration = BiomeDecoration::trees(0.0).sugar_cane(6.0);
 /// River banks: cane along the water.
-const RIVER: BiomeDecoration = BiomeDecoration::trees(0.0).sugar_cane(8.0);
+const RIVER: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .sugar_cane(8.0)
+    .seagrass(16.0)
+    .lily_pad(2.0);
 /// Pale garden: `pale_garden_vegetation` count 16.
 const PALE_GARDEN: BiomeDecoration = BiomeDecoration::trees(16.0).grass(10.0).flowers(12.0);
 /// Mushroom fields: no trees, mushrooms.
 const MUSHROOM_FIELDS: BiomeDecoration = BiomeDecoration::trees(0.0).mushrooms(4.0);
+/// Temperate ocean floor: kelp beds and seagrass meadows.
+const OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .kelp(4.0)
+    .seagrass(24.0)
+    .sea_pickle(1.0);
+/// Deep ocean: sparser kelp/seagrass than the shallow temperate ocean.
+const DEEP_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0).kelp(2.0).seagrass(16.0);
+/// Cold oceans: thin seagrass, little kelp, no pickles/coral.
+const COLD_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0).kelp(2.0).seagrass(12.0);
+/// Frozen oceans: sparse seagrass under the ice, iceberg cones at the surface.
+const FROZEN_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0).seagrass(4.0).ice_spikes(0.4);
+/// Warm ocean: kelp/seagrass plus coral blocks/fans and sea pickles.
+const WARM_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .kelp(4.0)
+    .seagrass(24.0)
+    .sea_pickle(3.0)
+    .coral(10.0);
+/// Lukewarm oceans: coral thins out with depth/temperature.
+const LUKEWARM_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .kelp(4.0)
+    .seagrass(24.0)
+    .sea_pickle(2.0)
+    .coral(3.0);
+/// Deep lukewarm: no coral (too dark), pickles rare.
+const DEEP_LUKEWARM_OCEAN: BiomeDecoration = BiomeDecoration::trees(0.0)
+    .kelp(2.0)
+    .seagrass(16.0)
+    .sea_pickle(1.0);
+/// Ice spikes biome: sparse spruce (trees_snowy) plus packed-ice spikes.
+const ICE_SPIKES: BiomeDecoration = BiomeDecoration::trees(0.1)
+    .grass(5.0)
+    .snow()
+    .ice_spikes(0.8);
+/// Lush caves: glow lichen on cave floors, mushrooms.
+const LUSH_CAVES: BiomeDecoration = BiomeDecoration::trees(0.0).mushrooms(4.0).glow_lichen(24.0);
+/// Dripstone caves: sparse glow lichen.
+const DRIPSTONE_CAVES: BiomeDecoration = BiomeDecoration::trees(0.0).glow_lichen(6.0);
 
 /// Decoration profile for a biome resource name (or coarse biome name).
 fn decoration_for_biome(name: &str) -> BiomeDecoration {
@@ -672,13 +1071,22 @@ fn decoration_for_biome(name: &str) -> BiomeDecoration {
         "desert" => DESERT,
         "badlands" | "eroded_badlands" => BADLANDS,
         "wooded_badlands" => WOODED_BADLANDS,
-        "snowy_plains" | "ice_spikes" => SNOWY_PLAINS,
+        "snowy_plains" => SNOWY_PLAINS,
+        "ice_spikes" => ICE_SPIKES,
+        "ocean" => OCEAN,
+        "deep_ocean" => DEEP_OCEAN,
+        "cold_ocean" | "deep_cold_ocean" => COLD_OCEAN,
+        "frozen_ocean" | "deep_frozen_ocean" => FROZEN_OCEAN,
+        "warm_ocean" => WARM_OCEAN,
+        "lukewarm_ocean" => LUKEWARM_OCEAN,
+        "deep_lukewarm_ocean" => DEEP_LUKEWARM_OCEAN,
+        "lush_caves" => LUSH_CAVES,
+        "dripstone_caves" => DRIPSTONE_CAVES,
         "snowy_slopes" | "frozen_peaks" | "jagged_peaks" => SNOWY_PEAKS,
-        "windswept_hills"
-        | "windswept_gravelly_hills"
-        | "windswept_forest"
-        | "stony_shore"
-        | "stony_peaks" => WINDSWEPT,
+        "windswept_hills" | "windswept_gravelly_hills" | "windswept_forest" | "stony_shore" => {
+            WINDSWEPT
+        }
+        "stony_peaks" => STONY_PEAKS,
         "beach" | "snowy_beach" => BEACH,
         "river" | "frozen_river" => RIVER,
         "pale_garden" => PALE_GARDEN,
@@ -2127,6 +2535,34 @@ pub fn decorate_chunk_named(
             }
             let air_at = |col: &ChunkColumn, dy: i32| col.get_block(lx, sy + dy, lz) == palette.air;
             if soil {
+                // Patch blocks first: short grass would otherwise occupy
+                // the cell above the surface at near-100% rates in dense
+                // biomes (bamboo jungle grass expectation is 255/chunk)
+                // and starve bamboo/pumpkin/melon placement entirely.
+                if palette.is_resolved(palette.bamboo)
+                    && roll(&mut flora_rng, cover.bamboo)
+                    && air_at(col, 1)
+                {
+                    let height = 3 + flora_rng.next_int_bounded_java31(5) as i32;
+                    for dy in 1..=height {
+                        if !air_at(col, dy) {
+                            break;
+                        }
+                        set_if_in_chunk(col, lx as isize, sy + dy, lz as isize, palette.bamboo);
+                    }
+                }
+                if palette.is_resolved(palette.pumpkin)
+                    && roll(&mut flora_rng, cover.pumpkin)
+                    && air_at(col, 1)
+                {
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.pumpkin);
+                }
+                if palette.is_resolved(palette.melon)
+                    && roll(&mut flora_rng, cover.melon)
+                    && air_at(col, 1)
+                {
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.melon);
+                }
                 if roll(&mut flora_rng, cover.short_grass) && air_at(col, 1) {
                     let block = if flora_rng.next_float() < cover.fern_fraction {
                         palette.fern
@@ -2152,11 +2588,7 @@ pub fn decorate_chunk_named(
                     );
                 }
                 if roll(&mut flora_rng, cover.flowers) && air_at(col, 1) {
-                    let flower = if flora_rng.next_int_bounded_java31(3) == 0 {
-                        palette.dandelion
-                    } else {
-                        palette.flower
-                    };
+                    let flower = flower_state_for_biome(biome_names[idx], palette, &mut flora_rng);
                     set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, flower);
                 }
                 if roll(&mut flora_rng, cover.mushrooms) && air_at(col, 1) {
@@ -2193,6 +2625,33 @@ pub fn decorate_chunk_named(
         }
     }
 
+    // Underwater floor decoration (kelp/seagrass/pickles/coral), lily pads
+    // on still water, glow lichen on cave floors, vines on tree logs and
+    // packed-ice spikes. Each pass uses its own deco-seeded stream so the
+    // tree/flora streams above keep their existing draw order, and each is
+    // bounded (one roll per column at most, fixed attempt caps).
+    place_underwater_decoration(
+        col,
+        surface_ys,
+        biome_names,
+        palette,
+        &mut set_feature_seed(deco_seed, 2, 9),
+    );
+    place_vines_on_logs(
+        col,
+        surface_ys,
+        biome_names,
+        palette,
+        &mut set_feature_seed(deco_seed, 3, 9),
+    );
+    place_ice_spikes(
+        col,
+        surface_ys,
+        biome_names,
+        palette,
+        &mut set_feature_seed(deco_seed, 4, 9),
+    );
+
     // Top layer: snow cover in freezing biomes (vanilla `freeze_top_layer`).
     for lx in 0..16 {
         for lz in 0..16 {
@@ -2217,6 +2676,269 @@ pub fn decorate_chunk_named(
             }
             if y <= sy + 4 {
                 set_if_in_chunk(col, lx as isize, y, lz as isize, palette.snow_layer);
+            }
+        }
+    }
+}
+
+/// Per-biome flower species pick.
+///
+/// Uses the provider-resolved species states when the biome has a known
+/// flower palette and at least one is resolved; otherwise falls back to the
+/// historical poppy/dandelion split (1/3 dandelion), which is also what
+/// happens on the `from_worldgen` path until
+/// [`FeaturePalette::resolve_provider_blocks`] is wired.
+fn flower_state_for_biome(
+    name: &str,
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) -> u16 {
+    let bare = name.strip_prefix("minecraft:").unwrap_or(name);
+    let species: &[u16] = match bare {
+        "meadow" => &[palette.oxeye_daisy, palette.cornflower, palette.azure_bluet],
+        "flower_forest" => &[
+            palette.pink_tulip,
+            palette.azure_bluet,
+            palette.allium,
+            palette.oxeye_daisy,
+        ],
+        "swamp" => &[palette.blue_orchid],
+        "forest" | "dappled_forest" => &[palette.azure_bluet, palette.oxeye_daisy],
+        "taiga" | "snowy_taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
+            &[palette.oxeye_daisy, palette.azure_bluet]
+        }
+        "cherry_grove" => &[palette.pink_tulip],
+        _ => &[],
+    };
+    let resolved: Vec<u16> = species
+        .iter()
+        .copied()
+        .filter(|state| palette.is_resolved(*state))
+        .collect();
+    if !resolved.is_empty() {
+        return resolved[rng.next_int_bounded_java31(resolved.len() as u32) as usize];
+    }
+    if rng.next_int_bounded_java31(3) == 0 {
+        palette.dandelion
+    } else {
+        palette.flower
+    }
+}
+
+/// Underwater floor decoration, lily pads and cave-floor glow lichen.
+///
+/// One bounded roll per column per feature (expected/chunk via [`roll`]):
+/// seagrass and kelp stalks (height capped at 4, only through water cells)
+/// on ocean/river floors, sea pickles on sand/gravel, coral blocks/fans in
+/// the warm-ocean profiles only, lily pads on still water surfaces, and
+/// glow lichen on stone cave floors in lush/dripstone caves. Every block
+/// requires water (or, for lichen, an air cell over stone) at its target,
+/// so placement stays valid regardless of the surface rule above.
+fn place_underwater_decoration(
+    col: &mut ChunkColumn,
+    surface_ys: &[i32; 256],
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    const MAX_KELP_HEIGHT: i32 = 4;
+    for lx in 0..16usize {
+        for lz in 0..16usize {
+            let idx = lx * 16 + lz;
+            let sy = surface_ys[idx];
+            if !(MIN_WORLD_Y..300).contains(&sy) {
+                continue;
+            }
+            let cover = decoration_for_biome(biome_names[idx]);
+            let floor = col.get_block(lx, sy, lz);
+            let underwater_floor = matches!(
+                floor,
+                x if x == palette.sand
+                    || x == palette.red_sand
+                    || x == palette.gravel
+                    || x == palette.dirt
+                    || x == palette.stone
+                    || x == palette.deepslate
+                    || x == palette.grass_block
+            );
+            let above = col.get_block(lx, sy + 1, lz);
+            if underwater_floor && above == palette.water {
+                if palette.is_resolved(palette.seagrass) && roll(rng, cover.seagrass) {
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.seagrass);
+                } else if palette.is_resolved(palette.sea_pickle)
+                    && (floor == palette.sand || floor == palette.gravel)
+                    && roll(rng, cover.sea_pickle)
+                {
+                    set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.sea_pickle);
+                } else if cover.coral > 0.0 && roll(rng, cover.coral) {
+                    // Warm/lukewarm only: the profiles gate this (coral == 0
+                    // everywhere else, and `roll` draws nothing at 0).
+                    let block = if palette.is_resolved(palette.coral_fan)
+                        && rng.next_int_bounded_java31(2) == 0
+                    {
+                        palette.coral_fan
+                    } else if palette.is_resolved(palette.coral_block) {
+                        palette.coral_block
+                    } else if palette.is_resolved(palette.coral_fan) {
+                        palette.coral_fan
+                    } else {
+                        palette.air
+                    };
+                    if palette.is_resolved(block) {
+                        set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, block);
+                    }
+                }
+                // Kelp grows through the water column above the floor,
+                // replacing water cells only; capped so a deep column
+                // costs at most MAX_KELP_HEIGHT writes.
+                if roll(rng, cover.kelp) {
+                    let height = 1 + rng.next_int_bounded_java31(MAX_KELP_HEIGHT as u32) as i32;
+                    for dy in 1..=height {
+                        if col.get_block(lx, sy + dy, lz) != palette.water {
+                            break;
+                        }
+                        set_if_in_chunk(col, lx as isize, sy + dy, lz as isize, palette.kelp);
+                    }
+                }
+            }
+            // Lily pads float on the still water surface (sea level).
+            if palette.is_resolved(palette.lily_pad)
+                && roll(rng, cover.lily_pad)
+                && sy < super::SEA_LEVEL
+                && col.get_block(lx, super::SEA_LEVEL, lz) == palette.water
+                && col.get_block(lx, super::SEA_LEVEL + 1, lz) == palette.air
+            {
+                set_if_in_chunk(
+                    col,
+                    lx as isize,
+                    super::SEA_LEVEL + 1,
+                    lz as isize,
+                    palette.lily_pad,
+                );
+            }
+            // Glow lichen on cave floors: stone surface with air above.
+            if palette.is_resolved(palette.glow_lichen)
+                && roll(rng, cover.glow_lichen)
+                && (floor == palette.stone || floor == palette.deepslate)
+                && above == palette.air
+            {
+                set_if_in_chunk(col, lx as isize, sy + 1, lz as isize, palette.glow_lichen);
+            }
+        }
+    }
+}
+
+/// Vines climbing tree logs in jungle/dark-forest biomes.
+///
+/// Per column at most one roll and a scan of the six cells above the
+/// surface for a log with a free horizontal neighbour in-chunk.
+fn place_vines_on_logs(
+    col: &mut ChunkColumn,
+    surface_ys: &[i32; 256],
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    if !palette.is_resolved(palette.vine) {
+        return;
+    }
+    let logs = [
+        palette.oak_log,
+        palette.birch_log,
+        palette.spruce_log,
+        palette.jungle_log,
+        palette.acacia_log,
+        palette.dark_oak_log,
+        palette.cherry_log,
+        palette.mangrove_log,
+        palette.pale_oak_log,
+    ];
+    for lx in 0..16usize {
+        for lz in 0..16usize {
+            let idx = lx * 16 + lz;
+            let cover = decoration_for_biome(biome_names[idx]);
+            if !roll(rng, cover.vines) {
+                continue;
+            }
+            let sy = surface_ys[idx];
+            for dy in 1..=6_i32 {
+                let y = sy + dy;
+                if y >= MAX_FEATURE_Y {
+                    break;
+                }
+                if !logs.contains(&col.get_block(lx, y, lz)) {
+                    continue;
+                }
+                // First free horizontal neighbour (fixed order) takes the
+                // vine; keep scanning higher logs when every neighbour of
+                // this one is occupied (e.g. short grass at the trunk base).
+                let mut placed = false;
+                for (dx, dz) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, nz) = (lx as isize + dx, lz as isize + dz);
+                    if (0..16).contains(&nx)
+                        && (0..16).contains(&nz)
+                        && col.get_block(nx as usize, y, nz as usize) == palette.air
+                    {
+                        set_if_in_chunk(col, nx, y, nz, palette.vine);
+                        placed = true;
+                        break;
+                    }
+                }
+                if placed {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Packed-ice spikes (ice_spikes biome) and iceberg cones (frozen oceans).
+///
+/// Bounded: at most [`ICE_SPIKE_ATTEMPTS`] column picks per chunk, each
+/// accepted with probability `profile.ice_spikes / attempts`, building a
+/// single-column cone (optional 3x3 base) of packed ice up to 9 blocks.
+fn place_ice_spikes(
+    col: &mut ChunkColumn,
+    surface_ys: &[i32; 256],
+    biome_names: &[&str; 256],
+    palette: &FeaturePalette,
+    rng: &mut Xoroshiro128PlusPlus,
+) {
+    const ICE_SPIKE_ATTEMPTS: u32 = 4;
+    if !palette.is_resolved(palette.packed_ice) {
+        return;
+    }
+    for _ in 0..ICE_SPIKE_ATTEMPTS {
+        let lx = rng.next_int_bounded_java31(16) as usize;
+        let lz = rng.next_int_bounded_java31(16) as usize;
+        let idx = lx * 16 + lz;
+        let cover = decoration_for_biome(biome_names[idx]);
+        if rng.next_float() >= (cover.ice_spikes / ICE_SPIKE_ATTEMPTS as f32).min(1.0) {
+            continue;
+        }
+        let sy = surface_ys[idx];
+        if !(MIN_WORLD_Y..300).contains(&sy) {
+            continue;
+        }
+        let floor = col.get_block(lx, sy, lz);
+        if floor == palette.air || floor == palette.water {
+            continue;
+        }
+        let height = 3 + rng.next_int_bounded_java31(7) as i32;
+        let wide_base = rng.next_int_bounded_java31(2) == 0;
+        for level in 0..height {
+            let y = sy + 1 + level;
+            set_if_in_chunk(col, lx as isize, y, lz as isize, palette.packed_ice);
+            if wide_base && level == 0 {
+                for (dx, dz) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                    set_if_in_chunk(
+                        col,
+                        lx as isize + dx,
+                        y,
+                        lz as isize + dz,
+                        palette.packed_ice,
+                    );
+                }
             }
         }
     }
@@ -3069,6 +3791,10 @@ fn run_placement(
                 // `place_ore_features` (set_feature_seed), so placement draws
                 // use the Java-31 bounded variant.
                 let total = count.sample_java31(rng).max(0) as usize;
+                // Perf bound (spec §5): a hostile datapack `count` must not
+                // explode the per-chunk position list; vanilla counts are
+                // far below this cap.
+                let total = total.min(MAX_ORE_POSITIONS_PER_FEATURE / positions.len().max(1));
                 let mut expanded = Vec::with_capacity(positions.len().saturating_mul(total));
                 for _ in 0..total {
                     expanded.extend_from_slice(&positions);
@@ -3189,7 +3915,10 @@ fn place_ore_blob(
     if ore.size <= 0 || ore.targets.is_empty() {
         return;
     }
-    let size = ore.size;
+    // Perf bound (spec §5): clamp the blob walk so a datapack `size` cannot
+    // turn one feature into an unbounded per-chunk loop. Vanilla sizes are
+    // <= 64ish; 256 leaves generous headroom.
+    let size = ore.size.min(MAX_ORE_BLOB_SIZE);
     let angle = rng.next_float() * std::f32::consts::PI;
     let (sin, cos) = angle.sin_cos();
     let spread = size as f32 / 8.0;
@@ -3616,6 +4345,416 @@ mod tests {
         }
         assert!(cactus > 0, "desert placed no cactus");
         assert!(dead_bush > 0, "desert placed no dead bush");
+    }
+
+    fn ocean_floor_column(floor_y: i32, floor: u16) -> ChunkColumn {
+        let palette = FeaturePalette::default();
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        for x in 0..16 {
+            for z in 0..16 {
+                col.set_block(x, floor_y, z, floor);
+                for y in floor_y + 1..=super::super::SEA_LEVEL {
+                    col.set_block(x, y, z, palette.water);
+                }
+            }
+        }
+        col
+    }
+
+    #[test]
+    fn warm_ocean_places_kelp_seagrass_pickles_and_coral_on_the_floor() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [40i32; 256];
+        let biomes = [VanillaBiome::Ocean; 256];
+        let names = ["minecraft:warm_ocean"; 256];
+        let (mut kelp, mut seagrass, mut pickles, mut coral) = (0u64, 0u64, 0u64, 0u64);
+        for chunk in 0..8 {
+            let mut col = ocean_floor_column(40, palette.sand);
+            decorate_chunk_named(
+                5,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            kelp += count_states(&col, &[palette.kelp]);
+            seagrass += count_states(&col, &[palette.seagrass]);
+            pickles += count_states(&col, &[palette.sea_pickle]);
+            coral += count_states(&col, &[palette.coral_block, palette.coral_fan]);
+            // Kelp must sit in a contiguous water-born stack on the floor.
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in 41..super::super::SEA_LEVEL {
+                        if col.get_block(x, y, z) == palette.kelp {
+                            let below = col.get_block(x, y - 1, z);
+                            assert!(
+                                below == palette.kelp
+                                    || below == palette.sand
+                                    || below == palette.seagrass,
+                                "kelp at ({x},{y},{z}) floats on {below}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(kelp > 0, "warm ocean placed no kelp");
+        assert!(seagrass > 0, "warm ocean placed no seagrass");
+        assert!(pickles > 0, "warm ocean placed no sea pickles");
+        assert!(coral > 0, "warm ocean placed no coral");
+    }
+
+    #[test]
+    fn cold_ocean_never_places_coral_or_pickles() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [40i32; 256];
+        let biomes = [VanillaBiome::Ocean; 256];
+        let names = ["minecraft:cold_ocean"; 256];
+        let mut coral = 0u64;
+        let mut pickles = 0u64;
+        for chunk in 0..4 {
+            let mut col = ocean_floor_column(40, palette.sand);
+            decorate_chunk_named(
+                5,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            coral += count_states(&col, &[palette.coral_block, palette.coral_fan]);
+            pickles += count_states(&col, &[palette.sea_pickle]);
+        }
+        assert_eq!(coral, 0, "cold ocean must not grow coral");
+        assert_eq!(pickles, 0, "cold ocean must not grow sea pickles");
+    }
+
+    #[test]
+    fn ice_spikes_biome_grows_packed_ice_cones() {
+        let palette = FeaturePalette::default();
+        assert!(palette.is_resolved(palette.packed_ice));
+        let surface_ys = [64i32; 256];
+        let biomes = [VanillaBiome::SnowyPlains; 256];
+        let names = ["minecraft:ice_spikes"; 256];
+        let mut ice = 0u64;
+        for chunk in 0..32 {
+            let mut col = test_column(64);
+            decorate_chunk_named(
+                3,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            ice += count_states(&col, &[palette.packed_ice]);
+        }
+        assert!(ice > 0, "ice_spikes placed no packed ice");
+    }
+
+    #[test]
+    fn jungle_bamboo_vines_and_patches_place() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [64i32; 256];
+        // Bamboo jungle: bamboo stalks on grass.
+        let biomes = [VanillaBiome::Forest; 256];
+        let bamboo_names = ["minecraft:bamboo_jungle"; 256];
+        let mut bamboo = 0u64;
+        for chunk in 0..8 {
+            let mut col = test_column(64);
+            decorate_chunk_named(
+                9,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &bamboo_names,
+                &palette,
+            );
+            bamboo += count_states(&col, &[palette.bamboo]);
+        }
+        assert!(bamboo > 0, "bamboo_jungle placed no bamboo");
+        // Jungle with a log wall: vines climb logs; melons scatter.
+        let jungle_names = ["minecraft:jungle"; 256];
+        let (mut vines, mut melons) = (0u64, 0u64);
+        for chunk in 0..8 {
+            let mut col = test_column(64);
+            // A single log wall at x=8: vines need a free horizontal
+            // neighbour, so a solid log fill would leave nowhere to climb.
+            for z in 0..16usize {
+                for y in 65..=67 {
+                    col.set_block(8, y, z, palette.jungle_log);
+                }
+            }
+            decorate_chunk_named(
+                9,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &jungle_names,
+                &palette,
+            );
+            vines += count_states(&col, &[palette.vine]);
+            melons += count_states(&col, &[palette.melon]);
+        }
+        assert!(vines > 0, "jungle placed no vines on logs");
+        assert!(melons > 0, "jungle placed no melons");
+        // Taiga: pumpkin patch scatter.
+        let taiga_names = ["minecraft:taiga"; 256];
+        let mut pumpkins = 0u64;
+        for chunk in 0..16 {
+            let mut col = test_column(64);
+            decorate_chunk_named(
+                9,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &taiga_names,
+                &palette,
+            );
+            pumpkins += count_states(&col, &[palette.pumpkin]);
+        }
+        assert!(pumpkins > 0, "taiga placed no pumpkins");
+    }
+
+    #[test]
+    fn lily_pads_float_on_river_water() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [56i32; 256];
+        let biomes = [VanillaBiome::River; 256];
+        let names = ["minecraft:river"; 256];
+        let mut pads = 0u64;
+        for chunk in 0..16 {
+            let mut col = ocean_floor_column(56, palette.dirt);
+            decorate_chunk_named(
+                4,
+                chunk,
+                0,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &names,
+                &palette,
+            );
+            pads += count_states(&col, &[palette.lily_pad]);
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    if col.get_block(x, super::super::SEA_LEVEL + 1, z) == palette.lily_pad {
+                        assert_eq!(
+                            col.get_block(x, super::super::SEA_LEVEL, z),
+                            palette.water,
+                            "lily pad at ({x},{z}) is not floating on water"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(pads > 0, "river placed no lily pads");
+    }
+
+    #[test]
+    fn underwater_decoration_is_deterministic_per_seed_and_chunk() {
+        let palette = FeaturePalette::default();
+        let surface_ys = [40i32; 256];
+        let biomes = [VanillaBiome::Ocean; 256];
+        let names = ["minecraft:warm_ocean"; 256];
+        let hash = |col: &ChunkColumn| -> u64 {
+            let mut acc = 0xcbf2_9ce4_8422_2325_u64;
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in MIN_WORLD_Y..MAX_FEATURE_Y {
+                        acc ^= u64::from(col.get_block(x, y, z));
+                        acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+            acc
+        };
+        let decorate = |cx: i32| {
+            let mut col = ocean_floor_column(40, palette.sand);
+            decorate_chunk_named(42, cx, 3, &mut col, &surface_ys, &biomes, &names, &palette);
+            hash(&col)
+        };
+        assert_eq!(decorate(7), decorate(7), "same seed+chunk must match");
+        assert_ne!(decorate(7), decorate(8), "different chunk must differ");
+    }
+
+    #[test]
+    fn provider_resolved_blocks_drive_per_biome_flower_species() {
+        let mk = |name: &str, state: u16| BlockRegistryEntry {
+            block_id: state,
+            name: name.to_owned(),
+            default_state: state,
+            min_state: state,
+            max_state: state,
+        };
+        let provider = OreTestProvider {
+            blocks: vec![
+                mk("minecraft:azure_bluet", 200),
+                mk("minecraft:blue_orchid", 201),
+                mk("minecraft:allium", 202),
+                mk("minecraft:oxeye_daisy", 203),
+                mk("minecraft:cornflower", 204),
+                mk("minecraft:pink_tulip", 205),
+                mk("minecraft:seagrass", 210),
+            ],
+            tags: Vec::new(),
+            expose_tags: false,
+        };
+        let mut palette = FeaturePalette {
+            air: 0,
+            ..FeaturePalette::default()
+        };
+        palette.resolve_provider_blocks(&provider);
+        assert_eq!(palette.seagrass, 210);
+        assert_eq!(palette.azure_bluet, 200);
+        assert_eq!(palette.pumpkin, 92, "unresolved blocks keep their state");
+        let mut rng = Xoroshiro128PlusPlus::from_seed(17);
+        for _ in 0..64 {
+            let flower = flower_state_for_biome("minecraft:meadow", &palette, &mut rng);
+            assert!(
+                [200, 203, 204].contains(&flower),
+                "meadow flower {flower} not in species set"
+            );
+            assert_eq!(
+                flower_state_for_biome("minecraft:swamp", &palette, &mut rng),
+                201,
+                "swamp must pick blue orchid"
+            );
+        }
+    }
+
+    #[test]
+    fn heuristic_ore_bands_stay_within_spec_y_ranges() {
+        for wy in -64..=320 {
+            match heuristic_ore_kind_for_y(wy, false) {
+                HeuristicOreKind::Diamond => assert!(wy <= 16, "diamond at {wy}"),
+                HeuristicOreKind::Redstone => assert!(wy <= -32, "redstone at {wy}"),
+                HeuristicOreKind::Lapis | HeuristicOreKind::Gold => {
+                    assert!((-64..=32).contains(&wy), "lapis/gold at {wy}")
+                }
+                HeuristicOreKind::Iron => assert!((-64..=256).contains(&wy), "iron at {wy}"),
+                HeuristicOreKind::Copper => assert!((-16..=112).contains(&wy), "copper at {wy}"),
+                HeuristicOreKind::Coal | HeuristicOreKind::Emerald => {}
+            }
+            assert_ne!(
+                heuristic_ore_kind_for_y(wy, false),
+                HeuristicOreKind::Emerald,
+                "emerald outside mountains at {wy}"
+            );
+            if mountain_emerald(wy) {
+                assert_eq!(
+                    heuristic_ore_kind_for_y(wy, true),
+                    HeuristicOreKind::Emerald
+                );
+            }
+        }
+        fn mountain_emerald(wy: i32) -> bool {
+            wy < 0
+        }
+    }
+
+    #[test]
+    fn every_treeful_biome_has_tree_candidates_and_treeless_have_none() {
+        // All Overworld biome names from `biome_ids.rs` (nether/end excluded).
+        const OVERWORLD: &[&str] = &[
+            "plains",
+            "sunflower_plains",
+            "forest",
+            "flower_forest",
+            "birch_forest",
+            "dark_forest",
+            "pale_garden",
+            "old_growth_birch_forest",
+            "old_growth_pine_taiga",
+            "old_growth_spruce_taiga",
+            "desert",
+            "swamp",
+            "mangrove_swamp",
+            "taiga",
+            "snowy_taiga",
+            "snowy_plains",
+            "ice_spikes",
+            "savanna",
+            "savanna_plateau",
+            "windswept_hills",
+            "windswept_gravelly_hills",
+            "windswept_forest",
+            "windswept_savanna",
+            "jungle",
+            "sparse_jungle",
+            "bamboo_jungle",
+            "badlands",
+            "eroded_badlands",
+            "wooded_badlands",
+            "meadow",
+            "cherry_grove",
+            "grove",
+            "snowy_slopes",
+            "jagged_peaks",
+            "beach",
+            "snowy_beach",
+            "stony_shore",
+            "river",
+            "frozen_river",
+            "warm_ocean",
+            "lukewarm_ocean",
+            "deep_lukewarm_ocean",
+            "ocean",
+            "deep_ocean",
+            "cold_ocean",
+            "deep_cold_ocean",
+            "frozen_ocean",
+            "deep_frozen_ocean",
+            "mushroom_fields",
+            "stony_peaks",
+            "frozen_peaks",
+            "lush_caves",
+            "dripstone_caves",
+            "deep_dark",
+        ];
+        for bare in OVERWORLD {
+            let name = format!("minecraft:{bare}");
+            if decoration_for_biome(&name).trees > 0.0 {
+                assert!(
+                    !tree_candidates_for_biome(&name).is_empty(),
+                    "{bare} has a tree density but no tree candidates"
+                );
+            }
+        }
+        for bare in [
+            "desert",
+            "ocean",
+            "deep_ocean",
+            "warm_ocean",
+            "river",
+            "beach",
+            "mushroom_fields",
+            "stony_peaks",
+            "frozen_peaks",
+            "jagged_peaks",
+            "lush_caves",
+            "dripstone_caves",
+            "deep_dark",
+        ] {
+            assert!(
+                tree_candidates_for_biome(&format!("minecraft:{bare}")).is_empty(),
+                "{bare} must be treeless"
+            );
+        }
     }
 
     #[test]
