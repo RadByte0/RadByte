@@ -482,7 +482,68 @@ impl ChunkStream {
     /// generation never parks a tokio worker (plan 8.15).
     pub(super) async fn generate_wave_async(&mut self, state: &ServerState, wave: &[(i32, i32)]) {
         let generated = self.generation.generate_wave_async(wave.to_vec()).await;
+        let coords: Vec<(i32, i32)> = generated.iter().map(|(cx, cz, ..)| (*cx, *cz)).collect();
         self.insert_generated(state, generated);
+        self.materialize_end_ship_elytra(state, &coords).await;
+    }
+
+    /// End Ship elytra (Wave 21 coordination): when an End chunk that hosts
+    /// the ship cabin is generated/loaded, ensure its elytra item entity
+    /// exists and broadcast it. `ensure_end_ship_elytra_entity` is the
+    /// once-per-session guard (documented persisted-taken-set gap in
+    /// `end.rs`); non-ship End chunks are a cheap hash miss.
+    async fn materialize_end_ship_elytra(&self, state: &ServerState, coords: &[(i32, i32)]) {
+        if self.dim != crate::world::worldgen::DimensionId::End || coords.is_empty() {
+            return;
+        }
+        let seed = state.level_meta.read().random_seed;
+        let mut spawned = Vec::new();
+        {
+            let mut entities = state.entities.write();
+            for &(cx, cz) in coords {
+                let Some(id) =
+                    crate::world_core::worldgen::vanilla::end::ensure_end_ship_elytra_entity(
+                        &mut entities,
+                        &state.registries,
+                        seed,
+                        cx,
+                        cz,
+                        &mut || {
+                            state
+                                .next_entity_id
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        },
+                    )
+                else {
+                    continue;
+                };
+                if let Some(item) = entities
+                    .all_dropped_items()
+                    .find(|item| item.entity_id == id)
+                {
+                    spawned.push((
+                        item.to_spawn_packet_with(&state.registries.entities),
+                        item.to_metadata_packet(),
+                    ));
+                }
+            }
+        }
+        for (spawn, meta) in spawned {
+            state
+                .broadcast_in_dimension_except(
+                    crate::world::worldgen::DimensionId::End,
+                    &spawn,
+                    None,
+                )
+                .await;
+            state
+                .broadcast_in_dimension_except(
+                    crate::world::worldgen::DimensionId::End,
+                    &meta,
+                    None,
+                )
+                .await;
+        }
     }
 
     fn insert_generated(

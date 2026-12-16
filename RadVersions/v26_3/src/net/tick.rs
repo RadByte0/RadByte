@@ -1932,6 +1932,45 @@ pub async fn step_boss_tick(state: &ServerState) {
                 target = None;
             }
             let outcome = boss.tick(target);
+            // End crystals (dragon): materialise the pillar crystals once
+            // and broadcast them; destroyed crystals are removed below.
+            if matches!(boss.kind, BossKind::EnderDragon)
+                && !boss.crystals_materialised
+                && let Some(type_id) =
+                    crate::gameplay::vehicles_bosses::end_crystal_type_id(&state.registries)
+            {
+                let spawns: Vec<rad_core::packet::play::SpawnEntity> = boss
+                    .ensure_pillar_crystals(type_id, || {
+                        state.next_entity_id.fetch_add(1, Ordering::Relaxed)
+                    })
+                    .iter()
+                    .map(|c| c.to_spawn_packet())
+                    .collect();
+                for spawn in spawns {
+                    if let Ok(bytes) = encode_to_bytes(&spawn) {
+                        for &(_, dim, _, _, _, ref tx) in &players {
+                            if dim == boss.dimension {
+                                sends.push((tx.clone(), bytes.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if !outcome.removed_crystals.is_empty()
+                && let Ok(bytes) = encode_to_bytes(&rad_core::packet::play::RemoveEntities {
+                    entity_ids: outcome
+                        .removed_crystals
+                        .iter()
+                        .map(|c| VarInt(c.entity_id))
+                        .collect(),
+                })
+            {
+                for &(_, dim, _, _, _, ref tx) in &players {
+                    if dim == boss.dimension {
+                        sends.push((tx.clone(), bytes.clone()));
+                    }
+                }
+            }
             if outcome.charge_complete {
                 charge_done.push(boss.dimension);
             }
@@ -2213,7 +2252,8 @@ pub(crate) async fn step_player_portals_with_scratch(
 
     let nether_portal = state.registries.block_by_name("minecraft:nether_portal");
     let end_portal = state.registries.block_by_name("minecraft:end_portal");
-    if nether_portal.is_none() && end_portal.is_none() {
+    let end_gateway = state.registries.block_by_name("minecraft:end_gateway");
+    if nether_portal.is_none() && end_portal.is_none() && end_gateway.is_none() {
         return;
     }
 
@@ -2276,6 +2316,19 @@ pub(crate) async fn step_player_portals_with_scratch(
                         transitions.push((eid, DimensionId::End, (100.5, 49.0, 0.5), updates));
                     }
                 }
+                continue;
+            }
+
+            // End gateway: same-dimension teleport between the main ring
+            // and the outer partner ring (cooldown prevents bouncing back).
+            if dim == DimensionId::End
+                && end_gateway.is_some()
+                && entry.1 == 0
+                && let Some(dest) =
+                    crate::world::portals::resolve_end_gateway_teleport(&mut world, dim, x, y, z)
+            {
+                entry.1 = crate::world::portals::END_GATEWAY_COOLDOWN_TICKS;
+                transitions.push((eid, DimensionId::End, dest, Vec::new()));
                 continue;
             }
 

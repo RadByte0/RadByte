@@ -457,6 +457,187 @@ pub fn find_or_create_nether_portal(
     )
 }
 
+/// End-gateway teleport distance (blocks), re-exported from the End
+/// generator (single source with the outer gateway ring placement).
+pub const END_GATEWAY_TELEPORT_DISTANCE: i32 =
+    crate::world_core::worldgen::vanilla::end::END_GATEWAY_TELEPORT_DISTANCE;
+/// Cooldown (ticks) the portal-travel tick should apply after a gateway
+/// teleport, matching the End-portal cooldown already used there. The
+/// travel check itself lives in the net tick (see
+/// [`resolve_end_gateway_teleport`] doc); this constant is the value it
+/// must store into the per-player portal state.
+pub const END_GATEWAY_COOLDOWN_TICKS: u16 = 40;
+
+/// Pure gateway partner target (block coords) for an entry gateway block
+/// at `(entry_x, entry_y, entry_z)`:
+///
+/// - main-ring side (horizontal distance from origin
+///   `<= END_GATEWAY_RADIUS + END_GATEWAY_TELEPORT_DISTANCE / 2`): the
+///   point [`END_GATEWAY_TELEPORT_DISTANCE`] further out along the same
+///   radial direction — i.e. on the outer partner ring (vanilla-ish:
+///   gateways fling the traveller ~1024 blocks away from the main
+///   island).
+/// - outer side: the nearest main-ring gateway position, nudged 3 blocks
+///   toward the origin so the safe-landing search does not centre on
+///   the gateway block itself (return trip).
+///
+/// `None` only for a (never generated) entry essentially at the origin,
+/// where no radial direction exists.
+#[must_use]
+pub fn end_gateway_target(entry_x: i32, entry_y: i32, entry_z: i32) -> Option<(i32, i32, i32)> {
+    use crate::world_core::worldgen::vanilla::end::{
+        END_GATEWAY_RADIUS, END_GATEWAY_Y, end_gateway_positions,
+    };
+    let _ = entry_y;
+    let dist = (f64::from(entry_x).powi(2) + f64::from(entry_z).powi(2)).sqrt();
+    if dist < 1.0 {
+        return None;
+    }
+    let threshold = f64::from(END_GATEWAY_RADIUS + END_GATEWAY_TELEPORT_DISTANCE / 2);
+    if dist <= threshold {
+        let target_dist = dist + f64::from(END_GATEWAY_TELEPORT_DISTANCE);
+        Some((
+            (f64::from(entry_x) / dist * target_dist).round() as i32,
+            END_GATEWAY_Y,
+            (f64::from(entry_z) / dist * target_dist).round() as i32,
+        ))
+    } else {
+        let nearest = end_gateway_positions()
+            .into_iter()
+            .min_by_key(|&(gx, _, gz)| {
+                let dx = gx - entry_x;
+                let dz = gz - entry_z;
+                dx * dx + dz * dz
+            })?;
+        let (gx, _, gz) = nearest;
+        let gdist = (f64::from(gx).powi(2) + f64::from(gz).powi(2)).sqrt();
+        let inward = (gdist - 3.0).max(1.0);
+        Some((
+            (f64::from(gx) / gdist * inward).round() as i32,
+            END_GATEWAY_Y,
+            (f64::from(gz) / gdist * inward).round() as i32,
+        ))
+    }
+}
+
+/// `true` when the block at the entity's feet or waist is an End gateway
+/// portal block. Simplified entry volume (documented): the gateway
+/// block is one cell tall on its pedestal, so feet-or-waist contact is
+/// the travel trigger; no velocity/pearl conditions (see
+/// [`resolve_end_gateway_teleport`]).
+pub fn player_in_end_gateway(world: &mut WorldState, x: f64, y: f64, z: f64) -> bool {
+    let regs_world = world.registries();
+    let Some(gateway) = regs_world.block_by_name("minecraft:end_gateway") else {
+        return false;
+    };
+    let bx = x.floor() as i32;
+    let by = y.floor() as i32;
+    let bz = z.floor() as i32;
+    state_in_entry(&gateway, world.get_block_in(DimensionId::End, bx, by, bz))
+        || state_in_entry(
+            &gateway,
+            world.get_block_in(DimensionId::End, bx, by + 1, bz),
+        )
+}
+
+/// Resolves an End-gateway teleport for a player at `(x, y, z)` in
+/// `dim`: `Some(destination)` when the player is inside a gateway block
+/// (feet or waist), `None` otherwise (wrong dimension, no gateway block
+/// in the registry, or not actually in a gateway).
+///
+/// Travel rules implemented (simplified, documented):
+/// - Same dimension (End → End); direction decided by radial distance
+///   in [`end_gateway_target`] (main ring → ~1024 blocks further out on
+///   the outer partner ring; outer ring → back near the main ring).
+/// - Landing: deterministic bounded search (±16 horizontal, Y window
+///   around the gateway Y) for the nearest column with a solid top and
+///   two non-solid blocks above; falls back to open air at the target
+///   (the player then falls to the island below) when no column
+///   qualifies — e.g. partner ring over void between outer islands
+///   (vanilla also just drops the traveller near the target island).
+/// - Cooldown/pearl conditions simplified: the caller (portal travel
+///   tick) applies [`END_GATEWAY_COOLDOWN_TICKS`] of portal cooldown so
+///   the traveller cannot bounce straight back; gateway entry by
+///   non-player entities (thrown ender pearls, mobs) is not handled
+///   (players only) — both are coordinator wiring TODOs in `net/tick.rs`.
+///
+/// Wiring point: call from the existing portal travel check
+/// (`step_player_portals_with_scratch`) after its End-portal branch and
+/// before its Nether branch, gated on this returning `Some` and the
+/// player's portal cooldown being `0`; then switch the player to the
+/// returned position (same dimension) exactly like its transitions.
+pub fn resolve_end_gateway_teleport(
+    world: &mut WorldState,
+    dim: DimensionId,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<(f64, f64, f64)> {
+    if !matches!(dim, DimensionId::End) || !player_in_end_gateway(world, x, y, z) {
+        return None;
+    }
+    let bx = x.floor() as i32;
+    let by = y.floor() as i32;
+    let bz = z.floor() as i32;
+    let regs_world = world.registries();
+    let gateway = regs_world.block_by_name("minecraft:end_gateway")?;
+    let feet_is_gateway = state_in_entry(&gateway, world.get_block_in(dim, bx, by, bz));
+    let entry = if feet_is_gateway {
+        (bx, by, bz)
+    } else {
+        (bx, by + 1, bz)
+    };
+    let (tx, ty, tz) = end_gateway_target(entry.0, entry.1, entry.2)?;
+    Some(find_end_gateway_landing(world, dim, tx, ty, tz))
+}
+
+/// Deterministic bounded landing search around a gateway target block:
+/// nearest column (by horizontal distance, then dx/dz) whose highest
+/// solid block in the Y window has two non-solid blocks above it.
+/// Bounded at ±16 horizontal / +16..-32 vertical (~70k cell probes worst
+/// case, teleport-frequency only — never on the per-tick hot path when
+/// no gateway is involved). Falls back to air above the target.
+fn find_end_gateway_landing(
+    world: &mut WorldState,
+    dim: DimensionId,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+) -> (f64, f64, f64) {
+    let regs = std::sync::Arc::clone(world.registries());
+    let provider = regs.provider();
+    let gateway = regs.block_by_name("minecraft:end_gateway");
+    let is_solid = |st: u16| {
+        crate::world::physics::is_solid_block_with(st, provider.as_ref()).unwrap_or(st != 0)
+    };
+    let mut columns: Vec<(i32, i32, i32)> = Vec::with_capacity(33 * 33);
+    for dx in -16..=16 {
+        for dz in -16..=16 {
+            columns.push((dx * dx + dz * dz, dx, dz));
+        }
+    }
+    columns.sort_unstable();
+    for (_, dx, dz) in columns {
+        let (cx, cz) = (tx + dx, tz + dz);
+        for y in (ty - 32..=ty + 16).rev() {
+            let st = world.get_block_in(dim, cx, y, cz);
+            if !is_solid(st) {
+                continue;
+            }
+            let above1 = world.get_block_in(dim, cx, y + 1, cz);
+            let above2 = world.get_block_in(dim, cx, y + 2, cz);
+            let above_is_gateway = gateway
+                .as_ref()
+                .is_some_and(|g| state_in_entry(g, above1) || state_in_entry(g, above2));
+            if !is_solid(above1) && !is_solid(above2) && !above_is_gateway {
+                return (f64::from(cx) + 0.5, f64::from(y + 1), f64::from(cz) + 0.5);
+            }
+            break; // only the column's top solid block qualifies
+        }
+    }
+    (f64::from(tx) + 0.5, f64::from(ty + 1), f64::from(tz) + 0.5)
+}
+
 /// Ensures the Vanilla 5x5 obsidian spawn platform at `(100, 48, 0)` exists in The End.
 ///
 /// Idempotent: when the complete platform is already present this is a

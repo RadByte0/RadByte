@@ -4,15 +4,17 @@
 //! `docs/plans/CLEAN_ROOM_WORLDGEN_SPEC.md` §1.3/§7): code-built End
 //! City tower (+ shulker spawner room, loot chest, chorus terraces),
 //! End ship variant (dragon-head bow, cabin, elytra frame marker),
-//! gateway portal frame blocks (placement only — teleport logic is the
-//! portals sibling's scope), denser branching chorus trees, and an
-//! outer-island terrain supplement on the datapack path. Placement is
-//! a pure function of `(seed, start_chunk)`; per chunk only O(1)
-//! candidate regions are examined and writes are clipped to the chunk
-//! being generated, so generation order cannot affect the result.
-//! The elytra *item entity* is exposed as the pure hand-off
-//! [`end_ship_elytra_position`] (chunk generation returns blocks only,
-//! like [`pillar_crystal_positions`]).
+//! gateway portal blocks on the r=1100 ring and its outer partner ring
+//! (teleport logic: `crate::world::portals`), denser branching chorus
+//! trees, and an outer-island terrain supplement on the datapack path.
+//! Placement is a pure function of `(seed, start_chunk)`; per chunk only
+//! O(1) candidate regions are examined and writes are clipped to the
+//! chunk being generated, so generation order cannot affect the result.
+//! Chunk generation returns blocks only, so entity materialisation is
+//! handed off purely: pillar crystals via [`pillar_crystal_positions`]
+//! (spawned as entities by the boss layer when the dragon activates)
+//! and the ship elytra via [`end_ship_elytra_position`] plus
+//! [`ensure_end_ship_elytra_entity`] (called at End chunk load).
 
 use std::collections::BTreeMap;
 
@@ -122,10 +124,11 @@ pub fn obsidian_pillars() -> [(i32, i32, i32); 10] {
 /// Crystal *entities* cannot be spawned from chunk generation (the
 /// generator returns a [`ChunkColumn`] only and entity spawning belongs
 /// to the dragon/boss layer), so the bedrock cap at each pillar top is
-/// the documented placeholder and this list is the deterministic
-/// hand-off for whichever layer materialises the entities. Vanilla
-/// puts crystals on all but the two tallest pillars; this subset marks
-/// every pillar — refine when the dragon fight lands.
+/// the block-level placeholder and this list is the deterministic
+/// hand-off the boss layer materialises entities from (see
+/// `BossState::ensure_pillar_crystals` in `gameplay::vehicles_bosses`).
+/// Vanilla puts crystals on all but the two tallest pillars; this subset
+/// marks every pillar — refine later if pillar heights diverge.
 #[must_use]
 pub fn pillar_crystal_positions() -> [(i32, i32, i32); 10] {
     let mut positions = [(0, 0, 0); 10];
@@ -197,6 +200,13 @@ const END_CITY_RADIUS: i32 = 5;
 pub const END_GATEWAY_Y: i32 = 72;
 /// Radius of the gateway ring around the origin island.
 pub const END_GATEWAY_RADIUS: i32 = 1100;
+/// Vanilla-ish gateway teleport distance (blocks): entering a ring
+/// gateway lands this far further out along the same radial direction;
+/// entering an outer gateway returns to the main-island ring. Single
+/// source for the portals layer's travel math.
+pub const END_GATEWAY_TELEPORT_DISTANCE: i32 = 1024;
+/// Radius of the outer partner gateway ring.
+pub const END_GATEWAY_OUTER_RADIUS: i32 = END_GATEWAY_RADIUS + END_GATEWAY_TELEPORT_DISTANCE;
 
 /// Pure End-city start chunk for one region of the city grid.
 #[must_use]
@@ -276,21 +286,170 @@ pub fn end_ship_elytra_position(seed: i64, scx: i32, scz: i32) -> Option<(i32, i
 }
 
 /// The 20 gateway positions on the ring at [`END_GATEWAY_RADIUS`]:
-/// `(x, y, z)`. Portal *travel* through these blocks is not implemented
-/// in generation (placement only; teleport logic lives in the portals
-/// layer, out of this module's scope).
+/// `(x, y, z)`. Portal *travel* through these blocks lives in the
+/// portals layer (`crate::world::portals::resolve_end_gateway_teleport`);
+/// this module only places the blocks (on a bedrock pedestal).
 #[must_use]
 pub fn end_gateway_positions() -> [(i32, i32, i32); 20] {
+    gateway_ring_positions(END_GATEWAY_RADIUS)
+}
+
+/// The 20 outer partner gateway positions at [`END_GATEWAY_OUTER_RADIUS`]
+/// (same angles as [`end_gateway_positions`]): entering one returns the
+/// traveller to the main-island ring.
+#[must_use]
+pub fn end_outer_gateway_positions() -> [(i32, i32, i32); 20] {
+    gateway_ring_positions(END_GATEWAY_OUTER_RADIUS)
+}
+
+fn gateway_ring_positions(radius: i32) -> [(i32, i32, i32); 20] {
     let mut out = [(0, 0, 0); 20];
     for (i, slot) in out.iter_mut().enumerate() {
         let a = (i as f64 / 20.0) * std::f64::consts::TAU;
         *slot = (
-            (f64::from(END_GATEWAY_RADIUS) * a.cos()).round() as i32,
+            (f64::from(radius) * a.cos()).round() as i32,
             END_GATEWAY_Y,
-            (f64::from(END_GATEWAY_RADIUS) * a.sin()).round() as i32,
+            (f64::from(radius) * a.sin()).round() as i32,
         );
     }
     out
+}
+
+/// Elytra hand-off position for an end ship whose elytra frame falls in
+/// chunk `(cx, cz)`, if any. Examines only the O(1) city regions whose
+/// starts can touch this chunk (same window as `place_end_structures`),
+/// so the chunk-load hook stays a bounded pure lookup per End chunk.
+#[must_use]
+pub fn end_ship_elytra_for_chunk(seed: i64, cx: i32, cz: i32) -> Option<(i32, i32, i32)> {
+    let rx0 = (cx - END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rx1 = (cx + END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rz0 = (cz - END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    let rz1 = (cz + END_CITY_RADIUS).div_euclid(END_CITY_SPACING);
+    for rx in rx0..=rx1 {
+        for rz in rz0..=rz1 {
+            let (scx, scz) = end_city_start_for_region(seed, rx, rz);
+            if (scx - cx).abs() > END_CITY_RADIUS || (scz - cz).abs() > END_CITY_RADIUS {
+                continue;
+            }
+            if let Some(pos) = end_ship_elytra_position(seed, scx, scz)
+                && pos.0.div_euclid(16) == cx
+                && pos.2.div_euclid(16) == cz
+            {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+/// Ensures the (single) end-ship elytra dropped-item entity exists for
+/// chunk `(cx, cz)` of an End world seeded `seed`, spawning it at the
+/// ship's elytra frame position ([`end_ship_elytra_for_chunk`]).
+///
+/// Called by the chunk-load path (the hook point chosen in Wave 21:
+/// after that chunk's persisted entities are inserted, before any
+/// natural spawns in it — see the coordinator TODO). Returns the live
+/// elytra entity ID when one is present (spawned now or restored from
+/// persistence), or `None` when the chunk has no ship elytra or the
+/// once-only guard (below) says it was already materialised.
+///
+/// Once-only guard (against duplicate respawns on chunk reload): an
+/// elytra already counts as materialised when (a) a live elytra item
+/// entity sits at the frame position in the End (covers persistence
+/// restore — dropped items are saved/loaded with their chunk — and
+/// plain reload while the item still lies there), or (b) the chunk is
+/// in `EntityManager::session_chunks` (it held entities this session,
+/// i.e. the elytra was spawned — and possibly already picked up —
+/// earlier in this process). Known limitation (documented): after a
+/// restart in which the elytra was picked up *and* saved that way, no
+/// on-disk record distinguishes "taken" from "never spawned", so a
+/// fresh session could respawn it; fix = a persisted taken-set in
+/// `EntityManager` (coordinator TODO, not this module). Pickup itself
+/// is the existing dropped-item path (`pickup_delay_ticks = 0`, so the
+/// net pickup scan can take it immediately).
+pub fn ensure_end_ship_elytra_entity(
+    entities: &mut crate::gameplay::entity::EntityManager,
+    registries: &crate::registries::Version26_3Registries,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    mut alloc_entity_id: impl FnMut() -> i32,
+) -> Option<i32> {
+    let pos = end_ship_elytra_for_chunk(seed, cx, cz)?;
+    let elytra_item_id = registries.item_by_name("minecraft:elytra")?;
+    ensure_elytra_item_entity_at(entities, elytra_item_id, pos, &mut alloc_entity_id)
+}
+
+/// Core of [`ensure_end_ship_elytra_entity`] for an already-resolved
+/// hand-off position and elytra item ID (resolved by name from the
+/// registries by the caller; never hardcoded here). See that function
+/// for the once-only guard rules.
+pub fn ensure_elytra_item_entity_at(
+    entities: &mut crate::gameplay::entity::EntityManager,
+    elytra_item_id: i32,
+    pos: (i32, i32, i32),
+    alloc_entity_id: &mut impl FnMut() -> i32,
+) -> Option<i32> {
+    use crate::world::worldgen::DimensionId;
+    if elytra_item_id <= 0 {
+        return None;
+    }
+    let (px, py, pz) = (
+        f64::from(pos.0) + 0.5,
+        f64::from(pos.1) + 0.5,
+        f64::from(pos.2) + 0.5,
+    );
+    // (a) Live/persisted elytra item at the frame position.
+    if let Some(existing) = entities
+        .all_dropped_items()
+        .filter(|item| items_match_elytra(item, elytra_item_id, px, py, pz))
+        .map(|item| item.entity_id)
+        .min()
+    {
+        return Some(existing);
+    }
+    // (b) Already materialised this session (taken or despawned since):
+    // never spawn a second ship elytra for the same chunk.
+    let chunk = (DimensionId::End, cx_of(pos.0), cz_of(pos.2));
+    if entities.session_chunks().contains(&chunk) {
+        return None;
+    }
+    let entity_id = alloc_entity_id();
+    entities
+        .spawn_dropped_item_in(
+            DimensionId::End,
+            entity_id,
+            [px, py, pz],
+            [0.0, 0.0, 0.0],
+            rad_core::packet::play::ItemStack {
+                count: 1,
+                item_id: elytra_item_id,
+                components: rad_core::packet::play::ItemComponentPatch::default(),
+            },
+            0,
+        )
+        .map(|_| entity_id)
+}
+
+fn items_match_elytra(
+    item: &crate::gameplay::entity::DroppedItemEntity,
+    elytra_item_id: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> bool {
+    use crate::world::worldgen::DimensionId;
+    item.dimension == DimensionId::End
+        && item.stack.item_id == elytra_item_id
+        && (item.x - px).powi(2) + (item.y - py).powi(2) + (item.z - pz).powi(2) <= 2.25
+}
+
+const fn cx_of(block_x: i32) -> i32 {
+    block_x.div_euclid(16)
+}
+
+const fn cz_of(block_z: i32) -> i32 {
+    block_z.div_euclid(16)
 }
 
 fn set_world_end(col: &mut ChunkColumn, cx: i32, cz: i32, wx: i32, wy: i32, wz: i32, block: u16) {
@@ -732,13 +891,17 @@ fn build_end_ship(
     set_world_end(col, cx, cz, wx, base + 2, wz, palette.purpur_pillar);
 }
 
-/// Places gateway blocks whose ring position falls in this chunk
-/// (placement only — see [`end_gateway_positions`]).
+/// Places gateway blocks (main ring and outer partner ring, each on a
+/// bedrock pedestal) whose position falls in this chunk. Travel logic
+/// lives in `crate::world::portals`.
 fn place_end_gateways(col: &mut ChunkColumn, cx: i32, cz: i32, palette: &EndBlockPalette) {
     if palette.end_gateway == palette.air {
         return;
     }
-    for &(gx, gy, gz) in &end_gateway_positions() {
+    for &(gx, gy, gz) in end_gateway_positions()
+        .iter()
+        .chain(end_outer_gateway_positions().iter())
+    {
         if gx >= cx * 16 && gx < cx * 16 + 16 && gz >= cz * 16 && gz < cz * 16 + 16 {
             set_world_end(col, cx, cz, gx, gy - 1, gz, palette.bedrock);
             set_world_end(col, cx, cz, gx, gy, gz, palette.end_gateway);

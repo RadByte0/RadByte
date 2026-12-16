@@ -107,6 +107,128 @@ pub struct BossTickOutcome {
     pub breath: bool,
     /// `true` once HP is 0 (caller consumes death handling).
     pub died: bool,
+    /// Remaining healing crystals cleared when the dragon died this tick
+    /// (empty on every other tick). The net layer broadcasts their removal
+    /// (and may explode each one) — see the Wave 21 coordinator TODOs.
+    pub removed_crystals: Vec<EndCrystalEntity>,
+}
+
+/// Namespaced entity-type name for end crystals. The numeric ID is always
+/// resolved from the active registries by this name (never hardcoded);
+/// [`EntityIds`](crate::registries::EntityIds) has no `end_crystal` field
+/// yet, so resolution goes through the registry provider — the same
+/// source `EntityIds` itself is built from.
+pub const END_CRYSTAL_ENTITY_NAME: &str = "minecraft:end_crystal";
+/// Simplified crystal health: any landed hit destroys the crystal
+/// (vanilla-like one-hit breakage for melee/projectile damage paths).
+pub const END_CRYSTAL_MAX_HP: f32 = 1.0;
+/// Simplified explosion power of a destroyed crystal (vanilla-ish 6).
+pub const END_CRYSTAL_EXPLOSION_POWER: f64 = 6.0;
+/// Radius (blocks) inside which a crystal explosion deals damage.
+pub const END_CRYSTAL_EXPLOSION_RADIUS: f64 = 6.0;
+
+/// Resolves the `minecraft:end_crystal` entity-type ID from `registries`
+/// by name. `None` when the provider has no such entry (callers must not
+/// materialise crystals then — and must not fall back to a guess).
+#[must_use]
+pub fn end_crystal_type_id(registries: &crate::registries::Version26_3Registries) -> Option<i32> {
+    registries
+        .provider()
+        .entity_by_name(END_CRYSTAL_ENTITY_NAME)
+}
+
+/// Simplified crystal-explosion damage at `distance_blocks` from the
+/// blast centre: linear falloff from 20.0 at point-blank to 0.0 at
+/// [`END_CRYSTAL_EXPLOSION_RADIUS`]. Block damage is *not* modelled
+/// (documented simplification): the explosion never alters blocks, which
+/// also keeps the bedrock pillars under the crystals safe by construction.
+/// The net layer applies this to players/mobs near a destroyed crystal.
+#[must_use]
+pub fn end_crystal_explosion_damage(distance_blocks: f64) -> f32 {
+    if !distance_blocks.is_finite() || distance_blocks >= END_CRYSTAL_EXPLOSION_RADIUS {
+        return 0.0;
+    }
+    let d = distance_blocks.max(0.0);
+    (20.0 * (1.0 - d / END_CRYSTAL_EXPLOSION_RADIUS)) as f32
+}
+
+/// A real end-crystal entity on an obsidian pillar pedestal.
+///
+/// Crystals are owned by the dragon's [`BossState`] (their only consumer
+/// is dragon healing), not by `EntityManager` (whose `MobKind` roster has
+/// no crystal archetype and whose AI/pathing/despawn rules do not apply to
+/// stationary crystals). The net attack path routes hits here via
+/// [`BossState::damage_crystal`] / [`damage_end_crystal_in_bosses`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndCrystalEntity {
+    /// Server-assigned entity ID.
+    pub entity_id: i32,
+    /// Deterministic UUID (same OID derivation as `EntityManager` spawns).
+    pub uuid: uuid::Uuid,
+    /// Dimension containing the crystal (always End for pillar crystals).
+    pub dimension: DimensionId,
+    /// World X coordinate (pedestal block centre).
+    pub x: f64,
+    /// World Y coordinate (`pillar_crystal_positions` pedestal Y).
+    pub y: f64,
+    /// World Z coordinate (pedestal block centre).
+    pub z: f64,
+    /// Remaining health (starts at [`END_CRYSTAL_MAX_HP`]).
+    pub hp: f32,
+    /// Resolved `minecraft:end_crystal` entity-type ID (by name, see
+    /// [`end_crystal_type_id`]).
+    pub entity_type_id: i32,
+}
+
+impl EndCrystalEntity {
+    /// Chunk coordinates `(dimension, cx, cz)` containing this crystal.
+    #[must_use]
+    pub fn chunk_coords(&self) -> (DimensionId, i32, i32) {
+        (
+            self.dimension,
+            (self.x.floor() as i32).div_euclid(16),
+            (self.z.floor() as i32).div_euclid(16),
+        )
+    }
+
+    /// Builds the clientbound `SpawnEntity` packet for the crystal.
+    #[must_use]
+    pub fn to_spawn_packet(&self) -> rad_core::packet::play::SpawnEntity {
+        rad_core::packet::play::SpawnEntity {
+            entity_id: rad_core::types::VarInt(self.entity_id),
+            uuid: self.uuid,
+            entity_type: rad_core::types::VarInt(self.entity_type_id),
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            velocity: rad_core::types::LpVec3::new(0.0, 0.0, 0.0),
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: rad_core::types::VarInt(0),
+        }
+    }
+}
+
+/// Outcome of [`BossState::damage_crystal`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrystalDamageOutcome {
+    /// Entity ID of the damaged crystal.
+    pub entity_id: i32,
+    /// `true` when this hit destroyed the crystal (it was removed).
+    pub destroyed: bool,
+    /// Remaining HP after the hit (`0.0` when destroyed).
+    pub remaining_hp: f32,
+    /// Blast centre (crystal position) for explosion application.
+    pub x: f64,
+    /// Blast centre Y.
+    pub y: f64,
+    /// Blast centre Z.
+    pub z: f64,
+    /// Explosion power (see [`END_CRYSTAL_EXPLOSION_POWER`]).
+    pub explosion_power: f64,
+    /// Explosion radius in blocks (see [`END_CRYSTAL_EXPLOSION_RADIUS`]).
+    pub explosion_radius: f64,
 }
 
 /// Tracks a boss's health, phase, position, and bossbar progress (`0.0..=1.0`).
@@ -137,8 +259,24 @@ pub struct BossState {
     pub phase_ticks: u32,
     /// Remaining Wither spawn-charge invulnerability ticks.
     pub invulnerable_ticks: u16,
-    /// Live healing crystals (dragon; seeded from End pillar crystals).
+    /// Cached live-crystal count (dragon).
+    ///
+    /// Source-of-truth decision (Wave 21): once crystals are materialised
+    /// as [`EndCrystalEntity`]s in [`Self::crystals`], that entity list is
+    /// authoritative and this field is a synced cache of its alive count
+    /// (see [`Self::sync_crystal_count`]). Before materialisation (legacy
+    /// boss spawns with no entity IDs allocated yet) the seeded counter
+    /// (`10` for dragons) is the effective count, preserving the old
+    /// counter-only behaviour.
     pub active_crystals: u8,
+    /// Materialised healing-crystal entities (dragon; empty until
+    /// [`Self::ensure_pillar_crystals`] runs). Authoritative crystal
+    /// store once [`Self::crystals_materialised`] is `true`.
+    pub crystals: Vec<EndCrystalEntity>,
+    /// Whether [`Self::crystals`] has been populated from the pillar
+    /// pedestals (one-way: once `true` the entity list is the source of
+    /// truth and [`Self::active_crystals`] is derived from it).
+    pub crystals_materialised: bool,
     /// Crystal-heal counter (1 HP per 10 ticks while crystals live).
     pub heal_tick_counter: u8,
     /// Whether this dragon was already defeated before (respawn XP).
@@ -186,6 +324,8 @@ impl BossState {
                 0
             },
             active_crystals: if kind == BossKind::EnderDragon { 10 } else { 0 },
+            crystals: Vec::new(),
+            crystals_materialised: false,
             heal_tick_counter: 0,
             previously_defeated: false,
             attack_cooldown: 40,
@@ -269,9 +409,152 @@ impl BossState {
         }
     }
 
-    /// Registers a destroyed healing crystal (dragon).
+    /// Registers a destroyed healing crystal (dragon, counter-only path).
+    ///
+    /// Only meaningful before crystal entities are materialised: once
+    /// [`Self::crystals_materialised`] is set, destruction must go through
+    /// [`Self::damage_crystal`] so the entity list (source of truth) and
+    /// the cached counter stay in sync; this then just re-syncs.
     pub fn on_crystal_destroyed(&mut self) {
-        self.active_crystals = self.active_crystals.saturating_sub(1);
+        if self.crystals_materialised {
+            self.sync_crystal_count();
+        } else {
+            self.active_crystals = self.active_crystals.saturating_sub(1);
+        }
+    }
+
+    /// Effective live-crystal count: the alive entity count once
+    /// materialised, otherwise the seeded counter.
+    #[must_use]
+    pub fn alive_crystal_count(&self) -> u8 {
+        if self.crystals_materialised {
+            u8::try_from(self.crystals.iter().filter(|c| c.hp > 0.0).count()).unwrap_or(u8::MAX)
+        } else {
+            self.active_crystals
+        }
+    }
+
+    /// Syncs the cached [`Self::active_crystals`] counter from the entity
+    /// store (when materialised) and returns the effective count. Healing
+    /// decisions always go through this so the two representations can
+    /// never silently diverge after materialisation.
+    pub fn sync_crystal_count(&mut self) -> u8 {
+        if self.crystals_materialised {
+            self.active_crystals = self.alive_crystal_count();
+        }
+        self.active_crystals
+    }
+
+    /// Materialises the 10 pillar end crystals as real entities.
+    ///
+    /// Hook point (chosen, Wave 21): when the dragon boss first activates
+    /// in the End — the net boss tick (`step_boss_tick`) calls this before
+    /// ticking a dragon whose crystals are not yet materialised, allocates
+    /// IDs from the shared entity counter, and broadcasts each crystal's
+    /// `SpawnEntity` packet (the same spawn pattern projectiles use
+    /// there). Chunk generation returns blocks only, so generation-time
+    /// spawning is impossible; boss activation is the earliest point with
+    /// both an entity-ID allocator and a dimension context. Idempotent:
+    /// later calls return the existing entities unchanged.
+    ///
+    /// Only End dragons materialise pillar crystals; other bosses/dims
+    /// return an empty list. `entity_type_id` must come from
+    /// [`end_crystal_type_id`] (resolved by name, never hardcoded).
+    pub fn ensure_pillar_crystals(
+        &mut self,
+        entity_type_id: i32,
+        mut alloc_entity_id: impl FnMut() -> i32,
+    ) -> &[EndCrystalEntity] {
+        if self.crystals_materialised
+            || !matches!(self.kind, BossKind::EnderDragon)
+            || !matches!(self.dimension, DimensionId::End)
+        {
+            return &self.crystals;
+        }
+        for &(x, y, z) in &crate::world_core::worldgen::vanilla::end::pillar_crystal_positions() {
+            let entity_id = alloc_entity_id();
+            self.crystals.push(EndCrystalEntity {
+                entity_id,
+                uuid: uuid::Uuid::new_v3(&uuid::Uuid::NAMESPACE_OID, &entity_id.to_be_bytes()),
+                dimension: self.dimension,
+                x: f64::from(x) + 0.5,
+                y: f64::from(y),
+                z: f64::from(z) + 0.5,
+                hp: END_CRYSTAL_MAX_HP,
+                entity_type_id,
+            });
+        }
+        self.crystals_materialised = true;
+        self.sync_crystal_count();
+        &self.crystals
+    }
+
+    /// Looks up a live crystal by entity ID.
+    #[must_use]
+    pub fn crystal(&self, crystal_entity_id: i32) -> Option<&EndCrystalEntity> {
+        self.crystals
+            .iter()
+            .find(|c| c.entity_id == crystal_entity_id)
+    }
+
+    /// Materialised-crystal position snapshot for attack reach checks.
+    pub fn crystal_pos(&self, crystal_entity_id: i32) -> Option<(DimensionId, f64, f64, f64)> {
+        self.crystal(crystal_entity_id)
+            .map(|c| (c.dimension, c.x, c.y, c.z))
+    }
+
+    /// Applies damage to one crystal entity. Returns `None` when no such
+    /// crystal exists or the amount is non-positive/non-finite. A hit
+    /// that drops HP to `<= 0` removes the crystal from the store, syncs
+    /// the cached counter, and reports the explosion centre/power for the
+    /// caller to apply area damage (see [`end_crystal_explosion_damage`];
+    /// no block damage by design). Melee reach/LOS and hurt feedback are
+    /// the net attack path's job, mirroring the boss branch there.
+    pub fn damage_crystal(
+        &mut self,
+        crystal_entity_id: i32,
+        amount: f32,
+    ) -> Option<CrystalDamageOutcome> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return None;
+        }
+        let idx = self
+            .crystals
+            .iter()
+            .position(|c| c.entity_id == crystal_entity_id)?;
+        let (x, y, z) = {
+            let c = &mut self.crystals[idx];
+            c.hp = (c.hp - amount).max(0.0);
+            (c.x, c.y, c.z)
+        };
+        let destroyed = self.crystals[idx].hp <= 0.0;
+        let remaining_hp = self.crystals[idx].hp;
+        if destroyed {
+            self.crystals.remove(idx);
+            self.sync_crystal_count();
+        }
+        Some(CrystalDamageOutcome {
+            entity_id: crystal_entity_id,
+            destroyed,
+            remaining_hp,
+            x,
+            y,
+            z,
+            explosion_power: END_CRYSTAL_EXPLOSION_POWER,
+            explosion_radius: END_CRYSTAL_EXPLOSION_RADIUS,
+        })
+    }
+
+    /// Clears every remaining crystal (dragon death). Returns the removed
+    /// entities so the caller can broadcast removal (and optionally
+    /// explode each, vanilla-ish simplified subset: every remaining
+    /// crystal explodes at its pedestal). Counter syncs to `0`.
+    pub fn clear_crystals_on_death(&mut self) -> Vec<EndCrystalEntity> {
+        let removed = std::mem::take(&mut self.crystals);
+        if self.crystals_materialised {
+            self.sync_crystal_count();
+        }
+        removed
     }
 
     /// Whether >=4 end crystals placed on the exit portal can respawn the dragon.
@@ -287,6 +570,11 @@ impl BossState {
     pub fn tick(&mut self, target: Option<(f64, f64, f64)>) -> BossTickOutcome {
         let mut outcome = BossTickOutcome::default();
         if self.hp <= 0.0 {
+            // Dragon death clears every remaining healing crystal
+            // (exploded/removed by the net layer from `removed_crystals`).
+            if matches!(self.kind, BossKind::EnderDragon) {
+                outcome.removed_crystals = self.clear_crystals_on_death();
+            }
             outcome.died = true;
             return outcome;
         }
@@ -304,7 +592,9 @@ impl BossState {
     }
 
     fn tick_dragon(&mut self, target: Option<(f64, f64, f64)>, outcome: &mut BossTickOutcome) {
-        if self.active_crystals > 0 {
+        // Healing derives from the synced crystal count (entity store when
+        // materialised): while >= 1 crystal lives the dragon heals.
+        if self.sync_crystal_count() > 0 {
             self.heal_tick_counter = self.heal_tick_counter.saturating_add(1);
             if self.heal_tick_counter >= 10 {
                 self.heal_tick_counter = 0;
@@ -397,6 +687,25 @@ impl BossState {
             }
         }
     }
+}
+
+/// Routes crystal damage to whichever boss owns `crystal_entity_id`
+/// (the net-layer attack entry point: crystals live in the owning
+/// dragon's [`BossState`], not in `EntityManager`, so `damage_mob` can
+/// never reach them). Returns `(boss_entity_id, outcome)`.
+pub fn damage_end_crystal_in_bosses(
+    bosses: &mut rustc_hash::FxHashMap<i32, BossState>,
+    crystal_entity_id: i32,
+    amount: f32,
+) -> Option<(i32, CrystalDamageOutcome)> {
+    for (&boss_eid, boss) in bosses.iter_mut() {
+        if boss.crystal(crystal_entity_id).is_some() {
+            return boss
+                .damage_crystal(crystal_entity_id, amount)
+                .map(|outcome| (boss_eid, outcome));
+        }
+    }
+    None
 }
 
 fn move_toward(boss: &mut BossState, tx: f64, ty: f64, tz: f64, step: f64) {

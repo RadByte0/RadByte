@@ -1383,9 +1383,82 @@ pub(super) async fn run_play(
                 // stays feet-relative as before.
                 let eye = [cur_x, cur_y + EYE_HEIGHT, cur_z];
                 let look = look_direction(cur_yaw, cur_pitch);
+                // End-crystal branch: crystals are owned by the dragon's
+                // BossState (not EntityManager), so route the hit there
+                // first. A destroyed crystal removes the entity for every
+                // viewer and applies the simplified explosion to nearby
+                // players in the same dimension.
+                let crystal_handled = if let Some((_, crystal_outcome)) = {
+                    let mut bosses = state.bosses.write();
+                    crate::gameplay::vehicles_bosses::damage_end_crystal_in_bosses(
+                        &mut bosses,
+                        target_id,
+                        attack_dmg,
+                    )
+                } {
+                    if let Ok(bytes) = encode_to_bytes(&rad_core::packet::play::HurtAnimation {
+                        entity_id: VarInt(target_id),
+                        yaw: cur_yaw,
+                    }) {
+                        state
+                            .broadcast_bytes_in_dimension_except(cur_dim, bytes, None)
+                            .await;
+                    }
+                    if crystal_outcome.destroyed {
+                        if let Ok(bytes) =
+                            encode_to_bytes(&rad_core::packet::play::RemoveEntities {
+                                entity_ids: vec![VarInt(target_id)],
+                            })
+                        {
+                            state
+                                .broadcast_bytes_in_dimension_except(cur_dim, bytes, None)
+                                .await;
+                        }
+                        let blast = [
+                            crystal_outcome.x,
+                            crystal_outcome.y,
+                            crystal_outcome.z,
+                        ];
+                        let victims: Vec<(i32, f64)> = {
+                            let players = state.players.read();
+                            players
+                                .iter()
+                                .filter(|(_, p)| p.dimension == cur_dim && !p.dead)
+                                .filter_map(|(&pid, p)| {
+                                    let d = ((p.x - blast[0]).powi(2)
+                                        + (p.y - blast[1]).powi(2)
+                                        + (p.z - blast[2]).powi(2))
+                                    .sqrt();
+                                    (d <= crystal_outcome.explosion_radius).then_some((pid, d))
+                                })
+                                .collect()
+                        };
+                        for (pid, dist) in victims {
+                            let dmg = crate::gameplay::vehicles_bosses::end_crystal_explosion_damage(
+                                dist,
+                            );
+                            if dmg > 0.0 {
+                                let dx = blast[0] - cur_x;
+                                let dz = blast[2] - cur_z;
+                                let len = (dx * dx + dz * dz).sqrt().max(0.001);
+                                apply_player_damage(
+                                    &state,
+                                    pid,
+                                    dmg,
+                                    0.0,
+                                    Some((dx / len, 0.4, dz / len)),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
                 // Boss branch (authoritative BossState in state.bosses):
                 // melee damage within 8 blocks, tick loop handles the rest.
-                let mut boss_handled = false;
+                let mut boss_handled = crystal_handled;
                 {
                     let boss_snapshot = state
                         .bosses
