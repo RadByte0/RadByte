@@ -414,8 +414,20 @@ pub fn ensure_elytra_item_entity_at(
     if entities.session_chunks().contains(&chunk) {
         return None;
     }
+    // (c) Taken in an earlier session: the persisted one-shot loot set
+    // (EntityManager, saved in the entities manifest) records it, so a
+    // restart after pickup never respawns the elytra.
+    let site = crate::gameplay::entity::LootSiteKey::new(
+        DimensionId::End,
+        cx_of(pos.0),
+        cz_of(pos.2),
+        "end_ship_elytra",
+    );
+    if entities.is_loot_site_taken(&site) {
+        return None;
+    }
     let entity_id = alloc_entity_id();
-    entities
+    let spawned = entities
         .spawn_dropped_item_in(
             DimensionId::End,
             entity_id,
@@ -428,7 +440,13 @@ pub fn ensure_elytra_item_entity_at(
             },
             0,
         )
-        .map(|_| entity_id)
+        .is_some();
+    if spawned {
+        entities.tag_one_shot_loot_item(entity_id, site);
+        Some(entity_id)
+    } else {
+        None
+    }
 }
 
 fn items_match_elytra(

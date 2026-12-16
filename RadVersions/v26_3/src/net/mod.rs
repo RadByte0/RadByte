@@ -695,6 +695,9 @@ impl ServerState {
         let mut loaded_extra_chunks = FxHashSet::default();
         let mut next_eid = 10_000_i32;
         if let Some(dir) = world_dir.as_deref() {
+            // One-shot loot sites already consumed in earlier sessions
+            // must not respawn (e.g. the End Ship elytra).
+            entity_mgr.adopt_loot_taken_from_world(dir);
             let spawn_cx = level_meta.spawn_x.div_euclid(16);
             let spawn_cz = level_meta.spawn_z.div_euclid(16);
             let preload_r = config.simulation_distance.clamp(1, 6);
@@ -1814,21 +1817,23 @@ impl ServerState {
                 .retain(|chunk| loaded.contains(chunk) || live.contains(chunk));
         }
 
-        let (item_snap, mob_snap, loaded_chunk_snap) = {
+        let (item_snap, mob_snap, loaded_chunk_snap, loot_taken_snap) = {
             let entities = self.entities.read();
             let items: Vec<_> = entities.all_dropped_items().cloned().collect();
             let mobs: Vec<_> = entities.all_mobs().cloned().collect();
             let chunks = entities.session_chunks();
-            (items, mobs, chunks)
+            let taken = entities.loot_taken_sites();
+            (items, mobs, chunks, taken)
         };
         let idir = world_dir.clone();
         let regs = Arc::clone(&self.registries);
         tokio::task::spawn_blocking(move || {
-            crate::gameplay::entity::write_entities_to_world_mca(
+            crate::gameplay::entity::write_entities_to_world_mca_with_loot(
                 &idir,
                 &item_snap,
                 &mob_snap,
                 &loaded_chunk_snap,
+                Some(&loot_taken_snap),
                 &regs,
             )
         })
@@ -2667,43 +2672,22 @@ fn apply_block_ticks_to_sim(
     )>,
     sim: &mut crate::world::sim::WorldSim,
 ) {
+    // Full Vanilla tick-type mapping lives in `WorldSim`; unmapped types are
+    // quarantined (counted + named) instead of silently dropped.
+    sim.clear_loaded_tick_import_stats();
     for (dim, map) in loaded {
-        let (Some(NbtTag::Int(x)), Some(NbtTag::Int(y)), Some(NbtTag::Int(z))) =
-            (map.get("x"), map.get("y"), map.get("z"))
-        else {
-            continue;
-        };
-        let delay = match map.get("t") {
-            Some(NbtTag::Int(t)) => (*t).max(1) as u64,
-            _ => 1,
-        };
-        let action = match map.get("rad_action") {
-            Some(NbtTag::String(tag)) => crate::world::sim::SimAction::decode_tag(tag),
-            _ => None,
-        }
-        .or_else(|| {
-            let Some(NbtTag::String(block_name)) = map.get("i") else {
-                return None;
-            };
-            let short = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-            if matches!(short, "water" | "lava") {
-                Some(crate::world::sim::SimAction::FluidSpread { depth: 0 })
-            } else if matches!(short, "sand" | "red_sand" | "gravel")
-                || short.ends_with("_concrete_powder")
-                || short.ends_with("anvil")
-            {
-                Some(crate::world::sim::SimAction::GravityFall)
-            } else if short == "repeater" {
-                Some(crate::world::sim::SimAction::RepeaterTick)
-            } else if short == "fire" {
-                Some(crate::world::sim::SimAction::FireExtinguish)
-            } else {
-                None
-            }
-        });
-        if let Some(action) = action {
-            sim.schedule_loaded_tick(dim, *x, *y, *z, delay, action);
-        }
+        let _ = sim.schedule_loaded_vanilla_tick(dim, &map);
+    }
+    let stats = sim.loaded_tick_import_stats();
+    if stats.quarantined > 0 || stats.malformed > 0 || stats.queue_full > 0 {
+        tracing::warn!(
+            scheduled = stats.scheduled,
+            quarantined = stats.quarantined,
+            malformed = stats.malformed,
+            queue_full = stats.queue_full,
+            names = ?stats.quarantined_names,
+            "block_ticks import: some loaded ticks were not scheduled"
+        );
     }
 }
 
