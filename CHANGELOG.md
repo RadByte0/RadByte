@@ -13,6 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.18.1] — 2026-12-16
+
+### Added
+
+- `MerchantOffers` (clientbound `0x35`) and `SelectTrade` (serverbound `0x34`) packets for protocol 777; the merchant window sends the villager's real offer list and honours the client's selected offer (slot-matching kept as fallback).
+- Structure loot tables and spawner entity binding for generated structures (village, dungeon, fortress, bastion, End City, mansion, trial chambers, ancient city, mineshaft, shipwreck, ruined portal, igloo, camp), deterministic per `(seed, kind, position)`.
+- End mechanics: real End-crystal entities owned by the dragon (healing derives from alive crystals, destruction explodes), End-gateway teleport between the main and outer rings with cooldown, End-ship elytra materialisation on chunk load, plus survival e2e coverage.
+- Clean-room worldgen/structures spec (`docs/plans/CLEAN_ROOM_WORLDGEN_SPEC.md`), Overworld starts/references layer with jigsaw-lite villages, woodland mansion/trail ruins/trial chambers/ancient city, Nether fortress/bastion/fossils, End City/ship/gateway generation, full biome decoration set with underwater features, canyon carvers and spec-aligned ore Y-bands.
+
+### Changed
+
+- `UpdateLight` confirmed as ID 49 (`minecraft:light_update`, VarInt coordinates); light updates fan out to clients and the chunk streamer uses stored light (bypassing the framed cache when it applies).
+
+### Fixed
+
+- `RadWorld`/`rad-world` crate relocated into `RadVersions/` and later inlined into `v26_3` for full version independence.
+
 ## [0.17.3] — 2026-12-14
 
 ### Changed
