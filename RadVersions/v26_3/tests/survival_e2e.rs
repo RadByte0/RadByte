@@ -3314,3 +3314,438 @@ fn wave20_seeded_chunk_generation_is_deterministic_across_instances_and_orders()
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 21 End entities: pillar end crystals (dragon healing), the end-ship
+// elytra item entity, and end-gateway teleport travel.
+// ---------------------------------------------------------------------------
+
+/// Registry provider for Wave 21 tests: delegates to the synthetic 26.3
+/// provider and adds the three End entries the synthetic fixture lacks
+/// (`end_gateway` block, `elytra` item, `end_crystal` entity), resolved
+/// by name exactly like production code does.
+struct Wave21EndProvider {
+    inner: rad_version_26_3::registries::Synthetic26_3TestProvider,
+}
+
+const WAVE21_GATEWAY_STATE: u16 = 500;
+const WAVE21_ELYTRA_ITEM_ID: i32 = 9101;
+const WAVE21_END_CRYSTAL_TYPE_ID: i32 = 9102;
+
+impl Wave21EndProvider {
+    fn gateway_entry() -> rad_core::registry_provider::BlockRegistryEntry {
+        rad_core::registry_provider::BlockRegistryEntry {
+            block_id: 900,
+            name: "minecraft:end_gateway".to_owned(),
+            default_state: WAVE21_GATEWAY_STATE,
+            min_state: WAVE21_GATEWAY_STATE,
+            max_state: WAVE21_GATEWAY_STATE,
+        }
+    }
+}
+
+impl rad_core::registry_provider::RegistryProvider for Wave21EndProvider {
+    fn metadata(&self) -> rad_core::registry_provider::VersionMetadata {
+        self.inner.metadata()
+    }
+    fn block_by_name(&self, name: &str) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+        if name == "minecraft:end_gateway" {
+            Some(Self::gateway_entry())
+        } else {
+            self.inner.block_by_name(name)
+        }
+    }
+    fn block_by_state(
+        &self,
+        state: u16,
+    ) -> Option<rad_core::registry_provider::BlockRegistryEntry> {
+        if state == WAVE21_GATEWAY_STATE {
+            Some(Self::gateway_entry())
+        } else {
+            self.inner.block_by_state(state)
+        }
+    }
+    fn item_by_name(&self, name: &str) -> Option<i32> {
+        if name == "minecraft:elytra" {
+            Some(WAVE21_ELYTRA_ITEM_ID)
+        } else {
+            self.inner.item_by_name(name)
+        }
+    }
+    fn item_name_by_id(&self, id: i32) -> Option<&str> {
+        if id == WAVE21_ELYTRA_ITEM_ID {
+            Some("minecraft:elytra")
+        } else {
+            self.inner.item_name_by_id(id)
+        }
+    }
+    fn entity_by_name(&self, name: &str) -> Option<i32> {
+        if name == "minecraft:end_crystal" {
+            Some(WAVE21_END_CRYSTAL_TYPE_ID)
+        } else {
+            self.inner.entity_by_name(name)
+        }
+    }
+    fn menu_by_name(&self, name: &str) -> Option<i32> {
+        self.inner.menu_by_name(name)
+    }
+    fn block_tags(
+        &self,
+    ) -> std::result::Result<
+        Vec<rad_core::registry_provider::TagDefinition>,
+        rad_core::registry_provider::RegistryProviderError,
+    > {
+        self.inner.block_tags()
+    }
+    fn item_tags(
+        &self,
+    ) -> std::result::Result<
+        Vec<rad_core::registry_provider::TagDefinition>,
+        rad_core::registry_provider::RegistryProviderError,
+    > {
+        self.inner.item_tags()
+    }
+    fn core_registry_tags(
+        &self,
+    ) -> std::result::Result<
+        Vec<rad_core::registry_provider::RegistryTagSet>,
+        rad_core::registry_provider::RegistryProviderError,
+    > {
+        self.inner.core_registry_tags()
+    }
+}
+
+fn wave21_test_registries() -> Arc<rad_version_26_3::registries::Version26_3Registries> {
+    Arc::new(
+        rad_version_26_3::registries::Version26_3Registries::from_provider(
+            Arc::new(Wave21EndProvider {
+                inner: rad_version_26_3::registries::synthetic_26_3_test_provider(),
+            }),
+            true,
+        )
+        .expect("wave21 synthetic registries"),
+    )
+}
+
+#[test]
+fn survival_e2e_wave21_end_crystals_heal_until_destroyed_and_clear_on_death() {
+    use rad_version_26_3::gameplay::vehicles_bosses::{
+        BossKind, BossState, end_crystal_explosion_damage, end_crystal_type_id,
+    };
+    use rad_version_26_3::world_core::worldgen::vanilla::end::pillar_crystal_positions;
+
+    let registries = wave21_test_registries();
+    // Entity type ID resolved by name from the registries (never hardcoded).
+    let crystal_type_id = end_crystal_type_id(&registries).expect("end_crystal by name");
+    assert_eq!(
+        crystal_type_id,
+        registries
+            .provider()
+            .entity_by_name("minecraft:end_crystal")
+            .expect("provider end_crystal")
+    );
+
+    let mut dragon = BossState::new(BossKind::EnderDragon, DimensionId::End);
+    dragon.hp = 100.0;
+    let mut next_id = 5000;
+    let mut alloc_calls = 0u32;
+    let spawned: Vec<_> = {
+        let mut alloc = || {
+            alloc_calls += 1;
+            next_id += 1;
+            next_id
+        };
+        dragon
+            .ensure_pillar_crystals(crystal_type_id, &mut alloc)
+            .to_vec()
+    };
+    assert_eq!(spawned.len(), 10);
+    assert_eq!(alloc_calls, 10);
+    for (crystal, &(bx, by, bz)) in spawned.iter().zip(pillar_crystal_positions().iter()) {
+        assert_eq!(crystal.entity_type_id, crystal_type_id);
+        assert_eq!(crystal.dimension, DimensionId::End);
+        assert_eq!(
+            (crystal.x, crystal.y, crystal.z),
+            (f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5)
+        );
+        assert!(crystal.hp > 0.0);
+    }
+    assert_eq!(dragon.active_crystals, 10);
+    assert_eq!(dragon.alive_crystal_count(), 10);
+    assert!(dragon.crystals_materialised);
+
+    // Idempotent: a second materialisation allocates nothing.
+    let mut alloc_calls2 = 0u32;
+    let again: Vec<_> = {
+        let mut alloc = || {
+            alloc_calls2 += 1;
+            9999
+        };
+        dragon
+            .ensure_pillar_crystals(crystal_type_id, &mut alloc)
+            .to_vec()
+    };
+    assert_eq!(alloc_calls2, 0);
+    assert_eq!(again, spawned);
+
+    // Healing while crystals live: 1 HP per 10 ticks.
+    for _ in 0..20 {
+        dragon.tick(None);
+    }
+    assert_eq!(dragon.hp, 102.0);
+
+    // Destroy 9 of 10: healing continues while >= 1 crystal lives.
+    for crystal in spawned.iter().take(9) {
+        let outcome = dragon
+            .damage_crystal(crystal.entity_id, 1.0)
+            .expect("crystal hit lands");
+        assert!(outcome.destroyed);
+        assert_eq!(outcome.remaining_hp, 0.0);
+        assert_eq!(outcome.explosion_radius, 6.0);
+    }
+    assert_eq!(dragon.active_crystals, 1);
+    assert_eq!(dragon.alive_crystal_count(), 1);
+    for _ in 0..10 {
+        dragon.tick(None);
+    }
+    assert_eq!(dragon.hp, 103.0, "one surviving crystal still heals");
+
+    // Destroy the last crystal: healing stops completely.
+    let last = spawned[9].entity_id;
+    assert!(
+        dragon
+            .damage_crystal(last, 1.0)
+            .expect("last hit")
+            .destroyed
+    );
+    assert_eq!(dragon.active_crystals, 0);
+    assert_eq!(dragon.alive_crystal_count(), 0);
+    assert!(dragon.crystals.is_empty());
+    for _ in 0..20 {
+        dragon.tick(None);
+    }
+    assert_eq!(dragon.hp, 103.0, "no crystals left: no healing");
+
+    // Explosion falloff (simplified linear): 20 at centre, 0 at radius.
+    assert_eq!(end_crystal_explosion_damage(0.0), 20.0);
+    assert_eq!(end_crystal_explosion_damage(3.0), 10.0);
+    assert_eq!(end_crystal_explosion_damage(6.0), 0.0);
+    assert_eq!(end_crystal_explosion_damage(60.0), 0.0);
+
+    // Dragon death explodes/clears every remaining crystal exactly once.
+    let mut dragon2 = BossState::new(BossKind::EnderDragon, DimensionId::End);
+    let mut next2 = 6000;
+    let mut alloc2 = || {
+        next2 += 1;
+        next2
+    };
+    dragon2.ensure_pillar_crystals(crystal_type_id, &mut alloc2);
+    let first = dragon2.crystals[0].entity_id;
+    assert!(dragon2.damage_crystal(first, 1.0).expect("hit").destroyed);
+    assert!(dragon2.apply_damage(999.0), "lethal hit kills the dragon");
+    let outcome = dragon2.tick(None);
+    assert!(outcome.died);
+    assert_eq!(
+        outcome.removed_crystals.len(),
+        9,
+        "remaining crystals cleared on death"
+    );
+    assert_eq!(dragon2.active_crystals, 0);
+    assert!(dragon2.crystals.is_empty());
+    let outcome2 = dragon2.tick(None);
+    assert!(outcome2.died);
+    assert!(
+        outcome2.removed_crystals.is_empty(),
+        "clear happens exactly once"
+    );
+}
+
+#[test]
+fn survival_e2e_wave21_end_ship_elytra_entity_spawns_once_and_picks_up() {
+    use rad_version_26_3::world_core::worldgen::vanilla::end::{
+        end_ship_elytra_for_chunk, end_ship_elytra_position, ensure_end_ship_elytra_entity,
+    };
+
+    let registries = wave21_test_registries();
+    let elytra_id = registries
+        .item_by_name("minecraft:elytra")
+        .expect("elytra item by name");
+
+    // Deterministic sweep for a seed-42 city that carries a ship.
+    let seed = 42;
+    let mut found = None;
+    'sweep: for rx in 0..300 {
+        for rz in -150..150 {
+            let (scx, scz) =
+                rad_version_26_3::world_core::worldgen::vanilla::end::end_city_start_for_region(
+                    seed, rx, rz,
+                );
+            if let Some(pos) = end_ship_elytra_position(seed, scx, scz) {
+                found = Some(pos);
+                break 'sweep;
+            }
+        }
+    }
+    let (ex, ey, ez) = found.expect("a ship city exists in the seed-42 sweep");
+    let (ecx, ecz) = (ex.div_euclid(16), ez.div_euclid(16));
+    // The chunk-load lookup must resolve the same hand-off position.
+    assert_eq!(
+        end_ship_elytra_for_chunk(seed, ecx, ecz),
+        Some((ex, ey, ez))
+    );
+    assert_eq!(end_ship_elytra_for_chunk(seed, ecx + 64, ecz + 64), None);
+
+    let mut entities = EntityManager::new();
+    let mut next_id = 7000;
+    // Ship chunk load: the elytra item entity materialises at the frame.
+    let spawned_id = {
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        ensure_end_ship_elytra_entity(&mut entities, &registries, seed, ecx, ecz, &mut alloc)
+            .expect("elytra spawns on ship chunk load")
+    };
+    let items: Vec<_> = entities.all_dropped_items().collect();
+    assert_eq!(items.len(), 1, "exactly one elytra item entity");
+    assert_eq!(items[0].entity_id, spawned_id);
+    assert_eq!(items[0].stack.item_id, elytra_id);
+    assert_eq!(items[0].stack.count, 1);
+    assert_eq!(items[0].dimension, DimensionId::End);
+    assert_eq!(
+        (items[0].x, items[0].y, items[0].z),
+        (
+            f64::from(ex) + 0.5,
+            f64::from(ey) + 0.5,
+            f64::from(ez) + 0.5
+        )
+    );
+    // Delay 0: the existing net pickup scan (delay == 0) can take it.
+    assert_eq!(items[0].pickup_delay_ticks, 0);
+
+    // Chunk reload while the item lies there: same entity, no duplicate.
+    let again = {
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        ensure_end_ship_elytra_entity(&mut entities, &registries, seed, ecx, ecz, &mut alloc)
+    };
+    assert_eq!(again, Some(spawned_id));
+    assert_eq!(entities.all_dropped_items().count(), 1);
+
+    // Pickup through the existing dropped-item consumption path (the net
+    // pickup scan removes fully-picked-up stacks via remove_dropped_item).
+    let picked = entities
+        .remove_dropped_item(spawned_id)
+        .expect("elytra picked up");
+    assert_eq!(picked.stack.item_id, elytra_id);
+    assert_eq!(entities.all_dropped_items().count(), 0);
+
+    // Reload after pickup in the same session: the once-only guard
+    // (session chunk record) prevents a duplicate respawn.
+    let after_pickup = {
+        let mut alloc = || {
+            next_id += 1;
+            next_id
+        };
+        ensure_end_ship_elytra_entity(&mut entities, &registries, seed, ecx, ecz, &mut alloc)
+    };
+    assert_eq!(
+        after_pickup, None,
+        "ship elytra must not respawn once taken"
+    );
+    assert_eq!(entities.all_dropped_items().count(), 0);
+}
+
+#[test]
+fn survival_e2e_wave21_end_gateway_teleports_to_outer_island_and_back() {
+    use rad_version_26_3::world::portals::{
+        END_GATEWAY_TELEPORT_DISTANCE, resolve_end_gateway_teleport,
+    };
+    use rad_version_26_3::world_core::worldgen::vanilla::end::{
+        end_gateway_positions, end_outer_gateway_positions,
+    };
+
+    let registries = wave21_test_registries();
+    let gateway = registries
+        .block_by_name("minecraft:end_gateway")
+        .expect("end_gateway block by name");
+    let bedrock = registries.blocks.bedrock.default_state;
+    let end_stone = registries.blocks.end_stone.default_state;
+
+    let mut world = WorldState::new_with_registries(None, Arc::clone(&registries));
+    let (gx, gy, gz) = end_gateway_positions()[0];
+    let (ox, oy, oz) = end_outer_gateway_positions()[0];
+    assert_eq!((gx, gz), (1100, 0));
+    assert_eq!(ox - gx, END_GATEWAY_TELEPORT_DISTANCE);
+
+    // Main-ring gateway on its bedrock pedestal; solid outer-island
+    // ground under the partner position for the landing search.
+    assert!(world.set_block_in(DimensionId::End, gx, gy - 1, gz, bedrock));
+    assert!(world.set_block_in(DimensionId::End, gx, gy, gz, gateway.default_state));
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            assert!(world.set_block_in(DimensionId::End, ox + dx, oy - 2, oz + dz, end_stone));
+        }
+    }
+
+    // Not in a gateway / wrong dimension: no teleport.
+    assert_eq!(
+        resolve_end_gateway_teleport(&mut world, DimensionId::End, 0.5, 80.0, 0.5),
+        None
+    );
+    assert_eq!(
+        resolve_end_gateway_teleport(
+            &mut world,
+            DimensionId::Overworld,
+            f64::from(gx) + 0.5,
+            f64::from(gy),
+            f64::from(gz) + 0.5
+        ),
+        None
+    );
+
+    // Outbound: main ring -> ~1024 blocks further out (outer island).
+    let dest = resolve_end_gateway_teleport(
+        &mut world,
+        DimensionId::End,
+        f64::from(gx) + 0.5,
+        f64::from(gy),
+        f64::from(gz) + 0.5,
+    )
+    .expect("ring gateway teleports");
+    let travelled = (dest.0 - (f64::from(gx) + 0.5))
+        .abs()
+        .max((dest.2 - (f64::from(gz) + 0.5)).abs());
+    assert!(
+        (travelled - f64::from(END_GATEWAY_TELEPORT_DISTANCE)).abs() <= 18.0,
+        "gateway must move the player ~1024 blocks out, travelled {travelled} to {dest:?}"
+    );
+    assert!(
+        dest.0.hypot(dest.2) > 2000.0,
+        "destination must be outer-island range, got {dest:?}"
+    );
+    assert_eq!(
+        dest.1,
+        f64::from(oy - 1),
+        "lands on top of the outer ground"
+    );
+
+    // Return: outer partner gateway -> back near the main ring.
+    assert!(world.set_block_in(DimensionId::End, ox, oy - 1, oz, bedrock));
+    assert!(world.set_block_in(DimensionId::End, ox, oy, oz, gateway.default_state));
+    let back = resolve_end_gateway_teleport(
+        &mut world,
+        DimensionId::End,
+        f64::from(ox) + 0.5,
+        f64::from(oy),
+        f64::from(oz) + 0.5,
+    )
+    .expect("outer gateway returns");
+    let back_radius = back.0.hypot(back.2);
+    assert!(
+        (back_radius - f64::from(gx)).abs() <= 24.0,
+        "return gateway must land near the main ring (r=1100), got {back:?} r={back_radius}"
+    );
+}
