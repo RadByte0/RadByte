@@ -165,7 +165,7 @@ pub(crate) async fn authenticate_online_client(
 
     let server_hash = mojang_server_hash("", &secret, &keypair.public_key_der);
     let client_ip = cfg.prevent_client_proxy_connections.then(|| peer_addr.ip());
-    let mut profile = verify_mojang_session(&state.http, &login.username, &server_hash, client_ip)
+    let mut profile = verify_mojang_session(state.http_client(), &login.username, &server_hash, client_ip)
         .await
         .map_err(|error| {
             warn!(

@@ -43,6 +43,9 @@ const SESSION_READ_BUF_INITIAL: usize = 8 * 1024;
 /// when a batch must be rewritten/transcoded (clean batches are
 /// written straight from the read buffer, item 8.11).
 const SESSION_STAGING_BUF_INITIAL: usize = 8 * 1024;
+/// Capacity above which an empty session buffer is released back to
+/// [`SESSION_READ_BUF_INITIAL`] (see [`compact_buffer`]).
+const SESSION_BUF_BLOAT_THRESHOLD: usize = 64 * 1024;
 /// Single-peek prefix depth for client->backend frames: the largest
 /// inspection any clientbound handler needs (chat command, 512;
 /// movement 40 and keepalive 16 fit inside it).
@@ -50,6 +53,19 @@ const CLIENT_PEEK_PREFIX: usize = 512;
 /// Single-peek prefix depth for backend->client frames: plugin
 /// channel peek (256, keepalive 16 fits inside it).
 const BACKEND_PEEK_PREFIX: usize = 256;
+
+/// Returns a bloated-but-empty buffer's capacity to the session default.
+///
+/// Read/staging buffers grow on demand to hold one large frame
+/// (`max_packet_size` is 2 MiB by default) and would otherwise keep that
+/// capacity for the rest of the session: 100 players x 2 MiB retained
+/// defeats the 8 KiB initial sizing. Only empty buffers are replaced, so
+/// pending bytes are never dropped.
+pub(super) fn compact_buffer(buf: &mut BytesMut) {
+    if buf.is_empty() && buf.capacity() > SESSION_BUF_BLOAT_THRESHOLD {
+        *buf = BytesMut::with_capacity(SESSION_READ_BUF_INITIAL);
+    }
+}
 
 /// Proxies traffic with zero-decompress raw frame pass-through when compression matches
 /// (and bounded transcoding when compression differs), while tracking protocol state transitions,
@@ -138,6 +154,8 @@ pub(super) async fn proxy_with_server_switch(
     {
         return exit;
     }
+    compact_buffer(client_buf);
+    compact_buffer(&mut to_backend_out);
 
     if !backend_buf.is_empty()
         && let Err(exit) = process_backend_buf(
@@ -170,6 +188,8 @@ pub(super) async fn proxy_with_server_switch(
     {
         return exit;
     }
+    compact_buffer(&mut backend_buf);
+    compact_buffer(&mut to_client_out);
 
     let mut last_activity = tokio::time::Instant::now();
     let mut auto_return_tick = tokio::time::interval(Duration::from_secs(5));
@@ -326,6 +346,8 @@ pub(super) async fn proxy_with_server_switch(
                 {
                     return exit;
                 }
+                compact_buffer(client_buf);
+                compact_buffer(&mut to_backend_out);
             }
             res = backend.read_buf(&mut backend_buf) => {
                 match res {
@@ -362,6 +384,8 @@ pub(super) async fn proxy_with_server_switch(
                 {
                     return exit;
                 }
+                compact_buffer(&mut backend_buf);
+                compact_buffer(&mut to_client_out);
             }
         }
     }
@@ -615,5 +639,30 @@ mod rate_limiter_tests {
         limiter.refill(later);
         assert_eq!(limiter.packet_tokens, super::CLIENT_PACKET_BURST);
         assert_eq!(limiter.byte_tokens, super::CLIENT_BYTE_BURST);
+    }
+
+    #[test]
+    fn compact_buffer_releases_bloated_empty_buffers_only() {
+        // A big frame grew the buffer; pending bytes keep the capacity.
+        let mut buf = bytes::BytesMut::with_capacity(256 * 1024);
+        buf.extend_from_slice(b"pending");
+        super::compact_buffer(&mut buf);
+        assert!(
+            buf.capacity() > 64 * 1024,
+            "non-empty buffer keeps capacity"
+        );
+        assert_eq!(&buf[..], b"pending");
+        // Once fully consumed the retained capacity is released.
+        buf.clear();
+        super::compact_buffer(&mut buf);
+        assert!(
+            buf.capacity() <= 16 * 1024,
+            "empty bloated buffer reset to the session default, got {}",
+            buf.capacity()
+        );
+        // Small buffers are left untouched.
+        let mut small = bytes::BytesMut::with_capacity(1024);
+        super::compact_buffer(&mut small);
+        assert_eq!(small.capacity(), 1024);
     }
 }

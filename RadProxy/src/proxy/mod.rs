@@ -408,8 +408,9 @@ pub struct ProxyState {
     /// Optional RSA keypair for `online-mode`, shared behind `Arc` so the
     /// decrypt blocking task clones a refcount, not the private key.
     pub keypair: Option<Arc<ProxyKeypair>>,
-    /// Shared HTTP client for Mojang session verification.
-    pub http: reqwest::Client,
+    /// HTTP client for Mojang session verification, built on first use
+    /// (offline-mode servers never pay for the TLS stack or its buffers).
+    http: std::sync::OnceLock<reqwest::Client>,
     /// Persistent profiles from successful online authentication.
     pub profile_cache: Arc<rad_core::profile_cache::ProfileCache>,
     /// Atomic proxy metrics.
@@ -482,15 +483,7 @@ impl ProxyState {
             ip_filter,
             radons: ArcSwap::from_pointee(radons),
             keypair,
-            // Mojang session verification only: never follow redirects
-            // (a compromised/MITM endpoint must not bounce the request
-            // to an internal address) and bound connect + total time.
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(3))
-                .build()
-                .expect("failed to build Mojang session HTTP client"),
+            http: std::sync::OnceLock::new(),
             profile_cache: Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
                 cache_dir,
             )),
@@ -527,6 +520,22 @@ impl ProxyState {
             cache_dir,
         ));
         self
+    }
+
+    /// Mojang session-verification HTTP client, built on first use.
+    ///
+    /// Mojang session verification only: never follow redirects (a
+    /// compromised/MITM endpoint must not bounce the request to an
+    /// internal address) and bound connect + total time.
+    pub fn http_client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("failed to build Mojang session HTTP client")
+        })
     }
 
     /// Returns the active configuration file path.

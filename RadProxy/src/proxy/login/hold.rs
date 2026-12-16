@@ -841,6 +841,7 @@ pub(crate) async fn hold_player_during_restart(
                             consumed = frame_end;
                         }
                         read_buf.advance(consumed);
+                        super::play::compact_buffer(read_buf);
                         // Bound the residue: an endless partial frame
                         // must not grow the buffer for the whole hold.
                         if matches!(
