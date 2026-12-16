@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use rad_core::registry_provider::RegistryProvider;
 
 use super::datapack::VanillaDatapack;
+use super::loot_functions::{LootKind, SpawnerContext};
 use super::random::Xoroshiro128PlusPlus;
 use crate::world_core::anvil::{ChunkColumn, MAX_WORLD_Y_MINUS_1, MIN_WORLD_Y};
 
@@ -2769,6 +2770,84 @@ pub fn place_structures_in_chunk_with_templates(
     }
 }
 
+/// World positions of every block with state `state` inside chunk
+/// `(cx, cz)`. Returns empty when `state` is the air state (unresolved
+/// palettes must never sweep the whole sky). Generation-time only: runs
+/// once per referencing chunk, never on the terrain hot path.
+fn positions_of_state(
+    col: &ChunkColumn,
+    cx: i32,
+    cz: i32,
+    state: u16,
+    air: u16,
+) -> Vec<(i32, i32, i32)> {
+    if state == air {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for lx in 0..16usize {
+        for lz in 0..16usize {
+            for wy in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                if col.get_block(lx, wy, lz) == state {
+                    out.push((cx * 16 + lx as i32, wy, cz * 16 + lz as i32));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Assigns loot/spawner block entities to the chest/spawner blocks a
+/// candidate stamp just placed (Wave 21). Positions already present before
+/// the stamp (e.g. dungeon chests from the earlier decoration pass, or a
+/// previous candidate in the same chunk) are left alone; new positions get
+/// deterministic contents from [`super::loot_functions`] keyed by
+/// `(seed, kind, world position)`, so cross-chunk rebuilds are identical
+/// and idempotent. Covers procedural builders and template stamps alike
+/// (template chests at the palette's default chest state; non-default
+/// property states are not swept — see the Wave 21 report).
+#[allow(clippy::too_many_arguments)]
+fn assign_structure_block_entities(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    palette: &StructurePalette,
+    kind: StructureKind,
+    centre_wx: i32,
+    _centre_wz: i32,
+    before_chests: &[(i32, i32, i32)],
+    before_spawners: &[(i32, i32, i32)],
+) {
+    let Some(loot_kind) = LootKind::from_structure_kind(kind) else {
+        return;
+    };
+    for pos in positions_of_state(col, cx, cz, palette.chest, palette.air) {
+        if !before_chests.contains(&pos) {
+            super::loot_functions::place_loot_chest_entity(
+                col, cx, cz, loot_kind, seed, pos.0, pos.1, pos.2,
+            );
+        }
+    }
+    for pos in positions_of_state(col, cx, cz, palette.spawner, palette.air) {
+        if before_spawners.contains(&pos) {
+            continue;
+        }
+        // The trial shell has no melee/ranged room distinction: west of
+        // centre is the ranged stand-in, centre/east are melee (documented
+        // approximation in loot_functions::SpawnerContext).
+        let context = match kind {
+            StructureKind::TrialChambers if pos.0 < centre_wx => SpawnerContext::TrialRanged,
+            StructureKind::TrialChambers => SpawnerContext::TrialMelee,
+            StructureKind::AncientCity => SpawnerContext::AncientCity,
+            _ => SpawnerContext::Dungeon,
+        };
+        super::loot_functions::place_spawner_entity(
+            col, cx, cz, context, seed, pos.0, pos.1, pos.2,
+        );
+    }
+}
+
 /// Stamps one referenced start, clipped to chunk `(cx, cz)`.
 #[allow(clippy::too_many_arguments)]
 fn place_candidate(
@@ -2790,6 +2869,22 @@ fn place_candidate(
     let surface_y = height_at(wx, wz).clamp(MIN_WORLD_Y, MAX_WORLD_Y_MINUS_1);
     let transform_rng =
         |salt: u64| Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, salt) as i64);
+    // Wave 21 loot/spawner binding: snapshot pre-existing chest/spawner
+    // positions (decoration-pass dungeon blocks, earlier candidates) so the
+    // post-stamp sweep only binds blocks this candidate placed. Skipped
+    // entirely for kinds whose builders place no chest (snapshot cost is
+    // bounded to structure-referencing chunks).
+    let binds_entities = LootKind::from_structure_kind(start.kind).is_some();
+    let before_chests = if binds_entities {
+        positions_of_state(col, cx, cz, palette.chest, palette.air)
+    } else {
+        Vec::new()
+    };
+    let before_spawners = if binds_entities {
+        positions_of_state(col, cx, cz, palette.spawner, palette.air)
+    } else {
+        Vec::new()
+    };
     match start.kind {
         StructureKind::BuriedTreasure => {
             // Spacing-1 set, locate offset [9,0,9] in the start chunk:
@@ -2915,6 +3010,20 @@ fn place_candidate(
                 start.kind,
             );
         }
+    }
+    if binds_entities {
+        assign_structure_block_entities(
+            seed,
+            cx,
+            cz,
+            col,
+            palette,
+            start.kind,
+            wx,
+            wz,
+            &before_chests,
+            &before_spawners,
+        );
     }
 }
 
@@ -4186,6 +4295,133 @@ mod tests {
         }
         assert!(sculk > 0, "ancient city must have sculk");
         assert_eq!(city_spawners, 1, "ancient city spawner");
+    }
+
+    #[test]
+    fn placement_assigns_loot_and_spawner_block_entities() {
+        use rad_core::nbt::NbtTag as Tag;
+        let palette = StructurePalette::default();
+        let run = |kind: StructureKind, radius: i32| {
+            let candidate = CandidateStart {
+                start: StructureStart {
+                    kind,
+                    chunk_x: 0,
+                    chunk_z: 0,
+                    bounds: start_bounds(kind, 0, 0),
+                },
+                region_x: 0,
+                region_z: 0,
+            };
+            let mut entities = Vec::new();
+            for cx in -radius..=radius {
+                for cz in -radius..=radius {
+                    let mut col = ChunkColumn::flat();
+                    place_candidate(
+                        42,
+                        cx,
+                        cz,
+                        &mut col,
+                        &|_, _| "minecraft:desert",
+                        &|_, _| 64,
+                        &palette,
+                        &BTreeMap::new(),
+                        &candidate,
+                    );
+                    entities.extend(col.block_entities);
+                }
+            }
+            entities
+        };
+        let be_id = |be: &BTreeMap<String, Tag>| match be.get("id") {
+            Some(Tag::String(id)) => id.clone(),
+            _ => String::new(),
+        };
+        let spawner_entity = |be: &BTreeMap<String, Tag>| match (be.get("SpawnData"), be.get("x")) {
+            (Some(Tag::Compound(spawn)), Some(Tag::Int(x))) => {
+                let entity = match spawn.get("entity") {
+                    Some(Tag::Compound(entity)) => match entity.get("id") {
+                        Some(Tag::String(id)) => id.clone(),
+                        _ => String::new(),
+                    },
+                    _ => String::new(),
+                };
+                (*x, entity)
+            }
+            _ => (i32::MIN, String::new()),
+        };
+
+        // Desert pyramid: 4 treasure chests, all with non-empty Items.
+        let pyramid = run(StructureKind::DesertPyramid, 1);
+        let pyramid_chests: Vec<_> = pyramid
+            .iter()
+            .filter(|be| be_id(be) == "minecraft:chest")
+            .collect();
+        assert_eq!(
+            pyramid_chests.len(),
+            4,
+            "pyramid chest BEs: {pyramid_chests:?}"
+        );
+        for be in &pyramid_chests {
+            match be.get("Items") {
+                Some(Tag::List(items)) => {
+                    assert!(!items.is_empty(), "pyramid chest must have loot");
+                    for item in items {
+                        let Tag::Compound(map) = item else {
+                            panic!("loot entry must be a compound");
+                        };
+                        assert!(
+                            matches!(map.get("id"), Some(Tag::String(name)) if name.starts_with("minecraft:"))
+                        );
+                    }
+                }
+                other => panic!("chest BE missing Items list: {other:?}"),
+            }
+        }
+        // Rebuild determinism: same candidate again yields identical BEs.
+        assert_eq!(run(StructureKind::DesertPyramid, 1), pyramid);
+
+        // Trial chambers: centre+east melee (zombie), west ranged (skeleton),
+        // plus 2 loot chests.
+        let trial = run(StructureKind::TrialChambers, 2);
+        let mut trial_spawns: Vec<(i32, String)> = trial
+            .iter()
+            .filter(|be| be_id(be) == "minecraft:mob_spawner")
+            .map(spawner_entity)
+            .collect();
+        trial_spawns.sort();
+        assert_eq!(
+            trial_spawns,
+            vec![
+                (0, "minecraft:skeleton".to_string()),
+                (8, "minecraft:zombie".to_string()),
+                (16, "minecraft:zombie".to_string()),
+            ],
+            "trial spawner bindings by position"
+        );
+        assert_eq!(
+            trial
+                .iter()
+                .filter(|be| be_id(be) == "minecraft:chest")
+                .count(),
+            2,
+            "trial chest BEs"
+        );
+
+        // Ancient city: single warden-bound spawner stand-in.
+        let city = run(StructureKind::AncientCity, 2);
+        let city_spawns: Vec<(i32, String)> = city
+            .iter()
+            .filter(|be| be_id(be) == "minecraft:mob_spawner")
+            .map(spawner_entity)
+            .collect();
+        assert_eq!(city_spawns, vec![(8, "minecraft:warden".to_string())]);
+        assert_eq!(
+            city.iter()
+                .filter(|be| be_id(be) == "minecraft:chest")
+                .count(),
+            2,
+            "ancient city chest BEs"
+        );
     }
 
     #[test]

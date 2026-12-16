@@ -10,6 +10,7 @@ pub mod density;
 pub mod density_json;
 pub mod end;
 pub mod features;
+pub mod loot_functions;
 pub mod nether;
 pub mod noise;
 pub mod oracle;
