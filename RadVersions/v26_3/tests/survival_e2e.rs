@@ -3749,3 +3749,961 @@ fn survival_e2e_wave21_end_gateway_teleports_to_outer_island_and_back() {
         "return gateway must land near the main ring (r=1100), got {back:?} r={back_radius}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 22 (Room 2): generation determinism in every dimension, structure-start
+// determinism, survival workstation/effect flows not covered by wave19-21,
+// Nether portal 1:8 mapping, and loot/spawner block-entity content.
+// All deterministic tick/count assertions - no sleeps, no wall-clock.
+// ---------------------------------------------------------------------------
+
+/// FNV-style column hash over one dimension's section window.
+fn wave22_column_hash(col: &rad_version_26_3::world::anvil::ChunkColumn, dim: DimensionId) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for y in dim.min_y()..dim.min_y() + dim.height() {
+        for z in 0..16 {
+            for x in 0..16 {
+                let state = col.get_block(x, y, z);
+                hash ^= u64::from(state).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                hash ^= hash >> 29;
+            }
+        }
+    }
+    hash
+}
+
+/// Generates `coords` in `dim` from a fresh seeded world and returns
+/// `(chunk coord, column hash)` pairs sorted by coordinate, so the result is
+/// comparable regardless of the generation order.
+fn wave22_generate_dimension_hashes(
+    registries: &Arc<rad_version_26_3::registries::Version26_3Registries>,
+    dim: DimensionId,
+    seed: i64,
+    coords: &[(i32, i32)],
+) -> Vec<((i32, i32), u64)> {
+    use rad_version_26_3::world::worldgen::WorldGenerator;
+    let mut world = WorldState::new_with_registries(None, Arc::clone(registries))
+        .with_generator(WorldGenerator::Seeded(seed));
+    let generated = world.generate_chunks_parallel(dim, coords.to_vec());
+    let mut hashes: Vec<((i32, i32), u64)> = generated
+        .iter()
+        .map(|(cx, cz, col)| ((*cx, *cz), wave22_column_hash(col, dim)))
+        .collect();
+    hashes.sort_by_key(|&(coord, _)| coord);
+    hashes
+}
+
+#[test]
+fn survival_e2e_wave22_generation_determinism_across_dimensions_instances_and_order() {
+    let registries = wave10_test_registries();
+    let seed = 424_242_i64;
+    let coords = [(0, 0), (1, 0), (0, 1)];
+
+    for dim in [
+        DimensionId::Overworld,
+        DimensionId::Nether,
+        DimensionId::End,
+    ] {
+        let first = wave22_generate_dimension_hashes(&registries, dim, seed, &coords);
+        assert_eq!(first.len(), coords.len());
+        assert!(
+            first.iter().any(|&(_, hash)| hash != 0),
+            "{dim:?}: generated columns must hash non-trivially"
+        );
+
+        // Fresh instance, same seed and order: identical chunks.
+        let second = wave22_generate_dimension_hashes(&registries, dim, seed, &coords);
+        assert_eq!(
+            first, second,
+            "{dim:?}: same-seed generation must match across fresh instances"
+        );
+
+        // Reversed generation order must not change any chunk.
+        let reversed: Vec<(i32, i32)> = coords.iter().rev().copied().collect();
+        let third = wave22_generate_dimension_hashes(&registries, dim, seed, &reversed);
+        assert_eq!(
+            first, third,
+            "{dim:?}: chunks must be generation-order independent"
+        );
+    }
+}
+
+#[test]
+fn survival_e2e_wave22_structure_start_scan_is_deterministic() {
+    use rad_version_26_3::world::vanilla::structures::{
+        StructureKind, StructureStart, structure_start_for_chunk, structure_starts_with_count,
+    };
+
+    fn key(s: &StructureStart) -> (StructureKind, i32, i32, i32, i32, i32, i32, i32, i32) {
+        (
+            s.kind,
+            s.chunk_x,
+            s.chunk_z,
+            s.bounds.min_x,
+            s.bounds.min_y,
+            s.bounds.min_z,
+            s.bounds.max_x,
+            s.bounds.max_y,
+            s.bounds.max_z,
+        )
+    }
+
+    // References scan: identical starts and identical deterministic work
+    // count on every invocation, for several seeds and chunk positions.
+    let biome_at = |_: i32, _: i32| "minecraft:plains";
+    for seed in [42_i64, 424_242] {
+        for (cx, cz) in [(0, 0), (5, -3), (-17, 11), (123, 456)] {
+            let (first, first_examined) = structure_starts_with_count(seed, cx, cz, &biome_at);
+            let (second, second_examined) = structure_starts_with_count(seed, cx, cz, &biome_at);
+            let first_keys: Vec<_> = first.iter().map(key).collect();
+            let second_keys: Vec<_> = second.iter().map(key).collect();
+            assert_eq!(first_keys, second_keys, "seed {seed}, chunk ({cx},{cz})");
+            assert_eq!(first_examined, second_examined);
+            assert!(
+                first_examined > 0,
+                "the references scan must examine candidates"
+            );
+        }
+    }
+
+    // Per-kind pure start probe over a fixed region: identical every pass,
+    // and the biome gate refuses impossible origins.
+    let mut starts = 0_usize;
+    for cx in -64..64 {
+        for cz in -64..64 {
+            let a =
+                structure_start_for_chunk(StructureKind::Village, 42, cx, cz, "minecraft:plains");
+            let b =
+                structure_start_for_chunk(StructureKind::Village, 42, cx, cz, "minecraft:plains");
+            assert_eq!(
+                a.is_some(),
+                b.is_some(),
+                "village determinism at ({cx},{cz})"
+            );
+            if let (Some(a), Some(b)) = (a, b) {
+                assert_eq!(key(&a), key(&b));
+                starts += 1;
+            }
+        }
+    }
+    assert!(starts > 0, "fixed-seed region must contain village starts");
+    assert!(
+        structure_start_for_chunk(StructureKind::Village, 42, 0, 0, "minecraft:nether_wastes")
+            .is_none(),
+        "village biome gate must refuse nether origins"
+    );
+}
+
+#[test]
+fn survival_e2e_wave22_brewing_stand_fuel_and_brew_cycle() {
+    use rad_version_26_3::gameplay::inventory::brewing::{
+        BREW_TICKS, BrewIngredient, BrewingStandState, BrewingStandStore, FUEL_PER_BLAZE_POWDER,
+        PotionForm, PotionKind, PotionStack,
+    };
+
+    let mut stand = BrewingStandState {
+        blaze_powder_count: 1,
+        ingredient: Some((BrewIngredient::NetherWart, 1)),
+        bottles: [Some(PotionStack::water()), Some(PotionStack::water()), None],
+        ..Default::default()
+    };
+
+    // No brew completes before the full 400-tick cycle.
+    for tick in 0..BREW_TICKS {
+        assert!(!stand.tick(), "tick {tick} must not complete early");
+    }
+    assert!(stand.tick(), "the 401st tick completes the brew");
+    assert_eq!(stand.bottles[0].unwrap().kind, PotionKind::Awkward);
+    assert_eq!(stand.bottles[1].unwrap().kind, PotionKind::Awkward);
+    assert_eq!(stand.bottles[2], None, "empty bottle slot stays empty");
+    assert_eq!(stand.fuel, FUEL_PER_BLAZE_POWDER - 1);
+    assert_eq!(stand.blaze_powder_count, 0);
+    assert!(stand.ingredient.is_none(), "single ingredient consumed");
+
+    // The next brew runs on remaining fuel: no new blaze powder needed.
+    stand.ingredient = Some((BrewIngredient::Sugar, 1));
+    for _ in 0..BREW_TICKS {
+        assert!(!stand.tick());
+    }
+    assert!(stand.tick());
+    assert_eq!(stand.bottles[0].unwrap().kind, PotionKind::Swiftness);
+    assert_eq!(stand.fuel, FUEL_PER_BLAZE_POWDER - 2);
+
+    // Gunpowder converts every bottle to splash form in one brew.
+    stand.ingredient = Some((BrewIngredient::Gunpowder, 1));
+    for _ in 0..BREW_TICKS {
+        assert!(!stand.tick());
+    }
+    assert!(stand.tick());
+    assert_eq!(stand.bottles[0].unwrap().form, PotionForm::Splash);
+    assert_eq!(stand.bottles[1].unwrap().form, PotionForm::Splash);
+
+    // An inert ingredient never starts a brew and burns no fuel.
+    stand.ingredient = Some((BrewIngredient::NetherWart, 1));
+    let fuel_before = stand.fuel;
+    for _ in 0..10 {
+        assert!(!stand.tick());
+    }
+    assert_eq!(stand.brew_time, 0);
+    assert_eq!(stand.fuel, fuel_before);
+
+    // Store: dimension-keyed stands tick together and count completions.
+    let mut store = BrewingStandStore::default();
+    {
+        let active = store.ensure_stand(DimensionId::Overworld, 1, 64, 1);
+        active.blaze_powder_count = 1;
+        active.ingredient = Some((BrewIngredient::NetherWart, 1));
+        active.bottles = [Some(PotionStack::water()), None, None];
+    }
+    assert!(
+        store
+            .ensure_stand(DimensionId::Nether, 2, 70, 2)
+            .bottles
+            .iter()
+            .all(Option::is_none),
+        "a fresh stand starts empty"
+    );
+    let mut completions = 0_usize;
+    for _ in 0..=BREW_TICKS {
+        completions += store.tick_all();
+    }
+    assert_eq!(completions, 1, "exactly one stand brews");
+    assert!(
+        store
+            .remove_stand(DimensionId::Overworld, 1, 64, 1)
+            .is_some()
+    );
+    assert!(
+        store
+            .remove_stand(DimensionId::Overworld, 1, 64, 1)
+            .is_none()
+    );
+}
+
+#[test]
+fn survival_e2e_wave22_enchanting_offers_scale_and_charge_exact_costs() {
+    use rad_version_26_3::gameplay::inventory::enchanting::{
+        EnchantError, MAX_BOOKSHELVES, apply_enchant_offer, compute_enchant_offers,
+        enchant_application,
+    };
+    use rad_version_26_3::gameplay::xp::PlayerXpState;
+
+    let none = compute_enchant_offers(0, 42);
+    let maxed = compute_enchant_offers(MAX_BOOKSHELVES, 42);
+    // More shelves never lower an offer's tier or requirement.
+    for slot in 0..3 {
+        assert!(maxed[slot].level >= none[slot].level);
+        assert!(maxed[slot].required_player_level >= none[slot].required_player_level);
+    }
+    assert_eq!(maxed[2].required_player_level, 30);
+    assert_eq!(maxed[2].level, 4);
+    // Deterministic for identical inputs; over-max shelves clamp.
+    assert_eq!(compute_enchant_offers(15, 42), maxed);
+    assert_eq!(compute_enchant_offers(99, 42), maxed);
+
+    let offer = maxed[2];
+    let mut xp = PlayerXpState::default();
+    xp.add_levels(30);
+    let mut lapis = 3;
+    apply_enchant_offer(offer, &mut xp, &mut lapis, false).unwrap();
+    assert_eq!(xp.level, 27);
+    assert_eq!(lapis, 0);
+    let application = enchant_application(offer);
+    assert_eq!(application.enchantment, offer.enchantment);
+    assert_eq!(application.level, offer.level);
+    assert!(application.enchantment_name.starts_with("minecraft:"));
+
+    // Level gate first, then the lapis gate; creative bypasses both.
+    let mut poor = PlayerXpState::default();
+    let mut no_lapis = 0;
+    assert_eq!(
+        apply_enchant_offer(offer, &mut poor, &mut no_lapis, false),
+        Err(EnchantError::LevelTooLow {
+            required: offer.required_player_level,
+            current: 0,
+        })
+    );
+    poor.add_levels(30);
+    assert_eq!(
+        apply_enchant_offer(offer, &mut poor, &mut no_lapis, false),
+        Err(EnchantError::InsufficientLapis {
+            required: offer.lapis_cost,
+            available: 0,
+        })
+    );
+    assert!(apply_enchant_offer(offer, &mut poor, &mut no_lapis, true).is_ok());
+    assert_eq!(poor.level, 30, "creative consumes no levels");
+    assert_eq!(no_lapis, 0, "creative consumes no lapis");
+}
+
+#[test]
+fn survival_e2e_wave22_anvil_combine_rename_and_cost_gates() {
+    use rad_core::packet::play::{ItemComponentPatch, SimpleSlot};
+    use rad_version_26_3::gameplay::inventory::anvil::{
+        AnvilError, AnvilOutcome, apply_anvil_craft, compute_anvil_result, is_repair_material,
+    };
+    use rad_version_26_3::gameplay::xp::PlayerXpState;
+
+    // Combine two damaged copies: durability adds with a 12% bonus, cost +2.
+    let left = SimpleSlot {
+        count: 1,
+        item_id: 10,
+    };
+    let left_comp = ItemComponentPatch {
+        damage: Some(200),
+        max_damage: Some(250),
+        ..Default::default()
+    };
+    let right = SimpleSlot {
+        count: 1,
+        item_id: 10,
+    };
+    let right_comp = ItemComponentPatch {
+        damage: Some(150),
+        max_damage: Some(250),
+        ..Default::default()
+    };
+    let outcome = compute_anvil_result(
+        left,
+        &left_comp,
+        right,
+        &right_comp,
+        Some("Excalibur"),
+        Some(250),
+        false,
+        false,
+    )
+    .expect("combine + rename is valid");
+    let AnvilOutcome::Ready {
+        components,
+        level_cost,
+        right_consumed,
+        ..
+    } = outcome
+    else {
+        panic!("expected a ready anvil result");
+    };
+    assert_eq!(level_cost, 3, "2 for the combine + 1 for the rename");
+    assert_eq!(right_consumed, 1);
+    // left_rem 50 + right_rem 100 + bonus 30 = 180 -> 70 damage.
+    assert_eq!(components.damage, Some(70));
+    assert_eq!(components.custom_name.as_deref(), Some("Excalibur"));
+    assert_eq!(components.repair_cost, Some(1));
+
+    // Rename-only does not consume the right slot.
+    let rename_only = compute_anvil_result(
+        left,
+        &left_comp,
+        SimpleSlot::default(),
+        &ItemComponentPatch::default(),
+        Some("Renamed"),
+        Some(250),
+        false,
+        false,
+    )
+    .expect("rename-only is valid");
+    assert!(matches!(
+        rename_only,
+        AnvilOutcome::Ready {
+            right_consumed: 0,
+            level_cost: 1,
+            ..
+        }
+    ));
+
+    // No-op inputs produce no result.
+    assert!(
+        compute_anvil_result(
+            left,
+            &left_comp,
+            SimpleSlot::default(),
+            &ItemComponentPatch::default(),
+            None,
+            Some(250),
+            false,
+            false,
+        )
+        .is_none()
+    );
+
+    // Survival cap: prior work 38 + 4 material repairs = 42 > 39.
+    assert!(is_repair_material(
+        "minecraft:diamond_sword",
+        "minecraft:diamond"
+    ));
+    assert!(!is_repair_material(
+        "minecraft:diamond_sword",
+        "minecraft:iron_ingot"
+    ));
+    let mut l = SimpleSlot {
+        count: 1,
+        item_id: 10,
+    };
+    let mut lc = ItemComponentPatch {
+        damage: Some(180),
+        max_damage: Some(200),
+        repair_cost: Some(38),
+        ..Default::default()
+    };
+    let mut r = SimpleSlot {
+        count: 5,
+        item_id: 20,
+    };
+    let mut rc = ItemComponentPatch::default();
+    let mut xp = PlayerXpState::default();
+    xp.add_levels(50);
+    assert_eq!(
+        apply_anvil_craft(
+            &mut l,
+            &mut lc,
+            &mut r,
+            &mut rc,
+            None,
+            Some(200),
+            true,
+            &mut xp,
+            false,
+        ),
+        Err(AnvilError::TooExpensive { level_cost: 42 })
+    );
+    // Creative bypasses the cap and consumes exactly 4 material units.
+    let (out, out_comp, cost) = apply_anvil_craft(
+        &mut l,
+        &mut lc,
+        &mut r,
+        &mut rc,
+        None,
+        Some(200),
+        true,
+        &mut xp,
+        true,
+    )
+    .unwrap();
+    assert_eq!(cost, 42);
+    assert_eq!(out.item_id, 10);
+    assert_eq!(out_comp.damage, None);
+    assert_eq!(r.count, 1, "4 of 5 material units consumed");
+    assert_eq!(l.count, 0, "left input consumed");
+
+    // Insufficient XP refuses without mutating the inputs.
+    let mut l2 = SimpleSlot {
+        count: 1,
+        item_id: 10,
+    };
+    let mut lc2 = ItemComponentPatch {
+        damage: Some(200),
+        max_damage: Some(250),
+        ..Default::default()
+    };
+    let mut r2 = SimpleSlot {
+        count: 1,
+        item_id: 10,
+    };
+    let mut rc2 = ItemComponentPatch {
+        damage: Some(150),
+        max_damage: Some(250),
+        ..Default::default()
+    };
+    let mut broke = PlayerXpState::default();
+    assert_eq!(
+        apply_anvil_craft(
+            &mut l2,
+            &mut lc2,
+            &mut r2,
+            &mut rc2,
+            None,
+            Some(250),
+            false,
+            &mut broke,
+            false,
+        ),
+        Err(AnvilError::InsufficientXp {
+            required: 2,
+            current: 0,
+        })
+    );
+    assert_eq!(l2.count, 1);
+    assert_eq!(r2.count, 1);
+}
+
+#[test]
+fn survival_e2e_wave22_smithing_stonecutter_and_grindstone() {
+    use rad_core::packet::play::{ItemComponentPatch, SimpleSlot};
+    use rad_version_26_3::gameplay::inventory::workstations::{
+        craft_stonecutter, grindstone_combine, grindstone_disenchant, match_smithing_upgrade,
+        stonecutter_outputs,
+    };
+
+    // Smithing upgrade keeps the base item's data components.
+    let comp = ItemComponentPatch {
+        custom_name: Some("Worldbreaker".into()),
+        damage: Some(12),
+        max_damage: Some(1561),
+        repair_cost: Some(3),
+        ..Default::default()
+    };
+    let (result, out) = match_smithing_upgrade(
+        "minecraft:netherite_upgrade_smithing_template",
+        "minecraft:diamond_pickaxe",
+        "minecraft:netherite_ingot",
+        &comp,
+    )
+    .expect("diamond pickaxe upgrades");
+    assert_eq!(result, "minecraft:netherite_pickaxe");
+    assert_eq!(out.custom_name.as_deref(), Some("Worldbreaker"));
+    assert_eq!(out.repair_cost, Some(3));
+    assert_eq!(out.max_damage, None, "the new item carries the new maximum");
+    assert!(
+        match_smithing_upgrade(
+            "minecraft:netherite_upgrade_smithing_template",
+            "minecraft:diamond_pickaxe",
+            "minecraft:gold_ingot",
+            &comp,
+        )
+        .is_none(),
+        "wrong addition must not match"
+    );
+
+    // Stonecutter: full listing for stone, then consume exactly one input.
+    let outputs = stonecutter_outputs("minecraft:stone");
+    assert_eq!(outputs.len(), 3);
+    assert!(
+        outputs
+            .iter()
+            .any(|r| r.output == "minecraft:stone_slab" && r.count == 2)
+    );
+    let mut input = SimpleSlot {
+        count: 3,
+        item_id: 1,
+    };
+    let slab = craft_stonecutter(&mut input, "minecraft:stone", "minecraft:stone_slab", 99)
+        .expect("stone slab crafts");
+    assert_eq!(
+        slab,
+        SimpleSlot {
+            count: 2,
+            item_id: 99
+        }
+    );
+    assert_eq!(input.count, 2);
+    // Unknown pairing / invalid output id refuse without consuming.
+    assert!(craft_stonecutter(&mut input, "minecraft:stone", "minecraft:oak_planks", 99).is_none());
+    assert!(craft_stonecutter(&mut input, "minecraft:stone", "minecraft:stone_slab", 0).is_none());
+    assert_eq!(input.count, 2);
+    // The last input empties the slot.
+    let mut last = SimpleSlot {
+        count: 1,
+        item_id: 1,
+    };
+    assert!(
+        craft_stonecutter(&mut last, "minecraft:stone", "minecraft:stone_bricks", 98).is_some()
+    );
+    assert_eq!(last, SimpleSlot::default());
+
+    // Grindstone: durability sums with the 12% bonus, prior work stripped.
+    let lc = ItemComponentPatch {
+        damage: Some(40),
+        max_damage: Some(59),
+        repair_cost: Some(3),
+        ..Default::default()
+    };
+    let rc = ItemComponentPatch {
+        damage: Some(40),
+        max_damage: Some(59),
+        ..Default::default()
+    };
+    let (out_slot, out_comp) = grindstone_combine(
+        SimpleSlot {
+            count: 1,
+            item_id: 10,
+        },
+        &lc,
+        SimpleSlot {
+            count: 1,
+            item_id: 10,
+        },
+        &rc,
+        Some(59),
+    )
+    .expect("damaged copies combine");
+    assert_eq!(
+        out_slot,
+        SimpleSlot {
+            count: 1,
+            item_id: 10
+        }
+    );
+    // rem 19 + 19 + bonus 7 = 45 -> 59 - 45 = 14 damage.
+    assert_eq!(out_comp.damage, Some(14));
+    assert_eq!(out_comp.repair_cost, None);
+    // Mixed item ids or two undamaged copies refuse.
+    assert!(
+        grindstone_combine(
+            SimpleSlot {
+                count: 1,
+                item_id: 10
+            },
+            &lc,
+            SimpleSlot {
+                count: 1,
+                item_id: 11
+            },
+            &rc,
+            Some(59)
+        )
+        .is_none()
+    );
+    let pristine = ItemComponentPatch {
+        max_damage: Some(59),
+        ..Default::default()
+    };
+    assert!(
+        grindstone_combine(
+            SimpleSlot {
+                count: 1,
+                item_id: 10
+            },
+            &pristine,
+            SimpleSlot {
+                count: 1,
+                item_id: 10
+            },
+            &pristine,
+            Some(59)
+        )
+        .is_none()
+    );
+    let (stripped, xp) = grindstone_disenchant(&lc);
+    assert_eq!(stripped.repair_cost, None);
+    assert_eq!(stripped.damage, Some(40));
+    assert_eq!(xp, 0, "no enchantments component yet: no XP");
+}
+
+#[test]
+fn survival_e2e_wave22_projectile_physics_and_status_effect_ticks() {
+    use rad_version_26_3::gameplay::effects_and_projectiles::{
+        ActiveEffect, ProjectileKind, ProjectileState, StatusEffectKind, StatusEffectManager,
+    };
+
+    // Arrow: the position step runs first, then drag 0.99 / gravity 0.05.
+    let mut arrow = ProjectileState {
+        kind: ProjectileKind::Arrow,
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        vx: 1.0,
+        vy: 0.0,
+        vz: 0.0,
+        in_ground: false,
+    };
+    arrow.step_tick();
+    assert!((arrow.x - 1.0).abs() < 1e-12);
+    assert!((arrow.y - 64.0).abs() < 1e-12);
+    assert!((arrow.vx - 0.99).abs() < 1e-12);
+    assert!((arrow.vy + 0.05).abs() < 1e-12);
+
+    // Grounded projectiles freeze exactly.
+    let mut frozen = arrow;
+    frozen.in_ground = true;
+    let before = frozen;
+    frozen.step_tick();
+    assert_eq!(frozen, before);
+
+    // Kind-specific constants and accumulation.
+    assert_eq!(ProjectileKind::Fireball.gravity(), 0.0);
+    assert_eq!(ProjectileKind::Fireball.drag(), 0.95);
+    let mut pearl = ProjectileState {
+        kind: ProjectileKind::EnderPearl,
+        x: 0.0,
+        y: 100.0,
+        z: 0.0,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        in_ground: false,
+    };
+    pearl.step_tick();
+    assert!((pearl.vy + 0.03).abs() < 1e-12);
+    let mut falling = pearl;
+    for _ in 0..10 {
+        falling.step_tick();
+    }
+    assert!(falling.vy < pearl.vy, "gravity accumulates over ticks");
+
+    // Status effects: per-tick deltas, exact expiry, and replacement rules.
+    let mut mgr = StatusEffectManager::default();
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::Speed,
+        amplifier: 1,
+        duration_ticks: 3,
+    });
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::FireResistance,
+        amplifier: 0,
+        duration_ticks: 2,
+    });
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::Poison,
+        amplifier: 0,
+        duration_ticks: 2,
+    });
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::SlowFalling,
+        amplifier: 0,
+        duration_ticks: 1,
+    });
+    assert_eq!(mgr.len(), 4);
+    let d1 = mgr.tick_all();
+    assert!((d1.speed_multiplier - 1.4).abs() < 1e-6);
+    assert!(d1.fire_immune);
+    assert!(d1.slow_falling);
+    assert!((d1.hp_delta + 0.05).abs() < 1e-6, "poison damages one tick");
+    assert_eq!(mgr.len(), 3, "slow falling expired after exactly 1 tick");
+
+    // A weaker same-kind effect never replaces the active one.
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::Speed,
+        amplifier: 0,
+        duration_ticks: 100,
+    });
+    let d2 = mgr.tick_all();
+    assert!((d2.speed_multiplier - 1.4).abs() < 1e-6);
+    assert_eq!(mgr.len(), 1, "fire resistance and poison expired");
+
+    // A stronger one replaces it, then expires on its own tick count.
+    mgr.add(ActiveEffect {
+        kind: StatusEffectKind::Speed,
+        amplifier: 2,
+        duration_ticks: 1,
+    });
+    let d3 = mgr.tick_all();
+    assert!((d3.speed_multiplier - 1.6).abs() < 1e-6);
+    assert!(mgr.is_empty());
+}
+
+#[test]
+fn survival_e2e_wave22_nether_portal_coordinates_scale_one_to_eight() {
+    use rad_version_26_3::world::portals::{
+        nether_to_overworld_coords, overworld_to_nether_coords, portal_arrival,
+    };
+
+    assert_eq!(overworld_to_nether_coords(80, -80), (10, -10));
+    assert_eq!(overworld_to_nether_coords(768, -768), (96, -96));
+    // Euclidean division rounds toward -infinity, matching vanilla coords.
+    assert_eq!(overworld_to_nether_coords(-1, 1), (-1, 0));
+    assert_eq!(overworld_to_nether_coords(0, 0), (0, 0));
+    assert_eq!(nether_to_overworld_coords(10, -10), (80, -80));
+    // The saturating inverse never panics at the i32 bounds.
+    assert_eq!(
+        nether_to_overworld_coords(i32::MAX, i32::MIN),
+        (i32::MAX, i32::MIN)
+    );
+
+    // Round trips are exact on multiples of 8, floored otherwise.
+    for x in [-1000_i32, -8, -1, 0, 1, 7, 8, 1000] {
+        let z = -x;
+        let (nx, nz) = overworld_to_nether_coords(x, z);
+        let (ox, oz) = nether_to_overworld_coords(nx, nz);
+        assert_eq!(ox, x - x.rem_euclid(8), "x={x}");
+        assert_eq!(oz, z - z.rem_euclid(8), "z={z}");
+    }
+
+    // portal_arrival scales Overworld<->Nether only; the End maps to itself.
+    assert_eq!(
+        portal_arrival(DimensionId::Overworld, 80, 80),
+        (DimensionId::Nether, 10, 10)
+    );
+    assert_eq!(
+        portal_arrival(DimensionId::Nether, 10, 10),
+        (DimensionId::Overworld, 80, 80)
+    );
+    assert_eq!(
+        portal_arrival(DimensionId::End, 5, -7),
+        (DimensionId::End, 5, -7)
+    );
+}
+
+#[test]
+fn survival_e2e_wave22_loot_and_spawner_block_entities_are_deterministic() {
+    use rad_core::nbt::NbtTag;
+    use rad_version_26_3::gameplay::loot_functions::{
+        LootEntry, LootPool, LootTable, parse_mcfunction, resolve_mcfunction_path,
+    };
+    use rad_version_26_3::world::anvil::ChunkColumn;
+    use rad_version_26_3::world::vanilla::loot_functions::{
+        LootKind, SpawnerContext, chest_block_entity, loot_for_structure, place_loot_chest_entity,
+        place_spawner_entity, pool_for, spawner_block_entity, spawner_entity_for,
+    };
+
+    // Per-(seed, kind, position) determinism, bounded rolls, unique slots,
+    // and every rolled name drawn from the kind's pool.
+    for kind in [
+        LootKind::Dungeon,
+        LootKind::Fortress,
+        LootKind::BastionTreasure,
+        LootKind::EndCityShip,
+    ] {
+        let first = loot_for_structure(kind, 42, 128, 64, -256);
+        let second = loot_for_structure(kind, 42, 128, 64, -256);
+        assert_eq!(first, second, "{kind:?} must be deterministic");
+        let (min_rolls, max_rolls) = kind.roll_range();
+        assert!((min_rolls..=max_rolls).contains(&first.len()));
+        let mut slots: Vec<u8> = first.iter().map(|item| item.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), first.len(), "{kind:?}: duplicate slots");
+        for item in &first {
+            assert!(
+                pool_for(kind).iter().any(|entry| entry.name == item.name),
+                "{kind:?}: {} is outside its pool",
+                item.name
+            );
+            assert!((1..=64).contains(&item.count));
+        }
+    }
+
+    // Chest and spawner NBT shapes match the server's readers.
+    let items = loot_for_structure(LootKind::Dungeon, 9, 16, 40, 32);
+    let chest = chest_block_entity(16, 40, 32, LootKind::Dungeon, 9, &items);
+    assert_eq!(
+        chest.get("id"),
+        Some(&NbtTag::String("minecraft:chest".into()))
+    );
+    assert_eq!(chest.get("x"), Some(&NbtTag::Int(16)));
+    assert_eq!(chest.get("y"), Some(&NbtTag::Int(40)));
+    assert_eq!(chest.get("z"), Some(&NbtTag::Int(32)));
+    let Some(NbtTag::List(entries)) = chest.get("Items") else {
+        panic!("chest block entity must carry an Items list");
+    };
+    assert_eq!(entries.len(), items.len());
+
+    let spawner = spawner_block_entity(16, 40, 32, "minecraft:blaze");
+    assert_eq!(
+        spawner.get("id"),
+        Some(&NbtTag::String("minecraft:mob_spawner".into()))
+    );
+    let Some(NbtTag::Compound(spawn_data)) = spawner.get("SpawnData") else {
+        panic!("spawner block entity must carry SpawnData");
+    };
+    let Some(NbtTag::Compound(entity)) = spawn_data.get("entity") else {
+        panic!("SpawnData must carry an entity compound");
+    };
+    assert_eq!(
+        entity.get("id"),
+        Some(&NbtTag::String("minecraft:blaze".into()))
+    );
+
+    // Positional upsert into a chunk column: clipped to the chunk, idempotent.
+    let mut col = ChunkColumn::flat();
+    assert!(place_loot_chest_entity(
+        &mut col,
+        1,
+        -2,
+        LootKind::Village,
+        42,
+        16,
+        40,
+        -32
+    ));
+    assert!(place_loot_chest_entity(
+        &mut col,
+        1,
+        -2,
+        LootKind::Village,
+        42,
+        16,
+        40,
+        -32
+    ));
+    let chest_count = col
+        .block_entities
+        .iter()
+        .filter(|be| be.get("id") == Some(&NbtTag::String("minecraft:chest".into())))
+        .count();
+    assert_eq!(chest_count, 1, "upsert must be idempotent");
+    let before = col.block_entities.len();
+    assert!(
+        !place_loot_chest_entity(&mut col, 1, -2, LootKind::Village, 42, 32, 40, -32),
+        "out-of-chunk chest is clipped"
+    );
+    assert_eq!(col.block_entities.len(), before);
+
+    let bound = place_spawner_entity(
+        &mut col,
+        1,
+        -2,
+        SpawnerContext::FortressBlaze,
+        42,
+        16,
+        41,
+        -32,
+    );
+    assert_eq!(bound, "minecraft:blaze");
+    assert_eq!(
+        spawner_entity_for(SpawnerContext::FortressBlaze, 42, 16, 41, -32),
+        "minecraft:blaze"
+    );
+    assert_eq!(
+        spawner_entity_for(SpawnerContext::TrialMelee, 42, 0, 0, 0),
+        "minecraft:zombie"
+    );
+    // Same-position upsert replaces instead of stacking a second spawner.
+    place_spawner_entity(
+        &mut col,
+        1,
+        -2,
+        SpawnerContext::TrialRanged,
+        42,
+        16,
+        41,
+        -32,
+    );
+    let spawner_count = col
+        .block_entities
+        .iter()
+        .filter(|be| be.get("id") == Some(&NbtTag::String("minecraft:mob_spawner".into())))
+        .count();
+    assert_eq!(spawner_count, 1);
+
+    // Datapack loot roller (separate public API): deterministic weighted rolls.
+    let table = LootTable {
+        pools: vec![LootPool {
+            rolls: 3,
+            entries: vec![
+                LootEntry {
+                    item_id: "minecraft:iron_ingot".into(),
+                    weight: 3,
+                    min_count: 1,
+                    max_count: 3,
+                },
+                LootEntry {
+                    item_id: "minecraft:gold_ingot".into(),
+                    weight: 1,
+                    min_count: 1,
+                    max_count: 2,
+                },
+            ],
+        }],
+    };
+    let rolled = table.roll(12_345);
+    assert_eq!(rolled, table.roll(12_345));
+    assert_eq!(rolled.len(), 3);
+    for (name, count) in &rolled {
+        match name.as_str() {
+            "minecraft:iron_ingot" => assert!((1..=3).contains(count)),
+            "minecraft:gold_ingot" => assert!((1..=2).contains(count)),
+            other => panic!("unexpected drop {other}"),
+        }
+    }
+    assert_eq!(
+        parse_mcfunction(
+            "# header\n/say hi\n\nloot give @p loot minecraft:chests/simple_dungeon\n"
+        ),
+        vec![
+            "say hi",
+            "loot give @p loot minecraft:chests/simple_dungeon"
+        ]
+    );
+    assert!(resolve_mcfunction_path(std::path::Path::new("world"), "../escape").is_none());
+}
