@@ -4,16 +4,25 @@
 //! returning placed payment stacks to the player (or the ground).
 //!
 //! Protocol notes / coordinator reports:
-//! - RadCore has **no `MerchantOffers` clientbound packet type** and no
-//!   serverbound trade-select packet (checked `RadCore/src/packet/play`;
-//!   only the generic `OpenScreen` exists). The offer list therefore
-//!   cannot be pushed to a vanilla client the vanilla way; this module
-//!   instead matches placed input slots against the server-side offer
-//!   table (first matching offer wins) and shows its sell stack in the
-//!   output slot. Adding `MerchantOffers` + a `MenuIds::merchant`
-//!   field to RadCore is a coordinator follow-up; the menu *type* ID is
+//! - Wave 21: RadCore now has `MerchantOffers` (clientbound `0x35`) and
+//!   `SelectTrade` (serverbound `0x34`) packet types (IDs/layout
+//!   confirmed from in-repo jar metadata; see the RadCore type docs).
+//!   This module sends the offer list on window open and after every
+//!   merchant click (covering trade uses and level-up unlocks), and
+//!   applies a client `SelectTrade` selection as the preferred offer
+//!   for the output preview. The pre-existing slot-matching flow is
+//!   kept as the fallback when no (usable) selection is present, so
+//!   clients that never send select-trade keep working unchanged.
+//! - Restocks triggered outside this module (world-tick restock paths
+//!   have no per-session hook here) do not push a fresh offer list;
+//!   the next click/open resends it. Reported to the coordinator.
+//! - Menu type: there is no `MenuIds::merchant` field to reuse —
+//!   `MenuIds` lives in `RadVersions/v26_3/src/registries.rs` (outside
+//!   this wave's ownership) and RadCore's `RegistryProvider` exposes
+//!   only `menu_by_name`. The merchant menu *type* ID is therefore
 //!   resolved via `provider.menu_by_name("minecraft:merchant")` with a
-//!   furnace fallback only for synthetic test registries that lack it.
+//!   furnace fallback only for synthetic test registries that lack it,
+//!   as before.
 //! - Hotbar-swap clicks (mode 2) inside the merchant window are
 //!   ignored (content is resent); shift-click on the output slot
 //!   trades repeatedly while inputs still match; shift-click on an
@@ -35,6 +44,9 @@ pub struct MerchantSession {
     /// `[input A, input B, output preview]`. Interior mutability lets
     /// the three trade callbacks share the slots sequentially.
     slots: RefCell<[SimpleSlot; 3]>,
+    /// Offer index the client selected via `SelectTrade` (preferred for
+    /// the output preview when its inputs still fit).
+    preferred: Cell<Option<usize>>,
 }
 
 impl MerchantSession {
@@ -44,7 +56,13 @@ impl MerchantSession {
         Self {
             villager_id,
             slots: RefCell::new([SimpleSlot::default(); 3]),
+            preferred: Cell::new(None),
         }
+    }
+
+    /// Records the client's `SelectTrade` offer index (preferred preview).
+    pub fn select_trade(&self, item: i32) {
+        self.preferred.set(usize::try_from(item).ok());
     }
 
     /// Current `[input A, input B, output]` trio.
@@ -70,21 +88,29 @@ impl MerchantSession {
         merchant: &VillagerMerchant,
         registries: &crate::registries::Version26_3Registries,
     ) -> Option<usize> {
-        let matched = merchant.offers.iter().position(|offer| {
+        let fits = |offer: &crate::gameplay::villager::MerchantOffer| {
             if !offer.is_available() {
                 return false;
             }
-            let fits = |slot: usize, item: &str, count: i32| {
+            let slot_fits = |slot: usize, item: &str, count: i32| {
                 registries
                     .item_by_name(item)
                     .is_some_and(|id| id > 0 && self.slot_count(slot, id) >= count)
             };
-            fits(0, offer.buy_a.item_name, offer.buy_a.count)
+            slot_fits(0, offer.buy_a.item_name, offer.buy_a.count)
                 && offer
                     .buy_b
                     .as_ref()
-                    .is_none_or(|buy_b| fits(1, buy_b.item_name, buy_b.count))
-        });
+                    .is_none_or(|buy_b| slot_fits(1, buy_b.item_name, buy_b.count))
+        };
+        // The client-selected offer wins when its inputs still fit;
+        // otherwise fall back to the first fitting offer (clients that
+        // never send SelectTrade keep the pre-Wave-21 behaviour).
+        let matched = self
+            .preferred
+            .get()
+            .filter(|&index| merchant.offers.get(index).is_some_and(fits))
+            .or_else(|| merchant.offers.iter().position(fits));
         let mut slots = self.slots.borrow_mut();
         slots[2] = match matched {
             Some(index) => {
@@ -118,6 +144,60 @@ fn profession_title(profession: VillagerProfession) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Sends the villager's offer list (`MerchantOffers`, Wave 21). Offers
+/// whose items do not resolve in the registries are skipped (the
+/// client cannot display them anyway); `out_of_stock` mirrors
+/// `is_available`, and `can_restock` reflects the daily restock budget.
+fn send_merchant_offers(
+    merchant: &VillagerMerchant,
+    registries: &crate::registries::Version26_3Registries,
+    tx: &OutboundSender,
+) {
+    let resolve = |name: &str| registries.item_by_name(name).filter(|id| *id > 0);
+    let convert_cost = |trade: &crate::gameplay::villager::TradeItem| {
+        resolve(trade.item_name).map(|item_id| rad_core::packet::play::MerchantItemCost {
+            item_id,
+            count: trade.count,
+            components: Default::default(),
+        })
+    };
+    let mut offers = Vec::with_capacity(merchant.offers.len());
+    for offer in &merchant.offers {
+        let (Some(cost_a), Some(sell)) =
+            (convert_cost(&offer.buy_a), resolve(offer.sell.item_name))
+        else {
+            continue;
+        };
+        offers.push(rad_core::packet::play::MerchantOffer {
+            cost_a,
+            result: rad_core::packet::play::ItemStack {
+                count: offer.sell.count,
+                item_id: sell,
+                components: Default::default(),
+            },
+            cost_b: offer.buy_b.as_ref().and_then(convert_cost),
+            out_of_stock: !offer.is_available(),
+            uses: offer.uses,
+            max_uses: offer.max_uses,
+            xp: offer.villager_xp,
+            special_price_diff: 0,
+            price_multiplier: 0.0,
+            demand: 0,
+        });
+    }
+    let pkt = rad_core::packet::play::MerchantOffers {
+        container_id: VarInt(crate::gameplay::inventory::MERCHANT_WINDOW_ID),
+        offers,
+        villager_level: VarInt(i32::from(merchant.level)),
+        villager_xp: VarInt(merchant.xp),
+        show_progress: true,
+        can_restock: merchant.restocks_today < 2,
+    };
+    if let Ok(bytes) = encode_to_bytes(&pkt) {
+        let _ = tx.try_send(bytes);
+    }
 }
 
 fn send_merchant_content(
@@ -220,6 +300,7 @@ pub fn handle_villager_interact(
     }
     let _ = entity_id;
     send_merchant_content(inventory, tx, &new_session);
+    send_merchant_offers(&merchant, &state.registries, tx);
     *session = Some(new_session);
     true
 }
@@ -521,6 +602,8 @@ pub async fn handle_merchant_click(
     }
     if let Some(merchant) = state.villagers.read().get(&active.villager_id).cloned() {
         active.refresh_preview(&merchant, &state.registries);
+        // Uses/level-up may have changed the offer list: resend it.
+        send_merchant_offers(&merchant, &state.registries, tx);
     }
     send_merchant_content(inventory, tx, active);
     sync_player_inventory(state, entity_id, inventory, tx).await;

@@ -1023,6 +1023,11 @@ mod registry_id_tests {
             // `UpdateLight` in world.rs for the full verdict).
             UpdateLight => 49, "minecraft:light_update";
             PlayLogin => 50, "minecraft:login";
+            // 51 = `minecraft:low_disk_space_warning`, 52 =
+            // `minecraft:map_item_data`, 53 confirmed Wave 21 from
+            // in-repo jar string metadata calibrated against this table
+            // (see `MerchantOffers` in gameplay.rs).
+            MerchantOffers => 53, "minecraft:merchant_offers";
             MoveEntityPosRot => 55, "minecraft:move_entity_pos_rot";
             OpenScreen => 60, "minecraft:open_screen";
             PingClientbound => 62, "minecraft:ping";
@@ -1074,6 +1079,11 @@ mod registry_id_tests {
             PickItemFromBlock => 36, "minecraft:pick_item_from_block";
             PlayerAction => 41, "minecraft:player_action";
             RenameItem => 49, "minecraft:rename_item";
+            // 50 = `minecraft:resource_pack`, 51 =
+            // `minecraft:seen_advancements`, 52 confirmed Wave 21 from
+            // in-repo jar string metadata (see `SelectTrade` in
+            // gameplay.rs).
+            SelectTrade => 52, "minecraft:select_trade";
             SetCarriedItem => 54, "minecraft:set_carried_item";
             SetCreativeModeSlot => 57, "minecraft:set_creative_mode_slot";
             UseItemOn => 66, "minecraft:use_item_on";

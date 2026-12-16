@@ -2564,6 +2564,13 @@ pub(super) async fn run_play(
                 )
                 .await;
             }
+        } else if frame.id == rad_core::packet::play::SelectTrade::ID {
+            // Client picked an offer row: prefer it for the output preview.
+            if let Ok(select) = frame.decode_as::<rad_core::packet::play::SelectTrade>()
+                && let Some(session) = open_merchant.as_ref()
+            {
+                session.select_trade(select.item.0);
+            }
         } else if frame.id == rad_core::packet::play::RenameItem::ID {
             if let Ok(rename) = frame.decode_as::<rad_core::packet::play::RenameItem>() {
                 _anvil_rename = Some(rename.name);
