@@ -358,6 +358,10 @@ pub struct VanillaOverworldGenerator {
     /// Provider-resolved `minecraft:leaf_litter` state, used to override the
     /// decoration palette's fallback when running from the datapack.
     leaf_litter_state: Option<u16>,
+    /// Provider-resolved decoration palette (Wave 20 A3 wiring): only
+    /// populated on the datapack path, where the registry provider is
+    /// available at construction but not at decoration time.
+    resolved_decorations: Option<features::FeaturePalette>,
     /// Whether the statistical worm carver runs. Off by default until its
     /// oracle A/B supports enabling it (the vanilla seed chain is unknown,
     /// so starts are statistically distributed but misplaced).
@@ -478,6 +482,7 @@ impl VanillaOverworldGenerator {
             configured_carvers: std::collections::BTreeMap::new(),
             data_driven_features: false,
             leaf_litter_state: None,
+            resolved_decorations: None,
             statistical_carvers: false,
         }
     }
@@ -695,7 +700,9 @@ impl VanillaOverworldGenerator {
             NormalNoise::new(&mut rng, -6, &[1.0, 1.0, 1.0])
         };
 
-        Ok(Self {
+        let mut resolved_decorations = features::FeaturePalette::default();
+        resolved_decorations.resolve_provider_blocks(provider);
+        let generator = Self {
             seed,
             surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed).fork_positional_factory(),
             surface_depth_noise: Some(surface_depth_noise),
@@ -728,8 +735,10 @@ impl VanillaOverworldGenerator {
             leaf_litter_state: provider
                 .block_by_name("minecraft:leaf_litter")
                 .map(|entry| entry.default_state),
+            resolved_decorations: Some(resolved_decorations),
             statistical_carvers: false,
-        })
+        };
+        Ok(generator)
     }
 
     /// Configured carvers parsed from the datapack, keyed by `minecraft:<path>`.
@@ -1283,6 +1292,9 @@ impl VanillaOverworldGenerator {
         if let Some(state) = self.leaf_litter_state {
             feature_palette.leaf_litter = state;
         }
+        if let Some(resolved) = &self.resolved_decorations {
+            feature_palette.overlay_provider_resolved(resolved);
+        }
         features::decorate_chunk_named(
             self.seed,
             cx,
@@ -1579,21 +1591,20 @@ impl VanillaOverworldGenerator {
 }
 
 /// Ore block for a given height, using deepslate variants inside the deepslate layer.
+/// Height bands come from the shared spec-§2.2 heuristic
+/// (`features::heuristic_ore_kind_for_y`, adopted in Wave 20).
 fn ore_state_for(wy: i32, deep: bool, mountain: bool, palette: &VanillaBlockPalette) -> u16 {
-    let (normal, deepslate) = match wy {
-        -64..=-16 => {
-            if mountain {
-                (palette.emerald_ore, palette.deepslate_emerald_ore)
-            } else {
-                (palette.diamond_ore, palette.deepslate_diamond_ore)
-            }
+    let (normal, deepslate) = match features::heuristic_ore_kind_for_y(wy, mountain) {
+        features::HeuristicOreKind::Emerald => (palette.emerald_ore, palette.deepslate_emerald_ore),
+        features::HeuristicOreKind::Diamond => (palette.diamond_ore, palette.deepslate_diamond_ore),
+        features::HeuristicOreKind::Redstone => {
+            (palette.redstone_ore, palette.deepslate_redstone_ore)
         }
-        -15..=15 => (palette.redstone_ore, palette.deepslate_redstone_ore),
-        16..=32 => (palette.lapis_ore, palette.deepslate_lapis_ore),
-        33..=48 => (palette.gold_ore, palette.deepslate_gold_ore),
-        49..=72 => (palette.iron_ore, palette.deepslate_iron_ore),
-        73..=96 => (palette.copper_ore, palette.deepslate_copper_ore),
-        _ => (palette.coal_ore, palette.deepslate_coal_ore),
+        features::HeuristicOreKind::Lapis => (palette.lapis_ore, palette.deepslate_lapis_ore),
+        features::HeuristicOreKind::Gold => (palette.gold_ore, palette.deepslate_gold_ore),
+        features::HeuristicOreKind::Iron => (palette.iron_ore, palette.deepslate_iron_ore),
+        features::HeuristicOreKind::Copper => (palette.copper_ore, palette.deepslate_copper_ore),
+        features::HeuristicOreKind::Coal => (palette.coal_ore, palette.deepslate_coal_ore),
     };
     if deep { deepslate } else { normal }
 }
@@ -1639,20 +1650,25 @@ mod tests {
 
     #[test]
     fn deepslate_ores_replace_deepslate_base() {
+        // Bands follow `features::heuristic_ore_kind_for_y` (spec §2.2):
+        // -20 → lapis, 10 → iron, 60 → copper, mountain <0 → emerald.
         let palette = VanillaBlockPalette::default();
         assert_eq!(
             ore_state_for(-20, true, false, &palette),
-            palette.deepslate_diamond_ore
+            palette.deepslate_lapis_ore
         );
         assert_eq!(
             ore_state_for(-20, false, false, &palette),
-            palette.diamond_ore
+            palette.lapis_ore
         );
         assert_eq!(
             ore_state_for(10, true, false, &palette),
-            palette.deepslate_redstone_ore
+            palette.deepslate_iron_ore
         );
-        assert_eq!(ore_state_for(60, false, false, &palette), palette.iron_ore);
+        assert_eq!(
+            ore_state_for(60, false, false, &palette),
+            palette.copper_ore
+        );
         assert_eq!(
             ore_state_for(-20, true, true, &palette),
             palette.deepslate_emerald_ore

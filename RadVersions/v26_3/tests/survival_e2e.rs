@@ -3253,3 +3253,64 @@ async fn survival_e2e_wave19_merchant_trade_buy_via_menu_conserves_items() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave20_seeded_chunk_generation_is_deterministic_across_instances_and_orders() {
+    use rad_version_26_3::world::worldgen::DimensionId;
+
+    fn chunk_hash(world: &mut WorldState, cx: i32, cz: i32) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for y in -64..320 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let state =
+                        world.get_block_in(DimensionId::Overworld, cx * 16 + x, y, cz * 16 + z);
+                    hash ^= u64::from(state).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    hash ^= hash >> 29;
+                }
+            }
+        }
+        hash
+    }
+
+    fn generate(world: &mut WorldState, coords: &[(i32, i32)]) {
+        let handles = world.prepare_generation(DimensionId::Overworld);
+        let generated = handles.generate(coords.to_vec());
+        world.insert_generated_chunks(DimensionId::Overworld, generated);
+    }
+
+    let registries = wave10_test_registries();
+    let coords = [(0, 0), (1, 0), (0, 1), (-1, 0)];
+
+    let mut first = WorldState::new_with_registries(None, Arc::clone(&registries));
+    generate(&mut first, &coords);
+    let first_hashes: Vec<u64> = coords
+        .iter()
+        .map(|&(cx, cz)| chunk_hash(&mut first, cx, cz))
+        .collect();
+
+    // Fresh instance, same seed/registries: identical chunks.
+    let mut second = WorldState::new_with_registries(None, Arc::clone(&registries));
+    generate(&mut second, &coords);
+    for (idx, &(cx, cz)) in coords.iter().enumerate() {
+        assert_eq!(
+            chunk_hash(&mut second, cx, cz),
+            first_hashes[idx],
+            "chunk ({cx},{cz}) must generate identically across instances"
+        );
+    }
+
+    // Reverse generation order must not change results (order independence).
+    let mut reversed_coords = coords;
+    reversed_coords.reverse();
+    let mut third = WorldState::new_with_registries(None, Arc::clone(&registries));
+    generate(&mut third, &reversed_coords);
+    for (idx, &(cx, cz)) in coords.iter().enumerate() {
+        assert_eq!(
+            chunk_hash(&mut third, cx, cz),
+            first_hashes[idx],
+            "chunk ({cx},{cz}) must be generation-order independent"
+        );
+    }
+}
