@@ -4992,3 +4992,196 @@ async fn seamless_with_changed_backend_compression() {
     drop(client);
     rt_assert_metrics(&state, 1, 0, 0, 0);
 }
+
+#[tokio::test]
+async fn e2e_play_state_packet_dropped_during_configuration() {
+    // Regression for "Received unknown packet id 22" on the backend: a
+    // client frame that is only valid in Play (custom_payload = 22) must
+    // never be forwarded while the connection is in Configuration.
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        let login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<LoginStart>()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: login.player_uuid,
+                username: login.username,
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        out.clear();
+        encode_packet(&FinishConfiguration, &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        let _ = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        out.clear();
+        encode_packet(&test_play_login(), &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Backend-initiated reconfiguration.
+        out.clear();
+        encode_packet(&StartConfiguration, &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        // Wait for the client's Play ConfigurationAcknowledged.
+        loop {
+            let f = read_next_frame(&mut sock, &mut buf, 65536)
+                .await
+                .unwrap()
+                .unwrap();
+            if f.id == ConfigurationAcknowledged::ID {
+                break;
+            }
+        }
+        // Finish the reconfiguration and collect every frame the proxy
+        // forwards until the client's finish ack: the bogus Play frame
+        // must NOT be among them.
+        out.clear();
+        encode_packet(&FinishConfiguration, &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        let mut forwarded = Vec::new();
+        loop {
+            let f = read_next_frame(&mut sock, &mut buf, 65536)
+                .await
+                .unwrap()
+                .unwrap();
+            forwarded.push(f.id);
+            if f.id == AcknowledgeFinishConfiguration::ID {
+                break;
+            }
+        }
+        assert!(
+            !forwarded.contains(&22),
+            "Play custom_payload (22) must be dropped in Configuration, got {forwarded:?}"
+        );
+        // Session continues: a Play keep-alive reaches the client.
+        out.clear();
+        encode_packet(&KeepAliveClientbound { id: 77 }, &mut out).unwrap();
+        sock.write_all(&out).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let server_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "localhost".into(),
+            server_port: proxy_addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "CfgDrop".into(),
+            player_uuid: offline_player_uuid("CfgDrop"),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    out.clear();
+    encode_packet(&rad_core::packet::login::LoginAcknowledged, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<FinishConfiguration>()
+        .unwrap();
+    out.clear();
+    encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+    // First Play packet: PlayLogin.
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<rad_core::packet::play::PlayLogin>()
+        .unwrap();
+
+    // Backend-initiated reconfiguration reaches the client (skipping any
+    // other Play packets the proxy emits in between, e.g. command tree).
+    loop {
+        let f = read_next_frame(&mut client, &mut in_buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        if f.id == StartConfiguration::ID {
+            break;
+        }
+    }
+    out.clear();
+    encode_packet(&ConfigurationAcknowledged, &mut out).unwrap();
+    // A Play-only frame smuggled right after the ack (mod traffic during a
+    // long resource-pack reload is the production trigger).
+    rad_core::codec::encode_frame_with_compression(22, b"bogus", &mut out, None).unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let _ = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<FinishConfiguration>()
+        .unwrap();
+    out.clear();
+    encode_packet(&AcknowledgeFinishConfiguration, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+
+    // Session continues in Play after the second configuration.
+    loop {
+        let f = read_next_frame(&mut client, &mut in_buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        if f.id == KeepAliveClientbound::ID {
+            let ka: KeepAliveClientbound = f.decode_as().unwrap();
+            assert_eq!(ka.id, 77);
+            break;
+        }
+    }
+    backend_task.await.unwrap();
+}

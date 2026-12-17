@@ -17,6 +17,21 @@ fn take_keepalive_rtt(
     }
 }
 
+/// Serverbound Configuration packet IDs a vanilla 26.3 client may
+/// send (`0x00` client information … `0x09` accept code of conduct;
+/// `0x01` cookie response, `0x02` plugin message, `0x03` finish-config
+/// ack, `0x04` keep alive, `0x05` pong, `0x06` resource-pack response,
+/// `0x07` known packs, `0x08` custom click action). Any other ID while
+/// the connection is in Configuration is a Play-state (or mod-invented)
+/// frame: forwarding it makes the backend fail with
+/// `DecoderException: Received unknown packet id N` (seen in
+/// production with Play `custom_payload` = 22 during a long
+/// resource-pack reload), so such frames are dropped and logged once
+/// per session instead.
+fn is_known_configuration_serverbound(id: i32) -> bool {
+    (0..=9).contains(&id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn process_client_buf(
     client: &mut EncryptedStream,
@@ -60,6 +75,9 @@ pub(super) async fn process_client_buf(
     // in `out` as before. Flushes reset `seg_start`.
     let mut seg_start = 0usize;
     let mut dirty = false;
+    // Logs the first invalid-in-Configuration frame only (see
+    // `is_known_configuration_serverbound`); further drops stay silent.
+    let mut dropped_unexpected_config = false;
     let same_compression = client_compression == backend_compression;
     // Refill once per batch, then every frame is a pure token check:
     // refilling per frame would recompute elapsed time thousands of times
@@ -158,6 +176,24 @@ pub(super) async fn process_client_buf(
                 peek_scratch,
             )
         {
+            if *client_state == WireState::Configuration
+                && !is_known_configuration_serverbound(peek_id)
+            {
+                if !dropped_unexpected_config {
+                    dropped_unexpected_config = true;
+                    warn!(
+                        %username,
+                        packet_id = peek_id,
+                        "dropping serverbound packet that is invalid in Configuration state"
+                    );
+                }
+                if !dirty {
+                    out.extend_from_slice(&client_buf[seg_start..consumed]);
+                    dirty = true;
+                }
+                consumed = frame_end;
+                continue;
+            }
             if *client_state == WireState::Play
                 && (peek_id == MovePlayerPos::ID || peek_id == MovePlayerPosRot::ID)
             {
@@ -254,6 +290,24 @@ pub(super) async fn process_client_buf(
         let Ok(pkt) = decode_raw_frame_slice(frame, cfg.max_packet_size, client_compression) else {
             return Err(ProxyExit::Closed);
         };
+
+        if *client_state == WireState::Configuration && !is_known_configuration_serverbound(pkt.id)
+        {
+            if !dropped_unexpected_config {
+                dropped_unexpected_config = true;
+                warn!(
+                    %username,
+                    packet_id = pkt.id,
+                    "dropping serverbound packet that is invalid in Configuration state"
+                );
+            }
+            if !dirty {
+                out.extend_from_slice(&client_buf[seg_start..consumed]);
+                dirty = true;
+            }
+            consumed = frame_end;
+            continue;
+        }
 
         if *client_state == WireState::Configuration
             && let Some(rec) = recorder.as_mut()
@@ -444,6 +498,18 @@ pub(super) async fn process_client_buf(
 #[cfg(test)]
 mod keepalive_rtt_tests {
     use super::take_keepalive_rtt;
+
+    #[test]
+    fn configuration_serverbound_set_is_vanilla_0_to_9() {
+        for id in 0..=9 {
+            assert!(super::is_known_configuration_serverbound(id), "{id}");
+        }
+        // Play-state custom_payload (22) and anything past the vanilla
+        // Configuration set must be rejected.
+        assert!(!super::is_known_configuration_serverbound(22));
+        assert!(!super::is_known_configuration_serverbound(10));
+        assert!(!super::is_known_configuration_serverbound(-1));
+    }
 
     #[test]
     fn matching_token_is_consumed_mismatch_is_retained() {
