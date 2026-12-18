@@ -77,6 +77,16 @@ impl<S> EncryptedStream<S> {
         self.cipher = Some(MinecraftCipher::new(shared_secret));
     }
 
+    /// Decrypts bytes that were already buffered when encryption was enabled
+    /// mid-stream. After the peer's `EncryptionResponse`, everything it sent
+    /// is ciphertext, including bytes read into a caller buffer before this
+    /// side turned its cipher on. A no-op when encryption is disabled.
+    pub fn decrypt_buffered(&mut self, data: &mut [u8]) {
+        if let Some(cipher) = self.cipher.as_mut() {
+            cipher.decrypt(data);
+        }
+    }
+
     /// Exports the current `AES-128-CFB8` cipher state, if encryption is enabled.
     #[must_use]
     pub fn cipher_state(&self) -> Option<rad_core::security::crypto::MinecraftCipherState> {
@@ -339,6 +349,26 @@ mod tests {
             whole,
             plaintext_hash(std::iter::once(b"hello world, fxhash?".as_slice()))
         );
+    }
+
+    #[test]
+    fn decrypt_buffered_decrypts_already_read_ciphertext() {
+        let secret = [11u8; 16];
+        let mut stream = EncryptedStream::new(());
+        stream.enable_encryption(&secret);
+        let plaintext = b"buffered-after-encryption-response";
+        let mut ciphertext = plaintext.to_vec();
+        MinecraftCipher::new(&secret).encrypt(&mut ciphertext);
+        stream.decrypt_buffered(&mut ciphertext);
+        assert_eq!(&ciphertext, plaintext);
+    }
+
+    #[test]
+    fn decrypt_buffered_is_a_noop_before_encryption() {
+        let mut stream = EncryptedStream::new(());
+        let mut data = *b"still-plaintext";
+        stream.decrypt_buffered(&mut data);
+        assert_eq!(&data, b"still-plaintext");
     }
 
     #[tokio::test]

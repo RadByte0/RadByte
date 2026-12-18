@@ -847,7 +847,7 @@ pub(crate) async fn hold_player_during_restart(
                         if matches!(
                             peek_frame_status(read_buf, cfg.max_packet_size),
                             FramePeek::Invalid
-                        ) || read_buf.len() > cfg.max_packet_size.saturating_add(5)
+                        ) || read_buf.len() > cfg.max_packet_size.saturating_add(3)
                         {
                             return HoldResult::ClientClosed;
                         }

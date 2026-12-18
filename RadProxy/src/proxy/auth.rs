@@ -22,6 +22,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Maximum concurrent RSA decryptions (off the I/O threads). Bounds the
+/// blocking-pool work a login flood can create.
+pub const MAX_CONCURRENT_RSA_DECRYPTS: usize = 4;
+
 /// 1024-bit RSA keypair used for `EncryptionRequest` / `EncryptionResponse`.
 ///
 /// Stored as `Arc<ProxyKeypair>` in `ProxyState`: sharing it with the

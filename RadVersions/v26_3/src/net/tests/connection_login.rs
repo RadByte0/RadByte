@@ -1,6 +1,95 @@
 use super::*;
 
 #[tokio::test]
+async fn per_state_frame_limits_reject_before_buffering_the_body() {
+    use rad_core::packet::limits::FrameLimits;
+    use rad_core::types::Encode;
+
+    // Exactly at the status limit (32 B) decodes.
+    let mut at = BytesMut::new();
+    rad_core::codec::encode_frame(0x00, &[0u8; 31], &mut at).unwrap();
+    let mut reader: &[u8] = &at;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(
+            &mut reader,
+            &mut buf,
+            FrameLimits::status_serverbound(),
+            None
+        )
+        .await
+        .is_some()
+    );
+
+    // 33 bytes is rejected.
+    let mut over = BytesMut::new();
+    rad_core::codec::encode_frame(0x00, &[0u8; 32], &mut over).unwrap();
+    let mut reader: &[u8] = &over;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(
+            &mut reader,
+            &mut buf,
+            FrameLimits::status_serverbound(),
+            None
+        )
+        .await
+        .is_none()
+    );
+
+    // A prefix claiming more than the state limit is rejected from the
+    // prefix alone, with no body bytes available.
+    let mut claimed = BytesMut::new();
+    VarInt((FrameLimits::login().max_frame + 1) as i32)
+        .encode(&mut claimed)
+        .unwrap();
+    let mut reader: &[u8] = &claimed;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(&mut reader, &mut buf, FrameLimits::login(), None)
+            .await
+            .is_none()
+    );
+
+    // A non-minimal four-byte prefix is rejected even though the codec's
+    // generic VarInt would decode it.
+    let mut four = BytesMut::from(&[0x81u8, 0x80, 0x80, 0x00][..]);
+    four.extend_from_slice(&[0u8; 8]);
+    let mut reader: &[u8] = &four;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(&mut reader, &mut buf, FrameLimits::login(), None)
+            .await
+            .is_none()
+    );
+
+    // Configuration limit: 128 KiB accepted, one byte above rejected.
+    let mut config_at = BytesMut::new();
+    VarInt(FrameLimits::configuration().max_frame as i32)
+        .encode(&mut config_at)
+        .unwrap();
+    config_at.extend_from_slice(&vec![0u8; FrameLimits::configuration().max_frame]);
+    let mut reader: &[u8] = &config_at;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(&mut reader, &mut buf, FrameLimits::configuration(), None)
+            .await
+            .is_some()
+    );
+    let mut config_over = BytesMut::new();
+    VarInt((FrameLimits::configuration().max_frame + 1) as i32)
+        .encode(&mut config_over)
+        .unwrap();
+    let mut reader: &[u8] = &config_over;
+    let mut buf = BytesMut::new();
+    assert!(
+        read_limited_frame(&mut reader, &mut buf, FrameLimits::configuration(), None)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn e2e_server_status_and_ping() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -357,4 +446,126 @@ async fn headless_client_status_play_and_unsupported_protocol_rejection() {
     );
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn transfer_intent_is_refused_without_acceptance_and_accepted_with_it() {
+    /// Returns the first frame's `(id, LoginDisconnect reason)`; the reason
+    /// is `None` for non-disconnect frames.
+    async fn run(allow_direct: bool) -> Option<(i32, Option<String>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = test_server_config(ServerForwardingMode::None);
+        cfg.allow_direct_lan = allow_direct;
+        let state = Arc::new(test_state(cfg));
+        tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            handle_connection(sock, peer, state).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let hs = Handshake {
+            protocol_version: VarInt(PROTOCOL_VERSION),
+            server_address: "127.0.0.1".into(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        };
+        let mut wire = BytesMut::new();
+        hs.encode_with_intent(
+            rad_core::packet::handshake::HandshakeIntent::Transfer,
+            Handshake::MAX_ADDRESS_LEN,
+            &mut wire,
+        )
+        .unwrap();
+        client.write_all(&wire).await.unwrap();
+        send_packet(
+            &mut client,
+            &LoginStart {
+                username: "TransferUser".into(),
+                player_uuid: Uuid::from_u128(7),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut buf = BytesMut::new();
+        let frame = read_raw_frame(&mut client, &mut buf, 1024 * 1024).await?;
+        let reason = if frame.id == rad_core::packet::login::LoginDisconnect::ID {
+            frame
+                .decode_as::<rad_core::packet::login::LoginDisconnect>()
+                .ok()
+                .map(|dc| dc.reason_json)
+        } else {
+            None
+        };
+        Some((frame.id, reason))
+    }
+
+    let (refused_id, refused_reason) = run(false)
+        .await
+        .expect("transfer without acceptance must send a disconnect");
+    assert_eq!(
+        refused_id,
+        rad_core::packet::login::LoginDisconnect::ID,
+        "transfer without acceptance must be refused"
+    );
+    let reason = refused_reason.expect("the refusal carries a LoginDisconnect reason");
+    assert!(
+        reason.contains("Transfer is not enabled on this server."),
+        "unexpected transfer refusal reason: {reason}"
+    );
+    assert_eq!(
+        run(true).await.map(|(id, _)| id),
+        Some(rad_core::packet::login::LoginSuccess::ID),
+        "accepted transfer proceeds through login"
+    );
+}
+
+#[tokio::test]
+async fn legacy_forwarded_host_longer_than_255_units_reaches_login() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(test_state(test_server_config(ServerForwardingMode::Legacy)));
+    tokio::spawn(async move {
+        let (sock, peer) = listener.accept().await.unwrap();
+        handle_connection(sock, peer, state).await;
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let host = format!(
+        "{}\0{}\0{}\0[]",
+        "a".repeat(300),
+        "127.0.0.1",
+        Uuid::from_u128(9)
+    );
+    assert!(host.encode_utf16().count() > 255);
+    let hs = Handshake {
+        protocol_version: VarInt(PROTOCOL_VERSION),
+        server_address: host,
+        server_port: addr.port(),
+        next_state: ConnectionState::Login,
+    };
+    let mut wire = BytesMut::new();
+    hs.encode_with_intent(
+        rad_core::packet::handshake::HandshakeIntent::Login,
+        Handshake::MAX_FORWARDED_ADDRESS_LEN,
+        &mut wire,
+    )
+    .unwrap();
+    client.write_all(&wire).await.unwrap();
+    send_packet(
+        &mut client,
+        &LoginStart {
+            username: "ForwardedHost".into(),
+            player_uuid: Uuid::from_u128(9),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut buf = BytesMut::new();
+    let frame = read_raw_frame(&mut client, &mut buf, 1024 * 1024)
+        .await
+        .expect("login must proceed with a forwarded host over 255 units");
+    assert_eq!(frame.id, rad_core::packet::login::LoginSuccess::ID);
 }

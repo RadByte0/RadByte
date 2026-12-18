@@ -32,7 +32,8 @@ use rad_core::packet::configuration::{
     AcknowledgeFinishConfiguration, ConfigClientboundPluginMessage, ConfigurationDisconnect,
     FinishConfiguration,
 };
-use rad_core::packet::handshake::Handshake;
+use rad_core::packet::handshake::{Handshake, HandshakeIntent};
+use rad_core::packet::limits::FrameLimits;
 use rad_core::packet::login::{
     EncryptionRequest, EncryptionResponse, GameProfileProperty, LoginAcknowledged, LoginDisconnect,
     LoginPluginRequest, LoginPluginResponse, LoginStart, LoginSuccess, SetCompression,
@@ -56,7 +57,9 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use self::auth::{ProxyKeypair, constant_time_eq, verify_mojang_session};
+use self::auth::{
+    MAX_CONCURRENT_RSA_DECRYPTS, ProxyKeypair, constant_time_eq, verify_mojang_session,
+};
 use self::plugin_msg::{
     BungeeRequest, build_proxy_declare_commands, encode_brand_payload, merge_declare_commands,
     parse_bungee_request, write_bungee_utf,
@@ -408,6 +411,8 @@ pub struct ProxyState {
     /// Optional RSA keypair for `online-mode`, shared behind `Arc` so the
     /// decrypt blocking task clones a refcount, not the private key.
     pub keypair: Option<Arc<ProxyKeypair>>,
+    /// Bounds concurrent RSA decryptions off the I/O threads.
+    pub rsa_permits: Arc<tokio::sync::Semaphore>,
     /// HTTP client for Mojang session verification, built on first use
     /// (offline-mode servers never pay for the TLS stack or its buffers).
     http: std::sync::OnceLock<reqwest::Client>,
@@ -483,6 +488,7 @@ impl ProxyState {
             ip_filter,
             radons: ArcSwap::from_pointee(radons),
             keypair,
+            rsa_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RSA_DECRYPTS)),
             http: std::sync::OnceLock::new(),
             profile_cache: Arc::new(rad_core::profile_cache::ProfileCache::load_from_dir(
                 cache_dir,
@@ -1380,16 +1386,9 @@ impl ProxyState {
                 .find_map(|n| cfg.servers.get(n).copied())
         })?;
         let connect_timeout = cfg.connect_timeout;
-        let max_packet_size = cfg.max_packet_size;
         self.passthrough_cache
             .get_or_fetch(client_protocol, || async move {
-                Self::fetch_passthrough_from_backend(
-                    target,
-                    client_protocol,
-                    connect_timeout,
-                    max_packet_size,
-                )
-                .await
+                Self::fetch_passthrough_from_backend(target, client_protocol, connect_timeout).await
             })
             .await
             .map(|cached| cached.payload.clone())
@@ -1400,7 +1399,6 @@ impl ProxyState {
         target: SocketAddr,
         client_protocol: i32,
         connect_timeout: Duration,
-        max_packet_size: usize,
     ) -> Option<StatusPayload> {
         let mut stream = timeout(connect_timeout, TcpStream::connect(target))
             .await
@@ -1424,7 +1422,7 @@ impl ProxyState {
         let mut in_buf = BytesMut::with_capacity(1024);
         let frame = timeout(
             connect_timeout,
-            read_next_frame(&mut stream, &mut in_buf, max_packet_size),
+            read_next_frame(&mut stream, &mut in_buf, FrameLimits::status_clientbound()),
         )
         .await
         .ok()?
@@ -1442,6 +1440,22 @@ pub(super) struct PlayerIdentity {
     properties: Vec<GameProfileProperty>,
 }
 
+/// Host length cap for the first handshake frame: 32 767 UTF-16 units when
+/// legacy forwarding data or a handshake listener may occupy the host field,
+/// the vanilla 255 otherwise.
+fn handshake_host_limit(cfg: &ProxyConfig, handshake_hook: bool) -> usize {
+    if handshake_hook
+        || matches!(
+            cfg.forwarding_mode,
+            ForwardingMode::Legacy | ForwardingMode::BungeeGuard
+        )
+    {
+        Handshake::MAX_FORWARDED_ADDRESS_LEN
+    } else {
+        Handshake::MAX_ADDRESS_LEN
+    }
+}
+
 /// Handles a single incoming TCP connection from a Minecraft client.
 pub async fn handle_connection(
     mut raw_client: TcpStream,
@@ -1452,6 +1466,15 @@ pub async fn handle_connection(
 
     let cfg = state.config.load();
     let radons = state.radons.load();
+
+    // Long hosts are only legal when forwarding data or a handshake hook may
+    // occupy the host field; otherwise the vanilla 255-unit cap applies.
+    let host_limit = handshake_host_limit(&cfg, radons.has_handshake_hook());
+    let handshake_max_frame = if host_limit > Handshake::MAX_ADDRESS_LEN {
+        FrameLimits::handshake_forwarded().max_frame
+    } else {
+        FrameLimits::handshake().max_frame
+    };
 
     let mut stack_buf = [0u8; 512];
     let mut filled = 0usize;
@@ -1512,7 +1535,7 @@ pub async fn handle_connection(
             &mut client,
             &mut stack_buf,
             &mut filled,
-            cfg.max_packet_size,
+            handshake_max_frame,
         ),
     )
     .await
@@ -1549,8 +1572,8 @@ pub async fn handle_connection(
         // The stack fast path bypasses only handshake hooks: loaded radons
         // that never export `radon_on_handshake` must not disable it.
         if !radons.has_handshake_hook() {
-            match Handshake::peek_next_state(payload) {
-                Ok(ConnectionState::Status) => {
+            match Handshake::peek_intent_with_limit(payload, host_limit) {
+                Ok(HandshakeIntent::Status) => {
                     let mut peek = payload;
                     let client_protocol =
                         VarInt::decode(&mut peek).map_or(PROTOCOL_VERSION, |v| v.0);
@@ -1570,11 +1593,9 @@ pub async fn handle_connection(
                     .await;
                     return;
                 }
-                Ok(ConnectionState::Login) => {}
-                Ok(other) => {
-                    debug!(%peer_addr, state = %other, "unsupported post-handshake state");
-                    return;
-                }
+                // Transfer enters Login like a plain login; the intent is
+                // preserved later when replaying the handshake to a backend.
+                Ok(HandshakeIntent::Login | HandshakeIntent::Transfer) => {}
                 Err(err) => {
                     debug!(%peer_addr, %err, "failed to decode Handshake");
                     return;
@@ -1584,57 +1605,59 @@ pub async fn handle_connection(
     }
 
     let mut read_buf = BytesMut::with_capacity(4096);
-    let handshake: Handshake = if let Some((frame_id, mut payload)) = first_frame {
-        if frame_id != Handshake::ID {
-            debug!(%peer_addr, id = frame_id, "expected Handshake packet");
-            return;
-        }
-        if pos < filled {
-            read_buf.extend_from_slice(&stack_buf[pos..filled]);
-        }
-        match Handshake::decode_body(&mut payload) {
-            Ok(hs) => hs,
-            Err(err) => {
-                debug!(%peer_addr, %err, "failed to decode Handshake");
+    let (handshake, handshake_intent): (Handshake, HandshakeIntent) =
+        if let Some((frame_id, mut payload)) = first_frame {
+            if frame_id != Handshake::ID {
+                debug!(%peer_addr, id = frame_id, "expected Handshake packet");
                 return;
             }
-        }
-    } else {
-        read_buf.extend_from_slice(&stack_buf[..filled]);
-        let handshake_frame = match timeout(
-            cfg.handshake_timeout,
-            read_next_frame(&mut client, &mut read_buf, cfg.max_packet_size),
-        )
-        .await
-        {
-            Ok(Ok(Some(frame))) => frame,
-            Ok(Ok(None)) => {
-                debug!(%peer_addr, "client disconnected before handshake");
+            if pos < filled {
+                read_buf.extend_from_slice(&stack_buf[pos..filled]);
+            }
+            match Handshake::decode_body_with_intent(&mut payload, host_limit) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    debug!(%peer_addr, %err, "failed to decode Handshake");
+                    return;
+                }
+            }
+        } else {
+            read_buf.extend_from_slice(&stack_buf[..filled]);
+            let handshake_frame = match timeout(
+                cfg.handshake_timeout,
+                read_next_frame(&mut client, &mut read_buf, handshake_max_frame),
+            )
+            .await
+            {
+                Ok(Ok(Some(frame))) => frame,
+                Ok(Ok(None)) => {
+                    debug!(%peer_addr, "client disconnected before handshake");
+                    return;
+                }
+                Ok(Err(err)) => {
+                    debug!(%peer_addr, %err, "invalid handshake frame");
+                    return;
+                }
+                Err(_) => {
+                    debug!(%peer_addr, "handshake timed out");
+                    return;
+                }
+            };
+
+            if handshake_frame.id != Handshake::ID {
+                debug!(%peer_addr, id = handshake_frame.id, "expected Handshake packet");
                 return;
             }
-            Ok(Err(err)) => {
-                debug!(%peer_addr, %err, "invalid handshake frame");
-                return;
-            }
-            Err(_) => {
-                debug!(%peer_addr, "handshake timed out");
-                return;
+
+            let mut payload = handshake_frame.payload;
+            match Handshake::decode_body_with_intent(&mut payload, host_limit) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    debug!(%peer_addr, %err, "failed to decode Handshake");
+                    return;
+                }
             }
         };
-
-        if handshake_frame.id != Handshake::ID {
-            debug!(%peer_addr, id = handshake_frame.id, "expected Handshake packet");
-            return;
-        }
-
-        match handshake_frame.decode_as() {
-            Ok(hs) => hs,
-            Err(err) => {
-                debug!(%peer_addr, %err, "failed to decode Handshake");
-                return;
-            }
-        }
-    };
 
     let mut target_backend = resolve_forced_host(&handshake.server_address, &cfg)
         .map(|(_, addr)| addr)
@@ -1681,6 +1704,7 @@ pub async fn handle_connection(
                 read_buf,
                 peer_addr,
                 &handshake,
+                handshake_intent,
                 target_backend,
                 &state,
                 &cfg,
@@ -1703,7 +1727,9 @@ async fn handle_status(
     cfg: &ProxyConfig,
 ) {
     loop {
-        let Ok(Some(frame)) = read_next_frame(client, read_buf, cfg.max_packet_size).await else {
+        let Ok(Some(frame)) =
+            read_next_frame(client, read_buf, FrameLimits::status_serverbound()).await
+        else {
             return;
         };
 
@@ -1756,18 +1782,8 @@ async fn read_stack_frame<S: AsyncRead + Unpin>(
 ) -> Result<StackFrame> {
     loop {
         if *filled > 0 {
-            let mut peek = &buf[..*filled];
-            match VarInt::decode(&mut peek) {
-                Ok(frame_len) => {
-                    let frame_len = frame_len.0;
-                    if frame_len <= 0 || (frame_len as usize) > max_packet_size {
-                        return Err(Error::InvalidPacketLength {
-                            length: frame_len,
-                            max: max_packet_size,
-                        });
-                    }
-                    let frame_len = frame_len as usize;
-                    let header_len = *filled - peek.len();
+            match rad_core::packet::limits::peek_frame_length(&buf[..*filled], max_packet_size)? {
+                Some((frame_len, header_len)) => {
                     let frame_end = header_len + frame_len;
                     if frame_end > buf.len() {
                         return Ok(StackFrame::TooLarge);
@@ -1783,12 +1799,11 @@ async fn read_stack_frame<S: AsyncRead + Unpin>(
                         });
                     }
                 }
-                Err(Error::UnexpectedEof { .. }) => {
+                None => {
                     if *filled == buf.len() {
                         return Ok(StackFrame::TooLarge);
                     }
                 }
-                Err(e) => return Err(e),
             }
         }
 
@@ -1825,7 +1840,13 @@ async fn handle_status_stack(
             id,
             payload_start,
             frame_end,
-        }) = read_stack_frame(client, buf, filled, cfg.max_packet_size).await
+        }) = read_stack_frame(
+            client,
+            buf,
+            filled,
+            FrameLimits::status_serverbound().max_frame,
+        )
+        .await
         else {
             return;
         };
@@ -1876,20 +1897,26 @@ async fn handle_status_stack(
 async fn read_next_frame<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
-    max_packet_size: usize,
+    limits: impl Into<FrameLimits>,
 ) -> Result<Option<RawPacket>> {
-    read_next_frame_with_compression(stream, buf, max_packet_size, None).await
+    read_next_frame_with_compression(stream, buf, limits, None).await
 }
 
 async fn read_next_frame_with_compression<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
-    max_packet_size: usize,
+    limits: impl Into<FrameLimits>,
     compression: Option<CompressionConfig>,
 ) -> Result<Option<RawPacket>> {
+    let limits = limits.into();
     loop {
+        // Validate the length prefix (<= 3 bytes, positive, within the
+        // state limit) from buffered bytes before reading the body.
+        if buf.len() >= rad_core::packet::limits::MAX_FRAME_LENGTH_PREFIX_BYTES {
+            limits.check_prefix(buf)?;
+        }
         if !buf.is_empty()
-            && let Some(frame) = decode_frame_with_compression(buf, max_packet_size, compression)?
+            && let Some(frame) = decode_frame_with_compression(buf, limits.max_frame, compression)?
         {
             return Ok(Some(frame));
         }

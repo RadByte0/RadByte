@@ -2,6 +2,55 @@
 
 use super::*;
 
+use rad_core::packet::limits::FrameLimits;
+
+/// Reads one frame under explicit per-state wire/decompressed limits.
+///
+/// Lives here (rather than in `net/mod.rs`) so limit enforcement travels with
+/// the login/configuration code: the length prefix (at most three bytes,
+/// positive, within the state cap) is validated before the body is buffered.
+pub(super) async fn read_limited_frame<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+    buf: &mut BytesMut,
+    limits: FrameLimits,
+    compression: Option<CompressionConfig>,
+) -> Option<rad_core::codec::RawPacket> {
+    let max_buf = limits
+        .max_frame
+        .saturating_add(rad_core::packet::limits::MAX_FRAME_LENGTH_PREFIX_BYTES);
+    loop {
+        if buf.len() >= rad_core::packet::limits::MAX_FRAME_LENGTH_PREFIX_BYTES
+            && limits.check_prefix(buf).is_err()
+        {
+            return None;
+        }
+        match decode_frame_with_compression(buf, limits.max_frame, compression) {
+            Ok(Some(frame)) => return Some(frame),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if buf.len() >= max_buf {
+            return None;
+        }
+        match stream.read_buf(buf).await {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Reads and decodes one typed packet under explicit per-state limits.
+pub(super) async fn read_limited_packet<P: Packet>(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    limits: FrameLimits,
+) -> Option<P> {
+    read_limited_frame(stream, buf, limits, None)
+        .await?
+        .decode_as::<P>()
+        .ok()
+}
+
 /// Generic disconnect reason for pre-auth login failures against
 /// unauthenticated (untrusted) peers (plan 2.9).
 ///
@@ -39,7 +88,7 @@ pub(super) async fn handle_login_and_play(
     let cfg = &state.config;
     let login_start = match timeout(
         Duration::from_secs(cfg.login_timeout_secs),
-        read_typed_packet::<LoginStart>(&mut stream, &mut read_buf, cfg.max_packet_size),
+        read_limited_packet::<LoginStart>(&mut stream, &mut read_buf, FrameLimits::login()),
     )
     .await
     {
@@ -243,7 +292,7 @@ pub(super) async fn verify_forwarding(
             }
             let resp = timeout(
                 Duration::from_secs(cfg.forwarding_timeout_secs),
-                read_typed_packet::<LoginPluginResponse>(stream, read_buf, cfg.max_packet_size),
+                read_limited_packet::<LoginPluginResponse>(stream, read_buf, FrameLimits::login()),
             )
             .await
             .ok()
@@ -312,6 +361,13 @@ fn parse_legacy_identity(
     server_address: &str,
     required_bungeeguard_token: Option<&str>,
 ) -> Result<(Uuid, Vec<GameProfileProperty>), &'static str> {
+    /// Per-property caps; the whole host is already bounded by the
+    /// handshake frame limit.
+    const MAX_PROPERTY_NAME: usize = 256;
+    const MAX_PROPERTY_VALUE: usize = 32 * 1024;
+    const MAX_PROPERTY_SIGNATURE: usize = 8 * 1024;
+    const MAX_PROPERTIES: usize = 64;
+
     let parts: Vec<&str> = server_address.split('\0').collect();
     if !(3..=4).contains(&parts.len()) {
         return Err("Missing legacy forwarding data in Handshake");
@@ -331,8 +387,34 @@ fn parse_legacy_identity(
         }
         let parsed: Vec<ForwardedProperty> =
             serde_json::from_str(raw_properties).map_err(|_| "Invalid forwarded properties")?;
-        if parsed.len() > 64 {
+        if parsed.len() > MAX_PROPERTIES {
             return Err("Too many forwarded profile properties");
+        }
+        if parsed.iter().any(|property| {
+            property.name.len() > MAX_PROPERTY_NAME
+                || property.value.len() > MAX_PROPERTY_VALUE
+                || property
+                    .signature
+                    .as_ref()
+                    .is_some_and(|signature| signature.len() > MAX_PROPERTY_SIGNATURE)
+        }) {
+            return Err("Forwarded profile property too large");
+        }
+        if let Some(expected_token) = required_bungeeguard_token {
+            if expected_token.is_empty() {
+                return Err("BungeeGuard token must not be empty");
+            }
+            // Exactly one token property: duplicates are ambiguous and
+            // must not let an attacker add a second matching token.
+            let mut tokens = parsed
+                .iter()
+                .filter(|property| property.name == "bungeeguard-token");
+            let matches = tokens
+                .next()
+                .is_some_and(|token| ct_eq(token.value.as_bytes(), expected_token.as_bytes()));
+            if !matches || tokens.next().is_some() {
+                return Err("Invalid BungeeGuard token");
+            }
         }
         properties = parsed
             .into_iter()
@@ -343,23 +425,8 @@ fn parse_legacy_identity(
                 signature: property.signature,
             })
             .collect();
-    }
-    if let Some(expected_token) = required_bungeeguard_token {
-        if expected_token.is_empty() {
-            return Err("BungeeGuard token must not be empty");
-        }
-        let props_json = parts.get(3).ok_or("Missing BungeeGuard properties")?;
-        let props: Vec<serde_json::Value> =
-            serde_json::from_str(props_json).map_err(|_| "Invalid BungeeGuard JSON")?;
-        let has_valid_token = props.iter().any(|p| {
-            p.get("name").and_then(|v| v.as_str()) == Some("bungeeguard-token")
-                && p.get("value")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| ct_eq(v.as_bytes(), expected_token.as_bytes()))
-        });
-        if !has_valid_token {
-            return Err("Invalid BungeeGuard token");
-        }
+    } else if required_bungeeguard_token.is_some() {
+        return Err("Missing BungeeGuard properties");
     }
     Ok((uuid, properties))
 }
@@ -372,6 +439,10 @@ pub(super) async fn run_configuration(
     compression: Option<CompressionConfig>,
 ) -> Option<Option<i32>> {
     let threshold = compression.map(|c| c.threshold);
+    // Inbound configuration frames are capped at the configuration-state
+    // limit, including the decompressed size.
+    let frame_limits = FrameLimits::configuration();
+    let read_compression = compression.map(|c| frame_limits.compression(c.threshold));
     let mut client_view_distance: Option<i32> = None;
     let mut batch = BytesMut::with_capacity(1024);
 
@@ -422,7 +493,7 @@ pub(super) async fn run_configuration(
         }
         let frame = match timeout(
             remaining,
-            read_raw_frame_with_compression(stream, read_buf, cfg.max_packet_size, compression),
+            read_limited_frame(stream, read_buf, frame_limits, read_compression),
         )
         .await
         {
@@ -494,7 +565,7 @@ pub(super) async fn run_configuration(
         }
         let frame = match timeout(
             remaining,
-            read_raw_frame_with_compression(stream, read_buf, cfg.max_packet_size, compression),
+            read_limited_frame(stream, read_buf, frame_limits, read_compression),
         )
         .await
         {
@@ -570,6 +641,31 @@ mod identity_validation_tests {
         assert!(!ct_eq(b"test-key", b"test-ke"));
         assert!(!ct_eq(b"test-ke", b"test-key"));
         assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn legacy_forwarding_rejects_duplicate_tokens_and_oversized_properties() {
+        let id = Uuid::from_u128(42);
+        let valid = format!("localhost\0{}\0{id}", "127.0.0.1");
+
+        let duplicate = serde_json::json!([
+            {"name":"bungeeguard-token","value":"test-key"},
+            {"name":"bungeeguard-token","value":"test-key"}
+        ]);
+        assert!(
+            parse_legacy_handshake(&format!("{valid}\0{duplicate}"), Some("test-key")).is_err(),
+            "duplicate token properties are ambiguous and must be rejected"
+        );
+
+        let oversized_value = serde_json::json!([
+            {"name":"textures","value":"x".repeat(32 * 1024 + 1)}
+        ]);
+        assert!(parse_legacy_handshake(&format!("{valid}\0{oversized_value}"), None).is_err());
+
+        let oversized_name = serde_json::json!([
+            {"name":"n".repeat(257), "value":"v"}
+        ]);
+        assert!(parse_legacy_handshake(&format!("{valid}\0{oversized_name}"), None).is_err());
     }
 
     #[test]

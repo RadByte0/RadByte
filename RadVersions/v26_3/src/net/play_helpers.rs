@@ -1578,6 +1578,7 @@ mod spawn_resolution_tests {
 #[cfg(test)]
 mod streamer_tests {
     use super::*;
+    use rad_core::codec::DEFAULT_MAX_PACKET_SIZE;
 
     fn request(cx: i32, cz: i32) -> ChunkSyncRequest {
         ChunkSyncRequest {
@@ -1777,7 +1778,7 @@ mod streamer_tests {
     #[test]
     fn streamer_uses_stored_light_and_bypasses_framed_cache() {
         use crate::world::anvil::VanillaChunkLight;
-        use rad_core::codec::decode_frame;
+        use rad_core::codec::{DEFAULT_MAX_PACKET_SIZE, decode_frame};
         use rad_core::packet::play::LevelChunkWithLight;
 
         let state = packet_cache_test_state();
@@ -1924,7 +1925,7 @@ mod streamer_tests {
 
     #[tokio::test]
     async fn streamer_frames_chunk_groups_as_chunk_batches_with_matching_size() {
-        use rad_core::codec::decode_frame;
+        use rad_core::codec::{DEFAULT_MAX_PACKET_SIZE, decode_frame};
         use rad_core::packet::play::{ChunkBatchFinished, ChunkBatchStart, LevelChunkWithLight};
 
         let state = packet_cache_test_state();
@@ -2000,6 +2001,7 @@ mod streamer_tests {
 
     #[tokio::test]
     async fn player_move_broadcast_is_view_distance_filtered_and_batched() {
+        use rad_core::codec::DEFAULT_MAX_PACKET_SIZE;
         use rad_core::packet::Packet as _;
 
         fn observer(entity_id: i32, x: f64, tx: OutboundSender) -> PlayerSession {

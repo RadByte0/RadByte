@@ -51,8 +51,8 @@ use crate::radon::{ServerCommandAction, ServerEventResult, ServerPlayerContext};
 use bytes::{BufMut, Bytes, BytesMut};
 use rad_core::MINECRAFT_VERSION;
 use rad_core::codec::{
-    CompressionConfig, DEFAULT_MAX_PACKET_SIZE, decode_frame_with_compression,
-    encode_frame_with_compression, encode_packet, encode_packet_with_compression,
+    CompressionConfig, decode_frame_with_compression, encode_frame_with_compression, encode_packet,
+    encode_packet_with_compression,
 };
 use rad_core::forwarding::{VELOCITY_FORWARDING_CHANNEL, decode_velocity_forwarding};
 use rad_core::nbt::NbtTag;
@@ -61,7 +61,8 @@ use rad_core::packet::configuration::{
     AcknowledgeFinishConfiguration, ClientboundKnownPacks, ConfigClientboundPluginMessage,
     FinishConfiguration, KnownPack, RegistryData,
 };
-use rad_core::packet::handshake::Handshake;
+use rad_core::packet::handshake::{Handshake, HandshakeIntent};
+use rad_core::packet::limits::FrameLimits;
 use rad_core::packet::login::{
     GameProfileProperty, LoginDisconnect, LoginPluginRequest, LoginPluginResponse, LoginStart,
     LoginSuccess, SetCompression,
@@ -2046,11 +2047,26 @@ pub async fn handle_connection_with_login_permit(
 ) {
     let _ = stream.set_nodelay(true);
     let mut read_buf = BytesMut::with_capacity(4096);
-    let max_packet = state.config.max_packet_size.max(DEFAULT_MAX_PACKET_SIZE);
+    // The host field carries forwarding data only for the legacy-style
+    // forwarding modes, where it may legally grow to 32 767 UTF-16 units.
+    let forwarded_host = matches!(
+        state.config.forwarding_mode,
+        ServerForwardingMode::Legacy | ServerForwardingMode::BungeeGuard
+    );
+    let handshake_limits = if forwarded_host {
+        FrameLimits::handshake_forwarded()
+    } else {
+        FrameLimits::handshake()
+    };
+    let host_limit = if forwarded_host {
+        Handshake::MAX_FORWARDED_ADDRESS_LEN
+    } else {
+        Handshake::MAX_ADDRESS_LEN
+    };
 
-    let hs = match timeout(
+    let (hs, intent) = match timeout(
         Duration::from_secs(5),
-        read_typed_packet::<Handshake>(&mut stream, &mut read_buf, max_packet),
+        read_handshake_packet(&mut stream, &mut read_buf, handshake_limits, host_limit),
     )
     .await
     {
@@ -2058,7 +2074,22 @@ pub async fn handle_connection_with_login_permit(
         _ => return,
     };
 
-    match hs.next_state {
+    // Transfer intent (1.20.5+) is preserved instead of being collapsed to
+    // a plain login. A receiver only accepts it when it is trusted: behind a
+    // forwarding proxy, or a loopback peer for local server-to-server
+    // transfers. A dedicated `accept_transfers` config flag is the planned
+    // explicit switch.
+    if intent == HandshakeIntent::Transfer && !transfer_login_allowed(&state.config, peer_addr) {
+        warn!(%peer_addr, "rejected transfer login (transfers not accepted)");
+        if let Ok(dc) = LoginDisconnect::from_text(&TextComponent::text(
+            "Transfer is not enabled on this server.",
+        )) {
+            let _ = send_packet(&mut stream, &dc).await;
+        }
+        return;
+    }
+
+    match intent.connection_state() {
         ConnectionState::Status => handle_status(&mut stream, &mut read_buf, &state).await,
         ConnectionState::Login => {
             handle_login_and_play(stream, read_buf, peer_addr, &hs, state, login_permit).await;
@@ -2067,14 +2098,32 @@ pub async fn handle_connection_with_login_permit(
     }
 }
 
+/// Whether a transfer-intent login is accepted from `peer_addr`.
+///
+/// Transfers are accepted from a forwarding proxy (it has authenticated the
+/// player) or from a loopback peer (co-located server transfer). Everything
+/// else is refused until an explicit acceptance flag exists in `ServerConfig`.
+fn transfer_login_allowed(cfg: &ServerConfig, peer_addr: SocketAddr) -> bool {
+    if !matches!(cfg.forwarding_mode, ServerForwardingMode::None) {
+        return true;
+    }
+    let ip = match peer_addr.ip() {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(peer_addr.ip(), std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    cfg.allow_direct_lan && ip.is_loopback()
+}
+
 async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &ServerState) {
     if !state.config.enable_status {
         return;
     }
-    let max_packet = state.config.max_packet_size;
+    let status_limits = FrameLimits::status_serverbound();
     if timeout(
         Duration::from_secs(5),
-        read_typed_packet::<StatusRequest>(stream, read_buf, max_packet),
+        read_typed_packet::<StatusRequest>(stream, read_buf, status_limits),
     )
     .await
     .ok()
@@ -2111,7 +2160,7 @@ async fn handle_status(stream: &mut TcpStream, read_buf: &mut BytesMut, state: &
 
     if let Ok(Some(ping)) = timeout(
         Duration::from_secs(5),
-        read_typed_packet::<PingRequest>(stream, read_buf, max_packet),
+        read_typed_packet::<PingRequest>(stream, read_buf, status_limits),
     )
     .await
     {
@@ -2347,23 +2396,37 @@ pub(super) async fn send_packet_with_compression<P: Packet>(
 pub(super) async fn read_raw_frame<R: AsyncReadExt + Unpin>(
     stream: &mut R,
     buf: &mut BytesMut,
-    max_packet: usize,
+    limits: impl Into<FrameLimits>,
 ) -> Option<rad_core::codec::RawPacket> {
-    read_raw_frame_with_compression(stream, buf, max_packet, None).await
+    read_raw_frame_with_compression(stream, buf, limits, None).await
 }
 
 /// Reads one frame, decompressing when `compression` is active (after
 /// `SetCompression` has been sent on this connection, the peer compresses
 /// its packets with the same server-wide threshold).
+///
+/// `limits` are the per-state wire/decompressed caps: the length prefix is
+/// validated (at most three bytes, positive, within the state cap) before the
+/// body is buffered.
 pub(super) async fn read_raw_frame_with_compression<R: AsyncReadExt + Unpin>(
     stream: &mut R,
     buf: &mut BytesMut,
-    max_packet: usize,
+    limits: impl Into<FrameLimits>,
     compression: Option<CompressionConfig>,
 ) -> Option<rad_core::codec::RawPacket> {
-    let max_buf = max_packet.saturating_add(5);
+    let limits = limits.into();
+    let max_buf = limits
+        .max_frame
+        .saturating_add(rad_core::packet::limits::MAX_FRAME_LENGTH_PREFIX_BYTES);
     loop {
-        match decode_frame_with_compression(buf, max_packet, compression) {
+        // Reject an over-long or over-limit prefix from the bytes already
+        // buffered, before waiting for (or allocating) the frame body.
+        if buf.len() >= rad_core::packet::limits::MAX_FRAME_LENGTH_PREFIX_BYTES
+            && limits.check_prefix(buf).is_err()
+        {
+            return None;
+        }
+        match decode_frame_with_compression(buf, limits.max_frame, compression) {
             Ok(Some(frame)) => return Some(frame),
             Ok(None) => {}
             Err(_) => return None,
@@ -2381,10 +2444,26 @@ pub(super) async fn read_raw_frame_with_compression<R: AsyncReadExt + Unpin>(
 pub(super) async fn read_typed_packet<P: Packet>(
     stream: &mut TcpStream,
     buf: &mut BytesMut,
-    max_packet: usize,
+    limits: impl Into<FrameLimits>,
 ) -> Option<P> {
-    let frame = read_raw_frame(stream, buf, max_packet).await?;
+    let frame = read_raw_frame(stream, buf, limits).await?;
     frame.decode_as::<P>().ok()
+}
+
+/// Reads and decodes the first `Handshake` frame, preserving the transfer
+/// intent and applying the explicit host length limit.
+pub(super) async fn read_handshake_packet<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+    buf: &mut BytesMut,
+    limits: FrameLimits,
+    host_limit: usize,
+) -> Option<(Handshake, HandshakeIntent)> {
+    let frame = read_raw_frame_with_compression(stream, buf, limits, None).await?;
+    if frame.id != Handshake::ID {
+        return None;
+    }
+    let mut payload = frame.payload;
+    Handshake::decode_body_with_intent(&mut payload, host_limit).ok()
 }
 
 fn nbt_item_count(tag: &NbtTag) -> i32 {

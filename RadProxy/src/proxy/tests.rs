@@ -3135,19 +3135,78 @@ fn validate_login_pre_auth_rejects_invalid_handshake_and_username() {
         username: "PI3AHUHA".to_owned(),
         player_uuid: Uuid::nil(),
     };
-    assert!(super::login::validate_login_pre_auth(&valid_hs, &valid_login).is_ok());
+    assert!(
+        super::login::validate_login_pre_auth(
+            &valid_hs,
+            &valid_login,
+            Handshake::MAX_ADDRESS_LEN,
+            false
+        )
+        .is_ok()
+    );
 
     let bad_proto = Handshake {
         protocol_version: VarInt(0),
         ..valid_hs.clone()
     };
-    assert!(super::login::validate_login_pre_auth(&bad_proto, &valid_login).is_err());
+    assert!(
+        super::login::validate_login_pre_auth(
+            &bad_proto,
+            &valid_login,
+            Handshake::MAX_ADDRESS_LEN,
+            false
+        )
+        .is_err()
+    );
 
     let bad_name = LoginStart {
         username: "bad name!".to_owned(),
         player_uuid: Uuid::nil(),
     };
-    assert!(super::login::validate_login_pre_auth(&valid_hs, &bad_name).is_err());
+    assert!(
+        super::login::validate_login_pre_auth(
+            &valid_hs,
+            &bad_name,
+            Handshake::MAX_ADDRESS_LEN,
+            false
+        )
+        .is_err()
+    );
+
+    // Long hosts are only accepted with the forwarded cap; NUL separators
+    // only when legacy forwarding is allowed.
+    let long_hs = Handshake {
+        server_address: format!("{}\0{}\0{}", "a".repeat(1000), "127.0.0.1", Uuid::nil()),
+        ..valid_hs.clone()
+    };
+    assert!(
+        super::login::validate_login_pre_auth(
+            &long_hs,
+            &valid_login,
+            Handshake::MAX_ADDRESS_LEN,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        super::login::validate_login_pre_auth(
+            &long_hs,
+            &valid_login,
+            Handshake::MAX_FORWARDED_ADDRESS_LEN,
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        super::login::validate_login_pre_auth(
+            &long_hs,
+            &valid_login,
+            Handshake::MAX_FORWARDED_ADDRESS_LEN,
+            false
+        )
+        .is_err(),
+        "NUL separators require legacy forwarding"
+    );
 }
 
 #[test]
@@ -5183,5 +5242,197 @@ async fn e2e_play_state_packet_dropped_during_configuration() {
             break;
         }
     }
+    backend_task.await.unwrap();
+}
+
+#[test]
+fn handshake_host_limit_depends_on_forwarding_and_hooks() {
+    assert_eq!(
+        handshake_host_limit(&test_config(None, ForwardingMode::None), false),
+        Handshake::MAX_ADDRESS_LEN
+    );
+    assert_eq!(
+        handshake_host_limit(&test_config(None, ForwardingMode::Legacy), false),
+        Handshake::MAX_FORWARDED_ADDRESS_LEN
+    );
+    assert_eq!(
+        handshake_host_limit(&test_config(None, ForwardingMode::BungeeGuard), false),
+        Handshake::MAX_FORWARDED_ADDRESS_LEN
+    );
+    // Modern forwarding carries identity in a plugin message, not the host.
+    assert_eq!(
+        handshake_host_limit(&test_config(None, ForwardingMode::Modern), false),
+        Handshake::MAX_ADDRESS_LEN
+    );
+    // A handshake listener may read the raw host, so it gets the long cap.
+    assert_eq!(
+        handshake_host_limit(&test_config(None, ForwardingMode::None), true),
+        Handshake::MAX_FORWARDED_ADDRESS_LEN
+    );
+}
+
+#[tokio::test]
+async fn e2e_transfer_intent_is_reencoded_as_transfer_to_backend() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let hs_frame = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hs_frame.id, Handshake::ID);
+        assert_eq!(
+            Handshake::peek_intent(&hs_frame.payload).unwrap(),
+            HandshakeIntent::Transfer,
+            "proxy must not collapse transfer to a plain login on the backend leg"
+        );
+        let _login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: offline_player_uuid("TransferUser"),
+                username: "TransferUser".into(),
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(
+        test_config(Some(backend_addr), ForwardingMode::None),
+        RadonManager::new(),
+        None,
+    ));
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, state).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let hs = Handshake {
+        protocol_version: VarInt(PROTOCOL_VERSION),
+        server_address: "localhost".into(),
+        server_port: proxy_addr.port(),
+        next_state: ConnectionState::Login,
+    };
+    let mut out = BytesMut::new();
+    hs.encode_with_intent(
+        HandshakeIntent::Transfer,
+        Handshake::MAX_ADDRESS_LEN,
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "TransferUser".into(),
+            player_uuid: offline_player_uuid("TransferUser"),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let success = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    assert_eq!(success.username, "TransferUser");
+    backend_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_legacy_forwarding_accepts_long_nul_bearing_host() {
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let hs = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap()
+            .decode_as::<Handshake>()
+            .unwrap();
+        // The proxy strips the client-supplied NUL data and rewrites the
+        // host with the authenticated identity, keeping it short.
+        assert!(hs.server_address.starts_with("localhost\0"));
+        assert!(!hs.server_address.contains(&"x".repeat(64)[..]));
+        let _login = read_next_frame(&mut sock, &mut buf, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &LoginSuccess {
+                uuid: offline_player_uuid("LongHost"),
+                username: "LongHost".into(),
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let state = Arc::new(ProxyState::new(
+        test_config(Some(backend_addr), ForwardingMode::Legacy),
+        RadonManager::new(),
+        None,
+    ));
+    tokio::spawn(async move {
+        let (stream, peer) = proxy_listener.accept().await.unwrap();
+        handle_connection(stream, peer, state).await;
+    });
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    // 2 000-byte host: over both the 512-byte stack fast path and the 1 KiB
+    // handshake frame limit, only legal because legacy forwarding is on.
+    let hs = Handshake {
+        protocol_version: VarInt(PROTOCOL_VERSION),
+        server_address: format!("localhost\0{}", "x".repeat(2000)),
+        server_port: proxy_addr.port(),
+        next_state: ConnectionState::Login,
+    };
+    let mut out = BytesMut::new();
+    hs.encode_with_intent(
+        HandshakeIntent::Login,
+        Handshake::MAX_FORWARDED_ADDRESS_LEN,
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "LongHost".into(),
+            player_uuid: offline_player_uuid("LongHost"),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    let success = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode_as::<LoginSuccess>()
+        .unwrap();
+    assert_eq!(success.username, "LongHost");
     backend_task.await.unwrap();
 }

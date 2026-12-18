@@ -15,16 +15,26 @@ fn login_verify_failed() -> TextComponent {
 }
 
 /// Validates handshake and `LoginStart` fields before RSA decryption or Mojang API calls.
+///
+/// `max_address_utf16` is the host cap (255 normally, 32 767 when forwarding
+/// data or a handshake listener may occupy the host); `allow_nul_host` allows
+/// the NUL separators legacy forwarding embeds in the host.
 pub(crate) fn validate_login_pre_auth(
     handshake: &Handshake,
     login: &LoginStart,
+    max_address_utf16: usize,
+    allow_nul_host: bool,
 ) -> std::result::Result<(), &'static str> {
     if handshake.protocol_version.0 <= 0 {
         return Err("Invalid protocol version.");
     }
+    let host_units = handshake.server_address.encode_utf16().count();
     if handshake.server_address.is_empty()
-        || handshake.server_address.len() > 255
-        || handshake.server_address.chars().any(|c| c.is_control())
+        || host_units > max_address_utf16
+        || handshake
+            .server_address
+            .chars()
+            .any(|c| c.is_control() && !(allow_nul_host && c == '\0'))
     {
         return Err("Invalid handshake server address.");
     }
@@ -69,7 +79,7 @@ pub(super) async fn probe_status_ping(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            read_next_frame(&mut stream, &mut buf, 65_536),
+            read_next_frame(&mut stream, &mut buf, FrameLimits::status_clientbound()),
         )
         .await,
         Ok(Ok(Some(pkt))) if pkt.id == StatusResponse::ID
@@ -110,7 +120,7 @@ pub(crate) async fn authenticate_online_client(
 
     let resp_frame = match timeout(
         cfg.handshake_timeout,
-        read_next_frame(client, read_buf, cfg.max_packet_size),
+        read_next_frame(client, read_buf, FrameLimits::login()),
     )
     .await
     {
@@ -127,26 +137,41 @@ pub(crate) async fn authenticate_online_client(
     // `Arc<ProxyKeypair>`, so this clone is a refcount bump, not a deep
     // copy of the private key.
     let (token_result, secret_result) = {
+        // Bound concurrent RSA work and its wall-clock time: a login flood
+        // must not monopolize the blocking pool, and a stalled decrypt must
+        // fail the login at the handshake deadline. The permit is moved into
+        // the blocking task so a timed-out task still counts against the
+        // bound until it actually finishes.
+        let Ok(Ok(permit)) = timeout(
+            cfg.handshake_timeout,
+            std::sync::Arc::clone(&state.rsa_permits).acquire_owned(),
+        )
+        .await
+        else {
+            return Err(login_verify_failed());
+        };
         let keypair_clone = std::sync::Arc::clone(keypair);
         let verify_ciphertext = enc_resp.verify_token.clone();
         let secret_ciphertext = enc_resp.shared_secret.clone();
-        tokio::task::spawn_blocking(move || {
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             (
                 keypair_clone.decrypt(&verify_ciphertext),
                 keypair_clone.decrypt(&secret_ciphertext),
             )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
+        });
+        match timeout(cfg.handshake_timeout, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => (
                 Err(rad_core::error::Error::Crypto(
                     "rsa decrypt task panicked".into(),
                 )),
                 Err(rad_core::error::Error::Crypto(
                     "rsa decrypt task panicked".into(),
                 )),
-            )
-        })
+            ),
+            Err(_) => return Err(login_verify_failed()),
+        }
     };
     // Every decrypt/token failure returns the same generic reason and
     // the token comparison is constant-time: distinct messages would
@@ -162,6 +187,13 @@ pub(crate) async fn authenticate_online_client(
         .map_err(|_| login_verify_failed())?;
 
     client.enable_encryption(&secret);
+    // Frames read into `read_buf` after the EncryptionResponse were already
+    // sent encrypted by the peer but arrived before this side enabled its
+    // cipher: decrypt them in place so they are not double-consumed as
+    // plaintext.
+    if !read_buf.is_empty() {
+        client.decrypt_buffered(read_buf);
+    }
 
     let server_hash = mojang_server_hash("", &secret, &keypair.public_key_der);
     let client_ip = cfg.prevent_client_proxy_connections.then(|| peer_addr.ip());

@@ -62,7 +62,7 @@ pub(super) async fn process_backend_buf(
         if matches!(
             peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size),
             FramePeek::Invalid
-        ) || backend_buf.len().saturating_sub(consumed) > cfg.max_packet_size.saturating_add(5)
+        ) || backend_buf.len().saturating_sub(consumed) > cfg.max_packet_size.saturating_add(3)
         {
             return Err(ProxyExit::BackendClosed { kick_reason: None });
         }
@@ -532,7 +532,7 @@ pub(super) async fn process_backend_buf(
     if matches!(
         peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size),
         FramePeek::Invalid
-    ) || backend_buf.len().saturating_sub(consumed) > cfg.max_packet_size.saturating_add(5)
+    ) || backend_buf.len().saturating_sub(consumed) > cfg.max_packet_size.saturating_add(3)
     {
         return Err(ProxyExit::BackendClosed { kick_reason: None });
     }

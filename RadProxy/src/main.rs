@@ -38,6 +38,41 @@ fn has_check_config_arg() -> bool {
         .any(|arg| arg.to_string_lossy() == "--check-config")
 }
 
+/// Initial accept-error backoff (doubles from here).
+const ACCEPT_BACKOFF_START: std::time::Duration = std::time::Duration::from_millis(50);
+/// Upper bound for accept-error backoff.
+const ACCEPT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Exponential backoff for a failing accept loop: 50 ms, doubling to a 2 s
+/// cap, reset after a successful accept. An fd-exhaustion error loop would
+/// otherwise spin a core at full speed.
+#[derive(Debug, Default)]
+struct AcceptBackoff {
+    failures: u32,
+}
+
+impl AcceptBackoff {
+    /// Records a failure and returns the delay before the next attempt.
+    fn on_error(&mut self) -> std::time::Duration {
+        self.failures = self.failures.saturating_add(1);
+        let factor = 1u32 << (self.failures - 1).min(6);
+        ACCEPT_BACKOFF_START
+            .saturating_mul(factor)
+            .min(ACCEPT_BACKOFF_MAX)
+    }
+
+    /// Whether the latest failure should be logged at `error!` instead of
+    /// `debug!`: only powers of two, so a persistent failure does not flood.
+    fn should_log(&self) -> bool {
+        self.failures.is_power_of_two()
+    }
+
+    /// Resets the sequence after a successful accept.
+    fn on_success(&mut self) {
+        self.failures = 0;
+    }
+}
+
 /// Validates the proxy configuration without binding any listener: loads it
 /// through the normal loader (which creates a default file when none exists
 /// yet) and reports the result. Returns the process exit code.
@@ -516,12 +551,14 @@ fn run_thread_per_core(
                             proxy::resume_adopted_session(sess, sess_state).await;
                         });
                     }
+                    let mut accept_backoff = AcceptBackoff::default();
                     loop {
                         tokio::select! {
                             _ = worker_shutdown.changed() => break,
                             accepted = listener.accept() => {
                                 match accepted {
                                     Ok((stream, peer_addr)) => {
+                                        accept_backoff.on_success();
                                         match Arc::clone(&conn_semaphore).try_acquire_owned() {
                                             Ok(permit) => {
                                                 let state = Arc::clone(&state);
@@ -536,10 +573,13 @@ fn run_thread_per_core(
                                         }
                                     }
                                     Err(err) => {
-                                        error!(worker = idx, %err, "failed to accept connection");
-                                        // Back off: at fd exhaustion a tight
-                                        // accept-error loop burns a core.
-                                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                        let delay = accept_backoff.on_error();
+                                        if accept_backoff.should_log() {
+                                            error!(worker = idx, %err, delay_ms = delay.as_millis() as u64, "failed to accept connection; backing off");
+                                        } else {
+                                            tracing::debug!(worker = idx, %err, delay_ms = delay.as_millis() as u64, "failed to accept connection; backing off");
+                                        }
+                                        tokio::time::sleep(delay).await;
                                     }
                                 }
                             }
@@ -655,12 +695,14 @@ fn run_multi_thread(
         let accept_state = Arc::clone(&state);
         let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(8192));
         let accept_handle = tokio::spawn(async move {
+            let mut accept_backoff = AcceptBackoff::default();
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer_addr)) => {
+                                accept_backoff.on_success();
                                 match Arc::clone(&conn_semaphore).try_acquire_owned() {
                                     Ok(permit) => {
                                         let state = Arc::clone(&accept_state);
@@ -675,8 +717,13 @@ fn run_multi_thread(
                                 }
                             }
                             Err(err) => {
-                                error!(%err, "failed to accept connection");
-                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                let delay = accept_backoff.on_error();
+                                if accept_backoff.should_log() {
+                                    error!(%err, delay_ms = delay.as_millis() as u64, "failed to accept connection; backing off");
+                                } else {
+                                    tracing::debug!(%err, delay_ms = delay.as_millis() as u64, "failed to accept connection; backing off");
+                                }
+                                tokio::time::sleep(delay).await;
                             }
                         }
                     }
@@ -1595,5 +1642,39 @@ mod worker_limit_tests {
         assert_eq!(effective_worker_count(4, Some(64.0), None), 4);
         // No quota -> OS parallelism.
         assert_eq!(effective_worker_count(16, None, None), 16);
+    }
+}
+
+#[cfg(test)]
+mod accept_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn eight_failures_double_from_50ms_to_a_2s_cap() {
+        let mut backoff = AcceptBackoff::default();
+        let waits: Vec<u128> = (0..8).map(|_| backoff.on_error().as_millis()).collect();
+        assert_eq!(waits, vec![50, 100, 200, 400, 800, 1600, 2000, 2000]);
+    }
+
+    #[test]
+    fn only_powers_of_two_are_logged() {
+        let mut backoff = AcceptBackoff::default();
+        let logged: Vec<u32> = (1..=8)
+            .filter(|_| {
+                backoff.on_error();
+                backoff.should_log()
+            })
+            .collect();
+        assert_eq!(logged, vec![1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn success_resets_the_first_wait_to_50ms() {
+        let mut backoff = AcceptBackoff::default();
+        for _ in 0..7 {
+            backoff.on_error();
+        }
+        backoff.on_success();
+        assert_eq!(backoff.on_error().as_millis(), 50);
     }
 }

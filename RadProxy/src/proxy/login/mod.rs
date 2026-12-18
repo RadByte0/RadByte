@@ -48,6 +48,7 @@ pub(super) async fn handle_login(
     mut read_buf: BytesMut,
     peer_addr: SocketAddr,
     handshake: &Handshake,
+    intent: HandshakeIntent,
     mut target_backend: Option<SocketAddr>,
     state: &Arc<ProxyState>,
     cfg: &ProxyConfig,
@@ -56,7 +57,7 @@ pub(super) async fn handle_login(
     read_buf.reserve(4096);
     let login_frame = match timeout(
         cfg.handshake_timeout,
-        read_next_frame(&mut client, &mut read_buf, cfg.max_packet_size),
+        read_next_frame(&mut client, &mut read_buf, FrameLimits::login()),
     )
     .await
     {
@@ -88,7 +89,15 @@ pub(super) async fn handle_login(
         online_players: state.online_players.load(Ordering::Relaxed),
     };
 
-    if let Err(msg) = validate_login_pre_auth(handshake, &login) {
+    if let Err(msg) = validate_login_pre_auth(
+        handshake,
+        &login,
+        handshake_host_limit(cfg, radons.has_handshake_hook()),
+        matches!(
+            cfg.forwarding_mode,
+            ForwardingMode::Legacy | ForwardingMode::BungeeGuard
+        ) || radons.has_handshake_hook(),
+    ) {
         let reason = TextComponent::text(msg).color("red");
         send_login_disconnect(&mut client, &reason, None).await;
         return;
@@ -453,7 +462,20 @@ pub(super) async fn handle_login(
                 let forwarded_handshake =
                     format_forwarded_handshake(handshake, peer_addr, &identity, cfg);
                 let mut initial_out = BytesMut::with_capacity(256);
-                if encode_packet(&forwarded_handshake, &mut initial_out).is_err() {
+                // Preserve the client's intent (transfer stays 3) instead of
+                // collapsing it to a plain login on the backend leg.
+                let forwarded_host_limit = if matches!(
+                    cfg.forwarding_mode,
+                    ForwardingMode::Legacy | ForwardingMode::BungeeGuard
+                ) {
+                    Handshake::MAX_FORWARDED_ADDRESS_LEN
+                } else {
+                    Handshake::MAX_ADDRESS_LEN
+                };
+                if forwarded_handshake
+                    .encode_with_intent(intent, forwarded_host_limit, &mut initial_out)
+                    .is_err()
+                {
                     break;
                 }
                 // Replay the verified identity, never the client-supplied

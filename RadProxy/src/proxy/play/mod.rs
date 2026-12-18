@@ -549,32 +549,21 @@ pub(super) enum FramePeek {
 }
 
 pub(super) fn peek_frame_status(buf: &[u8], max_packet_size: usize) -> FramePeek {
-    if buf.is_empty() {
-        return FramePeek::Incomplete;
-    }
-    let mut peek = buf;
-    let frame_len = match VarInt::decode(&mut peek) {
-        Ok(v) => v.0,
-        Err(_) => {
-            // A Minecraft VarInt is at most 5 bytes; if we already have 5+ bytes or a
-            // byte without continuation bit failed, the length prefix is malformed.
-            let incomplete_varint = buf.len() < 5 && buf.iter().all(|b| (b & 0x80) != 0);
-            return if incomplete_varint {
-                FramePeek::Incomplete
+    // Shared strict prefix validation: the frame length prefix is capped at
+    // three bytes (the wire maximum), zero/negative lengths are rejected, and
+    // the claimed length must fit the play-state limit. This runs purely on
+    // the prefix bytes already buffered, so it stays a cheap bounds check.
+    match rad_core::packet::limits::FrameLimits::play(max_packet_size).check_prefix(buf) {
+        Ok(Some((frame_len, header_len))) => {
+            let frame_end = header_len + frame_len;
+            if buf.len() >= frame_end {
+                FramePeek::Ready(frame_end)
             } else {
-                FramePeek::Invalid
-            };
+                FramePeek::Incomplete
+            }
         }
-    };
-    if frame_len <= 0 || (frame_len as usize) > max_packet_size {
-        return FramePeek::Invalid;
-    }
-    let header_len = buf.len() - peek.len();
-    let frame_end = header_len + frame_len as usize;
-    if buf.len() >= frame_end {
-        FramePeek::Ready(frame_end)
-    } else {
-        FramePeek::Incomplete
+        Ok(None) => FramePeek::Incomplete,
+        Err(_) => FramePeek::Invalid,
     }
 }
 
@@ -664,5 +653,49 @@ mod rate_limiter_tests {
         let mut small = bytes::BytesMut::with_capacity(1024);
         super::compact_buffer(&mut small);
         assert_eq!(small.capacity(), 1024);
+    }
+}
+
+#[cfg(test)]
+mod frame_peek_tests {
+    use super::{FramePeek, peek_frame_status};
+
+    const LIMIT: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn four_byte_length_prefix_is_invalid() {
+        // Non-minimal 4-byte encoding of 1: the wire format caps the
+        // length prefix at three bytes, so this is malformed even though
+        // a generic VarInt decoder would accept it.
+        assert_eq!(
+            peek_frame_status(&[0x81, 0x80, 0x80, 0x00], LIMIT),
+            FramePeek::Invalid
+        );
+        // Three continuation bytes already prove a fourth is required.
+        assert_eq!(
+            peek_frame_status(&[0x80, 0x80, 0x80], LIMIT),
+            FramePeek::Invalid
+        );
+    }
+
+    #[test]
+    fn truncated_prefix_is_incomplete_until_complete() {
+        assert_eq!(peek_frame_status(&[], LIMIT), FramePeek::Incomplete);
+        assert_eq!(peek_frame_status(&[0x80], LIMIT), FramePeek::Incomplete);
+        // Prefix 5, body of 5: incomplete until all six bytes are present.
+        assert_eq!(
+            peek_frame_status(&[0x05, 0, 0], LIMIT),
+            FramePeek::Incomplete
+        );
+        assert_eq!(
+            peek_frame_status(&[0x05, 0, 0, 0, 0, 0], LIMIT),
+            FramePeek::Ready(6)
+        );
+    }
+
+    #[test]
+    fn zero_and_above_limit_lengths_are_invalid() {
+        assert_eq!(peek_frame_status(&[0x00], LIMIT), FramePeek::Invalid);
+        assert_eq!(peek_frame_status(&[0x05], 4), FramePeek::Invalid);
     }
 }

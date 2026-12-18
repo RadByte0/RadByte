@@ -992,7 +992,7 @@ pub(super) async fn run_play(
                 read_raw_frame_with_compression(
                     &mut reader,
                     &mut read_buf,
-                    cfg.max_packet_size,
+                    FrameLimits::play(cfg.max_packet_size),
                     cfg.compression_config(),
                 ),
             ) => match res {

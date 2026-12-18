@@ -1,6 +1,7 @@
 pub(super) use super::play_helpers::{ChunkStreamerHandle, ChunkSyncRequest, is_spawn_protected};
 pub(super) use super::*;
 pub(super) use rad_core::PROTOCOL_VERSION;
+pub(super) use rad_core::codec::DEFAULT_MAX_PACKET_SIZE;
 pub(super) use rad_core::crypto::offline_player_uuid;
 pub(super) use rad_core::forwarding::{ForwardingData, encode_velocity_forwarding};
 pub(super) use rad_core::packet::login::LoginAcknowledged;
