@@ -422,3 +422,113 @@ fn release_hot_swap_continuity_under_2ms() {
         swap_elapsed
     );
 }
+
+#[tokio::test]
+async fn save_player_data_preserves_unknown_root_tags() {
+    use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "radbyte_merge_playerdata_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = test_server_config(ServerForwardingMode::Modern);
+    let state = Arc::new(test_state_with_world_dir(cfg, Some(dir.clone())));
+    let uuid = Uuid::new_v3(&Uuid::NAMESPACE_OID, b"merge_test");
+
+    // Pre-seed a vanilla-shaped .dat containing tags we do not own.
+    let dat_dir = dir.join("players").join("data");
+    std::fs::create_dir_all(&dat_dir).unwrap();
+    let mut root = std::collections::BTreeMap::new();
+    root.insert("Health".to_owned(), NbtTag::Float(20.0));
+    root.insert(
+        "Pos".to_owned(),
+        NbtTag::List(vec![
+            NbtTag::Double(1.0),
+            NbtTag::Double(64.0),
+            NbtTag::Double(2.0),
+        ]),
+    );
+    root.insert(
+        "attributes".to_owned(),
+        NbtTag::Compound(std::collections::BTreeMap::from([(
+            "minecraft:generic.max_health".to_owned(),
+            NbtTag::Double(20.0),
+        )])),
+    );
+    root.insert(
+        "EnderItems".to_owned(),
+        NbtTag::List(vec![NbtTag::Compound(std::collections::BTreeMap::from([
+            (
+                "id".to_owned(),
+                NbtTag::String("minecraft:stone".to_owned()),
+            ),
+        ]))]),
+    );
+    root.insert(
+        "SomeModTag".to_owned(),
+        NbtTag::String("keep-me".to_owned()),
+    );
+    let mut raw = BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(root), &mut raw).unwrap();
+    let mut gz = Vec::new();
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(&mut gz, Compression::fast());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap();
+    }
+    std::fs::write(dat_dir.join(format!("{uuid}.dat")), &gz).unwrap();
+
+    // A normal save must keep the unowned root tags.
+    let data = SavedPlayerData {
+        x: 10.0,
+        y: 70.0,
+        z: -3.0,
+        hp: 17.5,
+        ..Default::default()
+    };
+    state.save_player_data(uuid, &data).await.unwrap();
+
+    let compressed = std::fs::read(dat_dir.join(format!("{uuid}.dat"))).unwrap();
+    use std::io::Read;
+    let mut dec = flate2::read::GzDecoder::new(compressed.as_slice()).take(4 * 1024 * 1024);
+    let mut saved = Vec::new();
+    dec.read_to_end(&mut saved).unwrap();
+    let mut cursor = saved.as_slice();
+    let (_, NbtTag::Compound(saved_root)) = decode_named_nbt(&mut cursor).unwrap() else {
+        panic!("expected compound root");
+    };
+    assert!(
+        matches!(saved_root.get("attributes"), Some(NbtTag::Compound(_))),
+        "attributes preserved"
+    );
+    assert!(
+        matches!(saved_root.get("EnderItems"), Some(NbtTag::List(_))),
+        "ender chest preserved"
+    );
+    assert_eq!(
+        saved_root.get("SomeModTag"),
+        Some(&NbtTag::String("keep-me".to_owned()))
+    );
+    assert_eq!(
+        saved_root.get("Health"),
+        Some(&NbtTag::Float(17.5)),
+        "owned field updated"
+    );
+    assert_eq!(
+        saved_root.get("Pos"),
+        Some(&NbtTag::List(vec![
+            NbtTag::Double(10.0),
+            NbtTag::Double(70.0),
+            NbtTag::Double(-3.0)
+        ])),
+        "owned Pos rewritten"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

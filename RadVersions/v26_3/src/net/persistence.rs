@@ -128,7 +128,64 @@ impl Default for SavedPlayerData {
     }
 }
 
+/// Root keys this server owns in `playerdata/<uuid>.dat`.
+///
+/// Every other root tag (attributes, effects, ender chest, ...) belongs to
+/// systems RadByte does not implement and must survive a save unchanged.
+const OWNED_PLAYER_ROOT_KEYS: &[&str] = &[
+    "DataVersion",
+    "Pos",
+    "Rotation",
+    "Health",
+    "foodLevel",
+    "foodSaturationLevel",
+    "XpLevel",
+    "XpP",
+    "XpTotal",
+    "playerGameType",
+    "SelectedItemSlot",
+    "Dimension",
+    "Inventory",
+    "rad_stats",
+    "SpawnX",
+    "SpawnY",
+    "SpawnZ",
+    "SpawnDimension",
+    "SpawnForced",
+    "rad_bed_spawn",
+    "rad_advancements",
+    "rad_advancement_progress",
+];
+
 impl SavedPlayerData {
+    /// Read-modify-write merge into an existing player record root.
+    ///
+    /// Starts from `existing` (the decoded on-disk record), removes only the
+    /// tags this server owns and writes its own fields over the rest. Every
+    /// unowned root tag - attributes, effects, ender chest, stats JSON is a
+    /// separate record - is kept exactly as stored. Use this instead of
+    /// [`Self::to_nbt`] when saving over an existing player file; `to_nbt`
+    /// stays the fresh-record encoder.
+    #[must_use]
+    pub fn merge_into_nbt(
+        &self,
+        existing: &NbtTag,
+        registries: &crate::registries::Version26_3Registries,
+    ) -> NbtTag {
+        let NbtTag::Compound(mut merged) = existing.clone() else {
+            return self.to_nbt(registries);
+        };
+        // Owned keys are removed first so values this save no longer writes
+        // (bed spawn cleared, advancements emptied) cannot linger.
+        for key in OWNED_PLAYER_ROOT_KEYS {
+            merged.remove(*key);
+        }
+        if let NbtTag::Compound(owned) = self.to_nbt(registries) {
+            merged.extend(owned);
+        }
+        NbtTag::Compound(merged)
+    }
+
     /// Encodes player state into Vanilla-compatible NBT (`playerdata/<uuid>.dat`).
     #[must_use]
     pub fn to_nbt(&self, registries: &crate::registries::Version26_3Registries) -> NbtTag {
@@ -528,4 +585,163 @@ pub(super) fn decode_client_view_distance(payload: &[u8]) -> Option<i32> {
     let _locale = String::decode(&mut slice).ok()?;
     let vd = u8::decode(&mut slice).ok()? as i8;
     Some(i32::from(vd).clamp(2, 32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rad_core::nbt::NbtTag;
+    use std::collections::BTreeMap;
+
+    fn synthetic_registries() -> crate::registries::Version26_3Registries {
+        let provider: std::sync::Arc<dyn rad_core::registry_provider::RegistryProvider> =
+            std::sync::Arc::new(crate::registries::synthetic_26_3_test_provider());
+        crate::registries::Version26_3Registries::from_provider(provider, true)
+            .expect("synthetic registries")
+    }
+
+    fn compound(entries: impl IntoIterator<Item = (&'static str, NbtTag)>) -> NbtTag {
+        NbtTag::Compound(
+            entries
+                .into_iter()
+                .map(|(key, tag)| (key.to_owned(), tag))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+
+    #[test]
+    fn merge_into_nbt_preserves_unowned_player_tags() {
+        let regs = synthetic_registries();
+        let item_id = regs.item_by_name("minecraft:cobblestone").unwrap_or(1);
+        let mut inventory_item = BTreeMap::new();
+        inventory_item.insert("Slot".to_owned(), NbtTag::Byte(0));
+        inventory_item.insert(
+            "id".to_owned(),
+            NbtTag::String("minecraft:cobblestone".to_owned()),
+        );
+        inventory_item.insert("count".to_owned(), NbtTag::Int(1));
+        inventory_item.insert(
+            "unknown_item_field".to_owned(),
+            NbtTag::String("keep".into()),
+        );
+
+        let attributes = NbtTag::List(vec![compound([
+            (
+                "Name",
+                NbtTag::String("minecraft:generic.max_health".into()),
+            ),
+            ("Base", NbtTag::Double(20.0)),
+        ])]);
+        let effects = NbtTag::List(vec![compound([
+            ("id", NbtTag::String("minecraft:speed".into())),
+            ("duration", NbtTag::Int(120)),
+        ])]);
+        let ender_chest = NbtTag::List(vec![NbtTag::Compound(inventory_item.clone())]);
+        let existing = compound([
+            (
+                "Pos",
+                NbtTag::List(vec![
+                    NbtTag::Double(1.0),
+                    NbtTag::Double(2.0),
+                    NbtTag::Double(3.0),
+                ]),
+            ),
+            ("Attributes", attributes.clone()),
+            ("active_effects", effects.clone()),
+            ("EnderChestInventory", ender_chest.clone()),
+            (
+                "Inventory",
+                NbtTag::List(vec![NbtTag::Compound(inventory_item)]),
+            ),
+            ("custom_root", NbtTag::Int(7)),
+            // Values this save no longer writes must be removed.
+            (
+                "rad_advancements",
+                NbtTag::List(vec![NbtTag::String("minecraft:story/root".into())]),
+            ),
+            ("SpawnX", NbtTag::Int(9)),
+        ]);
+
+        let mut data = SavedPlayerData::from_nbt(&existing, &regs).expect("decode known fields");
+        data.x = 42.5;
+        // Owned state that is now empty must not linger in the merged record.
+        data.advancements.clear();
+        data.bed_spawn = None;
+        let merged = data.merge_into_nbt(&existing, &regs);
+        let NbtTag::Compound(root) = &merged else {
+            panic!("merged record must be a compound");
+        };
+
+        assert_eq!(root.get("Attributes"), Some(&attributes));
+        assert_eq!(root.get("active_effects"), Some(&effects));
+        assert_eq!(root.get("EnderChestInventory"), Some(&ender_chest));
+        assert_eq!(root.get("custom_root"), Some(&NbtTag::Int(7)));
+        assert_eq!(
+            root.get("Pos"),
+            Some(&NbtTag::List(vec![
+                NbtTag::Double(42.5),
+                NbtTag::Double(2.0),
+                NbtTag::Double(3.0),
+            ])),
+            "owned tag must be updated"
+        );
+        assert!(!root.contains_key("rad_advancements"));
+        assert!(!root.contains_key("SpawnX"));
+
+        // The merged record still decodes with all owned state intact.
+        let reloaded = SavedPlayerData::from_nbt(&merged, &regs).expect("merged record decodes");
+        assert!((reloaded.x - 42.5).abs() < f64::EPSILON);
+        assert_eq!(reloaded.inventory[36].item_id, item_id);
+    }
+
+    #[test]
+    fn merge_into_nbt_roundtrips_repeated_saves_without_growth() {
+        let regs = synthetic_registries();
+        let mut data = SavedPlayerData {
+            x: 5.0,
+            y: 70.0,
+            z: -2.0,
+            ..Default::default()
+        };
+        let first = data.merge_into_nbt(&NbtTag::Compound(BTreeMap::new()), &regs);
+        data.x = 6.0;
+        let second = data.merge_into_nbt(&first, &regs);
+        let third = data.merge_into_nbt(&second, &regs);
+        assert_eq!(second, third, "idempotent once player state stops changing");
+        let NbtTag::Compound(root) = &third else {
+            panic!("compound");
+        };
+        assert_eq!(
+            root.get("Pos"),
+            Some(&NbtTag::List(vec![
+                NbtTag::Double(6.0),
+                NbtTag::Double(70.0),
+                NbtTag::Double(-2.0),
+            ]))
+        );
+    }
+
+    #[test]
+    fn merge_into_non_compound_falls_back_to_fresh_record() {
+        let regs = synthetic_registries();
+        let data = SavedPlayerData::default();
+        assert_eq!(
+            data.merge_into_nbt(&NbtTag::Int(1), &regs),
+            data.to_nbt(&regs)
+        );
+    }
+
+    #[test]
+    fn stats_and_advancements_stay_separate_json_records() {
+        let stats = PlayerStats {
+            blocks_broken: 3,
+            blocks_placed: 2,
+            mobs_killed: 1,
+        };
+        let json = format_vanilla_player_stats(&stats).expect("format stats");
+        assert_eq!(
+            parse_vanilla_player_stats(&json).expect("parse stats"),
+            stats
+        );
+    }
 }

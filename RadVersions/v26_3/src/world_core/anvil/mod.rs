@@ -1760,7 +1760,14 @@ impl ChunkColumn {
                 "Anvil import dropped unmapped block-state properties (reported, not silent)"
             );
         }
-        let vanilla_light = if has_vanilla_light && light_on != Some(false) {
+        // Stored light is trusted only when the chunk is marked lit and full:
+        // `isLightOn` must be true and `Status` must be `minecraft:full`.
+        // Anything else (unset/0 marker, partial status) means the arrays are
+        // placeholders or stale, so the chunk is relit on first load and saved
+        // lit afterwards. A lit full chunk keeps its stored light untouched.
+        let light_is_trustworthy =
+            light_on == Some(true) && status.as_deref() == Some("minecraft:full");
+        let vanilla_light = if has_vanilla_light && light_is_trustworthy {
             Some(Box::new(VanillaChunkLight {
                 sky_sections: vanilla_sky,
                 block_sections: vanilla_block,

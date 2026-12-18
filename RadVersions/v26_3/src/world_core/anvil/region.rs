@@ -27,6 +27,191 @@ pub fn detect_storage_format(raw: &[u8]) -> StorageFormat {
     }
 }
 
+/// Compression id stored in the low 7 bits of an Anvil record's compression byte.
+const COMPRESSION_GZIP: u8 = 1;
+/// zlib/DEFLATE compression id (the only format RadByte writes).
+const COMPRESSION_ZLIB: u8 = 2;
+/// Uncompressed payload.
+const COMPRESSION_NONE: u8 = 3;
+/// LZ4 block compression.
+const COMPRESSION_LZ4: u8 = 4;
+/// High bit of the compression byte: the payload lives in an external
+/// `c.<x>.<z>.mcc` file next to the region file instead of inside it.
+const EXTERNAL_CHUNK_FLAG: u8 = 0x80;
+/// Upper bound on a record decoded by the region layer (gzip/LZ4/uncompressed)
+/// before it is re-normalized to zlib.
+const MAX_NORMALIZED_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Re-compresses `bytes` as zlib so every read path keeps returning the single
+/// payload format its callers decompress.
+fn zlib_compress(bytes: &[u8]) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(bytes)
+        .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+    encoder
+        .finish()
+        .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)
+}
+
+/// Decodes a raw LZ4 block (Anvil's LZ4 compression id stores block format).
+///
+/// Standard LZ4 block format: sequences of a token (literal length in the high
+/// nibble, match length minus 4 in the low nibble, 15 meaning "extended"),
+/// literal bytes, a 2-byte little-endian match offset and an overlapping match
+/// copy. The final sequence carries literals only. Returns `None` for
+/// malformed input or when the output exceeds `max_output`.
+fn decode_lz4_block(input: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    const MIN_MATCH: usize = 4;
+    let mut out: Vec<u8> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let token = *input.get(cursor)?;
+        cursor += 1;
+        let mut literal_len = usize::from(token >> 4);
+        if literal_len == 15 {
+            loop {
+                let extra = *input.get(cursor)?;
+                cursor += 1;
+                literal_len = literal_len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let literals_end = cursor.checked_add(literal_len)?;
+        if out.len().saturating_add(literal_len) > max_output {
+            return None;
+        }
+        out.extend_from_slice(input.get(cursor..literals_end)?);
+        cursor = literals_end;
+        if cursor == input.len() {
+            return Some(out);
+        }
+        let offset = usize::from(u16::from_le_bytes([
+            *input.get(cursor)?,
+            *input.get(cursor + 1)?,
+        ]));
+        cursor += 2;
+        if offset == 0 || offset > out.len() {
+            return None;
+        }
+        let mut match_len = usize::from(token & 0x0F) + MIN_MATCH;
+        if token & 0x0F == 15 {
+            loop {
+                let extra = *input.get(cursor)?;
+                cursor += 1;
+                match_len = match_len.checked_add(usize::from(extra))?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        // Bound the match before copying: a malformed block can declare a
+        // match far larger than `max_output`, and growing the vector first
+        // would allocate it all before the post-copy check rejects it.
+        if out.len().saturating_add(match_len) > max_output {
+            return None;
+        }
+        let match_start = out.len() - offset;
+        for step in 0..match_len {
+            let byte = out[match_start + step];
+            out.push(byte);
+        }
+    }
+    Some(out)
+}
+
+/// Normalizes a stored record payload to zlib.
+///
+/// The read API returns a single zlib-compressed payload because its callers
+/// (world load, entity load) feed it straight into a `ZlibDecoder`. Records
+/// stored as gzip, uncompressed or LZ4 are decoded here and re-compressed to
+/// zlib; zlib records are returned untouched. An unknown compression id is a
+/// corrupt record, never a silent drop.
+fn normalize_record_payload(
+    compression: u8,
+    payload: Vec<u8>,
+) -> std::result::Result<Vec<u8>, AnvilDecodeError> {
+    match compression {
+        COMPRESSION_ZLIB => Ok(payload),
+        COMPRESSION_NONE => zlib_compress(&payload),
+        COMPRESSION_GZIP => {
+            let mut raw = Vec::new();
+            flate2::read::GzDecoder::new(payload.as_slice())
+                .take(MAX_NORMALIZED_RECORD_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+            if raw.len() > MAX_NORMALIZED_RECORD_BYTES {
+                return Err(AnvilDecodeError::ForeignOrCorrupt);
+            }
+            zlib_compress(&raw)
+        }
+        COMPRESSION_LZ4 => {
+            let raw = decode_lz4_block(&payload, MAX_NORMALIZED_RECORD_BYTES)
+                .ok_or(AnvilDecodeError::ForeignOrCorrupt)?;
+            zlib_compress(&raw)
+        }
+        _ => Err(AnvilDecodeError::ForeignOrCorrupt),
+    }
+}
+
+/// 64-bit FNV-1a content hash used to name quarantined records.
+///
+/// Implemented locally (rather than via `DefaultHasher`) so the name is stable
+/// across runs and toolchains, which is what makes repeated loads of the same
+/// corrupt record deduplicate to one stored copy.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Test-only fault injection seam for the crash-safety ordering tests.
+#[cfg(test)]
+mod fault_injection {
+    use std::cell::Cell;
+    thread_local! {
+        static AFTER_PAYLOAD_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Arms a fault for the next batch write on this thread: the write
+    /// returns an error right after the payload sync, i.e. before the header
+    /// entries are committed, exactly like a writer killed at that point.
+    pub(super) fn arm_after_payload_sync() {
+        AFTER_PAYLOAD_SYNC.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn take_after_payload_sync() -> bool {
+        AFTER_PAYLOAD_SYNC.with(|flag| flag.replace(false))
+    }
+}
+
+/// Test-only counter of successful directory-sync attempts (R10).
+///
+/// `File::open` on a directory fails on Windows, so this only ever increments
+/// where the platform exposes directory handles (Unix) - exactly the platform
+/// limit [`AnvilRegion::sync_dir_best_effort`] documents.
+#[cfg(test)]
+mod dir_sync_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIR_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record() {
+        DIR_SYNCS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Only the Unix-gated directory-sync test reads the counter.
+    #[cfg(unix)]
+    pub(super) fn count() -> usize {
+        DIR_SYNCS.load(Ordering::Relaxed)
+    }
+}
+
 /// Full vanilla Anvil NBT chunk import preserving metadata, block entities, and biomes.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -361,6 +546,11 @@ struct CachedHeader {
     len: u64,
     modified: std::time::SystemTime,
     header: [u8; HEADER_BYTES],
+    /// Location-table validation for `header` at `len`, computed once when
+    /// the entry is inserted. Recomputing it on every single-record read
+    /// would repeat the `O(n log n)` overlap scan of the whole 4 KiB table
+    /// for every chunk fetched.
+    issues: std::sync::Arc<[(usize, HeaderIssue)]>,
 }
 
 fn header_cache() -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, CachedHeader>> {
@@ -434,15 +624,137 @@ fn region_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
         .clone()
 }
 
+/// One present location-table entry: header byte index, start sector, sector count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeaderEntry {
+    index: usize,
+    offset: u32,
+    sectors: u32,
+}
+
+impl HeaderEntry {
+    /// Half-open sector range `[start, end)` referenced by this entry.
+    fn range(self) -> (u64, u64) {
+        (
+            u64::from(self.offset),
+            u64::from(self.offset) + u64::from(self.sectors),
+        )
+    }
+}
+
+/// Why a location-table entry cannot be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderIssue {
+    /// Start sector below 2 (inside the 8 KiB header).
+    OffsetBelowTwo,
+    /// Non-zero offset with a zero sector count.
+    ZeroSectorCount,
+    /// Range starts at or past EOF.
+    BeyondEof,
+    /// Range intersects another entry's range.
+    Overlap,
+}
+
+/// Present location-table entries (offset or sector count non-zero).
+fn header_entries(header: &[u8; HEADER_BYTES]) -> Vec<HeaderEntry> {
+    let mut entries = Vec::new();
+    for index in (0..HEADER_BYTES / 2).step_by(4) {
+        let offset = (u32::from(header[index]) << 16)
+            | (u32::from(header[index + 1]) << 8)
+            | u32::from(header[index + 2]);
+        let sectors = u32::from(header[index + 3]);
+        if offset == 0 && sectors == 0 {
+            continue;
+        }
+        entries.push(HeaderEntry {
+            index,
+            offset,
+            sectors,
+        });
+    }
+    entries
+}
+
+/// Validates the location table against the file length.
+///
+/// An entry is corrupt when it starts below sector 2, has a zero sector count,
+/// starts at or past EOF, or overlaps any other entry. Overlapping entries are
+/// the dangerous case: a naive writer could reuse sectors that another entry
+/// still reads.
+fn header_issues(header: &[u8; HEADER_BYTES], file_len: u64) -> Vec<(usize, HeaderIssue)> {
+    let entries = header_entries(header);
+    let mut issues = Vec::new();
+    for entry in &entries {
+        if entry.offset < 2 {
+            issues.push((entry.index, HeaderIssue::OffsetBelowTwo));
+        }
+        if entry.sectors == 0 {
+            issues.push((entry.index, HeaderIssue::ZeroSectorCount));
+            continue;
+        }
+        let (start, _end) = entry.range();
+        // The record must at least begin inside the file; a payload that runs
+        // past EOF is judged by the read path, which tolerates a short final
+        // sector but rejects one missing a whole sector.
+        if start * SECTOR_BYTES as u64 >= file_len {
+            issues.push((entry.index, HeaderIssue::BeyondEof));
+        }
+    }
+    // Overlap detection in `O(n log n)` (a malicious header can fill all 4096
+    // entries): an entry overlaps an earlier one iff the maximum end before it
+    // exceeds its start, and a later one iff the minimum later start is below
+    // its end.
+    let mut ranges: Vec<(u64, u64, usize)> = entries
+        .iter()
+        .filter(|entry| entry.sectors > 0)
+        .map(|entry| {
+            let (start, end) = entry.range();
+            (start, end, entry.index)
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut overlapping = vec![false; ranges.len()];
+    let mut prefix_max_end = 0u64;
+    for (position, &(start, end, _)) in ranges.iter().enumerate() {
+        if position > 0 && prefix_max_end > start {
+            overlapping[position] = true;
+        }
+        prefix_max_end = prefix_max_end.max(end);
+    }
+    let mut suffix_min_start = u64::MAX;
+    for position in (0..ranges.len()).rev() {
+        let (start, end, _) = ranges[position];
+        if position + 1 < ranges.len() && suffix_min_start < end {
+            overlapping[position] = true;
+        }
+        suffix_min_start = suffix_min_start.min(start);
+    }
+    for (&is_overlapping, &(_, _, index)) in overlapping.iter().zip(&ranges) {
+        if is_overlapping {
+            issues.push((index, HeaderIssue::Overlap));
+        }
+    }
+    issues
+}
+
+/// A validated region header: the 8 KiB location table, its issue list, and
+/// the file length both were checked against.
+struct RegionHeaderView {
+    header: [u8; HEADER_BYTES],
+    issues: std::sync::Arc<[(usize, HeaderIssue)]>,
+    file_len: u64,
+}
+
 /// Anvil `.mca` region file helper.
 pub struct AnvilRegion;
 
 impl AnvilRegion {
-    /// Returns the 8 KiB region header for an already-open file, serving a
-    /// metadata-validated cached copy when `(len, modified)` still match
-    /// and reading the header (then caching it) otherwise. Returns `None`
-    /// when the header cannot be read (short/corrupt file), matching the
-    /// previous unconditional `read_exact` behaviour at both call sites.
+    /// Returns the 8 KiB region header for an already-open file together
+    /// with its location-table validation, serving a metadata-validated
+    /// cached copy when `(len, modified)` still match and reading the header
+    /// (then caching it) otherwise. Returns `None` when the header cannot be
+    /// read (short/corrupt file), matching the previous unconditional
+    /// `read_exact` behaviour at both call sites.
     ///
     /// On a cache miss the header read and cache insertion happen under
     /// the per-region lock (the same lock writers hold), so a concurrent
@@ -456,7 +768,7 @@ impl AnvilRegion {
     /// self-deadlock. Writers of *other* processes are not excluded by
     /// this lock; the post-read metadata re-check below only narrows
     /// that residual race.
-    fn read_header_cached(file: &mut File, path: &Path) -> Option<[u8; HEADER_BYTES]> {
+    fn read_header_cached(file: &mut File, path: &Path) -> Option<RegionHeaderView> {
         let metadata = file.metadata().ok();
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         if let (Some(meta), Some(modified_time)) = (metadata.as_ref(), modified) {
@@ -467,7 +779,11 @@ impl AnvilRegion {
                 && hit.len == meta.len()
                 && hit.modified == modified_time
             {
-                return Some(hit.header);
+                return Some(RegionHeaderView {
+                    header: hit.header,
+                    issues: std::sync::Arc::clone(&hit.issues),
+                    file_len: hit.len,
+                });
             }
         }
         // Cache miss: serialize with same-process writers for the
@@ -487,12 +803,21 @@ impl AnvilRegion {
                 && hit.len == meta.len()
                 && hit.modified == modified_time
             {
-                return Some(hit.header);
+                return Some(RegionHeaderView {
+                    header: hit.header,
+                    issues: std::sync::Arc::clone(&hit.issues),
+                    file_len: hit.len,
+                });
             }
         }
         let mut header = [0u8; HEADER_BYTES];
         file.seek(SeekFrom::Start(0)).ok()?;
         file.read_exact(&mut header).ok()?;
+        // Validate against the length observed after the read; a racing
+        // external writer can still change the file, exactly as before.
+        let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let issues: std::sync::Arc<[(usize, HeaderIssue)]> =
+            header_issues(&header, file_len).into();
         // Cache the header only if the file metadata is unchanged since
         // the read: an external writer racing this read must not leave
         // a header cached under pre-write `(len, modified)`.
@@ -523,10 +848,15 @@ impl AnvilRegion {
                     len: meta.len(),
                     modified: modified_time,
                     header,
+                    issues: std::sync::Arc::clone(&issues),
                 },
             );
         }
-        Some(header)
+        Some(RegionHeaderView {
+            header,
+            issues,
+            file_len,
+        })
     }
 
     fn region_path_in(world_dir: &Path, subdir: &str, chunk_x: i32, chunk_z: i32) -> PathBuf {
@@ -557,6 +887,11 @@ impl AnvilRegion {
     }
 
     /// Reads raw compressed chunk payload from `<world_dir>/<subdir>/*.mca`.
+    ///
+    /// Supports external (`.mcc`) records and every known compression id; the
+    /// returned payload is always zlib so callers keep one decompression path.
+    /// Unreadable records are quarantined and reported as
+    /// [`AnvilDecodeError::ForeignOrCorrupt`].
     pub fn read_subdir_chunk_payload_checked(
         world_dir: &Path,
         subdir: &str,
@@ -569,92 +904,328 @@ impl AnvilRegion {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(AnvilDecodeError::ForeignOrCorrupt),
         };
-        let Some(header) = Self::read_header_cached(&mut file, &path) else {
+        let Some(RegionHeaderView {
+            header,
+            issues,
+            file_len,
+        }) = Self::read_header_cached(&mut file, &path)
+        else {
             return Err(AnvilDecodeError::ForeignOrCorrupt);
         };
 
         let idx = Self::header_index(chunk_x, chunk_z);
-        let offset_sectors = ((u32::from(header[idx]) << 16)
+        let offset_sectors = (u32::from(header[idx]) << 16)
             | (u32::from(header[idx + 1]) << 8)
-            | u32::from(header[idx + 2])) as u64;
-        let sector_count = header[idx + 3];
+            | u32::from(header[idx + 2]);
+        let sector_count = u32::from(header[idx + 3]);
         if offset_sectors == 0 && sector_count == 0 {
             return Ok(None);
         }
-        if offset_sectors < 2 || sector_count == 0 {
+        if issues.iter().any(|&(index, _)| index == idx) {
+            Self::quarantine_record(
+                &path,
+                subdir,
+                chunk_x,
+                chunk_z,
+                offset_sectors,
+                sector_count,
+            );
             return Err(AnvilDecodeError::ForeignOrCorrupt);
         }
-
-        if file
-            .seek(SeekFrom::Start(offset_sectors * SECTOR_BYTES as u64))
-            .is_err()
+        let record = Self::read_region_record(
+            &mut file,
+            file_len,
+            &path,
+            chunk_x,
+            chunk_z,
+            offset_sectors,
+            sector_count,
+        );
+        match record
+            .and_then(|(compression, payload)| normalize_record_payload(compression, payload))
         {
+            Ok(payload) => Ok(Some(payload)),
+            Err(error) => {
+                Self::quarantine_record(
+                    &path,
+                    subdir,
+                    chunk_x,
+                    chunk_z,
+                    offset_sectors,
+                    sector_count,
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads the 5-byte record prefix, tolerating a file that ends inside its
+    /// final sector by zero-filling the missing tail.
+    fn read_short_tolerant(
+        file: &mut File,
+        buf: &mut [u8],
+    ) -> std::result::Result<(), AnvilDecodeError> {
+        let want = buf.len();
+        let mut got = 0usize;
+        while got < want {
+            match file.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(read) => got += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(AnvilDecodeError::ForeignOrCorrupt),
+            }
+        }
+        let missing = want - got;
+        if missing == 0 {
+            return Ok(());
+        }
+        // Only a short final sector is tolerated; a full missing sector is a
+        // truncated file and stays an error.
+        if missing >= SECTOR_BYTES {
             return Err(AnvilDecodeError::ForeignOrCorrupt);
         }
+        buf[got..].fill(0);
+        Ok(())
+    }
+
+    /// Reads one stored record (in-region or external `.mcc`), returning its
+    /// compression id (external flag stripped) and raw payload bytes.
+    fn read_region_record(
+        file: &mut File,
+        file_len: u64,
+        region_path: &Path,
+        chunk_x: i32,
+        chunk_z: i32,
+        offset_sectors: u32,
+        sector_count: u32,
+    ) -> std::result::Result<(u8, Vec<u8>), AnvilDecodeError> {
+        let start = u64::from(offset_sectors) * SECTOR_BYTES as u64;
+        if start >= file_len {
+            return Err(AnvilDecodeError::ForeignOrCorrupt);
+        }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
         let mut len_buf = [0u8; 5];
-        if file.read_exact(&mut len_buf).is_err() {
-            return Err(AnvilDecodeError::ForeignOrCorrupt);
-        }
-        let declared_len =
-            u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+        Self::read_short_tolerant(file, &mut len_buf)?;
+        let declared_len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
         if declared_len == 0 {
             return Err(AnvilDecodeError::ForeignOrCorrupt);
         }
-        let payload_len = declared_len - 1;
-        let compression_type = len_buf[4];
-        if compression_type != 2 || payload_len + 5 > usize::from(sector_count) * SECTOR_BYTES {
+        let compression_byte = len_buf[4];
+        let compression = compression_byte & !EXTERNAL_CHUNK_FLAG;
+        if compression_byte & EXTERNAL_CHUNK_FLAG != 0 {
+            let mcc_path = region_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("c.{chunk_x}.{chunk_z}.mcc"));
+            let raw = std::fs::read(&mcc_path).map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+            if raw.len() > MAX_NORMALIZED_RECORD_BYTES {
+                return Err(AnvilDecodeError::ForeignOrCorrupt);
+            }
+            return Ok((compression, raw));
+        }
+        let payload_len = declared_len as usize - 1;
+        if payload_len + 5 > sector_count as usize * SECTOR_BYTES {
             return Err(AnvilDecodeError::ForeignOrCorrupt);
         }
+        let available = file_len.saturating_sub(start + 5);
         let mut payload = vec![0u8; payload_len];
-        if file.read_exact(&mut payload).is_err() {
-            return Err(AnvilDecodeError::ForeignOrCorrupt);
+        if available < payload_len as u64 {
+            // Short final sector: read what exists, zero-fill the rest, but
+            // only when the missing tail fits inside that last sector.
+            if payload_len as u64 - available >= SECTOR_BYTES as u64 {
+                return Err(AnvilDecodeError::ForeignOrCorrupt);
+            }
+            let short = usize::try_from(available).unwrap_or(payload_len);
+            if short > 0 {
+                file.read_exact(&mut payload[..short])
+                    .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
+            }
+            payload[short..].fill(0);
+        } else {
+            file.read_exact(&mut payload)
+                .map_err(|_| AnvilDecodeError::ForeignOrCorrupt)?;
         }
-        Ok(Some(payload))
+        Ok((compression, payload))
     }
 
-    /// Reads all valid zlib-compressed chunk payloads from a single `.mca` file in one pass.
+    /// Stores one quarantined blob under `dir`, named `stem_<content hash>.bin`.
+    ///
+    /// Deduplicated by content hash, so loading the same corrupt record twice
+    /// stores exactly one copy. Best effort: failures are logged, never fatal.
+    fn quarantine_blob(dir: &Path, stem: &str, bytes: &[u8]) {
+        let suffix = format!("_{:016x}.bin", content_hash(bytes));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(&suffix) {
+                    return;
+                }
+            }
+        }
+        let target = dir.join(format!("{stem}{suffix}"));
+        match std::fs::write(&target, bytes) {
+            Ok(()) => {
+                tracing::warn!(path = %target.display(), "quarantined unreadable region record");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to quarantine unreadable region record");
+            }
+        }
+    }
+
+    /// Copies the raw sectors of an unreadable record to `<world_dir>/unreadable/`.
+    ///
+    /// For an external record the region file only holds a stub; the real
+    /// payload lives in `c.<x>.<z>.mcc`, so that file is quarantined too
+    /// (under a distinct `_external` name) or the saved stub would be
+    /// useless. Deduplicated by content hash; best effort by design: a
+    /// failed quarantine must never turn a corrupt chunk into a failure for
+    /// the rest of the world.
+    fn quarantine_record(
+        region_path: &Path,
+        subdir: &str,
+        chunk_x: i32,
+        chunk_z: i32,
+        offset_sectors: u32,
+        sector_count: u32,
+    ) {
+        let Some(world_dir) = region_path.parent().and_then(Path::parent) else {
+            return;
+        };
+        let Ok(mut file) = File::open(region_path) else {
+            return;
+        };
+        let Ok(file_len) = file.metadata().map(|meta| meta.len()) else {
+            return;
+        };
+        let start = u64::from(offset_sectors) * SECTOR_BYTES as u64;
+        let end = (u64::from(offset_sectors) + u64::from(sector_count)) * SECTOR_BYTES as u64;
+        let end = end.min(file_len);
+        // Entries below the header have no record bytes of their own; the
+        // header itself is left untouched.
+        if sector_count == 0 || start < HEADER_BYTES as u64 || start >= end {
+            return;
+        }
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut raw = Vec::new();
+        if file.take(end - start).read_to_end(&mut raw).is_err() {
+            return;
+        }
+        let dir = world_dir.join("unreadable");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let rx = chunk_x.div_euclid(32);
+        let rz = chunk_z.div_euclid(32);
+        let stem = format!("{subdir}_r.{rx}.{rz}_c.{chunk_x}.{chunk_z}");
+        Self::quarantine_blob(&dir, &stem, &raw);
+        // The 5-byte record prefix carries the external bit; when set the
+        // payload is the `.mcc` file next to the region file.
+        if raw.len() >= 5 && raw[4] & EXTERNAL_CHUNK_FLAG != 0 {
+            let mcc_path = region_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("c.{chunk_x}.{chunk_z}.mcc"));
+            match std::fs::read(&mcc_path) {
+                Ok(payload) => {
+                    Self::quarantine_blob(&dir, &format!("{stem}_external"), &payload);
+                }
+                Err(error) => {
+                    tracing::warn!(path = %mcc_path.display(), %error, "external chunk payload unreadable while quarantining");
+                }
+            }
+        }
+    }
+
+    /// Reads all valid chunk payloads from a single `.mca` file in one pass.
+    ///
+    /// External records and all known compression ids are normalized to zlib;
+    /// corrupt entries (invalid location table, bad record) are quarantined
+    /// under `unreadable/` and skipped, exactly like the single-record path.
     pub fn read_all_payloads_from_file(path: &Path) -> Vec<Vec<u8>> {
         let Ok(mut file) = File::open(path) else {
             return Vec::new();
         };
-        let Some(header) = Self::read_header_cached(&mut file, path) else {
+        let Some(RegionHeaderView {
+            header,
+            issues,
+            file_len,
+        }) = Self::read_header_cached(&mut file, path)
+        else {
             return Vec::new();
         };
+        let corrupt: std::collections::BTreeSet<usize> =
+            issues.iter().map(|&(index, _)| index).collect();
+        let (region_x, region_z) = Self::region_coords_from_path(path).unwrap_or((0, 0));
+        let subdir = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("region");
         let mut out = Vec::new();
-        for idx in (0..4096).step_by(4) {
-            let offset_sectors = ((u32::from(header[idx]) << 16)
+        for idx in (0..HEADER_BYTES / 2).step_by(4) {
+            let offset_sectors = (u32::from(header[idx]) << 16)
                 | (u32::from(header[idx + 1]) << 8)
-                | u32::from(header[idx + 2])) as u64;
-            let sector_count = header[idx + 3];
+                | u32::from(header[idx + 2]);
+            let sector_count = u32::from(header[idx + 3]);
+            let local_x = ((idx / 4) % 32) as i32;
+            let local_z = ((idx / 4) / 32) as i32;
+            let chunk_x = region_x * 32 + local_x;
+            let chunk_z = region_z * 32 + local_z;
+            if corrupt.contains(&idx) {
+                // Same treatment as a single-record read of this entry: the
+                // raw bytes are set aside before the record is dropped.
+                tracing::warn!(
+                    chunk_x,
+                    chunk_z,
+                    "skipping corrupt region record during full scan"
+                );
+                Self::quarantine_record(
+                    path,
+                    subdir,
+                    chunk_x,
+                    chunk_z,
+                    offset_sectors,
+                    sector_count,
+                );
+                continue;
+            }
             if offset_sectors < 2 || sector_count == 0 {
                 continue;
             }
-            if file
-                .seek(SeekFrom::Start(offset_sectors * SECTOR_BYTES as u64))
-                .is_err()
+            match Self::read_region_record(
+                &mut file,
+                file_len,
+                path,
+                chunk_x,
+                chunk_z,
+                offset_sectors,
+                sector_count,
+            )
+            .and_then(|(compression, payload)| normalize_record_payload(compression, payload))
             {
-                continue;
-            }
-            let mut len_buf = [0u8; 5];
-            if file.read_exact(&mut len_buf).is_err() {
-                continue;
-            }
-            let declared_len =
-                u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
-            if declared_len == 0 {
-                continue;
-            }
-            let payload_len = declared_len - 1;
-            let compression_type = len_buf[4];
-            if compression_type != 2 || payload_len + 5 > usize::from(sector_count) * SECTOR_BYTES {
-                continue;
-            }
-            let mut payload = vec![0u8; payload_len];
-            if file.read_exact(&mut payload).is_ok() {
-                out.push(payload);
+                Ok(normalized) => out.push(normalized),
+                Err(_) => Self::quarantine_record(
+                    path,
+                    subdir,
+                    chunk_x,
+                    chunk_z,
+                    offset_sectors,
+                    sector_count,
+                ),
             }
         }
         out
+    }
+
+    /// Region coordinates parsed from an `r.<x>.<z>.mca` file name.
+    fn region_coords_from_path(path: &Path) -> Option<(i32, i32)> {
+        let stem = path.file_stem()?.to_str()?;
+        let rest = stem.strip_prefix("r.")?;
+        let (x, z) = rest.split_once('.')?;
+        Some((x.parse().ok()?, z.parse().ok()?))
     }
 
     /// Reads raw compressed chunk payload from `.mca` (returns `None` if absent).
@@ -703,8 +1274,40 @@ impl AnvilRegion {
     /// filesystems without directory-sync support do not break saves.
     fn sync_dir_best_effort(dir: &Path) {
         if let Ok(dir) = File::open(dir) {
+            #[cfg(test)]
+            dir_sync_probe::record();
             let _ = dir.sync_all();
         }
+    }
+
+    /// Writes an external chunk payload to a synced temporary sibling.
+    ///
+    /// The caller publishes it with [`Self::commit_external_payload`] either
+    /// before the header commit (when no external payload exists yet, so
+    /// nothing readable can be replaced) or after it (when the old payload is
+    /// still the version the on-disk header points at, and must stay readable
+    /// until the new header is durable). Returns the temporary path.
+    fn write_external_payload_tmp(path: &Path, payload: &[u8]) -> std::io::Result<PathBuf> {
+        let tmp = path.with_extension("mcc.tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+
+    /// Renames a synced temporary external payload over its final name and
+    /// makes the directory entry durable (best effort, see
+    /// [`Self::sync_dir_best_effort`]).
+    fn commit_external_payload(tmp: &Path, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(tmp, path)?;
+        if let Some(parent) = path.parent() {
+            Self::sync_dir_best_effort(parent);
+        }
+        Ok(())
     }
 
     /// First sector of a run of `needed` sectors within `[2, limit_end)` not
@@ -737,6 +1340,16 @@ impl AnvilRegion {
     /// Writes a batch of zlib-compressed chunk payloads into `<world_dir>/<subdir>/r.<rx>.<rz>.mca`,
     /// grouping by region file so each `.mca` file and its 8 KiB header are opened once per batch.
     ///
+    /// Payloads that do not fit in 255 sectors are stored externally in
+    /// `c.<x>.<z>.mcc` (Anvil external chunk format): the external payload is
+    /// written to a synced temporary sibling, then a one-sector stub with the
+    /// external bit set in its compression byte is committed in the region
+    /// file. When an older external payload exists, the on-disk header still
+    /// points at it until that commit, so the temporary is renamed over it
+    /// only afterwards; a fresh external file is published before the commit
+    /// because nothing readable can be replaced. A stale external file is
+    /// deleted only after the header no longer points at it.
+    ///
     /// Crash-durability ordering per region file (no on-disk format change;
     /// the file stays a standard Anvil `.mca` that other readers can read):
     /// replacement payloads are written only to sectors the on-disk header
@@ -745,16 +1358,15 @@ impl AnvilRegion {
     /// live chunk's sectors (including the rewritten chunk's own old ones,
     /// which stay referenced until the header commits). Then `sync_all()`
     /// makes payloads and any file extension durable, then only the changed
-    /// 4-byte location entries are written (the timestamp half and all other
-    /// entries are left untouched), then a second `sync_all()` makes the
-    /// header update durable. Finally, if the highest referenced sector now
-    /// ends before EOF, the unreferenced tail is truncated and synced
-    /// again; interior holes are left in place (standard readers ignore
-    /// unreferenced sectors) and become reusable by later batches. That is
-    /// two or three storage flushes per region file per batch call (grouped
-    /// by region, not per chunk); the flush latency is the accepted cost of
-    /// crash safety. New files/subdirectories additionally get the
-    /// best-effort directory sync described on `sync_dir_best_effort`.
+    /// 4-byte location entries (and their timestamp entries) are written, then
+    /// a second `sync_all()` makes the header update durable. Finally, if the
+    /// highest referenced sector now ends before EOF, the unreferenced tail is
+    /// truncated and synced again; interior holes are left in place (standard
+    /// readers ignore unreferenced sectors) and become reusable by later
+    /// batches. That is two or three storage flushes per region file per batch
+    /// call (grouped by region, not per chunk); the flush latency is the
+    /// accepted cost of crash safety. New files/subdirectories additionally
+    /// get the best-effort directory sync described on `sync_dir_best_effort`.
     ///
     /// This is *not* full transactionality:
     /// - Power loss during the payload write leaves the old header entry
@@ -764,8 +1376,8 @@ impl AnvilRegion {
     ///   layer; a torn write (or torn underlying filesystem block) can in
     ///   the worst case corrupt that chunk's entry. Entries of chunks not
     ///   in this batch cannot be affected: they are never rewritten.
-    ///   Stale timestamps for rewritten chunks are harmless — readers
-    ///   locate chunks from the location table only.
+    ///   Timestamps are informational only; readers locate chunks from the
+    ///   location table.
     /// - A batch spanning several region files commits file by file (each
     ///   file fully synced before the next); there is no cross-file journal.
     ///
@@ -874,10 +1486,47 @@ impl AnvilRegion {
                     "Anvil region offset too large",
                 )
             })?;
-            let mut changed_indices: Vec<usize> = Vec::new();
+            let mut changed_records: Vec<(usize, i32, i32, bool)> = Vec::new();
+            // External payloads staged in a synced temp file because an old
+            // payload is still the readable version under the on-disk header:
+            // they are renamed into place only after the header commit.
+            let mut deferred_external: std::collections::BTreeMap<(i32, i32), PathBuf> =
+                std::collections::BTreeMap::new();
 
             for (chunk_x, chunk_z, zlib_payload) in region_chunks {
-                let total_chunk_bytes = 5 + zlib_payload.len();
+                let fits_inline =
+                    (5 + zlib_payload.len()).div_ceil(SECTOR_BYTES).max(1) <= usize::from(u8::MAX);
+                // Oversized records go to an external `.mcc` file (synced
+                // before the header commit); the region file keeps a
+                // one-sector stub whose compression byte carries the external
+                // bit.
+                let (declared_len, compression_byte, stored_payload): (u32, u8, &[u8]) =
+                    if fits_inline {
+                        (
+                            (1 + zlib_payload.len()) as u32,
+                            COMPRESSION_ZLIB,
+                            zlib_payload,
+                        )
+                    } else {
+                        let mcc_path = path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(format!("c.{chunk_x}.{chunk_z}.mcc"));
+                        let tmp = Self::write_external_payload_tmp(&mcc_path, zlib_payload)?;
+                        if mcc_path.exists() {
+                            // A crash before the header commit must leave the
+                            // OLD external payload readable: the on-disk
+                            // header still points at it. Stage the new one
+                            // and publish it only after the commit below.
+                            deferred_external.insert((chunk_x, chunk_z), tmp);
+                        } else {
+                            // Nothing readable to replace: make the external
+                            // file exist before the header can reference it.
+                            Self::commit_external_payload(&tmp, &mcc_path)?;
+                        }
+                        (1, EXTERNAL_CHUNK_FLAG | COMPRESSION_ZLIB, &[])
+                    };
+                let total_chunk_bytes = 5 + stored_payload.len();
                 let needed_sectors_usize = total_chunk_bytes.div_ceil(SECTOR_BYTES).max(1);
                 let needed_sectors = u8::try_from(needed_sectors_usize).map_err(|_| {
                     std::io::Error::new(
@@ -908,7 +1557,7 @@ impl AnvilRegion {
                     sector_offset,
                     sector_offset.saturating_add(u32::from(needed_sectors)),
                 ));
-                changed_indices.push(idx);
+                changed_records.push((idx, chunk_x, chunk_z, !fits_inline));
                 if sector_offset > 0x00FF_FFFF {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -919,10 +1568,9 @@ impl AnvilRegion {
                 file.seek(SeekFrom::Start(
                     u64::from(sector_offset) * SECTOR_BYTES as u64,
                 ))?;
-                let declared_len = (1 + zlib_payload.len()) as u32;
                 file.write_all(&declared_len.to_be_bytes())?;
-                file.write_all(&[2u8])?; // zlib
-                file.write_all(zlib_payload)?;
+                file.write_all(&[compression_byte])?;
+                file.write_all(stored_payload)?;
                 let rem = total_chunk_bytes % SECTOR_BYTES;
                 if rem != 0 {
                     file.write_all(&zero_pad[..SECTOR_BYTES - rem])?;
@@ -942,6 +1590,15 @@ impl AnvilRegion {
             // keeps every old entry pointing at its intact old payload.
             file.sync_all()?;
 
+            // Fault-injection seam: models a writer killed between the
+            // payload sync and the header commit. Nothing below has touched
+            // the on-disk header yet, so the previous chunk versions must
+            // stay readable.
+            #[cfg(test)]
+            if fault_injection::take_after_payload_sync() {
+                return Err(std::io::Error::other("injected fault after payload sync"));
+            }
+
             // The on-disk header is about to change: drop any cached copy
             // now (under the region lock) so that even a failed commit
             // below cannot leave readers serving the stale header. The
@@ -949,16 +1606,23 @@ impl AnvilRegion {
             // truncation, covering every successful-write path.
             invalidate_header_cache(&path);
 
-            // Write only the changed 4-byte location entries (deduplicated;
-            // a chunk repeated in one batch publishes its last payload).
-            // Neighbouring entries and the whole timestamp half keep their
-            // on-disk bytes, so header damage from a torn write can only
-            // affect entries this batch intentionally repoints.
+            // Write only the changed location entries plus their timestamp
+            // entries (deduplicated; a chunk repeated in one batch publishes
+            // its last payload). Neighbouring entries keep their on-disk
+            // bytes, so header damage from a torn write can only affect
+            // entries this batch intentionally repoints.
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            let timestamp = u32::try_from(now_secs).unwrap_or(u32::MAX).to_be_bytes();
             let mut written_indices = std::collections::BTreeSet::new();
-            for &idx in &changed_indices {
+            for &(idx, _, _, _) in &changed_records {
                 if written_indices.insert(idx) {
                     file.seek(SeekFrom::Start(idx as u64))?;
                     file.write_all(&header[idx..idx + 4])?;
+                    file.seek(SeekFrom::Start((HEADER_BYTES / 2 + idx) as u64))?;
+                    file.write_all(&timestamp)?;
                 }
             }
             // `sync_all`, unlike the previous `flush()` (a no-op on an
@@ -969,6 +1633,41 @@ impl AnvilRegion {
             // pre-write location entries (a same-length hole-reuse commit
             // might not change `(len, modified)` at all).
             invalidate_header_cache(&path);
+
+            // The header commit above is durable: an external chunk file that
+            // the committed header no longer references (the chunk shrank
+            // back inline) can now be deleted safely. Only the final write of
+            // each chunk in this batch decides.
+            let mut final_records: std::collections::BTreeMap<usize, (i32, i32, bool)> =
+                std::collections::BTreeMap::new();
+            for &(idx, chunk_x, chunk_z, external) in &changed_records {
+                final_records.insert(idx, (chunk_x, chunk_z, external));
+            }
+            for (chunk_x, chunk_z, external) in final_records.into_values() {
+                let mcc_path = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!("c.{chunk_x}.{chunk_z}.mcc"));
+                if external {
+                    // The header is durable: publish the staged external
+                    // payload now. Until this rename the old payload remains
+                    // the readable version under the new header.
+                    if let Some(tmp) = deferred_external.remove(&(chunk_x, chunk_z)) {
+                        Self::commit_external_payload(&tmp, &mcc_path)?;
+                    }
+                    continue;
+                }
+                // Inline record: the committed header no longer references the
+                // external file, so it (and any staged temp) can go.
+                if let Some(tmp) = deferred_external.remove(&(chunk_x, chunk_z)) {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                if mcc_path.exists()
+                    && let Err(error) = std::fs::remove_file(&mcc_path)
+                {
+                    tracing::warn!(path = %mcc_path.display(), %error, "failed to remove stale external chunk");
+                }
+            }
 
             // Reclaim an unreferenced EOF tail (e.g. the last chunk moved
             // into a hole below its old sectors). Only sectors at or beyond
@@ -1663,6 +2362,481 @@ mod storage_boundary_tests {
         std::fs::write(&path, b"existing-damaged-header").unwrap();
         assert!(AnvilRegion::write_chunk_payload(&world, 0, 0, b"chunk").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"existing-damaged-header");
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    fn read_dir_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| entries.count())
+    }
+
+    fn entry_parts(bytes: &[u8], cx: i32, cz: i32) -> (u32, u32) {
+        let idx = AnvilRegion::header_index(cx, cz);
+        let offset = (u32::from(bytes[idx]) << 16)
+            | (u32::from(bytes[idx + 1]) << 8)
+            | u32::from(bytes[idx + 2]);
+        (offset, u32::from(bytes[idx + 3]))
+    }
+
+    fn set_entry(bytes: &mut [u8], cx: i32, cz: i32, offset: u32, sectors: u8) {
+        let idx = AnvilRegion::header_index(cx, cz);
+        bytes[idx] = ((offset >> 16) & 0xFF) as u8;
+        bytes[idx + 1] = ((offset >> 8) & 0xFF) as u8;
+        bytes[idx + 2] = (offset & 0xFF) as u8;
+        bytes[idx + 3] = sectors;
+    }
+
+    /// Builds a one-record region file with an explicit compression id.
+    fn craft_region(world: &Path, compression: u8, payload: &[u8]) -> PathBuf {
+        let path = AnvilRegion::region_path(world, 0, 0);
+        let sectors = (5 + payload.len()).div_ceil(SECTOR_BYTES).max(1);
+        let mut bytes = vec![0u8; HEADER_BYTES + sectors * SECTOR_BYTES];
+        set_entry(&mut bytes, 0, 0, 2, u8::try_from(sectors).unwrap());
+        bytes[HEADER_BYTES..HEADER_BYTES + 4]
+            .copy_from_slice(&u32::try_from(1 + payload.len()).unwrap().to_be_bytes());
+        bytes[HEADER_BYTES + 4] = compression;
+        bytes[HEADER_BYTES + 5..HEADER_BYTES + 5 + payload.len()].copy_from_slice(payload);
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+        path
+    }
+
+    fn zlib_decode(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        ZlibDecoder::new(payload).read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn crash_between_payload_sync_and_header_commit_keeps_old_chunk() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"old-version").unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        fault_injection::arm_after_payload_sync();
+        let big = vec![b'n'; SECTOR_BYTES];
+        let error = AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap_err();
+        assert!(error.to_string().contains("injected fault"));
+
+        // The header was never rewritten: the old chunk stays readable from
+        // its untouched sectors and the location table is byte-identical.
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after[..HEADER_BYTES], before[..HEADER_BYTES]);
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"old-version"
+        );
+
+        // A full run afterwards publishes the new payload.
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn external_chunk_roundtrip_and_stale_delete() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let mcc = path.parent().unwrap().join("c.0.0.mcc");
+        // Over 255 sectors forces the external `.mcc` format.
+        let big: Vec<u8> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap();
+        assert!(mcc.exists(), "oversized chunk must be stored externally");
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            big
+        );
+        // The in-region stub carries the external bit in its compression byte.
+        let bytes = std::fs::read(&path).unwrap();
+        let (offset, _) = entry_parts(&bytes, 0, 0);
+        assert_eq!(bytes[offset as usize * SECTOR_BYTES + 4], 0x82);
+        // The whole-file scan follows the external file too.
+        assert_eq!(AnvilRegion::read_all_payloads_from_file(&path), vec![big]);
+        // Rewriting small publishes inline and removes the stale external file.
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"small").unwrap();
+        assert!(
+            !mcc.exists(),
+            "stale external chunk must be deleted after the header commit"
+        );
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"small"
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn reads_every_known_compression_id_and_reports_unknown() {
+        let world = temporary_world();
+        let raw = b"same-nbt-bytes";
+        let gzip = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        let zlib = {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        // Literal-only LZ4 block: token with literal length in the high nibble.
+        let lz4 = {
+            let mut block = vec![u8::try_from(raw.len()).unwrap() << 4];
+            block.extend_from_slice(raw);
+            block
+        };
+        for (compression, payload) in [
+            (COMPRESSION_GZIP, gzip),
+            (COMPRESSION_ZLIB, zlib.clone()),
+            (COMPRESSION_NONE, raw.to_vec()),
+            (COMPRESSION_LZ4, lz4),
+        ] {
+            craft_region(&world, compression, &payload);
+            let read = AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(zlib_decode(&read), raw, "compression id {compression}");
+        }
+        // External bit plus zlib in the external file.
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let mut bytes = vec![0u8; HEADER_BYTES + SECTOR_BYTES];
+        set_entry(&mut bytes, 0, 0, 2, 1);
+        bytes[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&1u32.to_be_bytes());
+        bytes[HEADER_BYTES + 4] = EXTERNAL_CHUNK_FLAG | COMPRESSION_ZLIB;
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+        std::fs::write(path.parent().unwrap().join("c.0.0.mcc"), &zlib).unwrap();
+        let read = AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zlib_decode(&read), raw);
+        // Unknown id: corrupt branch with a quarantined raw copy, never a panic.
+        craft_region(&world, 9, b"whatever");
+        assert!(AnvilRegion::read_chunk_payload_checked(&world, 0, 0).is_err());
+        assert_eq!(read_dir_count(&world.join("unreadable")), 1);
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn short_final_sector_is_zero_filled_but_a_full_missing_sector_is_rejected() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let first = vec![b'A'; 100];
+        let second = vec![b'B'; 2 * SECTOR_BYTES];
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &first).unwrap();
+        AnvilRegion::write_chunk_payload(&world, 1, 0, &second).unwrap();
+        let full_len = std::fs::metadata(&path).unwrap().len();
+        let sectors = (5 + second.len()).div_ceil(SECTOR_BYTES);
+        let padding = sectors * SECTOR_BYTES - (5 + second.len());
+        let cut = u64::try_from(padding + 100).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(full_len - cut)
+            .unwrap();
+        invalidate_header_cache(&path);
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        let short = AnvilRegion::read_chunk_payload_checked(&world, 1, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&short[..short.len() - 100], &second[..second.len() - 100]);
+        assert!(short[short.len() - 100..].iter().all(|&b| b == 0));
+        // Short by a whole sector more: the tail no longer fits the final
+        // sector, so the record is rejected.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(full_len - cut - SECTOR_BYTES as u64)
+            .unwrap();
+        invalidate_header_cache(&path);
+        assert!(AnvilRegion::read_chunk_payload_checked(&world, 1, 0).is_err());
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn overlapping_header_entries_are_quarantined_and_never_overwritten() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let mut bytes = vec![0u8; HEADER_BYTES + 6 * SECTOR_BYTES];
+        for byte in &mut bytes[HEADER_BYTES..HEADER_BYTES + 4 * SECTOR_BYTES] {
+            *byte = 0x5A;
+        }
+        set_entry(&mut bytes, 0, 0, 2, 3);
+        set_entry(&mut bytes, 1, 0, 3, 3);
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+
+        assert!(AnvilRegion::read_chunk_payload_checked(&world, 0, 0).is_err());
+        assert_eq!(read_dir_count(&world.join("unreadable")), 1);
+        // Re-reading the same record stores no second copy.
+        assert!(AnvilRegion::read_chunk_payload_checked(&world, 0, 0).is_err());
+        assert_eq!(read_dir_count(&world.join("unreadable")), 1);
+
+        // A write to another chunk appends outside both overlapping ranges.
+        AnvilRegion::write_chunk_payload(&world, 2, 0, b"fresh").unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &after[HEADER_BYTES..HEADER_BYTES + 4 * SECTOR_BYTES],
+            &bytes[HEADER_BYTES..HEADER_BYTES + 4 * SECTOR_BYTES]
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn corrupt_records_are_quarantined_once_and_other_chunks_still_load() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"healthy").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"corrupt-me").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let (offset, _) = entry_parts(&bytes, 1, 0);
+        bytes[offset as usize * SECTOR_BYTES + 4] = 9; // unknown compression id
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+
+        for _ in 0..2 {
+            assert!(AnvilRegion::read_chunk_payload_checked(&world, 1, 0).is_err());
+        }
+        assert_eq!(
+            read_dir_count(&world.join("unreadable")),
+            1,
+            "the same corrupt record must be stored once"
+        );
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            b"healthy"
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn commit_updates_only_saved_chunks_timestamp() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"a").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"b").unwrap();
+        let idx_a = AnvilRegion::header_index(0, 0);
+        let idx_b = AnvilRegion::header_index(1, 0);
+        // Pin sentinels so "unchanged" and "refreshed" are both observable
+        // without wall-clock sleeps.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEADER_BYTES / 2 + idx_a..][..4].copy_from_slice(&1111u32.to_be_bytes());
+        bytes[HEADER_BYTES / 2 + idx_b..][..4].copy_from_slice(&2222u32.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"a2").unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let stamp = |idx: usize| {
+            u32::from_be_bytes(after[HEADER_BYTES / 2 + idx..][..4].try_into().unwrap())
+        };
+        assert_ne!(stamp(idx_a), 1111, "saved chunk must get a fresh timestamp");
+        assert_eq!(stamp(idx_b), 2222, "unsaved entries keep their timestamp");
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    // Checked-in fixtures generated by independent encoders (flate2 for
+    // gzip/zlib, lz4_flex for the raw LZ4 block), one per compression id the
+    // reader accepts, all wrapping the same small NBT compound. This proves
+    // the decode path against foreign encoders instead of only against
+    // blocks this test file produced itself.
+    #[test]
+    fn checked_in_compression_fixtures_decode_to_the_same_payload() {
+        let raw = include_bytes!("fixtures/record_payload.raw");
+        for (compression, fixture) in [
+            (
+                COMPRESSION_GZIP,
+                &include_bytes!("fixtures/record_gzip.bin")[..],
+            ),
+            (
+                COMPRESSION_ZLIB,
+                &include_bytes!("fixtures/record_zlib.bin")[..],
+            ),
+            (
+                COMPRESSION_NONE,
+                &include_bytes!("fixtures/record_none.bin")[..],
+            ),
+            (
+                COMPRESSION_LZ4,
+                &include_bytes!("fixtures/record_lz4.bin")[..],
+            ),
+        ] {
+            let world = temporary_world();
+            craft_region(&world, compression, fixture);
+            let read = AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(zlib_decode(&read), raw, "compression id {compression}");
+            std::fs::remove_dir_all(world).unwrap();
+        }
+    }
+
+    // Rewriting an external chunk must not replace the payload the on-disk
+    // header still points at until the header commit is durable: a crash in
+    // between keeps the old chunk readable (R1 for external records).
+    #[test]
+    fn external_rewrite_keeps_old_payload_until_header_commit() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let mcc = path.parent().unwrap().join("c.0.0.mcc");
+        let old: Vec<u8> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &old).unwrap();
+        assert!(mcc.exists(), "oversized chunk must be stored externally");
+
+        fault_injection::arm_after_payload_sync();
+        let new: Vec<u8> = (0..1_100_000u32).map(|i| (i % 241) as u8).collect();
+        assert!(AnvilRegion::write_chunk_payload(&world, 0, 0, &new).is_err());
+
+        // Header not committed and the old external payload untouched: the
+        // previous chunk version is still readable byte-identically.
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            old
+        );
+        // A full run afterwards publishes the new payload.
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &new).unwrap();
+        assert_eq!(
+            AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
+                .unwrap()
+                .unwrap(),
+            new
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    /// R10: creating a region file and its subdirectory must sync the
+    /// containing directories where the OS supports directory handles.
+    /// Windows cannot open directories through `std`, which is the
+    /// documented platform limit, so this only runs on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn creating_a_region_file_syncs_its_directories_on_unix() {
+        let world = std::env::temp_dir().join(format!(
+            "radbyte-region-dirsync-{}-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let before = super::dir_sync_probe::count();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"dir-sync").unwrap();
+        let after = super::dir_sync_probe::count();
+        assert!(
+            after > before,
+            "creating the region file/subdirectory must sync their directories"
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn full_scan_quarantines_corrupt_records() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"healthy").unwrap();
+        AnvilRegion::write_chunk_payload(&world, 1, 0, b"corrupt-me").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let (offset, _) = entry_parts(&bytes, 1, 0);
+        bytes[offset as usize * SECTOR_BYTES + 4] = 9; // unknown compression id
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+
+        // The healthy record is returned, the corrupt one is set aside.
+        assert_eq!(
+            AnvilRegion::read_all_payloads_from_file(&path),
+            vec![b"healthy".to_vec()]
+        );
+        assert_eq!(
+            read_dir_count(&world.join("unreadable")),
+            1,
+            "the full-file scan must quarantine what it cannot read"
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn quarantine_copies_the_external_payload_not_only_the_stub() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        let mcc = path.parent().unwrap().join("c.0.0.mcc");
+        let big: Vec<u8> = (0..1_100_000u32).map(|i| (i % 251) as u8).collect();
+        AnvilRegion::write_chunk_payload(&world, 0, 0, &big).unwrap();
+        assert!(mcc.exists());
+        // Keep the external bit but use an unknown compression id, so the
+        // record is unreadable *and* recognised as externally backed.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let (offset, _) = entry_parts(&bytes, 0, 0);
+        bytes[offset as usize * SECTOR_BYTES + 4] = EXTERNAL_CHUNK_FLAG | 9;
+        std::fs::write(&path, &bytes).unwrap();
+        invalidate_header_cache(&path);
+        assert!(AnvilRegion::read_chunk_payload_checked(&world, 0, 0).is_err());
+
+        let dir = world.join("unreadable");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let external = names
+            .iter()
+            .find(|name| name.contains("_external_"))
+            .unwrap_or_else(|| panic!("external payload must be quarantined: {names:?}"));
+        assert_eq!(
+            std::fs::read(dir.join(external)).unwrap(),
+            big,
+            "the quarantined external copy must be the full payload"
+        );
+        std::fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn lz4_match_is_bounded_by_max_output() {
+        // One literal 'A', then an offset-1 match of 4 bytes: 5 bytes total.
+        let overlapping = [0x10, b'A', 0x01, 0x00];
+        assert_eq!(decode_lz4_block(&overlapping, 5).unwrap(), vec![b'A'; 5]);
+        assert!(decode_lz4_block(&overlapping, 4).is_none());
+        // A match extended far past the cap is rejected, not copied.
+        let mut huge = vec![0x1F, b'A', 0x01, 0x00];
+        huge.extend(std::iter::repeat_n(255u8, 64));
+        huge.push(0);
+        assert!(decode_lz4_block(&huge, 1024).is_none());
+    }
+
+    #[test]
+    fn header_validation_is_cached_with_the_header() {
+        let world = temporary_world();
+        let path = AnvilRegion::region_path(&world, 0, 0);
+        AnvilRegion::write_chunk_payload(&world, 0, 0, b"cached").unwrap();
+        let mut file = File::open(&path).unwrap();
+        let first = AnvilRegion::read_header_cached(&mut file, &path).unwrap();
+        let second = AnvilRegion::read_header_cached(&mut file, &path).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first.issues, &second.issues),
+            "header issues must be served from the header cache, not recomputed"
+        );
         std::fs::remove_dir_all(world).unwrap();
     }
 }

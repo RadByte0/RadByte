@@ -517,6 +517,141 @@ fn vanilla_export_preserves_unknown_fields_and_roundtrips_mca() {
 }
 
 #[test]
+fn stored_light_is_trusted_only_when_chunk_is_lit_and_full() {
+    use rad_core::nbt::{NbtTag, encode_named_nbt};
+    use std::collections::BTreeMap;
+
+    let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
+    let build = |light_on: Option<i8>, status: Option<&str>| {
+        let mut section = BTreeMap::new();
+        section.insert("Y".to_owned(), NbtTag::Byte(4));
+        section.insert("SkyLight".to_owned(), NbtTag::ByteArray(vec![-1i8; 2048]));
+        section.insert("BlockLight".to_owned(), NbtTag::ByteArray(vec![3i8; 2048]));
+        let mut root = BTreeMap::new();
+        if let Some(lit) = light_on {
+            root.insert("isLightOn".to_owned(), NbtTag::Byte(lit));
+        }
+        if let Some(status) = status {
+            root.insert("Status".to_owned(), NbtTag::String(status.to_owned()));
+        }
+        root.insert(
+            "sections".to_owned(),
+            NbtTag::List(vec![NbtTag::Compound(section)]),
+        );
+        let mut buf = BytesMut::new();
+        encode_named_nbt("", &NbtTag::Compound(root), &mut buf).unwrap();
+        buf.to_vec()
+    };
+    let import = |raw: &[u8]| {
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(raw, &provider).unwrap()
+    };
+
+    // Lit and full: stored light is trusted and re-exported as lit.
+    let trusted = import(&build(Some(1), Some("minecraft:full")));
+    assert!(trusted.column.vanilla_light.is_some());
+    let reexported = trusted
+        .column
+        .export_to_vanilla_nbt_with(None, 0, 0, &provider)
+        .unwrap();
+    let (_, NbtTag::Compound(root)) =
+        rad_core::nbt::decode_named_nbt(&mut reexported.as_slice()).unwrap()
+    else {
+        panic!("exported chunk must be a named compound");
+    };
+    assert_eq!(root.get("isLightOn"), Some(&NbtTag::Byte(1)));
+
+    // Unset/false marker or non-full status: light is not trusted, and the
+    // re-export marks the chunk unlit so it is relit on the next load. This
+    // asserts the pre-relight state only; `relit_chunk_saves_as_lit` covers
+    // saving once the light engine has produced the new arrays.
+    for (light_on, status) in [
+        (None, Some("minecraft:full")),
+        (Some(0), Some("minecraft:full")),
+        (Some(1), Some("minecraft:features")),
+        (Some(1), None),
+    ] {
+        let imported = import(&build(light_on, status));
+        assert!(
+            imported.column.vanilla_light.is_none(),
+            "stored light must not be trusted for isLightOn={light_on:?} status={status:?}"
+        );
+        let exported = imported
+            .column
+            .export_to_vanilla_nbt_with(None, 0, 0, &provider)
+            .unwrap();
+        let (_, NbtTag::Compound(root)) =
+            rad_core::nbt::decode_named_nbt(&mut exported.as_slice()).unwrap()
+        else {
+            panic!("exported chunk must be a named compound");
+        };
+        assert_eq!(root.get("isLightOn"), Some(&NbtTag::Byte(0)));
+    }
+}
+
+#[test]
+fn relit_chunk_saves_as_lit() {
+    use rad_core::nbt::{NbtTag, encode_named_nbt};
+    use std::collections::BTreeMap;
+
+    let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
+    // `isLightOn=0` marks the stored arrays stale even for a full chunk.
+    let mut section = BTreeMap::new();
+    section.insert("Y".to_owned(), NbtTag::Byte(4));
+    section.insert("SkyLight".to_owned(), NbtTag::ByteArray(vec![-1i8; 2048]));
+    section.insert("BlockLight".to_owned(), NbtTag::ByteArray(vec![3i8; 2048]));
+    let mut root = BTreeMap::new();
+    root.insert("isLightOn".to_owned(), NbtTag::Byte(0));
+    root.insert(
+        "Status".to_owned(),
+        NbtTag::String("minecraft:full".to_owned()),
+    );
+    root.insert(
+        "sections".to_owned(),
+        NbtTag::List(vec![NbtTag::Compound(section)]),
+    );
+    let mut buf = BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(root), &mut buf).unwrap();
+
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&buf, &provider).unwrap();
+    assert!(
+        imported.column.vanilla_light.is_none(),
+        "isLightOn=0 must discard the stored arrays"
+    );
+
+    // The world light engine relights the chunk and the save path passes the
+    // result as the light override: the saved chunk is then marked lit. This
+    // is the anvil half of C4; the engine half is covered by the light tests
+    // in world_core/light.rs.
+    let mut sky = vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2];
+    sky[OVERWORLD_SECTIONS + 1].fill(0xFF);
+    let relit = VanillaChunkLight {
+        sky_sections: sky,
+        block_sections: vec![[0u8; 2048]; OVERWORLD_SECTIONS + 2],
+    };
+    let exported = imported
+        .column
+        .export_to_vanilla_storage_bytes_for_dimension_with_light(
+            None,
+            0,
+            0,
+            &provider,
+            crate::world::worldgen::DimensionId::Overworld,
+            Some(&relit),
+        )
+        .unwrap();
+    let mut raw = Vec::new();
+    ZlibDecoder::new(&exported[..])
+        .read_to_end(&mut raw)
+        .unwrap();
+    let (_, NbtTag::Compound(root)) = rad_core::nbt::decode_named_nbt(&mut raw.as_slice()).unwrap()
+    else {
+        panic!("exported chunk must be a named compound");
+    };
+    assert_eq!(root.get("isLightOn"), Some(&NbtTag::Byte(1)));
+}
+
+#[test]
 fn vanilla_import_tracks_unmapped_properties_without_panicking() {
     use rad_core::nbt::{NbtTag, encode_named_nbt};
     use std::collections::BTreeMap;
