@@ -4,7 +4,11 @@ use serde::Deserialize;
 
 use crate::world::vanilla::random::Xoroshiro128PlusPlus;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Vanilla menu/container kinds. For every kind except [`Self::Player`]
+/// [`Self::slot_count`] is the number of menu-owned slots (the player
+/// section of 36 main+hotbar slots is added by the menu engine); the
+/// player window keeps its legacy total of 46.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContainerKind {
     Player,
     Chest,
@@ -13,6 +17,24 @@ pub enum ContainerKind {
     EnderChest,
     ShulkerBox,
     Hopper,
+    Dispenser,
+    Dropper,
+    Crafter,
+    Furnace,
+    BlastFurnace,
+    Smoker,
+    BrewingStand,
+    EnchantingTable,
+    Anvil,
+    SmithingTable,
+    Stonecutter,
+    Grindstone,
+    CartographyTable,
+    Loom,
+    Merchant,
+    Beacon,
+    Lectern,
+    CraftingTable,
 }
 
 impl ContainerKind {
@@ -23,6 +45,25 @@ impl ContainerKind {
             Self::Chest | Self::Barrel | Self::EnderChest | Self::ShulkerBox => 27,
             Self::DoubleChest => 54,
             Self::Hopper => 5,
+            Self::Dispenser | Self::Dropper | Self::Crafter => 9,
+            Self::Furnace | Self::BlastFurnace | Self::Smoker => 3,
+            Self::BrewingStand => 5,
+            Self::EnchantingTable => 2,
+            Self::Anvil | Self::Grindstone | Self::CartographyTable | Self::Merchant => 3,
+            Self::SmithingTable | Self::Loom => 4,
+            Self::Stonecutter => 2,
+            Self::Beacon | Self::Lectern => 1,
+            Self::CraftingTable => 10,
+        }
+    }
+
+    /// Player-section slots that accompany this menu (`0` for the player
+    /// window itself, `36` main+hotbar otherwise).
+    #[must_use]
+    pub const fn player_section_slots(self) -> usize {
+        match self {
+            Self::Player => 0,
+            _ => 36,
         }
     }
 }

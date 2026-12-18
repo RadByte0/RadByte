@@ -32,12 +32,16 @@ impl GridPos {
         Self { x, y, z }
     }
 
+    /// Octile distance: admissible heuristic for 8-way movement where a
+    /// straight step costs [`STEP_COST`] and a diagonal step costs
+    /// [`DIAGONAL_STEP_COST`].
     #[inline]
-    fn manhattan(self, other: Self) -> i32 {
-        self.x
-            .abs_diff(other.x)
-            .saturating_add(self.z.abs_diff(other.z))
-            .min(i32::MAX as u32) as i32
+    fn octile(self, other: Self) -> i32 {
+        let dx = self.x.abs_diff(other.x).min(i32::MAX as u32) as i32;
+        let dz = self.z.abs_diff(other.z).min(i32::MAX as u32) as i32;
+        let (min, max) = if dx < dz { (dx, dz) } else { (dz, dx) };
+        min.saturating_mul(DIAGONAL_STEP_COST)
+            .saturating_add((max - min).saturating_mul(STEP_COST))
     }
 }
 
@@ -68,6 +72,9 @@ impl PartialOrd for Node {
 /// truncating to integers (which made any penalty `< 1.0` free and
 /// `1.5` cost the same as `1.0`).
 pub const STEP_COST: i32 = 10;
+
+/// Cost scale for one diagonal step (`sqrt(2) * STEP_COST`, rounded).
+pub const DIAGONAL_STEP_COST: i32 = 14;
 
 /// Per-path expansion cap used by the live mob tick.
 pub const MAX_EXPANSIONS_PER_PATH: usize = 128;
@@ -265,14 +272,23 @@ where
     g_scores.insert(start, 0);
     open.push(Node {
         pos: start,
-        f_score: start.manhattan(goal) * STEP_COST,
+        f_score: start.octile(goal),
         g_score: 0,
     });
 
-    let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    let dirs = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
     let mut expansions = 0usize;
     let mut best = start;
-    let mut best_h = start.manhattan(goal);
+    let mut best_h = start.octile(goal);
 
     while let Some(current) = open.pop() {
         if current.pos == goal {
@@ -283,10 +299,12 @@ where
             };
         }
 
-        expansions += 1;
-        if expansions > max_expansions {
+        // The expansion cap counts evaluated nodes exactly: a search that
+        // runs out keeps its best partial path instead of overshooting.
+        if expansions >= max_expansions {
             break;
         }
+        expansions += 1;
 
         if let Some(&best_g) = g_scores.get(&current.pos)
             && current.g_score > best_g
@@ -294,7 +312,7 @@ where
             continue;
         }
 
-        let h = current.pos.manhattan(goal);
+        let h = current.pos.octile(goal);
         if h < best_h {
             best = current.pos;
             best_h = h;
@@ -303,6 +321,12 @@ where
         for (dx, dz) in dirs {
             let nx = current.pos.x + dx;
             let nz = current.pos.z + dz;
+            let diagonal = dx != 0 && dz != 0;
+            let step_cost = if diagonal {
+                DIAGONAL_STEP_COST
+            } else {
+                STEP_COST
+            };
             let mut candidates: Vec<(GridPos, i32)> = Vec::new();
 
             if mode != NavigationMode::Fly {
@@ -371,13 +395,21 @@ where
             }
 
             for (next, penalty) in candidates {
-                let tentative_g = current.g_score + STEP_COST + penalty;
+                // Never cut a diagonal through a corner where both
+                // orthogonal cells are blocked (vanilla corner rule).
+                if diagonal
+                    && is_solid(nx, next.y, current.pos.z)
+                    && is_solid(current.pos.x, next.y, nz)
+                {
+                    continue;
+                }
+                let tentative_g = current.g_score + step_cost + penalty;
                 if tentative_g < *g_scores.get(&next).unwrap_or(&i32::MAX) {
                     came_from.insert(next, current.pos);
                     g_scores.insert(next, tentative_g);
                     open.push(Node {
                         pos: next,
-                        f_score: tentative_g + next.manhattan(goal) * STEP_COST,
+                        f_score: tentative_g + next.octile(goal),
                         g_score: tentative_g,
                     });
                 }
@@ -789,5 +821,334 @@ mod tests {
             water,
         );
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn diagonal_moves_shorten_open_field_path() {
+        let solid = |_x: i32, y: i32, _z: i32| y < 0;
+        let water = |_, _, _| false;
+        let path = find_mob_path(
+            GridPos::new(0, 0, 0),
+            GridPos::new(3, 0, 3),
+            500,
+            8.0,
+            solid,
+            water,
+        )
+        .expect("open field path");
+        // Orthogonal-only would need 6 steps (7 nodes); diagonals need 3.
+        assert!(path.len() <= 4, "diagonals must be used: {path:?}");
+        assert_eq!(path.last().copied(), Some(GridPos::new(3, 0, 3)));
+    }
+
+    #[test]
+    fn diagonal_corner_rule_blocks_only_when_both_orthogonals_are_solid() {
+        let water = |_, _, _| false;
+        // Two tall walls forming a corner around the only diagonal gap:
+        // the diagonal between them is forbidden, and there is no detour.
+        let corner = |x: i32, y: i32, z: i32| {
+            if y < 0 {
+                return true;
+            }
+            y <= 2 && ((x == 1 && z <= 0) || (z == 1 && x <= 0))
+        };
+        let search = find_path_with_scratch(
+            &mut PathScratch::new(),
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(1, 0, 1),
+                2000,
+                8.0,
+            ),
+            corner,
+            water,
+        );
+        assert!(!search.reached_goal, "corner cut must be forbidden");
+
+        // With one orthogonal open the diagonal is allowed.
+        let one_wall = |x: i32, y: i32, z: i32| y < 0 || (y <= 2 && x == 1 && z <= 0);
+        let search = find_path_with_scratch(
+            &mut PathScratch::new(),
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(1, 0, 1),
+                2000,
+                8.0,
+            ),
+            one_wall,
+            water,
+        );
+        assert!(search.reached_goal);
+    }
+
+    #[test]
+    fn closed_door_blocks_and_open_door_passes() {
+        let water = |_, _, _| false;
+        let door_wall = |open: bool| {
+            move |x: i32, y: i32, z: i32| {
+                if y < 0 {
+                    return true;
+                }
+                // Wall at x == 2 with a door at z == 0.
+                x == 2 && (z != 0 || (!open && y <= 1))
+            }
+        };
+        let query = || {
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(4, 0, 0),
+                500,
+                8.0,
+            )
+        };
+        assert!(
+            !find_path_with_scratch(&mut PathScratch::new(), query(), door_wall(false), water)
+                .reached_goal
+        );
+        assert!(
+            find_path_with_scratch(&mut PathScratch::new(), query(), door_wall(true), water)
+                .reached_goal
+        );
+    }
+
+    #[test]
+    fn three_block_drop_is_allowed_and_four_is_rejected() {
+        let water = |_, _, _| false;
+        let drop3 = |x: i32, y: i32, _z: i32| {
+            if x <= 0 { y <= -1 } else { y <= -4 }
+        };
+        assert!(
+            find_mob_path(
+                GridPos::new(0, 0, 0),
+                GridPos::new(1, -3, 0),
+                200,
+                8.0,
+                drop3,
+                water
+            )
+            .is_some()
+        );
+        let drop4 = |x: i32, y: i32, _z: i32| {
+            if x <= 0 { y <= -1 } else { y <= -5 }
+        };
+        assert!(
+            find_mob_path(
+                GridPos::new(0, 0, 0),
+                GridPos::new(1, -4, 0),
+                200,
+                8.0,
+                drop4,
+                water
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn expansion_cap_stops_exactly_at_the_budget_with_partial_path() {
+        let solid = |_x: i32, y: i32, _z: i32| y < 0;
+        let water = |_, _, _| false;
+        let mut scratch = PathScratch::new();
+        let search = find_path_with_scratch(
+            &mut scratch,
+            PathQuery::new(
+                NavigationMode::Walk,
+                GridPos::new(0, 0, 0),
+                GridPos::new(50, 0, 50),
+                5,
+                8.0,
+            ),
+            solid,
+            water,
+        );
+        assert_eq!(search.expansions, 5, "cap must be exact");
+        assert!(!search.reached_goal);
+        assert!(!search.path.is_empty(), "partial path is kept");
+    }
+
+    #[test]
+    fn navigation_node_table_matches_expected_reachability_and_cost_is_monotone() {
+        struct Case {
+            name: &'static str,
+            goal: GridPos,
+            expected: bool,
+            solid: fn(i32, i32, i32) -> bool,
+            water: fn(i32, i32, i32) -> bool,
+        }
+        fn no_water(_x: i32, _y: i32, _z: i32) -> bool {
+            false
+        }
+        fn flat(_x: i32, y: i32, _z: i32) -> bool {
+            y < 0
+        }
+        fn wall(x: i32, y: i32, _z: i32) -> bool {
+            y < 0 || x == 2
+        }
+        fn fence(x: i32, y: i32, z: i32) -> bool {
+            y < 0 || (x == 1 && z == 0 && (0..=1).contains(&y))
+        }
+        fn step_up(x: i32, y: i32, _z: i32) -> bool {
+            y < 0 || (x >= 2 && y == 0)
+        }
+        fn drop_three(x: i32, y: i32, _z: i32) -> bool {
+            if x <= 0 { y < 0 } else { y < -3 }
+        }
+        fn drop_four(x: i32, y: i32, _z: i32) -> bool {
+            if x <= 0 { y < 0 } else { y < -4 }
+        }
+        fn puddle(x: i32, y: i32, z: i32) -> bool {
+            y == 0 && z == 0 && (1..=2).contains(&x)
+        }
+        fn closed_door(x: i32, y: i32, z: i32) -> bool {
+            if y < 0 {
+                return true;
+            }
+            x == 2 && (z != 0 || y <= 1)
+        }
+        fn open_door(x: i32, y: i32, z: i32) -> bool {
+            if y < 0 {
+                return true;
+            }
+            x == 2 && z != 0
+        }
+        fn corner(x: i32, y: i32, z: i32) -> bool {
+            if y < 0 {
+                return true;
+            }
+            y <= 2 && ((x == 1 && z <= 0) || (z == 1 && x <= 0))
+        }
+
+        let cases = [
+            Case {
+                name: "open",
+                goal: GridPos::new(3, 0, 0),
+                expected: true,
+                solid: flat,
+                water: no_water,
+            },
+            Case {
+                name: "wall",
+                goal: GridPos::new(3, 0, 0),
+                expected: false,
+                solid: wall,
+                water: no_water,
+            },
+            Case {
+                name: "fence",
+                goal: GridPos::new(3, 0, 0),
+                expected: true,
+                solid: fence,
+                water: no_water,
+            },
+            Case {
+                name: "step-up",
+                goal: GridPos::new(2, 1, 0),
+                expected: true,
+                solid: step_up,
+                water: no_water,
+            },
+            Case {
+                name: "drop-3",
+                goal: GridPos::new(1, -3, 0),
+                expected: true,
+                solid: drop_three,
+                water: no_water,
+            },
+            Case {
+                name: "drop-4",
+                goal: GridPos::new(1, -4, 0),
+                expected: false,
+                solid: drop_four,
+                water: no_water,
+            },
+            Case {
+                name: "water",
+                goal: GridPos::new(3, 0, 0),
+                expected: true,
+                solid: flat,
+                water: puddle,
+            },
+            Case {
+                name: "door-closed",
+                goal: GridPos::new(3, 0, 0),
+                expected: false,
+                solid: closed_door,
+                water: no_water,
+            },
+            Case {
+                name: "door-open",
+                goal: GridPos::new(3, 0, 0),
+                expected: true,
+                solid: open_door,
+                water: no_water,
+            },
+            Case {
+                name: "diagonal-gap",
+                goal: GridPos::new(1, 0, 1),
+                expected: false,
+                solid: corner,
+                water: no_water,
+            },
+        ];
+        for case in cases {
+            let mut scratch = PathScratch::new();
+            let search = find_path_with_scratch(
+                &mut scratch,
+                PathQuery::new(
+                    NavigationMode::Walk,
+                    GridPos::new(0, 0, 0),
+                    case.goal,
+                    2000,
+                    8.0,
+                ),
+                case.solid,
+                case.water,
+            );
+            assert_eq!(search.reached_goal, case.expected, "{}", case.name);
+            if !case.expected {
+                continue;
+            }
+            assert_eq!(
+                search.path.first(),
+                Some(&GridPos::new(0, 0, 0)),
+                "{}",
+                case.name
+            );
+            assert_eq!(search.path.last(), Some(&case.goal), "{}", case.name);
+            assert!(
+                !search.path.iter().any(|p| (case.water)(p.x, p.y, p.z)),
+                "{}: water must be avoided at an 8.0 penalty",
+                case.name
+            );
+            // Monotone path cost: every step is adjacent and the
+            // cumulative cost strictly increases.
+            let mut cumulative = 0;
+            for pair in search.path.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let dx = (a.x - b.x).abs();
+                let dz = (a.z - b.z).abs();
+                assert!(
+                    dx <= 1 && dz <= 1 && dx + dz > 0,
+                    "{}: non-adjacent step {a:?} -> {b:?}",
+                    case.name
+                );
+                assert!(
+                    (a.y - b.y).abs() <= 3,
+                    "{}: vertical step too large",
+                    case.name
+                );
+                let step = if dx == 1 && dz == 1 {
+                    DIAGONAL_STEP_COST
+                } else {
+                    STEP_COST
+                };
+                let before = cumulative;
+                cumulative += step;
+                assert!(cumulative > before, "{}: cost must increase", case.name);
+            }
+        }
     }
 }

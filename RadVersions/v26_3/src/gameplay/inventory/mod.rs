@@ -5,6 +5,7 @@ pub mod brewing;
 pub mod enchanting;
 #[allow(missing_docs, dead_code)]
 pub mod loot_and_clicks;
+pub mod menu;
 pub mod recipes;
 pub mod registry;
 pub mod shulker;
@@ -775,6 +776,13 @@ impl PlayerInventory {
         if state_id != self.state_id {
             return Err(());
         }
+        if !matches!(mode, 0..=2)
+            || (mode != 2 && !matches!(button, 0 | 1))
+            || !stack_is_sane(self.carried)
+            || furnace_slots.iter().any(|s| !stack_is_sane(*s))
+        {
+            return Err(());
+        }
         let Ok(slot_idx) = usize::try_from(slot) else {
             return Err(());
         };
@@ -970,6 +978,12 @@ impl PlayerInventory {
         if expected_state_id != self.state_id {
             return Err(());
         }
+        if !click_shape_valid(mode, button) {
+            return Err(());
+        }
+        if !stack_is_sane(self.carried) || self.slots.iter().any(|s| !stack_is_sane(*s)) {
+            return Err(());
+        }
         if slot == -999 {
             // Clicking outside drops carried stack
             let mut dropped = None;
@@ -1115,12 +1129,14 @@ impl PlayerInventory {
             let Some((chest, mut chest_comps)) = open_chest else {
                 return Err(());
             };
-            if slot_idx >= 27 + 36 {
+            let chest_len = chest.len();
+            if slot_idx >= chest_len + 36 || chest.iter().any(|s| !stack_is_sane(*s)) {
                 return Err(());
             }
             if mode == 1 {
-                // Shift-click between chest (0..27) and player (27..63 -> slots 9..45)
-                if slot_idx < 27 {
+                // Shift-click between the container (0..chest_len) and the
+                // player section (chest_len..chest_len + 36 -> slots 9..45).
+                if slot_idx < chest_len {
                     let item = chest[slot_idx];
                     let comp = chest_comps
                         .as_deref()
@@ -1140,7 +1156,7 @@ impl PlayerInventory {
                         self.state_id = self.state_id.wrapping_add(1);
                     }
                 } else {
-                    let player_idx = 9 + (slot_idx - 27);
+                    let player_idx = 9 + (slot_idx - chest_len);
                     let item = self.slots[player_idx];
                     let comp = self
                         .slot_components
@@ -1166,7 +1182,7 @@ impl PlayerInventory {
                 return Ok((chest_modified, None));
             }
             if mode == 0 {
-                if slot_idx < 27 {
+                if slot_idx < chest_len {
                     chest_modified = true;
                     let mut dummy_comp = ItemComponentPatch::default();
                     let target_comp = chest_comps
@@ -1181,7 +1197,7 @@ impl PlayerInventory {
                         button,
                     );
                 } else {
-                    let pidx = 9 + (slot_idx - 27);
+                    let pidx = 9 + (slot_idx - chest_len);
                     apply_pickup_or_place_with_comp(
                         &mut self.slots[pidx],
                         &mut self.slot_components[pidx],
@@ -1196,7 +1212,7 @@ impl PlayerInventory {
             if mode == 2
                 && let Some(swap_idx) = hotbar_swap_target(button)
             {
-                if slot_idx < 27 {
+                if slot_idx < chest_len {
                     std::mem::swap(&mut chest[slot_idx], &mut self.slots[swap_idx]);
                     if let Some(cc) = chest_comps
                         && let Some(c) = cc.get_mut(slot_idx)
@@ -1205,7 +1221,7 @@ impl PlayerInventory {
                     }
                     chest_modified = true;
                 } else {
-                    let pidx = 9 + (slot_idx - 27);
+                    let pidx = 9 + (slot_idx - chest_len);
                     self.slots.swap(pidx, swap_idx);
                     self.slot_components.swap(pidx, swap_idx);
                 }
@@ -1230,7 +1246,7 @@ impl PlayerInventory {
             }
             if mode == 4 {
                 let mut dropped = None;
-                if slot_idx < 27 && !is_empty(chest[slot_idx]) {
+                if slot_idx < chest_len && !is_empty(chest[slot_idx]) {
                     let comp = chest_comps
                         .as_ref()
                         .and_then(|cc| cc.get(slot_idx))
@@ -1262,8 +1278,8 @@ impl PlayerInventory {
                     }
                     chest_modified = true;
                     self.state_id = self.state_id.wrapping_add(1);
-                } else if slot_idx >= 27 {
-                    let pidx = 9 + (slot_idx - 27);
+                } else if slot_idx >= chest_len {
+                    let pidx = 9 + (slot_idx - chest_len);
                     if !is_empty(self.slots[pidx]) {
                         let comp = self.slot_components[pidx].clone();
                         if button == 1 {
@@ -1770,6 +1786,25 @@ fn hotbar_swap_target(button: i8) -> Option<usize> {
         40 => Some(45),
         _ => None,
     }
+}
+
+/// Click mode/button shapes the container engine implements
+/// (`0` pickup, `1` quick-move, `2` swap, `4` throw, `6` pickup-all).
+/// Quick-craft drags (`5`) and creative clone (`3`) are rejected rather
+/// than half-applied.
+fn click_shape_valid(mode: i32, button: i8) -> bool {
+    match mode {
+        0 | 1 | 4 => matches!(button, 0 | 1),
+        2 => matches!(button, 0..=8 | 40),
+        6 => button == 0,
+        _ => false,
+    }
+}
+
+/// Rejects impossible stacks (negative, oversized, or an item id without
+/// a count) before they can reach arithmetic that assumes `0..=64`.
+fn stack_is_sane(slot: SimpleSlot) -> bool {
+    slot.count >= 0 && slot.count <= 64 && (slot.count == 0 || slot.item_id > 0)
 }
 
 fn collect_matching_with_comp(
@@ -3034,5 +3069,317 @@ mod crafting_tests {
         assert_eq!(reopened.contents.slots[26].count, 64);
         let total: i32 = reopened.contents.slots.iter().map(|s| s.count).sum();
         assert_eq!(total, 71);
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+
+    fn registries() -> Arc<Version26_3Registries> {
+        Arc::new(
+            Version26_3Registries::from_provider(
+                Arc::new(crate::registries::synthetic_26_3_test_provider()),
+                true,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn totals(
+        inventories: &[&PlayerInventory],
+        chest: &[SimpleSlot],
+        dropped: &std::collections::BTreeMap<i32, i64>,
+    ) -> std::collections::BTreeMap<i32, i64> {
+        let mut map = std::collections::BTreeMap::new();
+        for inv in inventories {
+            for slot in inv.slots.iter().chain([&inv.carried]) {
+                if slot.count > 0 {
+                    *map.entry(slot.item_id).or_insert(0) += i64::from(slot.count);
+                }
+            }
+        }
+        for slot in chest {
+            if slot.count > 0 {
+                *map.entry(slot.item_id).or_insert(0) += i64::from(slot.count);
+            }
+        }
+        for (item, count) in dropped {
+            *map.entry(*item).or_insert(0) += count;
+        }
+        map
+    }
+
+    /// Deterministic xorshift (no wall clock, no flakiness).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn stale_state_and_malformed_clicks_are_rejected_without_mutation() {
+        let registries = registries();
+        let mut inv = PlayerInventory::new_with_registries(registries);
+        let mut chest = vec![SimpleSlot::default(); 27];
+        chest[0] = SimpleSlot {
+            count: 7,
+            item_id: 1,
+        };
+        let stale = inv.state_id.wrapping_sub(1);
+        let before_slots = inv.slots.clone();
+        let before_chest = chest.clone();
+        assert_eq!(
+            inv.apply_container_click(1, stale, 0, 0, 0, Some(&mut chest)),
+            Err(())
+        );
+        assert_eq!(inv.slots, before_slots);
+        assert_eq!(chest, before_chest);
+
+        // Unknown mode / impossible button shape: rejected, no mutation.
+        let sid = inv.state_id;
+        assert_eq!(
+            inv.apply_container_click(1, sid, 0, 0, 7, Some(&mut chest)),
+            Err(())
+        );
+        assert_eq!(
+            inv.apply_container_click(1, sid, 0, 9, 0, Some(&mut chest)),
+            Err(())
+        );
+        assert_eq!(inv.slots, before_slots);
+        assert_eq!(chest, before_chest);
+
+        // Corrupted (oversized) container stack: rejected, no mutation.
+        chest[0].count = 65;
+        let sid = inv.state_id;
+        assert_eq!(
+            inv.apply_container_click(1, sid, 0, 0, 0, Some(&mut chest)),
+            Err(())
+        );
+        assert_eq!(inv.slots, before_slots);
+        chest[0].count = 7;
+
+        // Furnace path shares the same guards.
+        let mut furnace = [
+            SimpleSlot {
+                count: 3,
+                item_id: 1,
+            },
+            SimpleSlot::default(),
+            SimpleSlot::default(),
+        ];
+        assert_eq!(
+            inv.apply_furnace_click(stale, 0, 0, 0, &mut furnace),
+            Err(())
+        );
+        assert_eq!(furnace[0].count, 3);
+        let sid = inv.state_id;
+        assert_eq!(inv.apply_furnace_click(sid, 0, 0, 9, &mut furnace), Err(()));
+        assert_eq!(furnace[0].count, 3);
+    }
+
+    #[test]
+    fn non_27_slot_containers_use_the_same_engine_without_panic() {
+        // A hopper-sized container (5 slots): player section starts at 5.
+        let registries = registries();
+        let mut inv = PlayerInventory::new_with_registries(registries);
+        inv.slots[9] = SimpleSlot {
+            count: 10,
+            item_id: 1,
+        };
+        let mut hopper = vec![SimpleSlot::default(); 5];
+        let sid = inv.state_id;
+        // Player slot 9 lives at menu slot 5 + 0.
+        assert_eq!(
+            inv.apply_container_click(1, sid, 5, 0, 0, Some(&mut hopper)),
+            Ok(false)
+        );
+        assert_eq!(inv.carried.count, 10);
+        let sid = inv.state_id;
+        assert_eq!(
+            inv.apply_container_click(1, sid, 0, 0, 0, Some(&mut hopper)),
+            Ok(true)
+        );
+        assert_eq!(hopper[0].count, 10);
+        assert!(is_empty(inv.carried));
+        // Shift-click the hopper stack back into the player section.
+        let sid = inv.state_id;
+        assert_eq!(
+            inv.apply_container_click(1, sid, 0, 0, 1, Some(&mut hopper)),
+            Ok(true)
+        );
+        assert_eq!(hopper[0].count, 0);
+        let back: i32 = inv.slots.iter().map(|s| s.count).sum();
+        assert_eq!(back, 10 + 64 + 64 + 64 + 64 + 16);
+    }
+
+    #[test]
+    fn two_player_shared_chest_fuzz_conserves_every_item() {
+        let registries = registries();
+        let mut a = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        let mut b = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        a.slots[10] = SimpleSlot {
+            count: 12,
+            item_id: 7,
+        };
+        b.slots[11] = SimpleSlot {
+            count: 5,
+            item_id: 8,
+        };
+        b.carried = SimpleSlot {
+            count: 3,
+            item_id: 9,
+        };
+        let mut chest = vec![SimpleSlot::default(); 27];
+        let mut chest_comps = vec![ItemComponentPatch::default(); 27];
+        chest[3] = SimpleSlot {
+            count: 20,
+            item_id: 7,
+        };
+        chest[4] = SimpleSlot {
+            count: 2,
+            item_id: 8,
+        };
+
+        let mut rng = Rng(0xfeed_face_cafe_beef);
+        let mut dropped = std::collections::BTreeMap::new();
+        let initial = totals(&[&a, &b], &chest, &dropped);
+        for step in 0..300 {
+            let inv = if rng.below(2) == 0 { &mut a } else { &mut b };
+            let slot = rng.below(27 + 36) as i16;
+            let mode = [0i32, 1, 2, 4, 6][rng.below(5)];
+            let button: i8 = match mode {
+                2 => {
+                    if rng.below(4) == 0 {
+                        40
+                    } else {
+                        rng.below(9) as i8
+                    }
+                }
+                6 => 0,
+                _ => rng.below(2) as i8,
+            };
+            let sid = inv.state_id;
+            // A stale id (the other player advanced nothing, but one tick back) is rejected.
+            assert_eq!(
+                inv.apply_container_click(
+                    1,
+                    sid.wrapping_sub(1),
+                    slot,
+                    button,
+                    mode,
+                    Some(&mut chest)
+                ),
+                Err(())
+            );
+            match inv.apply_container_click_with_drop(
+                1,
+                sid,
+                slot,
+                button,
+                mode,
+                Some((&mut chest, Some(&mut chest_comps))),
+            ) {
+                Ok((_, Some(drop))) => {
+                    *dropped.entry(drop.item_id).or_insert(0) += i64::from(drop.count);
+                }
+                Ok(_) => {}
+                Err(()) => panic!("step {step} rejected a well-formed click"),
+            }
+            assert_eq!(
+                totals(&[&a, &b], &chest, &dropped),
+                initial,
+                "items leaked at step {step}"
+            );
+            for slot in chest.iter().chain(a.slots.iter()).chain(b.slots.iter()) {
+                assert!((0..=64).contains(&slot.count));
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReplaySnapshot {
+        a_slots: Vec<SimpleSlot>,
+        a_carried: SimpleSlot,
+        b_slots: Vec<SimpleSlot>,
+        b_carried: SimpleSlot,
+        chest: Vec<SimpleSlot>,
+        states: Vec<(bool, i32)>,
+    }
+
+    #[test]
+    fn reopened_shared_chest_matches_from_scratch_replay() {
+        let registries = registries();
+        let script: Vec<(bool, i16, i8, i32)> = vec![
+            (true, 30, 0, 0),
+            (false, 3, 0, 0),
+            (true, 0, 0, 0),
+            (false, 5, 0, 1),
+            (true, 10, 0, 2),
+            (false, 33, 1, 4),
+            (true, 12, 0, 6),
+            (false, 40, 0, 1),
+        ];
+        let run = |registries: &Arc<Version26_3Registries>| {
+            let mut a = PlayerInventory::new_with_registries(Arc::clone(registries));
+            let mut b = PlayerInventory::new_with_registries(Arc::clone(registries));
+            let mut chest = vec![SimpleSlot::default(); 27];
+            chest[0] = SimpleSlot {
+                count: 9,
+                item_id: 3,
+            };
+            chest[1] = SimpleSlot {
+                count: 4,
+                item_id: 4,
+            };
+            let mut states = Vec::new();
+            for &(first, slot, button, mode) in &script {
+                let inv = if first { &mut a } else { &mut b };
+                states.push((first, inv.state_id));
+                let _ = inv.apply_container_click(
+                    1,
+                    inv.state_id,
+                    slot,
+                    button,
+                    mode,
+                    Some(&mut chest),
+                );
+            }
+            ReplaySnapshot {
+                a_slots: a.slots,
+                a_carried: a.carried,
+                b_slots: b.slots,
+                b_carried: b.carried,
+                chest,
+                states,
+            }
+        };
+        let first = run(&registries);
+        let replay = run(&registries);
+        assert_eq!(first, replay, "click handling must be deterministic");
+        // Reopening the saved chest in a fresh inventory takes its items out.
+        let mut reopened = PlayerInventory::new_with_registries(Arc::clone(&registries));
+        let mut chest = first.chest.clone();
+        chest[0] = SimpleSlot {
+            count: 3,
+            item_id: 3,
+        };
+        let sid = reopened.state_id;
+        assert_eq!(
+            reopened.apply_container_click(1, sid, 0, 0, 1, Some(&mut chest)),
+            Ok(true)
+        );
+        assert_eq!(chest[0].count, 0);
     }
 }
