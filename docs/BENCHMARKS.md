@@ -209,3 +209,15 @@ report only ping latency.
 - The server in the results above was stopped after measurement
   (process terminated; its stdin was redirected, so console `stop` was
   unavailable — temp world, autosave disabled, no data depended on).
+
+## Publication gate (skeleton)
+
+`benchmarks/gate.toml` holds the publication-gate configuration
+(clean-room spec B6): headline band vs the last published run,
+regression band vs the median of the last three runs on the same
+hardware, maximum repeat spread, a known-error allowlist and
+per-scenario overrides. The thresholds there are **placeholders**, not
+calibrated RadByte numbers. A run is published only when every band
+passes; otherwise nothing is published and the reasons are printed.
+Machine-readable results and the generated report (spec B7) are not
+wired yet; this document is still edited by hand.

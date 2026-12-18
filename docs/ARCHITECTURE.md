@@ -108,3 +108,56 @@ consolidated layout under `RadON/`:
 
 Hosts (`RadProxy`, `RadServer`) load `.radon` packages / WASM modules
 under fuel and memory limits; see `RADON_API.md` and `RADON_CONFIGS.md`.
+
+## Operations: toolchain, gates and deployment artifacts
+
+- Toolchain: `rust-toolchain.toml` is the single pin (channel,
+  components, wasm target). Workflows read it through
+  `scripts/rust-toolchain-env.sh`; `scripts/check-toolchain-pin.sh`
+  rejects any workflow that hardcodes a version again.
+- Tests: `.config/nextest.toml` holds the `default`, `ci` and `nightly`
+  cargo-nextest profiles (zero retries everywhere; CI writes JUnit to
+  `target/nextest/ci/junit.xml`). `ci.yml` keeps `cargo test` as a
+  fallback when nextest cannot be installed; `scripts/pre-push.sh`
+  mirrors the fast gates locally.
+- Provenance: `provenance.toml` is the data manifest; the CI gate
+  `scripts/check-provenance.sh` validates its shape, rejects tracked
+  `versions/`, `*.jar` and `*.mca` files, compile-time embedding and
+  foreign headers, and requires every tracked data file to be listed.
+- Supply chain: `deny.toml` denies unknown registries and git sources,
+  wildcard requirements (except named workspace path deps) and yanked
+  crates; advisory ignores must carry a reason and a revisit trigger
+  (`scripts/check-deny-ignores.sh`).
+- Release: `scripts/release-meta.sh` checks tag/workspace-version
+  consistency before any build; `scripts/check-release-assets.sh` gates
+  publishing on a complete, manifest-verified asset inventory.
+- Upstream Minecraft pin: the nightly
+  `scripts/check-minecraft-version.sh` compares the RadCore pin with
+  Mojang's version manifest. `scripts/minecraft-version-map.txt` maps the
+  pin to a different upstream id when the version schemes diverge (the
+  file is empty while both use the same id), and a pin that is absent
+  from the manifest's release list counts as outdated instead of being
+  compared across schemes with `sort -V`.
+  `scripts/test-check-minecraft-version.sh` proves the matching, newer
+  and absent cases offline with synthetic manifests.
+- Benchmarks: methodology and results live in `BENCHMARKS.md`; the
+  publication gate skeleton is `benchmarks/gate.toml`.
+
+## Deployment artifacts
+
+| Artifact | Where | Notes |
+| --- | --- | --- |
+| Docker images | `Dockerfile` | `server`/`proxy`/`limbo` targets; static musl on scratch, non-root 10001, `/data` volume, honest `--version` healthcheck. |
+| Linux installer | `scripts/install.sh` | Verifies `SHA256S` fail-closed, smoke-tests, rolls back, installs a hardened systemd unit. |
+| Launcher jar | `RadLauncherJar/` | Starter jar that downloads and SHA-256-verifies the native binary; built by `build.sh`. |
+| Panel eggs | `deploy/egg-*.json` | One PTDL_v2 egg per component. |
+| Release workflow | `.github/workflows/release.yml` | Builds every target, the `SHA256S` manifest, the optional Ed25519 signature and Docker images. |
+
+## Config profiles (gap)
+
+`config/templates/` currently ships per-key templates only; there is no
+profile selector (vanilla/balanced/performance) in the binaries yet.
+When it lands, precedence must be environment > file > profile, empty
+environment values must be ignored, and a literal `default` must leave
+the file's value in effect. Until then, treat the templates as the
+documented defaults and do not invent profile names in docs.

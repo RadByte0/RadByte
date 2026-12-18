@@ -35,6 +35,58 @@ jobs:
             exit 1
           fi
           echo "No Minecraft runtime data is tracked."
+      - name: Provenance gate (manifest, embeddings, foreign headers)
+        shell: bash
+        run: sh scripts/check-provenance.sh
+
+  workflow-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: shellcheck
+      - name: Install actionlint (pinned Go module)
+        shell: bash
+        run: |
+          if command -v go >/dev/null 2>&1; then
+            go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::go is unavailable; actionlint will be skipped"
+          fi
+      - name: Lint workflows
+        shell: bash
+        env:
+          REQUIRE_ACTIONLINT: '1'
+        run: sh scripts/lint-workflows.sh
+      - name: Lint shell scripts
+        shell: bash
+        run: shellcheck -S warning scripts/*.sh
+      - name: Test the Minecraft version check
+        shell: bash
+        run: sh scripts/test-check-minecraft-version.sh
+      - name: Reject Cargo keys Cargo would silently ignore
+        shell: bash
+        run: |
+          log=$(mktemp)
+          cargo metadata --locked --format-version 1 >/dev/null 2>"$log" || true
+          if grep -qiE 'unused (manifest )?key' "$log"; then
+            echo "::error::Cargo.toml contains keys Cargo ignores:"
+            grep -iE 'unused (manifest )?key' "$log"
+            exit 1
+          fi
+          echo "No ignored Cargo keys."
 
   supply-chain:
     runs-on: ubuntu-latest
@@ -46,8 +98,11 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-deny
-      - name: cargo deny check (advisories, licenses, bans, sources)
+      - name: cargo deny check (advisories, licenses, bans, sources; all features)
         run: cargo deny check
+      - name: Advisory ignores carry a reason and a revisit trigger
+        shell: bash
+        run: sh scripts/check-deny-ignores.sh
 
   verify:
     strategy:
@@ -55,34 +110,55 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            rust_targets: 'wasm32-unknown-unknown'
-            rust_toolchain: '1.100'
           - os: windows-latest
-            rust_targets: 'x86_64-pc-windows-msvc,wasm32-unknown-unknown'
-            rust_toolchain: '1.100'
           - os: macos-latest
-            rust_targets: 'wasm32-unknown-unknown'
-            rust_toolchain: '1.100'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Pinned channel (not floating `stable`): keep matrix in sync with
-      # rust-toolchain.toml at the repo root (the canonical pin) when bumping.
+      # rust-toolchain.toml is the only place that names a toolchain
+      # version, components or pinned targets.
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: ${{ matrix.rust_toolchain }}
-          components: rustfmt, clippy
-          targets: ${{ matrix.rust_targets }}
+          toolchain: ${{ steps.pin.outputs.channel }}
+          components: ${{ steps.pin.outputs.components }}
+          targets: ${{ steps.pin.outputs.targets }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test workspace
+      - name: Install cargo-nextest
+        id: nextest
+        continue-on-error: true
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-nextest
+      - name: Test workspace (nextest, zero retries)
+        if: steps.nextest.outcome == 'success'
+        run: cargo nextest run --workspace --locked --profile ci
+      - name: Test workspace (cargo test fallback)
+        if: steps.nextest.outcome != 'success'
         run: cargo test --workspace --locked
+      - name: Run doctests (nextest does not run them)
+        if: steps.nextest.outcome == 'success'
+        run: cargo test --workspace --doc --locked
+      - name: Upload test failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-junit-${{ matrix.os }}-${{ github.sha }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
       - name: Audit unsafe baseline
         run: cargo run --locked -p rad-tools -- audit unsafe-baseline
       - name: Smoke-test dlopen of v26_3 cdylib
@@ -121,3 +197,29 @@ jobs:
           java-version: '21'
       - name: Build RadBridge JAR
         run: bash RadBridge/build.sh
+
+  launcher-jar:
+    name: Build RadLauncherJar
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      # The jar embeds the release version; read it from Cargo.toml (there is
+      # no tag in pull-request CI) instead of falling back to build.sh's
+      # hardcoded default.
+      - name: Read workspace version
+        id: meta
+        shell: bash
+        run: sh scripts/release-meta.sh
+      # build.sh enforces the 50 KiB budget and smoke-tests
+      # `java -jar dist/radbyte-launcher.jar --radbyte-help` offline.
+      - name: Build and smoke-test launcher jar
+        env:
+          RADBYTE_VERSION: ${{ steps.meta.outputs.version }}
+        run: bash RadLauncherJar/build.sh

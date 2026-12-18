@@ -198,7 +198,7 @@ do_uninstall() {
     else info "no unit file at $UNIT_FILE (already removed?)"; fi
     if [ -d "$INSTALL_DIR/bin" ] || [ -d "$INSTALL_DIR/bin.old" ]; then
         info "removing $INSTALL_DIR/bin (+bin.old)"
-        rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/bin.old" "$INSTALL_DIR/.bin.new"
+        rm -rf "${INSTALL_DIR:?}/bin" "${INSTALL_DIR:?}/bin.old" "${INSTALL_DIR:?}/.bin.new"
     fi
     LINK_PATH="/usr/local/bin/$BINARY"
     if [ -L "$LINK_PATH" ]; then
@@ -334,7 +334,7 @@ if [ -n "$PORT_IN" ]; then
     if [ -f "$CONFIG_FILE" ]; then
         _port_patched=""
         for _key in port server_port; do
-            if grep -q "^[[:space:]]*$_key[[:space:]]*=" "$CONFIG_FILE" && patch_port_key "$CONFIG_FILE" "$_key" "$PORT_IN"; then
+            if grep -q "^[[:space:]]*${_key}[[:space:]]*=" "$CONFIG_FILE" && patch_port_key "$CONFIG_FILE" "$_key" "$PORT_IN"; then
                 _port_patched="$_key"; break
             fi
         done

@@ -1,0 +1,195 @@
+name: RadByte Nightly
+
+on:
+  schedule:
+    # Daily at 03:17 UTC.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ignored-tests:
+    name: Bulk ignored tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-nextest
+      - name: Run #[ignore] tests (nightly profile, zero retries)
+        run: cargo nextest run --workspace --locked --profile nightly --run-ignored only
+      - name: Upload JUnit report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-nightly-junit-${{ github.sha }}
+          path: target/nextest/nightly/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  release-build:
+    name: Release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build workspace (release)
+        run: cargo build --workspace --release --locked
+
+  fuzz:
+    name: Fuzz targets (corpus persisted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fuzz every target
+        shell: bash
+        run: |
+          if [ ! -d fuzz/fuzz_targets ]; then
+            echo "::notice::No fuzz targets in fuzz/fuzz_targets yet; nothing to fuzz."
+            exit 0
+          fi
+          # Fuzzing needs nightly for sanitizers; the build/test pin stays
+          # rust-toolchain.toml. Pin both the nightly toolchain and cargo-fuzz
+          # so a nightly regression or an upstream release cannot break the job.
+          fuzz_nightly=nightly-2026-12-01
+          rustup toolchain install "$fuzz_nightly" --profile minimal
+          cargo install cargo-fuzz --locked --version 0.13.2
+          for target in fuzz/fuzz_targets/*.rs; do
+            name=$(basename "$target" .rs)
+            mkdir -p "fuzz/corpus/$name"
+            RUSTUP_TOOLCHAIN="$fuzz_nightly" cargo fuzz run "$name" "fuzz/corpus/$name" -- -max_total_time=300
+          done
+      - name: Upload fuzz corpus and crashes
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ github.sha }}
+          path: |
+            fuzz/corpus
+            fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  parity:
+    name: Random parity scenarios
+    # Requires a reference server; configure RADBYTE_REFERENCE_SERVER_DIR as a
+    # repository variable to enable. See docs/BENCHMARKS.md.
+    if: ${{ vars.RADBYTE_REFERENCE_SERVER_DIR != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check reference server availability
+        # The repository variable can point at a path that is not provisioned
+        # on this runner; skip the scenarios cleanly instead of failing.
+        id: reference
+        shell: bash
+        env:
+          RADBYTE_REFERENCE_SERVER_DIR: ${{ vars.RADBYTE_REFERENCE_SERVER_DIR }}
+        run: |
+          if [ -n "$RADBYTE_REFERENCE_SERVER_DIR" ] && [ -d "$RADBYTE_REFERENCE_SERVER_DIR" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::RADBYTE_REFERENCE_SERVER_DIR is unset or missing on this runner; skipping parity scenarios."
+          fi
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-nextest
+      - name: Run ignored parity/golden scenarios
+        if: steps.reference.outputs.available == 'true'
+        env:
+          RADBYTE_REFERENCE_SERVER_DIR: ${{ vars.RADBYTE_REFERENCE_SERVER_DIR }}
+        run: cargo nextest run --workspace --locked --profile nightly --run-ignored only -E 'test(/parity|golden/)'
+
+  advisories:
+    name: Fresh advisory database
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-deny
+      # No advisory-database cache is restored in this job, so cargo-deny
+      # fetches a fresh RustSec database instead of a stale one.
+      - name: cargo deny check advisories
+        run: cargo deny check advisories
+
+  minecraft-version:
+    name: Upstream Minecraft version check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # open/update the tracking issue when the pin is outdated
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare pinned version with the Mojang manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: sh scripts/check-minecraft-version.sh

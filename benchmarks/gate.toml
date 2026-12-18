@@ -1,0 +1,39 @@
+# Benchmark publication gate (skeleton; clean-room spec B6).
+#
+# A run may be published only when it is "normal":
+#   * headline metrics inside the band vs the last published run,
+#   * regression metrics inside the band vs the median of the last three
+#     published runs on the same hardware baseline,
+#   * repeat spread below max_spread,
+#   * no un-allowlisted error.
+# Otherwise nothing is published and the reasons are printed.
+#
+# PLACEHOLDER THRESHOLDS: the numbers below are shape only, not calibrated
+# measurements. Calibrate them from repeated runs on one machine before any
+# automatic publication (docs/BENCHMARKS.md).
+
+schema_version = 1
+
+[bands]
+# Relative change vs the last published run, percent, positive = slower.
+headline = { mspt_p95 = 10.0, join_p95 = 15.0, rss_per_player = 10.0 }
+# Relative change vs the median of the last three published runs.
+regression = { mspt_p95 = 5.0, join_p95 = 8.0, rss_per_player = 5.0 }
+# Maximum spread across repeated runs of the same scenario, percent.
+max_spread = { mspt_p95 = 5.0, join_p95 = 8.0, rss_per_player = 5.0 }
+
+[hardware]
+# Comparisons across hardware baselines are refused, never approximated.
+require_same_baseline = true
+
+[allowed_errors]
+# Known errors do not block publication, but each entry needs a reason and a
+# revisit trigger. Example:
+# [[allowed_errors.entry]]
+# pattern = "join storm: failed_io on debug build"
+# reason = "debug build on shared dev machine; re-measure in release"
+# revisit = "when the release-profile join storm run exists"
+
+[scenario_overrides]
+# Per-scenario band overrides, keyed by scenario id from docs/BENCHMARKS.md.
+# "join-storm-100" = { headline_mspt_p95 = 20.0 }

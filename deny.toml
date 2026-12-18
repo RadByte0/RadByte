@@ -5,8 +5,13 @@
 # webpki-roots (CDLA-Permissive-2.0) and subtle (BSD-3-Clause); all other
 # non-MIT/Apache-2.0 crates reach an allowed license through an OR branch.
 
+[graph]
+# Check the dependency graph with every feature enabled, not just defaults.
+all-features = true
+
 [advisories]
 yanked = "deny"
+# Every ignore needs a reason AND a revisit trigger (scripts/check-deny-ignores.sh).
 # url 2.5.9 (fix for RUSTSEC-2026-0592) requires a newer rustc than
 # the pinned 1.100.1 toolchain, so it cannot be selected yet. Our
 # code never calls Url::origin() (or quirks::origin) on untrusted
@@ -14,7 +19,7 @@ yanked = "deny"
 # Revisit when the toolchain pin moves past 1.100.1.
 ignore = [
     { id = "RUSTSEC-2026-0592", reason = "url 2.5.9 needs newer rustc than pinned 1.100.1; Url::origin() is never called on untrusted input (hardcoded reqwest endpoints only); revisit on toolchain bump" },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend scalar multiplication bug; we do not enable the AVX-512 backend (no `--cfg curve25519_dalek_backend=\"avx512\"` and no `target-cpu=native` on AVX-512 hardware), so this advisory does not apply to our builds" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend scalar multiplication bug; we do not enable the AVX-512 backend (no `--cfg curve25519_dalek_backend=\"avx512\"` and no `target-cpu=native` on AVX-512 hardware), so this advisory does not apply to our builds; revisit on dalek or toolchain bump" },
 ]
 
 [licenses]
@@ -33,3 +38,30 @@ allow = [
 [bans]
 multiple-versions = "warn"
 highlight = "all"
+# Wildcard requirements are denied everywhere. allow-wildcard-paths stays
+# because rad-tools is private (publish = false) and has path dependencies;
+# cargo-deny only exempts path dependencies for private crates.
+wildcards = "deny"
+allow-wildcard-paths = true
+# The public workspace crates below also have path dependencies without a
+# `version = ...`, which cargo-deny counts as wildcard requirements. Debt
+# (coordinator-owned, outside the ops category): give each path dependency an
+# explicit `version` in its Cargo.toml, then delete this list and
+# allow-wildcard-paths. skip-tree with depth 0 is documented by cargo-deny as
+# equivalent to `skip`, but `skip` emits a false-positive "unnecessary-skip"
+# warning for entries that only exempt wildcards (they never match a
+# duplicate version).
+skip-tree = [
+    { name = "rad-core", depth = 0 },
+    { name = "rad-limbo", depth = 0 },
+    { name = "rad-proxy", depth = 0 },
+    { name = "rad-server", depth = 0 },
+    { name = "rad-version", depth = 0 },
+    { name = "rad-version-26-3", depth = 0 },
+    { name = "radon", depth = 0 },
+]
+
+[sources]
+# Only crates.io is allowed: no unknown registries, no git sources.
+unknown-registry = "deny"
+unknown-git = "deny"

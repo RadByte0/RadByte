@@ -13,8 +13,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  meta:
+    name: Release metadata check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      minecraft_version: ${{ steps.meta.outputs.minecraft_version }}
+      bridge_jar: ${{ steps.meta.outputs.bridge_jar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate tag, workspace version and Minecraft pin
+        id: meta
+        shell: bash
+        run: sh scripts/release-meta.sh
+
   create-release:
     name: Create GitHub Release
+    needs: [meta]
     runs-on: ubuntu-latest
     permissions:
       contents: write # gh release create + upload license files
@@ -23,6 +42,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Refuse to rebuild an already published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if draft=$(gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [ "$draft" = "false" ]; then
+              echo "::error::Release ${GITHUB_REF_NAME} is already published; bump the version instead of rebuilding it."
+              exit 1
+            fi
+            echo "Draft release ${GITHUB_REF_NAME} exists; resuming it."
+          else
+            echo "No release ${GITHUB_REF_NAME} exists yet; it will be created."
+          fi
       - name: Create release upfront
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -96,8 +129,12 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: [create-release]
-    if: ${{ !cancelled() }}
+    needs: [create-release, meta]
+    # !cancelled() keeps the workflow_dispatch dry run alive when
+    # create-release is skipped (it only runs on tags), but the meta gate
+    # (tag == workspace version, Minecraft pin) must pass before any build:
+    # !cancelled() alone would also run after a failed meta job.
+    if: ${{ !cancelled() && needs.meta.result == 'success' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write # conditional gh release upload steps (tag builds only)
@@ -128,11 +165,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Keep in sync with rust-toolchain.toml at the repo root (canonical pin).
+      # rust-toolchain.toml is the only place that names a toolchain version.
+      # The per-target triple below is a build target from the matrix, not a pin.
+      - name: Read toolchain pin
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-          toolchain: '1.100'
+          toolchain: ${{ steps.pin.outputs.channel }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.target }}
@@ -191,7 +233,7 @@ jobs:
 
   build-radbridge:
     name: Build RadBridge JAR
-    needs: [create-release]
+    needs: [meta, create-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write # gh release upload of the RadBridge JAR
@@ -211,7 +253,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
+          jar="RadBridge/target/${{ needs.meta.outputs.bridge_jar }}"
           gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" "$jar" --clobber
       - name: Build RadLauncherJar starter
         env:
@@ -236,7 +278,7 @@ jobs:
           : "${MODRINTH_TOKEN:?Set the MODRINTH_TOKEN repository secret}"
           : "${MODRINTH_LOADERS:?Set MODRINTH_LOADERS to a JSON array}"
           [[ "$MODRINTH_PROJECT_ID" =~ ^[A-Za-z0-9]+$ ]]
-          jar="RadBridge/target/RadBridge-${GITHUB_REF_NAME}.jar"
+          jar="RadBridge/target/${{ needs.meta.outputs.bridge_jar }}"
           version="${GITHUB_REF_NAME#v}"
           api="https://api.modrinth.com/v2"
           agent="${GITHUB_REPOSITORY}/RadBridge GitHub Actions"
@@ -338,12 +380,16 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No release signing key configured; skipping SHA256S.sig (optional)"
           fi
+      - name: Read toolchain pin
+        if: steps.signing.outputs.present == 'true'
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
       - name: Setup Rust for release signing (optional)
         if: steps.signing.outputs.present == 'true'
-        # Keep in sync with rust-toolchain.toml at the repo root (canonical pin).
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: '1.100'
+          toolchain: ${{ steps.pin.outputs.channel }}
       - name: Cache Rust build for release signing (optional)
         if: steps.signing.outputs.present == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -379,6 +425,18 @@ jobs:
       contents: write # gh release edit --draft=false publishes the release
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release asset inventory
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#refs/tags/}"
+          rm -rf release-inventory
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" --dir release-inventory --clobber
+          sh scripts/check-release-assets.sh release-inventory "$tag"
       - name: Publish the draft release once all assets are uploaded
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -413,15 +471,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push radbyte-server image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile
@@ -430,7 +488,7 @@ jobs:
           push: true
           tags: ghcr.io/radbyte0/radbyte-server:${{ github.ref_name }}-${{ matrix.arch }}
       - name: Build and push radbyte-proxy image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile
@@ -439,7 +497,7 @@ jobs:
           push: true
           tags: ghcr.io/radbyte0/radbyte-proxy:${{ github.ref_name }}-${{ matrix.arch }}
       - name: Build and push radbyte-limbo image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile
@@ -458,9 +516,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

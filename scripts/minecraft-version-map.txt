@@ -1,0 +1,12 @@
+# RadByte Minecraft pin -> upstream Mojang release id.
+#
+# RadCore/src/lib.rs MINECRAFT_VERSION is RadByte's pin. When upstream uses a
+# different id for the same release (a rename, or a version-scheme change such
+# as 1.x -> 26.x), add "<pin> <upstream-id>" here so the nightly version check
+# in scripts/check-minecraft-version.sh compares like for like.
+#
+# Format: one pair per line, whitespace separated; '#' starts a comment.
+# No entry means the pin already is the upstream id.
+#
+# Example (only uncomment once the ids really diverge):
+# 26.3 1.21.9

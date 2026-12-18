@@ -1,14 +1,13 @@
-# Canonical Rust toolchain pin for RadByte.
+# Canonical Rust toolchain pin for RadByte -- the single source of truth.
 #
-# This file must match the explicit pins in .github/workflows/ci.yml
-# (matrix.rust_toolchain: '1.100') and .github/workflows/release.yml
-# (toolchain: '1.100'). CI keeps the explicit dtolnay/rust-toolchain
-# values for its per-job targets/components; bump all three together.
+# No workflow may name a Rust version. Every Rust job reads this file through
+# scripts/rust-toolchain-env.sh and passes the values to rustup (via
+# dtolnay/rust-toolchain); scripts/check-toolchain-pin.sh fails CI if a
+# workflow hardcodes a version again. A bump is a one-file change.
+#
+# Release builds additionally install their per-target triple from the
+# workflow matrix; that is a build target, not a toolchain version.
 [toolchain]
 channel = "1.100"
 components = ["rustfmt", "clippy"]
-# CI also installs per-job targets via the dtolnay action matrix
-# (x86_64-pc-windows-msvc on Windows in ci.yml; each release target in
-# release.yml). The widely used cross-compilation target is pinned here
-# so plain `cargo` invocations pick it up automatically.
 targets = ["wasm32-unknown-unknown"]
