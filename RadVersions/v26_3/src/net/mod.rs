@@ -1569,6 +1569,34 @@ impl ServerState {
         self.save_player_data_unlocked(uuid, data).await
     }
 
+    /// Reads the existing player `.dat` root for read-modify-write saving,
+    /// bounded exactly like [`Self::load_player_data_inner`]. Searches the
+    /// same candidate paths a load would, so a legacy-located file is
+    /// merged too (the save then writes the modern path).
+    #[allow(dead_code)]
+    fn existing_player_root(dir: &std::path::Path, uuid: Uuid) -> Option<NbtTag> {
+        for path in [
+            dir.join("players").join("data").join(format!("{uuid}.dat")),
+            dir.join("players").join(format!("{uuid}.dat")),
+            dir.join("playerdata").join(format!("{uuid}.dat")),
+        ] {
+            let Some(compressed) = read_capped_file(&path, MAX_PLAYERDATA_FILE_BYTES) else {
+                continue;
+            };
+            use flate2::read::GzDecoder;
+            use std::io::Read;
+            let mut dec = GzDecoder::new(compressed.as_slice()).take(4 * 1024 * 1024);
+            let mut raw = Vec::new();
+            if dec.read_to_end(&mut raw).is_ok() {
+                let mut cursor = raw.as_slice();
+                if let Ok((_, root)) = rad_core::nbt::decode_named_nbt(&mut cursor) {
+                    return Some(root);
+                }
+            }
+        }
+        None
+    }
+
     async fn save_player_data_unlocked(
         &self,
         uuid: Uuid,
@@ -1582,17 +1610,24 @@ impl ServerState {
         else {
             return Ok(());
         };
-        let nbt_tag = data.to_nbt(&self.registries);
-        let mut nbt_bytes = BytesMut::new();
-        rad_core::nbt::encode_named_nbt("", &nbt_tag, &mut nbt_bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let data_version = rad_version::MC_26_3.world_data_version;
         let stats_json_bytes = format_vanilla_player_stats(&data.stats)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let registries = Arc::clone(&self.registries);
+        let data_owned = data.clone();
         tokio::task::spawn_blocking(move || {
             use flate2::Compression;
             use flate2::write::GzEncoder;
             use std::io::Write;
+            // Read-modify-write: merge into the existing root so tags we do
+            // not own (attributes, effects, ender chest, ...) survive.
+            let nbt_tag = match ServerState::existing_player_root(&dir, uuid) {
+                Some(existing) => data_owned.merge_into_nbt(&existing, &registries),
+                None => data_owned.to_nbt(&registries),
+            };
+            let mut nbt_bytes = BytesMut::new();
+            rad_core::nbt::encode_named_nbt("", &nbt_tag, &mut nbt_bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&nbt_bytes)?;
             let gz = enc.finish()?;
