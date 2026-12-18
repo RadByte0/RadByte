@@ -9,7 +9,8 @@ use std::sync::{Arc, RwLock};
 
 use rustc_hash::FxHashMap;
 
-use super::noise::{BlendedNoise, NormalNoise};
+use super::noise::{BlendedNoise, NormalNoise, SimplexNoise};
+use super::random::LegacyRandom;
 
 /// Upper bound for one node's per-thread flat/2D density cache. Entries are
 /// cleared at the start of every chunk, so the bound only matters for
@@ -306,11 +307,13 @@ pub enum DensityFunction {
     /// references share one subtree instead of clone-expanding it.
     /// Cloning this variant only bumps the `Arc` refcount.
     Shared(Arc<DensityFunction>),
-    /// Vanilla `end_outer_islands`: a hardcoded Java island sampler with no
-    /// datapack parameters. Stubbed to a very negative constant so the
-    /// enclosing `max` picks the main-island disc; outer islands are absent
-    /// until the algorithm is fitted from a baseline.
-    EndOuterIslands,
+    /// Vanilla `end_outer_islands`: the fixed-seed island height sampler.
+    ///
+    /// Carries the sampler (shared behind an `Arc`) so evaluation costs only
+    /// the 25x25 island-cell scan; the sampler itself is seed-fixed (see
+    /// [`EndIslandNoise`]) because vanilla's outer islands are identical in
+    /// every world.
+    EndOuterIslands(Arc<EndIslandNoise>),
 }
 
 impl DensityFunction {
@@ -527,9 +530,118 @@ impl DensityFunction {
                 let dz = f64::from(z) - point[2];
                 (dx * dx + dy * dy + dz * dz).sqrt()
             }
-            Self::EndOuterIslands => -1000.0,
+            Self::EndOuterIslands(islands) => islands.density_value(x, z),
             Self::Shared(inner) => inner.compute(x, y, z),
         }
+    }
+}
+
+/// Vanilla `end_outer_islands` island sampler.
+///
+/// Vanilla's `EndIslandDensityFunction` is a hardcoded Java island sampler
+/// with no datapack parameters: a 2D simplex noise seeded from a legacy
+/// random stream. The outer islands are identical in every world, so the
+/// legacy seed is fixed ([`Self::SEED`]) and never derived from the world
+/// seed. The value returned by the density node is the classic island height
+/// (block units, clamped to `-100..=80`) shifted down by 8.
+///
+/// # Provenance
+///
+/// The algorithm follows public descriptions of the vanilla End generator
+/// (Minecraft Wiki / community documentation), not decompiled code.
+/// [`Self::CONSUMED_DRAWS`] and the 8-block downward shift in
+/// [`Self::density_value`] are carried from the earlier implementation of
+/// this module; their original derivation is not recorded in the repository.
+/// They are consistent with those public descriptions but have not been
+/// re-derived or verified against a vanilla server here. No vanilla End
+/// `.mca` fixture is checked in, so the End chunk hashes pinned in `end.rs`
+/// are self-golden (computed from this implementation) and End island parity
+/// stays a known-missing item (`worldgen::KNOWN_MISSING`, WG-01) until an
+/// oracle fixture lands.
+#[derive(Debug, Clone)]
+pub struct EndIslandNoise {
+    noise: SimplexNoise,
+}
+
+impl EndIslandNoise {
+    /// Legacy seed of the island random (vanilla passes `0`).
+    pub const SEED: i64 = 0;
+    /// Legacy draws consumed before the simplex permutation is built
+    /// (`RandomSource.consumeCount(17292)` in public descriptions).
+    ///
+    /// Provenance: carried from the earlier implementation (source not
+    /// recorded); consistent with public descriptions but unverified against
+    /// a vanilla fixture (see the type-level provenance note).
+    pub const CONSUMED_DRAWS: i32 = 17_292;
+    /// Height value the main-island region clamps to: `100` clamped to `80`.
+    pub const CENTER_HEIGHT: f32 = 80.0;
+
+    /// Builds the sampler with vanilla's fixed legacy seed.
+    #[must_use]
+    pub fn vanilla() -> Self {
+        Self::with_seed(Self::SEED)
+    }
+
+    /// Builds the sampler from an explicit legacy seed (tests).
+    #[must_use]
+    pub fn with_seed(seed: i64) -> Self {
+        let mut rng = LegacyRandom::from_seed(seed);
+        for _ in 0..Self::CONSUMED_DRAWS {
+            let _ = rng.next_int();
+        }
+        Self {
+            noise: SimplexNoise::new(&mut rng),
+        }
+    }
+
+    /// Classic island height at block `(x, z)` in `-100..=80`.
+    ///
+    /// The base falloff (`100 - distance * 8`, clamped) shapes the central
+    /// mass; a 25x25 scan for simplex-noise minima below `-0.9` adds tapered
+    /// island bumps, each scaled by a pseudo-random factor derived from its
+    /// cell coordinate.
+    #[must_use]
+    pub fn height_value(&self, x: i32, z: i32) -> f32 {
+        let cell_x = x / 2;
+        let cell_z = z / 2;
+        let offset_x = x % 2;
+        let offset_z = z % 2;
+        // Java multiplies the int coordinates (wrapping) before widening to
+        // float; mirror that so debug builds cannot panic on overflow.
+        let distance_sq = x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z)) as f32;
+        let mut height = 100.0 - distance_sq.sqrt() * 8.0;
+        height = height.clamp(-100.0, Self::CENTER_HEIGHT);
+        for dx in -12..=12 {
+            for dz in -12..=12 {
+                let island_x = i64::from(cell_x + dx);
+                let island_z = i64::from(cell_z + dz);
+                if island_x * island_x + island_z * island_z <= 4096 {
+                    continue;
+                }
+                if self.noise.get_value_2d(island_x as f64, island_z as f64) >= -0.9 {
+                    continue;
+                }
+                let scale = ((island_x.unsigned_abs() as f32) * 3439.0
+                    + (island_z.unsigned_abs() as f32) * 147.0)
+                    % 13.0
+                    + 9.0;
+                let local_x = (offset_x - dx * 2) as f32;
+                let local_z = (offset_z - dz * 2) as f32;
+                let bump = 100.0 - (local_x * local_x + local_z * local_z).sqrt() * scale;
+                height = height.max(bump);
+            }
+        }
+        height
+    }
+
+    /// Density value of the `end_outer_islands` node at block `(x, z)`:
+    /// the island height shifted down by 8 blocks.
+    ///
+    /// The shift is documentation-derived and unverified against a vanilla
+    /// fixture (see the type-level provenance note).
+    #[must_use]
+    pub fn density_value(&self, x: i32, z: i32) -> f64 {
+        f64::from(self.height_value(x, z)) - 8.0
     }
 }
 
@@ -816,5 +928,49 @@ mod tests {
         let first = cache.compute(1, 10, 1);
         assert_eq!(first, (1.0 + 100.0 + 1.0_f64).sqrt());
         assert_eq!(cache.compute(1, 20, 1), first);
+    }
+
+    #[test]
+    fn end_island_sampler_is_fixed_seed_and_anchored() {
+        let islands = EndIslandNoise::vanilla();
+        // The central mass clamps to the 80-block cap at the origin, and the
+        // density node is the height shifted down by 8.
+        assert_eq!(islands.height_value(0, 0), EndIslandNoise::CENTER_HEIGHT);
+        assert_eq!(
+            islands.density_value(0, 0),
+            f64::from(EndIslandNoise::CENTER_HEIGHT - 8.0)
+        );
+        // Same legacy seed => identical samples; a different seed reshuffles
+        // the permutation and must change them somewhere.
+        let again = EndIslandNoise::vanilla();
+        let other = EndIslandNoise::with_seed(1);
+        let mut differs = false;
+        for x in (-400..=400).step_by(37) {
+            for z in (-400..=400).step_by(37) {
+                assert_eq!(islands.height_value(x, z), again.height_value(x, z));
+                if islands.height_value(x, z) != other.height_value(x, z) {
+                    differs = true;
+                }
+            }
+        }
+        assert!(differs, "a different island seed must change the noise");
+    }
+
+    #[test]
+    fn end_island_sampler_has_outer_islands_above_y_40() {
+        let islands = EndIslandNoise::vanilla();
+        let mut found = None;
+        'scan: for x in (2000..2400).step_by(16) {
+            for z in (-256..=256).step_by(32) {
+                if islands.height_value(x, z) > 48.0 {
+                    found = Some((x, z));
+                    break 'scan;
+                }
+            }
+        }
+        let (x, z) = found.expect("an outer island above y=48 within 2000..4000 blocks");
+        // Bump heights are bounded by the 100-block base formula.
+        assert!(islands.height_value(x, z) <= 100.0);
+        assert!(islands.density_value(x, z) > 40.0);
     }
 }

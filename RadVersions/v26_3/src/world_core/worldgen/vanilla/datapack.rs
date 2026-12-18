@@ -230,7 +230,7 @@ impl BlockTagDef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StructureTemplate {
     /// Template size `[x, y, z]` in blocks.
     pub size: [i32; 3],
@@ -243,6 +243,10 @@ pub struct StructureTemplate {
     pub palette_properties: Vec<BTreeMap<String, String>>,
     /// Blocks as `([x, y, z], palette index)` relative to the template origin.
     pub blocks: Vec<([i32; 3], usize)>,
+    /// Block entities as `([x, y, z], NBT compound)` from each block entry's
+    /// `nbt` field. The compound usually carries the block entity `id` and,
+    /// for data markers, a `LootTable` (and optionally `LootTableSeed`).
+    pub block_entities: Vec<([i32; 3], NbtTag)>,
 }
 
 impl StructureTemplate {
@@ -291,6 +295,7 @@ impl StructureTemplate {
             }
         }
         let mut blocks = Vec::new();
+        let mut block_entities = Vec::new();
         if let Some(NbtTag::List(blks)) = map.get("blocks") {
             for entry in blks {
                 if let NbtTag::Compound(b) = entry
@@ -305,6 +310,9 @@ impl StructureTemplate {
                         continue;
                     };
                     blocks.push(([*x, *y, *z], *state as usize));
+                    if let Some(nbt @ NbtTag::Compound(_)) = b.get("nbt") {
+                        block_entities.push(([*x, *y, *z], nbt.clone()));
+                    }
                 }
             }
         }
@@ -313,6 +321,7 @@ impl StructureTemplate {
             palette,
             palette_properties,
             blocks,
+            block_entities,
         })
     }
 }
@@ -958,6 +967,19 @@ mod tests {
                         NbtTag::List(vec![NbtTag::Int(0), NbtTag::Int(0), NbtTag::Int(0)]),
                     ),
                     ("state".to_owned(), NbtTag::Int(0)),
+                    (
+                        "nbt".to_owned(),
+                        NbtTag::Compound(BTreeMap::from([
+                            (
+                                "id".to_owned(),
+                                NbtTag::String("minecraft:chest".to_owned()),
+                            ),
+                            (
+                                "LootTable".to_owned(),
+                                NbtTag::String("minecraft:chests/test".to_owned()),
+                            ),
+                        ])),
+                    ),
                 ]))]),
             ),
         ]));
@@ -1041,6 +1063,22 @@ mod tests {
             ])]
         );
         assert_eq!(tmpl.blocks, vec![([0, 0, 0], 0)]);
+        assert_eq!(
+            tmpl.block_entities,
+            vec![(
+                [0, 0, 0],
+                NbtTag::Compound(BTreeMap::from([
+                    (
+                        "id".to_owned(),
+                        NbtTag::String("minecraft:chest".to_owned())
+                    ),
+                    (
+                        "LootTable".to_owned(),
+                        NbtTag::String("minecraft:chests/test".to_owned())
+                    ),
+                ]))
+            )]
+        );
 
         let legacy = pack.structures.get("legacy_box").expect("legacy_box.nbt");
         assert_eq!(legacy.size, [1, 2, 1]);

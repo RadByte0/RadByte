@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rad_core::nbt::NbtTag;
 use rad_core::registry_provider::RegistryProvider;
 
 use super::datapack::VanillaDatapack;
@@ -1255,12 +1256,15 @@ fn structure_candidates_with_count(
 }
 
 /// A structure template whose palette entries have been resolved to block state IDs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedStructureTemplate {
     /// Template size `[x, y, z]` in blocks.
     pub size: [i32; 3],
     /// Blocks as `([x, y, z], state)` relative to the template origin.
     pub blocks: Vec<([i32; 3], u16)>,
+    /// Block entities as `([x, y, z], NBT compound)` relative to the
+    /// template origin, for positions whose block resolved.
+    pub block_entities: Vec<([i32; 3], NbtTag)>,
 }
 
 /// Resolves every `structure/*.nbt` template in `pack` to block state IDs using `provider`.
@@ -1304,18 +1308,38 @@ pub fn resolve_structure_templates(
                 }
             })
             .collect();
-        let blocks = template
+        let blocks: Vec<([i32; 3], u16)> = template
             .blocks
             .iter()
             .filter_map(|&(pos, palette_index)| {
                 Some((pos, palette.get(palette_index).copied().flatten()?))
             })
             .collect();
+        // Block entities only survive for positions whose block resolved to a
+        // real (non-air) state; otherwise the NBT would attach to air or
+        // unrelated terrain. `minecraft:air` is resolved through the provider
+        // instead of assuming state 0, since palette state IDs are registry
+        // dependent.
+        let air = provider
+            .block_by_name("minecraft:air")
+            .map_or(0, |entry| entry.default_state);
+        let placed_positions: std::collections::BTreeSet<[i32; 3]> = blocks
+            .iter()
+            .filter(|&&(_, state)| state != air)
+            .map(|&(pos, _)| pos)
+            .collect();
+        let block_entities = template
+            .block_entities
+            .iter()
+            .filter(|(pos, _)| placed_positions.contains(pos))
+            .cloned()
+            .collect();
         resolved.insert(
             key.clone(),
             ResolvedStructureTemplate {
                 size: template.size,
                 blocks,
+                block_entities,
             },
         );
     }
@@ -1420,9 +1444,15 @@ pub fn transform_template_offset(
 ///
 /// `rotation` and `mirror` transform every block offset first; blocks outside
 /// chunk `(chunk_x, chunk_z)` or outside the valid world height range are
-/// ignored afterwards.
+/// ignored afterwards. Block-entity NBT rides along with its block: the
+/// compound is re-positioned to the placed world coordinate and, when it
+/// carries a `LootTable` without a seed, gets a deterministic
+/// `LootTableSeed` derived from `(seed, world position)` so every chunk that
+/// rebuilds the structure binds the same chest contents.
+#[allow(clippy::too_many_arguments)]
 fn place_template_clipped(
     col: &mut ChunkColumn,
+    seed: i64,
     chunk_x: i32,
     chunk_z: i32,
     origin: [i32; 3],
@@ -1447,6 +1477,66 @@ fn place_template_clipped(
         }
         col.set_block((wx - min_wx) as usize, wy, (wz - min_wz) as usize, state);
     }
+    for ([dx, dy, dz], nbt) in &template.block_entities {
+        let [dx, dy, dz] =
+            transform_template_offset([*dx, *dy, *dz], template.size, rotation, mirror);
+        let wx = origin[0].saturating_add(dx);
+        let wy = origin[1].saturating_add(dy);
+        let wz = origin[2].saturating_add(dz);
+        if wx < min_wx || wx > max_wx || wz < min_wz || wz > max_wz {
+            continue;
+        }
+        if !(MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1).contains(&wy) {
+            continue;
+        }
+        let NbtTag::Compound(base) = nbt else {
+            continue;
+        };
+        let mut entity = base.clone();
+        entity.insert("x".to_owned(), NbtTag::Int(wx));
+        entity.insert("y".to_owned(), NbtTag::Int(wy));
+        entity.insert("z".to_owned(), NbtTag::Int(wz));
+        if entity.contains_key("LootTable")
+            && !matches!(entity.get("LootTableSeed"), Some(NbtTag::Long(seed)) if *seed != 0)
+        {
+            // Same salt-free positional hash the ring cache uses, with Y
+            // folded in: two data markers in the same column at different
+            // heights must not share a loot seed.
+            let loot_seed = Xoroshiro128PlusPlus::from_seed(template_loot_position_seed(
+                seed, wx, wy, wz,
+            ) as i64)
+            .next_long() as i64;
+            entity.insert("LootTableSeed".to_owned(), NbtTag::Long(loot_seed));
+        }
+        let identity = (
+            entity.get("id").cloned(),
+            entity.get("x").cloned(),
+            entity.get("y").cloned(),
+            entity.get("z").cloned(),
+        );
+        col.block_entities.retain(|existing| {
+            (
+                existing.get("id").cloned(),
+                existing.get("x").cloned(),
+                existing.get("y").cloned(),
+                existing.get("z").cloned(),
+            ) != identity
+        });
+        col.block_entities.push(entity);
+    }
+}
+
+/// Salt for the deterministic template loot seed.
+const STRUCTURE_TEMPLATE_LOOT_SALT: u64 = 0x5354_5255_4354_0011;
+
+/// Positional hash for a template data-marker loot seed.
+///
+/// The X/Z terms reuse [`region_seed`] (the same salt-free hash the structure
+/// ring cache uses); Y is folded in with the odd 64-bit golden-ratio constant
+/// so markers stacked in one column receive independent seeds.
+fn template_loot_position_seed(seed: i64, x: i32, y: i32, z: i32) -> u64 {
+    region_seed(seed, x, z, STRUCTURE_TEMPLATE_LOOT_SALT)
+        ^ (y as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Y coordinate used as the origin when no terrain height is available.
@@ -3297,11 +3387,29 @@ fn place_candidate(
                     (templates.get("igloo/middle"), templates.get("igloo/top"))
             {
                 let (rotation, mirror) = structure_transform_at(seed, rx, rz);
-                place_template_clipped(col, cx, cz, [wx, origin_y, wz], template, rotation, mirror);
+                place_template_clipped(
+                    col,
+                    seed,
+                    cx,
+                    cz,
+                    [wx, origin_y, wz],
+                    template,
+                    rotation,
+                    mirror,
+                );
                 let mid_y = origin_y + template.size[1];
-                place_template_clipped(col, cx, cz, [wx, mid_y, wz], middle, rotation, mirror);
+                place_template_clipped(
+                    col,
+                    seed,
+                    cx,
+                    cz,
+                    [wx, mid_y, wz],
+                    middle,
+                    rotation,
+                    mirror,
+                );
                 let top_y = mid_y + middle.size[1];
-                place_template_clipped(col, cx, cz, [wx, top_y, wz], top, rotation, mirror);
+                place_template_clipped(col, seed, cx, cz, [wx, top_y, wz], top, rotation, mirror);
             }
         }
         StructureKind::DesertPyramid => {
@@ -3427,6 +3535,7 @@ fn place_village(
         let mirror = Mirror::ALL[(building.mirror % 3) as usize];
         place_template_clipped(
             col,
+            seed,
             cx,
             cz,
             [wx + building.offset_x, origin_y, wz + building.offset_z],
@@ -3463,7 +3572,7 @@ fn place_template_kind(
     if let Some(template) = template {
         let (rotation, mirror) = structure_transform_at(seed, rx, rz);
         let y = if beached { origin_y - 2 } else { origin_y };
-        place_template_clipped(col, cx, cz, [wx, y, wz], template, rotation, mirror);
+        place_template_clipped(col, seed, cx, cz, [wx, y, wz], template, rotation, mirror);
         return;
     }
     let mut rng =
@@ -3543,9 +3652,11 @@ mod tests {
                 ([0, MIN_WORLD_Y - 64, 0], 108),
                 ([0, MAX_WORLD_Y_MINUS_1 - 64, 0], 109),
             ],
+            block_entities: Vec::new(),
         };
         place_template_clipped(
             &mut col,
+            0,
             0,
             0,
             [8, 64, 8],
@@ -3659,11 +3770,13 @@ mod tests {
         let template = ResolvedStructureTemplate {
             size: [1, 1, 4],
             blocks: vec![([0, 0, 0], 200)],
+            block_entities: Vec::new(),
         };
         // A clockwise quarter turn moves the block to x = sz - 1 = 3.
         let mut inside = ChunkColumn::flat();
         place_template_clipped(
             &mut inside,
+            0,
             0,
             0,
             [12, 70, 5],
@@ -3676,6 +3789,7 @@ mod tests {
         let mut clipped = ChunkColumn::flat();
         place_template_clipped(
             &mut clipped,
+            0,
             0,
             0,
             [15, 70, 5],
@@ -3691,10 +3805,119 @@ mod tests {
     }
 
     #[test]
+    fn template_block_entities_are_positioned_seeded_and_idempotent() {
+        let loot_table = NbtTag::String("minecraft:chests/test".to_owned());
+        let template = ResolvedStructureTemplate {
+            size: [1, 1, 1],
+            blocks: vec![([0, 0, 0], 300)],
+            block_entities: vec![(
+                [0, 0, 0],
+                NbtTag::Compound(BTreeMap::from([
+                    (
+                        "id".to_owned(),
+                        NbtTag::String("minecraft:chest".to_owned()),
+                    ),
+                    ("LootTable".to_owned(), loot_table.clone()),
+                ])),
+            )],
+        };
+        let mut col = ChunkColumn::flat();
+        place_template_clipped(
+            &mut col,
+            42,
+            0,
+            0,
+            [8, 70, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+        assert_eq!(col.block_entities.len(), 1);
+        let entity = &col.block_entities[0];
+        assert_eq!(entity.get("x"), Some(&NbtTag::Int(8)));
+        assert_eq!(entity.get("y"), Some(&NbtTag::Int(70)));
+        assert_eq!(entity.get("z"), Some(&NbtTag::Int(8)));
+        assert_eq!(entity.get("LootTable"), Some(&loot_table));
+        let Some(NbtTag::Long(loot_seed)) = entity.get("LootTableSeed") else {
+            panic!("data marker must get a LootTableSeed");
+        };
+        let loot_seed = *loot_seed;
+        assert_ne!(loot_seed, 0);
+
+        // Idempotent: rebuilding the same template at the same position
+        // replaces the entity instead of duplicating it.
+        place_template_clipped(
+            &mut col,
+            42,
+            0,
+            0,
+            [8, 70, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+        assert_eq!(col.block_entities.len(), 1);
+        assert_eq!(
+            col.block_entities[0].get("LootTableSeed"),
+            Some(&NbtTag::Long(loot_seed))
+        );
+
+        // Deterministic per world seed, different across seeds.
+        let mut other_seed = ChunkColumn::flat();
+        place_template_clipped(
+            &mut other_seed,
+            43,
+            0,
+            0,
+            [8, 70, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+        assert_ne!(
+            other_seed.block_entities[0].get("LootTableSeed"),
+            Some(&NbtTag::Long(loot_seed))
+        );
+
+        // Y participates in the loot seed: the same marker one block higher
+        // in a fresh column gets an independent seed.
+        let mut higher = ChunkColumn::flat();
+        place_template_clipped(
+            &mut higher,
+            42,
+            0,
+            0,
+            [8, 71, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+        assert_ne!(
+            higher.block_entities[0].get("LootTableSeed"),
+            Some(&NbtTag::Long(loot_seed))
+        );
+
+        // Clipped-away positions produce no block entity.
+        let mut clipped = ChunkColumn::flat();
+        place_template_clipped(
+            &mut clipped,
+            42,
+            1,
+            0,
+            [8, 70, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+        assert!(clipped.block_entities.is_empty());
+    }
+
+    #[test]
     fn template_selection_matches_kind_keywords() {
         let template = ResolvedStructureTemplate {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 1)],
+            block_entities: Vec::new(),
         };
         let templates = BTreeMap::from([
             ("desert_pyramid".to_owned(), template.clone()),
@@ -3807,6 +4030,7 @@ mod tests {
         let template = ResolvedStructureTemplate {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], state)],
+            block_entities: Vec::new(),
         };
         let mut templates = BTreeMap::new();
         templates.insert(
@@ -3890,6 +4114,7 @@ mod tests {
         let template = ResolvedStructureTemplate {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 1)],
+            block_entities: Vec::new(),
         };
         let templates = BTreeMap::from([
             (
@@ -3935,6 +4160,7 @@ mod tests {
         let template = ResolvedStructureTemplate {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 77)],
+            block_entities: Vec::new(),
         };
         let templates = BTreeMap::from([("village/plains/houses/test_house".to_owned(), template)]);
         let seed = (0..10_000)
@@ -3986,6 +4212,7 @@ mod tests {
         let part = |state: u16| ResolvedStructureTemplate {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], state)],
+            block_entities: Vec::new(),
         };
         let templates = BTreeMap::from([
             ("igloo/bottom".to_owned(), part(11)),
@@ -5189,6 +5416,10 @@ mod tests {
             .expect("synthetic oak planks")
             .default_state;
         let provider = PropertyProvider { base };
+        let air_state = provider
+            .block_by_name("minecraft:air")
+            .expect("synthetic air")
+            .default_state;
 
         let mut pack = VanillaDatapack::fallback();
         pack.structures.insert(
@@ -5200,19 +5431,48 @@ mod tests {
                     "test:unknown".to_owned(),
                     "test:prop_block".to_owned(),
                     "test:prop_block".to_owned(),
+                    "minecraft:air".to_owned(),
                 ],
                 palette_properties: vec![
                     BTreeMap::new(),
                     BTreeMap::new(),
                     BTreeMap::from([("facing".to_owned(), "north".to_owned())]),
                     BTreeMap::from([("facing".to_owned(), "south".to_owned())]),
+                    BTreeMap::new(),
                 ],
                 blocks: vec![
                     ([0, 0, 0], 0),
                     ([1, 0, 0], 1),
                     ([2, 0, 0], 2),
                     ([3, 0, 0], 3),
-                    ([4, 0, 0], 7),
+                    // Resolves to air: its block entity must be dropped.
+                    ([4, 0, 0], 4),
+                ],
+                block_entities: vec![
+                    // Kept: its block resolved.
+                    (
+                        [2, 0, 0],
+                        NbtTag::Compound(BTreeMap::from([(
+                            "LootTable".to_owned(),
+                            NbtTag::String("minecraft:chests/test".to_owned()),
+                        )])),
+                    ),
+                    // Dropped: its palette entry is unresolved.
+                    (
+                        [1, 0, 0],
+                        NbtTag::Compound(BTreeMap::from([(
+                            "LootTable".to_owned(),
+                            NbtTag::String("minecraft:chests/dropped".to_owned()),
+                        )])),
+                    ),
+                    // Dropped: its palette entry resolved to air.
+                    (
+                        [4, 0, 0],
+                        NbtTag::Compound(BTreeMap::from([(
+                            "LootTable".to_owned(),
+                            NbtTag::String("minecraft:chests/air".to_owned()),
+                        )])),
+                    ),
                 ],
             },
         );
@@ -5228,7 +5488,126 @@ mod tests {
                 ([2, 0, 0], 102),
                 // Unknown property value falls back to the default state.
                 ([3, 0, 0], 100),
+                // Air resolves as a block but cannot carry a block entity.
+                ([4, 0, 0], air_state),
             ]
         );
+        assert_eq!(
+            template.block_entities,
+            vec![(
+                [2, 0, 0],
+                NbtTag::Compound(BTreeMap::from([(
+                    "LootTable".to_owned(),
+                    NbtTag::String("minecraft:chests/test".to_owned()),
+                )]))
+            )],
+            "only block entities on resolved blocks survive"
+        );
+    }
+
+    /// Finds `(seed, start_chunk)` of a woodland mansion whose origin is in
+    /// region `(0, 0)` and whose 5x5 neighbourhood has no pillager outpost
+    /// (the only other structure that can start in the void biome and use
+    /// dark-oak blocks, which would pollute the block counts below).
+    fn mansion_start() -> (i64, i32, i32) {
+        let (spacing, separation, salt, _) =
+            placement_for(StructureKind::WoodlandMansion).expect("mansion placement set");
+        for seed in 0..10_000i64 {
+            let (scx, scz) = region_structure_chunk(seed, 0, 0, spacing, separation, salt);
+            if structure_start_for_chunk(
+                StructureKind::WoodlandMansion,
+                seed,
+                scx,
+                scz,
+                "minecraft:dark_forest",
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let outpost_in_window = (-2..=2).any(|dx| {
+                (-2..=2).any(|dz| {
+                    structure_start_for_chunk(
+                        StructureKind::PillagerOutpost,
+                        seed,
+                        scx + dx,
+                        scz + dz,
+                        "minecraft:the_void",
+                    )
+                    .is_some()
+                })
+            });
+            if !outpost_in_window {
+                return (seed, scx, scz);
+            }
+        }
+        panic!("no isolated mansion start in region (0, 0) for seeds 0..10_000");
+    }
+
+    #[test]
+    fn mansion_spill_within_half_extent_reach_is_rebuilt_by_neighbour_chunks() {
+        // Pins the half-extent reference reach, not WG-17 acceptance: the
+        // reference window still comes from `structure_reach_chunks`, which
+        // estimates the footprint per kind. For this seed every chunk in the
+        // estimated reach rebuilds the procedural mansion and nothing leaks
+        // two chunks out. Piece-box references remain known-missing (see
+        // `worldgen::KNOWN_MISSING`).
+        let palette = StructurePalette::default();
+        let (seed, scx, scz) = mansion_start();
+        let origin = (scx * 16 + 8, scz * 16 + 8);
+        // Only the mansion's origin biome is dark forest; every other
+        // origin is a biome no structure can start in, so neighbour chunks
+        // contain mansion blocks only (strongholds/mineshafts use other
+        // palettes).
+        let biome_at = |wx: i32, wz: i32| {
+            if (wx, wz) == origin {
+                "minecraft:dark_forest"
+            } else {
+                "minecraft:the_void"
+            }
+        };
+        let mansion_blocks = |dx: i32, dz: i32| -> usize {
+            let mut col = ChunkColumn::flat();
+            place_structures_in_chunk_with_templates(
+                seed,
+                scx + dx,
+                scz + dz,
+                &mut col,
+                &biome_at,
+                &|_, _| 70,
+                &palette,
+                &BTreeMap::new(),
+            );
+            let mut count = 0;
+            for x in 0..16usize {
+                for z in 0..16usize {
+                    for y in MIN_WORLD_Y..=MAX_WORLD_Y_MINUS_1 {
+                        let block = col.get_block(x, y, z);
+                        if block == palette.dark_oak_planks || block == palette.dark_oak_log {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            count
+        };
+
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                assert!(
+                    mansion_blocks(dx, dz) > 0,
+                    "mansion spill missing in referenced chunk ({dx}, {dz})"
+                );
+            }
+        }
+        // Two chunks out lies outside the mansion footprint: no reference,
+        // so no mansion blocks may leak there.
+        for (dx, dz) in [(2, 0), (-2, 0), (0, 2), (0, -2)] {
+            assert_eq!(
+                mansion_blocks(dx, dz),
+                0,
+                "mansion must not reach unreferenced chunk ({dx}, {dz})"
+            );
+        }
     }
 }

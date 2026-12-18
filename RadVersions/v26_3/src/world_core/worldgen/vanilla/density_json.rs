@@ -21,7 +21,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use super::datapack::NoiseDef;
-use super::density::{DensityFunction, SplineTree, SplineValue};
+use super::density::{DensityFunction, EndIslandNoise, SplineTree, SplineValue};
 use super::noise::{BlendedNoise, NormalNoise};
 use super::random::Xoroshiro128PlusPlus;
 
@@ -200,7 +200,7 @@ impl<'a> DensityResolver<'a> {
                     | DensityFunction::Blended(_)
                     | DensityFunction::YClampedGradient { .. }
                     | DensityFunction::DistanceToPoint { .. }
-                    | DensityFunction::EndOuterIslands
+                    | DensityFunction::EndOuterIslands(_)
                     | DensityFunction::Shared(_) => {}
                     DensityFunction::ShiftedNoise {
                         shift_x,
@@ -601,7 +601,9 @@ impl<'a> DensityResolver<'a> {
                     point: [coord(&point[0])?, coord(&point[1])?, coord(&point[2])?],
                 }
             }
-            "minecraft:end_outer_islands" => DensityFunction::EndOuterIslands,
+            "minecraft:end_outer_islands" => {
+                DensityFunction::EndOuterIslands(Arc::new(EndIslandNoise::vanilla()))
+            }
             "minecraft:blend_alpha" => DensityFunction::Constant(1.0),
             "minecraft:blend_offset" => DensityFunction::Constant(0.0),
             // No structure density is modelled, so the beardifier contribution is zero.

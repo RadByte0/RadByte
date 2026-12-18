@@ -353,8 +353,13 @@ pub struct VanillaOverworldGenerator {
     /// `minecraft:<path>`, ready for the carving stage.
     configured_carvers: std::collections::BTreeMap<String, carver::ConfiguredCarver>,
     /// Whether the data-driven placed-feature ore pass replaces the heuristic
-    /// ore path. Off by default; the pass currently regresses the oracle until
-    /// exact vanilla RNG parity is implemented.
+    /// ore path. Off by default: the pass has no oracle evidence of parity
+    /// yet (the `oracle-worldgen` comparator needs a vanilla `.mca` world that
+    /// is not checked in), so it stays opt-in through
+    /// [`Self::with_data_driven_features`] until exact vanilla RNG parity is
+    /// proven. When enabled, biomes without resolved ore features keep the
+    /// heuristic pass, so an incomplete resolved set never suppresses ores
+    /// wholesale.
     data_driven_features: bool,
     /// Provider-resolved `minecraft:leaf_litter` state, used to override the
     /// decoration palette's fallback when running from the datapack.
@@ -732,6 +737,12 @@ impl VanillaOverworldGenerator {
             structure_templates,
             feature_set,
             configured_carvers,
+            // Opt-in: the data-driven ore pass has no oracle parity evidence
+            // yet, so it must not replace the heuristic ore path by default
+            // (WG-12 documented deviation, see `worldgen::KNOWN_MISSING`).
+            // The statistical carver mask stays opt-in too until the vanilla
+            // carver stage replaces it (WG-04): its start positions are
+            // statistical, not vanilla-exact.
             data_driven_features: false,
             leaf_litter_state: provider
                 .block_by_name("minecraft:leaf_litter")
@@ -970,10 +981,12 @@ impl VanillaOverworldGenerator {
         } else {
             Some(self.blended_lattice(base_x, base_z))
         };
-        // The data-driven ore pass is opt-in and only replaces the heuristic
-        // ore noise when it resolved features; trees/flora heuristics always run.
+        // The data-driven ore pass is opt-in and only runs when the pack
+        // resolved features; trees/flora heuristics always run. Whether the
+        // heuristic ore noise is replaced is decided per column below, so an
+        // incomplete resolved set only suppresses heuristics where it has
+        // resolved ores.
         let data_driven_ores = self.data_driven_features && !self.feature_set.by_biome.is_empty();
-        let heuristic_ores = !data_driven_ores;
 
         let table = &self.biome_table;
         let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
@@ -1063,6 +1076,11 @@ impl VanillaOverworldGenerator {
                     };
                 biomes[lx * 16 + lz] = surface_biome;
                 biome_names[lx * 16 + lz] = surface_biome_name;
+                // Heuristic ores stay for biomes the data-driven set did not
+                // cover: a partially resolved feature set must not suppress
+                // ores everywhere.
+                let heuristic_ores =
+                    !data_driven_ores || !self.feature_set.covers_biome(surface_biome_name);
                 let preliminary_surface = if self.datapack_density {
                     self.preliminary_surface_level
                         .as_ref()
@@ -1850,6 +1868,61 @@ mod tests {
         let generator = VanillaOverworldGenerator::new(1);
         assert!(!generator.data_driven_features);
         assert!(generator.feature_set.is_empty());
+        assert!(
+            generator
+                .with_data_driven_features(true)
+                .data_driven_features
+        );
+    }
+
+    #[test]
+    fn datapack_path_keeps_data_driven_passes_opt_in() {
+        // Minimal datapack: the five climate noises the router requires and a
+        // constant final density. Both probabilistic passes stay opt-in until
+        // their parity is proven: the data-driven ore pass has no oracle
+        // evidence and the carver mask has no vanilla start chain (WG-12
+        // documented deviation, see `worldgen::KNOWN_MISSING`).
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let mut pack = datapack::VanillaDatapack::fallback();
+        for name in [
+            "minecraft:temperature",
+            "minecraft:vegetation",
+            "minecraft:continentalness",
+            "minecraft:erosion",
+            "minecraft:ridge",
+        ] {
+            pack.noises.insert(
+                name.to_owned(),
+                datapack::NoiseDef {
+                    first_octave: Some(-7),
+                    amplitudes: Some(vec![1.0]),
+                    ..Default::default()
+                },
+            );
+        }
+        pack.noise_settings
+            .get_mut("overworld")
+            .expect("overworld settings")
+            .noise_router
+            .insert(
+                "final_density".to_owned(),
+                serde_json::json!({"type": "minecraft:constant", "argument": 1.0}),
+            );
+        let generator = VanillaOverworldGenerator::from_datapack_checked(7, &pack, &provider)
+            .expect("minimal datapack resolves");
+        assert!(
+            !generator.data_driven_features,
+            "the data-driven ore pass stays opt-in until oracle parity is proven"
+        );
+        assert!(
+            !generator.statistical_carvers,
+            "statistical carvers stay opt-in until vanilla carvers land"
+        );
+        // A pack without biome/feature registries resolves no features, so the
+        // pass is skipped rather than running empty.
+        assert!(generator.feature_set.is_empty());
+        // The opt-in switch still exists for oracle experiments.
         assert!(
             generator
                 .with_data_driven_features(true)

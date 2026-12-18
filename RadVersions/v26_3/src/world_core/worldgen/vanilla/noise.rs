@@ -1,6 +1,6 @@
 //! Vanilla `ImprovedNoise`, `PerlinNoise`, `NormalNoise`, and `BlendedNoise`.
 
-use super::random::Xoroshiro128PlusPlus;
+use super::random::{LegacyRandom, Xoroshiro128PlusPlus};
 
 const GRAD3: [[f64; 3]; 16] = [
     [1.0, 1.0, 0.0],
@@ -157,6 +157,113 @@ impl PerlinNoise {
             total += noise.noise(x * freq, y * freq, z * freq) * amp;
         }
         total
+    }
+}
+
+/// 12-entry simplex gradient table (the classic 3D gradient set; 2D samples
+/// use only the X/Z components, exactly like vanilla's `SimplexNoise`).
+const SIMPLEX_GRADIENT: [[f64; 3]; 12] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+];
+
+/// Vanilla `SimplexNoise`: a 256-entry permutation shuffled from a legacy
+/// random stream, sampled with 2D simplex noise.
+///
+/// The End outer-island height sampler is the only worldgen consumer; its
+/// permutation stream is seeded from a fixed legacy seed (see
+/// [`super::density::EndIslandNoise`]). Parity with vanilla's permutation is
+/// unverified (self-golden pins only): see that type's provenance note and
+/// `worldgen::KNOWN_MISSING` (WG-01).
+#[derive(Debug, Clone)]
+pub struct SimplexNoise {
+    /// Doubled permutation table (`p[256 + i] == p[i]`).
+    perm: [u8; 512],
+}
+
+impl SimplexNoise {
+    /// Builds the permutation table from a legacy (`java.util.Random`) stream.
+    ///
+    /// Matches vanilla's constructor: initialise `0..256`, then for each `k`
+    /// swap `p[k]` with `p[k + nextInt(256 - k)]`, and finally mirror the
+    /// table into the upper half.
+    #[must_use]
+    pub fn new(rng: &mut LegacyRandom) -> Self {
+        let mut perm = [0_u8; 512];
+        for (index, slot) in perm[..256].iter_mut().enumerate() {
+            *slot = index as u8;
+        }
+        for k in 0..256usize {
+            let swap_with = k + rng.next_int_bounded_java31((256 - k) as u32) as usize;
+            perm.swap(k, swap_with);
+        }
+        for k in 256..512 {
+            perm[k] = perm[k - 256];
+        }
+        Self { perm }
+    }
+
+    #[inline]
+    fn dot(gradient: usize, x: f64, y: f64) -> f64 {
+        SIMPLEX_GRADIENT[gradient][0] * x + SIMPLEX_GRADIENT[gradient][1] * y
+    }
+
+    /// Evaluates 2D simplex noise at `(x, y)`.
+    ///
+    /// This is the canonical 2D simplex construction (three corner
+    /// contributions scaled by 70) over vanilla's gradient table.
+    #[must_use]
+    pub fn get_value_2d(&self, x: f64, y: f64) -> f64 {
+        // Skewing/unskewing factors for 2D simplex, derived exactly like the
+        // Java implementation so the constants round identically.
+        let sqrt3 = 3.0_f64.sqrt();
+        let f2 = 0.5 * (sqrt3 - 1.0);
+        let g2 = (3.0 - sqrt3) / 6.0;
+
+        let skew = (x + y) * f2;
+        let i = (x + skew).floor() as i32;
+        let j = (y + skew).floor() as i32;
+        let unskew = f64::from(i + j) * g2;
+        let origin_x = f64::from(i) - unskew;
+        let origin_y = f64::from(j) - unskew;
+        let x0 = x - origin_x;
+        let y0 = y - origin_y;
+
+        // Which of the two triangles of the rhombus contains the point.
+        let (i1, j1) = if x0 > y0 { (1, 0) } else { (0, 1) };
+        let x1 = x0 - f64::from(i1) + g2;
+        let y1 = y0 - f64::from(j1) + g2;
+        let x2 = x0 - 1.0 + 2.0 * g2;
+        let y2 = y0 - 1.0 + 2.0 * g2;
+
+        let ii = (i & 255) as usize;
+        let jj = (j & 255) as usize;
+        let gi0 = usize::from(self.perm[ii + usize::from(self.perm[jj])]) % 12;
+        let gi1 =
+            usize::from(self.perm[ii + i1 as usize + usize::from(self.perm[jj + j1 as usize])])
+                % 12;
+        let gi2 = usize::from(self.perm[ii + 1 + usize::from(self.perm[jj + 1])]) % 12;
+
+        let mut total = 0.0;
+        let corners = [(gi0, x0, y0), (gi1, x1, y1), (gi2, x2, y2)];
+        for (gradient, cx, cy) in corners {
+            let t = 0.5 - cx * cx - cy * cy;
+            if t > 0.0 {
+                let t2 = t * t;
+                total += t2 * t2 * Self::dot(gradient, cx, cy);
+            }
+        }
+        total * 70.0
     }
 }
 
@@ -322,5 +429,70 @@ impl BlendedNoise {
         let max_v = self.max_limit.sample(x, y, z);
         let selector = ((main / 10.0 + 1.0) / 2.0).clamp(0.0, 1.0);
         lerp(selector, min_v / 512.0, max_v / 512.0) / 128.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simplex(seed: i64) -> SimplexNoise {
+        SimplexNoise::new(&mut LegacyRandom::from_seed(seed))
+    }
+
+    #[test]
+    fn simplex_is_deterministic_bounded_and_continuous() {
+        let a = simplex(42);
+        let b = simplex(42);
+        let other = simplex(43);
+        let mut differs = false;
+        for x in -40..40 {
+            for z in -40..40 {
+                let (fx, fz) = (f64::from(x) * 0.37, f64::from(z) * 0.37);
+                let value = a.get_value_2d(fx, fz);
+                assert_eq!(
+                    value,
+                    b.get_value_2d(fx, fz),
+                    "same seed must be deterministic"
+                );
+                assert!(
+                    (-1.0..=1.0).contains(&value),
+                    "simplex value {value} out of range at ({fx}, {fz})"
+                );
+                // Continuity: a 1/64 step must not jump.
+                let neighbour = a.get_value_2d(fx + 0.015_625, fz);
+                assert!(
+                    (value - neighbour).abs() < 0.1,
+                    "discontinuity at ({fx}, {fz})"
+                );
+                if value != other.get_value_2d(fx, fz) {
+                    differs = true;
+                }
+            }
+        }
+        assert!(
+            differs,
+            "different seeds must produce different permutations"
+        );
+    }
+
+    #[test]
+    fn simplex_pins_fixed_seed_samples() {
+        let noise = simplex(0);
+        // Pinned from this implementation at the fixed legacy seed 0; guards
+        // accidental changes to the permutation or gradient table. Parity of
+        // these numbers with vanilla is unverified until an End fixture exists.
+        let samples = [
+            ((0.0, 0.0), 0.0),
+            ((1.0, 0.0), -0.495_094_212_422_386_9),
+            ((0.0, 1.0), -0.569_386_136_299_959_6),
+            ((12.5, -7.25), 0.568_481_660_796_413_7),
+            ((-100.0, 200.0), -0.605_455_738_248_179_9),
+        ];
+        for ((x, y), expected) in samples {
+            assert_eq!(noise.get_value_2d(x, y), expected, "at ({x}, {y})");
+        }
+        // The origin sits on a lattice corner, so its gradient sum is zero.
+        assert_eq!(noise.get_value_2d(0.0, 0.0), 0.0);
     }
 }

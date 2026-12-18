@@ -3411,6 +3411,17 @@ impl VanillaFeatureSet {
         self.by_biome.is_empty()
     }
 
+    /// Whether `biome` (a `minecraft:<name>` resource name) has at least one
+    /// resolved ore feature.
+    ///
+    /// The generator keeps the heuristic ore pass for columns whose biome is
+    /// not covered, so a partially resolved feature set never suppresses ores
+    /// everywhere.
+    #[must_use]
+    pub fn covers_biome(&self, biome: &str) -> bool {
+        self.by_biome.contains_key(biome)
+    }
+
     /// Number of biomes with at least one resolved ore feature.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -5744,6 +5755,22 @@ mod tests {
     fn feature_set_is_empty_without_block_tags_so_heuristic_ores_stay() {
         let provider = OreTestProvider::new(false);
         assert!(VanillaFeatureSet::resolve(&ore_pack(), &provider).is_empty());
+    }
+
+    #[test]
+    fn covers_biome_reports_only_resolved_biomes() {
+        let set = VanillaFeatureSet {
+            by_biome: BTreeMap::from([("minecraft:plains".to_owned(), Vec::new())]),
+            quarantined_by_biome: BTreeMap::from([(
+                "minecraft:desert".to_owned(),
+                vec!["minecraft:tree_test".to_owned()],
+            )]),
+            total_references: 2,
+        };
+        assert!(set.covers_biome("minecraft:plains"));
+        // A biome with only quarantined references keeps the heuristic pass.
+        assert!(!set.covers_biome("minecraft:desert"));
+        assert!(!set.covers_biome("minecraft:ocean"));
     }
 
     #[test]

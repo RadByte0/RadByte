@@ -6,7 +6,7 @@
 //! End ship variant (dragon-head bow, cabin, elytra frame marker),
 //! gateway portal blocks on the r=1100 ring and its outer partner ring
 //! (teleport logic: `crate::world::portals`), denser branching chorus
-//! trees, and an outer-island terrain supplement on the datapack path.
+//! trees, and fixed-seed outer-island terrain on both paths.
 //! Placement is a pure function of `(seed, start_chunk)`; per chunk only
 //! O(1) candidate regions are examined and writes are clipped to the
 //! chunk being generated, so generation order cannot affect the result.
@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use rad_core::registry_provider::RegistryProvider;
 
 use super::datapack::VanillaDatapack;
-use super::density::{DensityFunction, NoiseChunk};
+use super::density::{DensityFunction, EndIslandNoise, NoiseChunk};
 use super::density_json::DensityResolver;
 use super::noise::NormalNoise;
 use super::random::Xoroshiro128PlusPlus;
@@ -979,6 +979,9 @@ struct EndDatapackData {
 pub struct VanillaEndGenerator {
     seed: i64,
     island_noise: NormalNoise,
+    /// Fixed-seed outer-island height sampler backing the
+    /// `end_outer_islands` density node and the heuristic outer-island fill.
+    island_sampler: EndIslandNoise,
     datapack: Option<EndDatapackData>,
 }
 
@@ -990,6 +993,7 @@ impl VanillaEndGenerator {
         Self {
             seed,
             island_noise: NormalNoise::new(&mut fork("minecraft:end_island"), -7, &[1.0, 1.0, 0.5]),
+            island_sampler: EndIslandNoise::vanilla(),
             datapack: None,
         }
     }
@@ -1000,9 +1004,8 @@ impl VanillaEndGenerator {
     /// Caveats (documented, not hidden): `legacy_random_source=true` means
     /// noise permutations are modern-seeded until the legacy derivation is
     /// proven (shape-correct, not seed-identical); the `end_outer_islands`
-    /// density node is still stubbed in `density.rs`, so outer islands on
-    /// this path come from [`Self::place_outer_island_supplement`], which
-    /// mirrors the heuristic band and only fills air; biome assignment
+    /// density node is the fixed-seed simplex island sampler in `density.rs`,
+    /// so outer islands come from `final_density` itself; biome assignment
     /// stays the heuristic [`Self::biome_at`] (`TheEndBiomeSource` spans are
     /// hardcoded in Java, not in the datapack).
     pub fn from_datapack_checked(
@@ -1148,12 +1151,13 @@ impl VanillaEndGenerator {
                         col.set_block(lx, top, lz, palette.bedrock);
                     }
                 } else if dist >= 1000.0 {
-                    let n =
-                        self.island_noise
-                            .sample(f64::from(wx) * 0.02, 0.0, f64::from(wz) * 0.02);
-                    if n > 0.0 {
-                        let thickness = (n * 24.0).round() as i32;
-                        for wy in 54..=(54 + thickness.min(20)) {
+                    // Fixed-seed outer islands: the same island height
+                    // sampler the `end_outer_islands` density node uses,
+                    // filled as a bounded slab below each island top.
+                    let top = (self.island_sampler.height_value(wx, wz) as i32).min(127);
+                    if top > 0 {
+                        let bottom = (top - 20).max(0);
+                        for wy in bottom..=top {
                             col.set_block(lx, wy, lz, palette.end_stone);
                         }
                     }
@@ -1293,52 +1297,9 @@ impl VanillaEndGenerator {
         }
         place_obsidian_pillars(&mut col, cx, cz, palette);
         place_end_portal_frame(&mut col, cx, cz, palette);
-        self.place_outer_island_supplement(&mut col, cx, cz, palette);
         place_end_structures(self, &mut col, cx, cz, palette);
         place_chorus(&mut col, self.seed, cx, cz, palette);
         col
-    }
-
-    /// Outer-island terrain on the datapack path. The datapack density
-    /// node's `end_outer_islands` is stubbed in `density.rs` (sibling
-    /// file, out of scope here: it evaluates to a very negative
-    /// constant so only the main island generates). Until that node is
-    /// fitted, this generator-level supplement mirrors the heuristic
-    /// path's outer-island band — identical island noise, distance
-    /// gate and thickness — filling only air cells so real datapack
-    /// terrain is never overwritten. When the density node lands, this
-    /// supplement becomes a no-op (no air left to fill at those Y).
-    fn place_outer_island_supplement(
-        &self,
-        col: &mut ChunkColumn,
-        cx: i32,
-        cz: i32,
-        palette: &EndBlockPalette,
-    ) {
-        let base_x = cx * 16;
-        let base_z = cz * 16;
-        for lx in 0..16usize {
-            for lz in 0..16usize {
-                let wx = base_x + lx as i32;
-                let wz = base_z + lz as i32;
-                let dist_sq = i64::from(wx) * i64::from(wx) + i64::from(wz) * i64::from(wz);
-                if dist_sq < 1000 * 1000 {
-                    continue;
-                }
-                let n = self
-                    .island_noise
-                    .sample(f64::from(wx) * 0.02, 0.0, f64::from(wz) * 0.02);
-                if n <= 0.0 {
-                    continue;
-                }
-                let thickness = ((n * 24.0).round() as i32).min(20);
-                for wy in 54..=(54 + thickness) {
-                    if col.get_block(lx, wy, lz) == palette.air {
-                        col.set_block_generated(lx, wy, lz, palette.end_stone);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1495,6 +1456,59 @@ mod tests {
         let a = VanillaEndGenerator::new(42).generate_chunk(70, 0, &palette);
         let b = VanillaEndGenerator::new(42).generate_chunk(70, 0, &palette);
         assert_eq!(chunk_hash(&a), chunk_hash(&b));
+    }
+
+    /// Self-golden 3x3 End chunk hashes for seeds 1/42 around chunk (70, 0).
+    ///
+    /// These values are computed from this implementation, not from a vanilla
+    /// world: they catch accidental regressions in the End pipeline but do not
+    /// prove vanilla parity (WG-01 known-missing; see `worldgen::KNOWN_MISSING`).
+    #[test]
+    fn end_3x3_chunk_hashes_are_pinned_self_golden() {
+        let palette = EndBlockPalette::default();
+        // Rows dz = -1..=1, columns dx = -1..=1 around chunk (70, 0).
+        let pinned: [(i64, [u64; 9]); 2] = [
+            (
+                1,
+                [
+                    0x85c3_8eda_9cec_55c4,
+                    0xd76f_5e7c_72ff_9a04,
+                    0x923b_c0a7_d27e_b8d4,
+                    0x9229_a52e_800f_0ba1,
+                    0x9485_8bea_df2f_e3e5,
+                    0x7b2b_42d0_7964_c621,
+                    0xa479_522a_4f63_47bf,
+                    0x61e1_37ec_f8b4_7417,
+                    0xf044_2cb3_8f6b_f271,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x7977_34f6_9a9c_1786,
+                    0x3310_0cde_3e3d_8141,
+                    0x7ecf_4fac_bd72_d848,
+                    0x28cc_c93f_bd54_0dc2,
+                    0xa3af_d9ea_9721_6ea5,
+                    0x7dd7_01e5_e63f_f019,
+                    0x3444_ffb3_486e_3659,
+                    0xee9d_66d2_7911_0f07,
+                    0xaaa2_3e70_75ef_012a,
+                ],
+            ),
+        ];
+        for (seed, expected) in pinned {
+            let generator = VanillaEndGenerator::new(seed);
+            let mut hashes = [0_u64; 9];
+            let mut index = 0;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    hashes[index] = chunk_hash(&generator.generate_chunk(70 + dx, dz, &palette));
+                    index += 1;
+                }
+            }
+            assert_eq!(hashes, expected, "End 3x3 hash changed for seed {seed}");
+        }
     }
 
     #[test]
@@ -1714,32 +1728,89 @@ mod tests {
         assert_eq!(chunk_hash(&fresh), fwd);
     }
 
+    /// First column (deterministic scan order) in the outer-island annulus
+    /// whose fixed-seed island height exceeds `min_height`.
+    fn first_island_column(generator: &VanillaEndGenerator, min_height: i32) -> (i32, i32) {
+        for wx in (1024..4096).step_by(32) {
+            for wz in (-1024..1024).step_by(32) {
+                if generator.island_sampler.height_value(wx, wz) as i32 > min_height {
+                    return (wx, wz);
+                }
+            }
+        }
+        panic!("no outer island above {min_height} in the scanned annulus");
+    }
+
     #[test]
-    fn datapack_outer_island_supplement_fills_outer_chunks() {
-        // All-air datapack density: without the supplement an outer
-        // chunk would be pure air (the density node's outer-island
-        // stub); the supplement must lay outer-island end stone.
+    fn heuristic_outer_islands_have_terrain_above_y_40() {
+        let generator = VanillaEndGenerator::new(42);
+        let palette = EndBlockPalette::default();
+        let (wx, wz) = first_island_column(&generator, 48);
+        let col = generator.generate_chunk(wx.div_euclid(16), wz.div_euclid(16), &palette);
+        let mut above_40 = 0usize;
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                for y in 41..=100 {
+                    if col.get_block(lx, y, lz) == palette.end_stone {
+                        above_40 += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            above_40 > 0,
+            "heuristic outer islands have no end stone above y=40 near ({wx}, {wz})"
+        );
+    }
+    #[test]
+    fn datapack_end_outer_islands_node_lays_island_stone() {
+        // Real `end_outer_islands` density node under a Y gradient: outer
+        // columns become solid end stone around the island tops instead of
+        // relying on a generator-level supplement.
         let provider = synthetic_26_3_test_provider();
+        let end_stone = provider
+            .block_by_name("minecraft:end_stone")
+            .expect("synthetic end stone")
+            .default_state;
         let mut pack = VanillaDatapack::fallback();
         let settings = pack.noise_settings.get_mut("end").expect("end settings");
         settings.noise_router.insert(
             "final_density".to_owned(),
-            json!({"type": "minecraft:constant", "argument": -1.0}),
+            json!({
+                "type": "minecraft:min",
+                "left": {"type": "minecraft:end_outer_islands"},
+                "right": {
+                    "type": "minecraft:y_clamped_gradient",
+                    "from_y": 0,
+                    "to_y": 128,
+                    "from_value": 0.5,
+                    "to_value": -0.5,
+                },
+            }),
         );
         settings.material_rule = None;
         let generator = VanillaEndGenerator::from_datapack_checked(42, &pack, &provider)
             .expect("resolved datapack end generator");
-        let palette = EndBlockPalette::default();
-        // Around a known positive-noise outer-island anchor (the
-        // heuristic generator shares the island noise with this one).
-        let (scx, scz) = first_outer_city(&VanillaEndGenerator::new(42), 42);
-        let mut stone = 0usize;
-        for cx in scx - 2..=scx + 2 {
-            for cz in scz - 2..=scz + 2 {
-                stone += neighbourhood_count(&generator, &palette, cx, cz, 0, palette.end_stone);
+        let (wx, wz) = first_island_column(&generator, 48);
+        let col = generator.generate_chunk(
+            wx.div_euclid(16),
+            wz.div_euclid(16),
+            &EndBlockPalette::default(),
+        );
+        let mut above_40 = 0usize;
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                for y in 41..64 {
+                    if col.get_block(lx, y, lz) == end_stone {
+                        above_40 += 1;
+                    }
+                }
             }
         }
-        assert!(stone > 0, "datapack outer-island supplement placed nothing");
+        assert!(
+            above_40 > 0,
+            "end_outer_islands node placed no end stone above y=40 near ({wx}, {wz})"
+        );
     }
 
     #[test]

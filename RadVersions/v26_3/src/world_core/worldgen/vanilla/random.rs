@@ -316,6 +316,39 @@ impl LegacyRandom {
         self.next_bits(32)
     }
 
+    /// Returns a bounded non-negative integer in `0..bound`
+    /// (`java.util.Random.nextInt(bound)`: a 31-bit draw with rejection).
+    ///
+    /// This is the legacy-stream counterpart of
+    /// [`Xoroshiro128PlusPlus::next_int_bounded_java31`], but the two are not
+    /// interchangeable: this method draws `next_bits(31)` from the 48-bit LCG
+    /// while the Xoroshiro variant derives its 31 bits from `next_long() >> 33`.
+    /// The suffix makes the draw explicit at every call site.
+    ///
+    /// A zero bound yields `0` instead of Java's `IllegalArgumentException`
+    /// so callers stay total; every legacy source in worldgen passes a
+    /// positive bound.
+    #[inline]
+    pub fn next_int_bounded_java31(&mut self, bound: u32) -> u32 {
+        if bound == 0 {
+            return 0;
+        }
+        let m = bound.wrapping_sub(1);
+        let mut u = self.next_bits(31) as u32;
+        if bound & m == 0 {
+            // Power of two: `(bound * (long) u) >> 31`.
+            return ((u64::from(bound) * u64::from(u)) >> 31) as u32;
+        }
+        loop {
+            let r = u % bound;
+            // Java redraws while `u - r + m < 0` in wrapping 32-bit arithmetic.
+            if (u.wrapping_sub(r).wrapping_add(m) as i32) >= 0 {
+                return r;
+            }
+            u = self.next_bits(31) as u32;
+        }
+    }
+
     /// Returns a uniform `f64` in `[0.0, 1.0)`.
     #[inline]
     pub fn next_double(&mut self) -> f64 {
@@ -451,5 +484,35 @@ mod tests {
         let bound: u32 = (1 << 30) + 1;
         let mut rng = Xoroshiro128PlusPlus::from_seed(1);
         assert_eq!(rng.next_int_bounded_java31(bound), 751_073_537);
+    }
+
+    #[test]
+    fn legacy_bounded_draws_match_java_semantics() {
+        // Power of two: nextInt(256) == (256 * r) >> 31 == r >> 23.
+        let mut a = LegacyRandom::from_seed(42);
+        let mut b = LegacyRandom::from_seed(42);
+        assert_eq!(
+            a.next_int_bounded_java31(256),
+            (b.next_bits(31) as u32) >> 23
+        );
+        // Non power of two: deterministic and always in range.
+        let mut a = LegacyRandom::from_seed(7);
+        let mut b = LegacyRandom::from_seed(7);
+        for _ in 0..64 {
+            let value = a.next_int_bounded_java31(13);
+            assert!(value < 13);
+            assert_eq!(value, b.next_int_bounded_java31(13));
+        }
+        // Zero bound is total here (Java throws) and consumes no draw.
+        let mut a = LegacyRandom::from_seed(1);
+        let mut b = LegacyRandom::from_seed(1);
+        assert_eq!(a.next_int_bounded_java31(0), 0);
+        assert_eq!(a.next_int(), b.next_int());
+        // Bound 1 still consumes one 31-bit draw, exactly like Java.
+        let mut a = LegacyRandom::from_seed(1);
+        let mut b = LegacyRandom::from_seed(1);
+        assert_eq!(a.next_int_bounded_java31(1), 0);
+        let _ = b.next_bits(31);
+        assert_eq!(a.next_int(), b.next_int());
     }
 }

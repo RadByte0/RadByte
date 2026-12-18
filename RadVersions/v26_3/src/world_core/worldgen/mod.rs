@@ -20,6 +20,46 @@ pub mod vanilla;
 
 const SECTION_HEIGHT: usize = 16;
 
+/// Known-missing worldgen behaviour: clean-room spec items that are
+/// deliberately deferred instead of silently approximated.
+///
+/// Each entry is `(spec id, missing item, reason / blocker)`. The table is
+/// pinned by a test: implementing an item must remove its entry *and* update
+/// the pin, so the list cannot drift out of date unnoticed. Consumers (chunk
+/// generators, structure placement) must not claim the missing behaviour in
+/// their docs while an entry is listed here.
+pub const KNOWN_MISSING: &[(&str, &str, &str)] = &[
+    (
+        "WG-01",
+        "End island parity against vanilla",
+        "the island consumed-draw count and height shift are unverified \
+         implementation constants and no vanilla End fixture is checked in, \
+         so the pinned 3x3 End chunk hashes are self-golden, not parity \
+         evidence",
+    ),
+    (
+        "WG-04/WG-12",
+        "Data-driven carver and ore passes stay opt-in",
+        "the vanilla carver start RNG chain is not implemented (only a \
+         statistical worm mask exists), and the data-driven ore pass has no \
+         oracle parity evidence (no vanilla .mca fixture is checked in); both \
+         flags remain opt-in, a documented WG-12 deviation",
+    ),
+    (
+        "WG-07",
+        "Template entities, processor lists, liquid settings and data markers",
+        "structure NBT loading keeps palette/blocks/block entities only; \
+         template entities need the generation-result entity list (WG-08), and \
+         processor lists/liquid settings have no datapack loader",
+    ),
+    (
+        "WG-17",
+        "Piece-box structure references",
+        "reference reach is a per-kind half-extent estimate; starts do not \
+         assemble piece bounding boxes before the reference scan",
+    ),
+];
+
 /// Number of 16x16x16 sections in standard Overworld (`Y = -64..320`).
 pub const OVERWORLD_SECTIONS: usize = 24;
 
@@ -1374,6 +1414,20 @@ const _: usize = SECTION_HEIGHT;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_missing_table_is_pinned() {
+        // Removing an entry because it was implemented must update this pin,
+        // so the deferred-behaviour table cannot go stale silently.
+        let ids: Vec<&str> = KNOWN_MISSING.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(ids, ["WG-01", "WG-04/WG-12", "WG-07", "WG-17"]);
+        assert!(
+            KNOWN_MISSING
+                .iter()
+                .all(|(_, item, reason)| !item.is_empty() && !reason.is_empty()),
+            "every known-missing entry needs an item and a reason"
+        );
+    }
 
     #[test]
     fn worldgen_palette_rejects_incomplete_provider_and_generates_with_synthetic_palette() {
