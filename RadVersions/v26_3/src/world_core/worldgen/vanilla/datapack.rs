@@ -42,6 +42,22 @@ const MAX_STRUCTURE_NBT_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 /// [`NoiseDef::amplitudes`] to both the legacy list and the generated one.
 const MAX_OCTAVE_COUNT: usize = 32;
 
+/// Maximum nesting depth accepted for any worldgen JSON entry.
+///
+/// Vanilla files nest a handful of levels (a density tree or a structure
+/// placement is well under ten); a hostile entry with thousands of nested
+/// arrays is skipped instead of being walked.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Maximum weighted structure entries kept from one structure set.
+const MAX_STRUCTURE_SET_ENTRIES: usize = 256;
+
+/// Maximum entries kept from one multi-noise parameter list.
+const MAX_PARAMETER_LIST_ENTRIES: usize = 4096;
+
+/// Maximum dimensions kept from one world preset.
+const MAX_PRESET_DIMENSIONS: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct BlockStateRef {
     pub name: String,
@@ -204,6 +220,302 @@ pub struct PlacedFeatureDef {
     pub feature: serde_json::Value,
     #[serde(default)]
     pub placement: Vec<serde_json::Value>,
+}
+
+/// One weighted structure entry of a `worldgen/structure_set/*.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WeightedStructureDef {
+    /// Structure id (`minecraft:village_plains`).
+    pub structure: String,
+    /// Selection weight inside the set (vanilla default 1).
+    #[serde(default = "default_one_i32")]
+    pub weight: i32,
+}
+
+fn default_one_i32() -> i32 {
+    1
+}
+
+/// Concentric-ring exclusion of one structure set against another.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExclusionZoneDef {
+    /// Ring radius in chunks around `other_set` starts.
+    #[serde(default)]
+    pub chunk_count: i32,
+    /// Structure set id that owns the exclusion ring.
+    #[serde(default)]
+    pub other_set: String,
+}
+
+/// Placement of a structure set (`random_spread`, `concentric_rings`, ...).
+///
+/// Every field is optional so an unknown or partial placement still parses:
+/// consumers only use the fields their placement type defines and fall back
+/// to the built-in tables when `spacing`/`separation` are absent.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StructurePlacementDef {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub salt: u32,
+    #[serde(default)]
+    pub spacing: Option<i32>,
+    #[serde(default)]
+    pub separation: Option<i32>,
+    /// `linear` or `triangular` random spread.
+    #[serde(default)]
+    pub spread_type: Option<String>,
+    #[serde(default)]
+    pub frequency_reduction_method: Option<String>,
+    #[serde(default)]
+    pub frequency: Option<f32>,
+    /// Block offset inside the start chunk (`[x, y, z]`).
+    #[serde(default)]
+    pub locate_offset: Option<[i32; 3]>,
+    #[serde(default)]
+    pub exclusion_zone: Option<ExclusionZoneDef>,
+}
+
+/// One `worldgen/structure_set/*.json`: a weighted structure list plus its
+/// placement grid.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StructureSetDef {
+    #[serde(default)]
+    pub structures: Vec<WeightedStructureDef>,
+    #[serde(default)]
+    pub placement: StructurePlacementDef,
+}
+
+/// A `biomes` field written as one id/tag or a list of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum BiomeListDef {
+    /// A single biome id or `#tag` reference.
+    One(String),
+    /// Several biome ids / `#tag` references.
+    Many(Vec<String>),
+}
+
+impl BiomeListDef {
+    /// Entries in file order, tags kept with their leading `#`.
+    #[must_use]
+    pub fn entries(&self) -> Vec<&str> {
+        match self {
+            Self::One(entry) => vec![entry.as_str()],
+            Self::Many(entries) => entries.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// One `worldgen/structure/*.json`: type, biome binding and spawn overrides.
+///
+/// Kept separate from [`VanillaDatapack::structures`], which holds the
+/// `structure/*.nbt` templates.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StructureDef {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub biomes: Option<BiomeListDef>,
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub terrain_adaptation: Option<String>,
+    #[serde(default)]
+    pub spawn_overrides: BTreeMap<String, serde_json::Value>,
+}
+
+/// One `worldgen/dimension_type/*.json`.
+///
+/// Only the fields RadByte models are typed; the rest of the vanilla file is
+/// ignored (`serde` ignores unknown fields), so a version adding a field keeps
+/// loading.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DimensionTypeDef {
+    #[serde(default)]
+    pub min_y: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub logical_height: Option<i32>,
+    #[serde(default)]
+    pub coordinate_scale: Option<f64>,
+    #[serde(default)]
+    pub has_skylight: Option<bool>,
+    #[serde(default)]
+    pub has_ceiling: Option<bool>,
+    #[serde(default)]
+    pub ultrawarm: Option<bool>,
+    #[serde(default)]
+    pub natural: Option<bool>,
+    #[serde(default)]
+    pub ambient_light: Option<f32>,
+    #[serde(default)]
+    pub piglin_safe: Option<bool>,
+    #[serde(default)]
+    pub bed_works: Option<bool>,
+    #[serde(default)]
+    pub respawn_anchor_works: Option<bool>,
+    #[serde(default)]
+    pub has_raids: Option<bool>,
+    #[serde(default)]
+    pub infiniburn: Option<String>,
+    #[serde(default)]
+    pub effects: Option<String>,
+    #[serde(default)]
+    pub monster_spawn_light_level: Option<serde_json::Value>,
+    #[serde(default)]
+    pub monster_spawn_block_light_limit: Option<i32>,
+}
+
+/// Biome source of a dimension generator.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BiomeSourceDef {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// Preset parameter-list id for `minecraft:multi_noise`.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Inline biome entries (parameter list for multi-noise, id list for
+    /// fixed sources).
+    #[serde(default)]
+    pub biomes: Option<serde_json::Value>,
+}
+
+/// Generator of a `worldgen/dimension/*.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DimensionGeneratorDef {
+    /// `minecraft:noise`, `minecraft:flat` or `minecraft:debug`.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub biome_source: Option<BiomeSourceDef>,
+    /// Noise-settings reference (noise generator) or the flat settings object.
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
+}
+
+/// One `worldgen/dimension/*.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DimensionDef {
+    /// `worldgen/dimension_type` reference.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub generator: Option<DimensionGeneratorDef>,
+}
+
+/// One `worldgen/world_preset/*.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorldPresetDef {
+    #[serde(default)]
+    pub dimensions: BTreeMap<String, DimensionDef>,
+}
+
+/// One entry of a multi-noise parameter list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MultiNoiseParameterEntry {
+    /// Biome id (`minecraft:plains`).
+    pub biome: String,
+    /// Six climate spans plus `offset`, kept as JSON for the biome table.
+    #[serde(default)]
+    pub parameters: serde_json::Value,
+}
+
+/// One `worldgen/multi_noise_biome_source_parameter_list/*.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MultiNoiseParameterListDef {
+    #[serde(default)]
+    pub biomes: Vec<MultiNoiseParameterEntry>,
+}
+
+impl MultiNoiseParameterListDef {
+    /// Renders the list in the `biome_parameters` report shape consumed by
+    /// [`crate::world_core::worldgen::vanilla::biome::OverworldBiomeTable::from_report_json`].
+    #[must_use]
+    pub fn to_report_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "biomes": self
+                .biomes
+                .iter()
+                .map(|entry| serde_json::json!({
+                    "biome": entry.biome,
+                    "parameters": entry.parameters,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// `minecraft:`-qualifies `id` unless it already has a namespace.
+fn resource_key(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
+    }
+}
+
+/// Whether every nested container in `root` is at most `max` levels deep.
+///
+/// Iterative so a hostile deeply nested document cannot overflow the stack.
+fn json_depth_within(root: &serde_json::Value, max: usize) -> bool {
+    let mut stack = vec![(root, 1_usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > max {
+            return false;
+        }
+        match value {
+            serde_json::Value::Array(items) => {
+                stack.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            serde_json::Value::Object(map) => {
+                stack.extend(map.values().map(|item| (item, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Parses one worldgen JSON entry under the depth bound, warning and
+/// returning `None` on malformed JSON, excessive nesting or a type mismatch.
+fn parse_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Option<T> {
+    let value: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(entry = what, %error, "skipping malformed worldgen JSON");
+            return None;
+        }
+    };
+    if !json_depth_within(&value, MAX_JSON_DEPTH) {
+        tracing::warn!(
+            entry = what,
+            max_depth = MAX_JSON_DEPTH,
+            "skipping over-nested worldgen JSON"
+        );
+        return None;
+    }
+    match serde_json::from_value(value) {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::warn!(entry = what, %error, "skipping mistyped worldgen JSON");
+            None
+        }
+    }
+}
+
+/// Truncates `entries` to `max`, warning when data was dropped.
+fn cap_entries<T>(entries: &mut Vec<T>, max: usize, what: &str) {
+    if entries.len() > max {
+        tracing::warn!(
+            entry = what,
+            kept = max,
+            dropped = entries.len() - max,
+            "truncating oversized worldgen registry entry"
+        );
+        entries.truncate(max);
+    }
 }
 
 /// One `tags/block/**/*.json` file.
@@ -660,6 +972,25 @@ pub struct VanillaDatapack {
     /// Values are block names or `#tag` references; nested references are
     /// resolved (with cycle protection) by the feature pipeline.
     pub block_tags: BTreeMap<String, Vec<String>>,
+    /// `worldgen/structure_set/*.json` keyed by `minecraft:<path>`.
+    pub structure_sets: BTreeMap<String, StructureSetDef>,
+    /// `worldgen/structure/*.json` keyed by `minecraft:<path>`.
+    ///
+    /// Distinct from [`Self::structures`], which holds the `structure/*.nbt`
+    /// templates.
+    pub structure_defs: BTreeMap<String, StructureDef>,
+    /// `tags/worldgen/biome/**/*.json` keyed by `minecraft:<path>`
+    /// (for example `minecraft:has_structure/village_plains`).
+    pub structure_biome_tags: BTreeMap<String, Vec<String>>,
+    /// `worldgen/dimension_type/*.json` keyed by `minecraft:<path>`.
+    pub dimension_types: BTreeMap<String, DimensionTypeDef>,
+    /// `worldgen/dimension/*.json` keyed by `minecraft:<path>`.
+    pub dimensions: BTreeMap<String, DimensionDef>,
+    /// `worldgen/world_preset/*.json` keyed by `minecraft:<path>`.
+    pub world_presets: BTreeMap<String, WorldPresetDef>,
+    /// `worldgen/multi_noise_biome_source_parameter_list/*.json` keyed by
+    /// `minecraft:<path>`.
+    pub multi_noise_parameter_lists: BTreeMap<String, MultiNoiseParameterListDef>,
 }
 
 impl VanillaDatapack {
@@ -750,9 +1081,157 @@ impl VanillaDatapack {
             {
                 pack.block_tags
                     .insert(format!("minecraft:{key}"), def.member_ids());
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/tags/worldgen/biome/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                // `has_structure/*` tags bind structures to biomes; other
+                // worldgen biome tags are harmless to keep under their path.
+                if let Some(def) = parse_bounded::<BlockTagDef>(&bytes, &name) {
+                    pack.structure_biome_tags
+                        .insert(format!("minecraft:{key}"), def.member_ids());
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/structure_set/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(mut def) = parse_bounded::<StructureSetDef>(&bytes, &name) {
+                    cap_entries(
+                        &mut def.structures,
+                        MAX_STRUCTURE_SET_ENTRIES,
+                        "structure set entries",
+                    );
+                    pack.structure_sets.insert(format!("minecraft:{key}"), def);
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/structure/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(def) = parse_bounded::<StructureDef>(&bytes, &name) {
+                    pack.structure_defs.insert(format!("minecraft:{key}"), def);
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/dimension_type/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(def) = parse_bounded::<DimensionTypeDef>(&bytes, &name) {
+                    pack.dimension_types.insert(format!("minecraft:{key}"), def);
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/dimension/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(def) = parse_bounded::<DimensionDef>(&bytes, &name) {
+                    pack.dimensions.insert(format!("minecraft:{key}"), def);
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/world_preset/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(mut def) = parse_bounded::<WorldPresetDef>(&bytes, &name) {
+                    while def.dimensions.len() > MAX_PRESET_DIMENSIONS {
+                        if let Some(last) = def.dimensions.keys().next_back().cloned() {
+                            tracing::warn!(
+                                entry = %name,
+                                dimension = %last,
+                                "dropping dimension beyond world preset cap"
+                            );
+                            def.dimensions.remove(&last);
+                        }
+                    }
+                    pack.world_presets.insert(format!("minecraft:{key}"), def);
+                }
+            } else if let Some(key) = name
+                .strip_prefix("data/minecraft/worldgen/multi_noise_biome_source_parameter_list/")
+                .and_then(|s| s.strip_suffix(".json"))
+                && let Some(mut def) = parse_bounded::<MultiNoiseParameterListDef>(&bytes, &name)
+            {
+                cap_entries(
+                    &mut def.biomes,
+                    MAX_PARAMETER_LIST_ENTRIES,
+                    "multi-noise parameter entries",
+                );
+                pack.multi_noise_parameter_lists
+                    .insert(format!("minecraft:{key}"), def);
             }
         }
         pack
+    }
+
+    /// Looks up `worldgen/structure_set/<id>` (a `minecraft:`-less id is
+    /// qualified).
+    #[must_use]
+    pub fn structure_set(&self, id: &str) -> Option<&StructureSetDef> {
+        self.structure_sets.get(&resource_key(id))
+    }
+
+    /// Looks up `worldgen/structure/<id>`.
+    #[must_use]
+    pub fn structure_def(&self, id: &str) -> Option<&StructureDef> {
+        self.structure_defs.get(&resource_key(id))
+    }
+
+    /// Members of a biome tag such as `#minecraft:has_structure/village_plains`
+    /// (the leading `#` is optional).
+    #[must_use]
+    pub fn structure_biome_tag(&self, id: &str) -> Option<&[String]> {
+        self.structure_biome_tags
+            .get(&resource_key(id.trim_start_matches('#')))
+            .map(Vec::as_slice)
+    }
+
+    /// Looks up `worldgen/dimension_type/<id>`.
+    #[must_use]
+    pub fn dimension_type(&self, id: &str) -> Option<&DimensionTypeDef> {
+        self.dimension_types.get(&resource_key(id))
+    }
+
+    /// Looks up `worldgen/dimension/<id>`.
+    #[must_use]
+    pub fn dimension(&self, id: &str) -> Option<&DimensionDef> {
+        self.dimensions.get(&resource_key(id))
+    }
+
+    /// Dimension type referenced by a dimension's `type` field.
+    #[must_use]
+    pub fn dimension_type_for(&self, dimension: &str) -> Option<&DimensionTypeDef> {
+        let def = self.dimension(dimension)?;
+        self.dimension_type(def.kind.as_deref()?)
+    }
+
+    /// Looks up `worldgen/world_preset/<id>`.
+    #[must_use]
+    pub fn world_preset(&self, id: &str) -> Option<&WorldPresetDef> {
+        self.world_presets.get(&resource_key(id))
+    }
+
+    /// Looks up `worldgen/multi_noise_biome_source_parameter_list/<id>`.
+    #[must_use]
+    pub fn multi_noise_parameter_list(&self, id: &str) -> Option<&MultiNoiseParameterListDef> {
+        self.multi_noise_parameter_lists.get(&resource_key(id))
+    }
+
+    /// Biome parameter report for `dimension`, in the shape accepted by
+    /// [`crate::world_core::worldgen::vanilla::biome::OverworldBiomeTable::from_report_json`].
+    ///
+    /// Resolves a multi-noise preset reference, or wraps an inline `biomes`
+    /// list. Returns `None` when the dimension has no biome source or the
+    /// source carries neither a preset nor inline biomes.
+    #[must_use]
+    pub fn biome_parameter_report(&self, dimension: &str) -> Option<serde_json::Value> {
+        let source = self
+            .dimension(dimension)?
+            .generator
+            .as_ref()?
+            .biome_source
+            .as_ref()?;
+        if let Some(preset) = &source.preset {
+            return self
+                .multi_noise_parameter_list(preset)
+                .map(MultiNoiseParameterListDef::to_report_json);
+        }
+        let biomes = source.biomes.as_ref()?;
+        Some(serde_json::json!({ "biomes": biomes }))
     }
 
     #[must_use]
@@ -836,6 +1315,13 @@ impl VanillaDatapack {
             features: BTreeMap::new(),
             configured_carvers: BTreeMap::new(),
             block_tags: BTreeMap::new(),
+            structure_sets: BTreeMap::new(),
+            structure_defs: BTreeMap::new(),
+            structure_biome_tags: BTreeMap::new(),
+            dimension_types: BTreeMap::new(),
+            dimensions: BTreeMap::new(),
+            world_presets: BTreeMap::new(),
+            multi_noise_parameter_lists: BTreeMap::new(),
         }
     }
 }
@@ -1310,6 +1796,197 @@ mod tests {
 
         let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&dir));
         assert!(pack.biomes.contains_key("plains"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datapack_loads_structure_sets_structures_and_biome_tags() {
+        let dir =
+            std::env::temp_dir().join(format!("rad-datapack-structures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("server-26.3.jar");
+
+        let mut zip = Vec::new();
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/structure_set/village.json",
+            br#"{"structures": [{"structure": "minecraft:village_plains", "weight": 2},
+                                  {"structure": "minecraft:village_desert", "weight": 1}],
+                 "placement": {"type": "minecraft:random_spread", "spacing": 34,
+                               "separation": 8, "salt": 10387312,
+                               "spread_type": "linear"}}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/structure/village_plains.json",
+            br##"{"type": "minecraft:jigsaw",
+                    "biomes": "#minecraft:has_structure/village_plains",
+                    "step": "surface_structures",
+                    "terrain_adaptation": "beard_thin",
+                    "spawn_overrides": {}}"##,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/tags/worldgen/biome/has_structure/village_plains.json",
+            br#"{"values": ["minecraft:plains", "minecraft:meadow"]}"#,
+        );
+        std::fs::write(&jar, &zip).unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
+        let set = pack
+            .structure_set("minecraft:village")
+            .expect("village structure set");
+        assert_eq!(set.placement.spacing, Some(34));
+        assert_eq!(set.placement.separation, Some(8));
+        assert_eq!(set.placement.salt, 10387312);
+        assert_eq!(set.placement.spread_type.as_deref(), Some("linear"));
+        assert_eq!(set.structures.len(), 2);
+        assert_eq!(set.structures[0].structure, "minecraft:village_plains");
+        assert_eq!(set.structures[0].weight, 2);
+
+        let def = pack
+            .structure_def("minecraft:village_plains")
+            .expect("village structure definition");
+        assert_eq!(def.kind, "minecraft:jigsaw");
+        assert_eq!(def.step.as_deref(), Some("surface_structures"));
+        assert_eq!(
+            def.biomes.as_ref().expect("biomes").entries(),
+            vec!["#minecraft:has_structure/village_plains"]
+        );
+        assert_eq!(
+            pack.structure_biome_tag("#minecraft:has_structure/village_plains"),
+            Some(["minecraft:plains".to_owned(), "minecraft:meadow".to_owned()].as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datapack_loads_dimension_graph_and_biome_parameter_list() {
+        let dir =
+            std::env::temp_dir().join(format!("rad-datapack-dimensions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("server-26.3.jar");
+
+        let mut zip = Vec::new();
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/dimension_type/overworld.json",
+            br#"{"min_y": -64, "height": 384, "logical_height": 384,
+                  "coordinate_scale": 1.0, "has_skylight": true, "has_ceiling": false}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/dimension/overworld.json",
+            br#"{"type": "minecraft:overworld",
+                  "generator": {"type": "minecraft:noise",
+                                "biome_source": {"type": "minecraft:multi_noise",
+                                                 "preset": "minecraft:overworld"},
+                                "settings": "minecraft:overworld"}}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/world_preset/normal.json",
+            br#"{"dimensions": {"minecraft:overworld":
+                    {"type": "minecraft:overworld",
+                     "generator": {"type": "minecraft:noise",
+                                   "biome_source": {"type": "minecraft:multi_noise",
+                                                    "preset": "minecraft:overworld"},
+                                   "settings": "minecraft:overworld"}}}}"#,
+        );
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/multi_noise_biome_source_parameter_list/overworld.json",
+            br#"{"biomes": [{"biome": "minecraft:plains",
+                              "parameters": {"temperature": [-1.0, 1.0],
+                                             "humidity": [-1.0, 1.0],
+                                             "continentalness": [-1.0, 1.0],
+                                             "erosion": [-1.0, 1.0],
+                                             "depth": [0.0, 1.0],
+                                             "weirdness": [-1.0, 1.0],
+                                             "offset": 0.0}}]}"#,
+        );
+        std::fs::write(&jar, &zip).unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
+        let dimension_type = pack
+            .dimension_type_for("minecraft:overworld")
+            .expect("overworld dimension type");
+        assert_eq!(dimension_type.min_y, Some(-64));
+        assert_eq!(dimension_type.height, Some(384));
+        assert_eq!(dimension_type.logical_height, Some(384));
+        assert_eq!(dimension_type.coordinate_scale, Some(1.0));
+        assert_eq!(dimension_type.has_ceiling, Some(false));
+
+        let preset = pack.world_preset("normal").expect("normal world preset");
+        assert!(preset.dimensions.contains_key("minecraft:overworld"));
+
+        let list = pack
+            .multi_noise_parameter_list("overworld")
+            .expect("overworld parameter list");
+        assert_eq!(list.biomes.len(), 1);
+        assert_eq!(list.biomes[0].biome, "minecraft:plains");
+        let report = pack
+            .biome_parameter_report("minecraft:overworld")
+            .expect("resolved parameter report");
+        assert_eq!(report["biomes"][0]["biome"], "minecraft:plains");
+        assert_eq!(report["biomes"][0]["parameters"]["offset"], 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_and_over_nested_worldgen_json_is_skipped() {
+        let dir =
+            std::env::temp_dir().join(format!("rad-datapack-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("server-26.3.jar");
+
+        let mut zip = Vec::new();
+        // Invalid JSON.
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/structure_set/broken.json",
+            b"{not json",
+        );
+        // Valid JSON of the wrong shape.
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/structure_set/mistyped.json",
+            br#"{"structures": 5, "placement": "nope"}"#,
+        );
+        // Valid JSON nested far beyond the depth cap.
+        let nested = format!("{}{}{}", "[".repeat(200), "0", "]".repeat(200));
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/multi_noise_biome_source_parameter_list/deep.json",
+            nested.as_bytes(),
+        );
+        // A valid neighbour proves the loader keeps going after a skip.
+        write_stored_zip_entry(
+            &mut zip,
+            "data/minecraft/worldgen/structure_set/ok.json",
+            br#"{"structures": [], "placement": {"type": "minecraft:random_spread",
+                                                  "spacing": 1, "separation": 0, "salt": 7}}"#,
+        );
+        std::fs::write(&jar, &zip).unwrap();
+
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&jar));
+        assert!(!pack.structure_sets.contains_key("minecraft:broken"));
+        assert!(!pack.structure_sets.contains_key("minecraft:mistyped"));
+        assert!(
+            !pack
+                .multi_noise_parameter_lists
+                .contains_key("minecraft:deep")
+        );
+        assert_eq!(
+            pack.structure_set("ok").expect("valid set").placement.salt,
+            7
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

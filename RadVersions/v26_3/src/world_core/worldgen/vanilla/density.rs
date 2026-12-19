@@ -28,9 +28,9 @@ const MAX_DENSITY_CACHE_ENTRIES: usize = 1 << 16;
 /// (or the density tree) they were computed for.
 #[derive(Default)]
 struct DensityCacheContext {
-    flat: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32, i32), f64>>,
-    column: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32), f64>>,
-    once: FxHashMap<usize, (i32, i32, i32, f64)>,
+    flat: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32, i32), f32>>,
+    column: FxHashMap<usize, FxHashMap<(i32, i32, i32, i32), f32>>,
+    once: FxHashMap<usize, (i32, i32, i32, f32)>,
 }
 
 thread_local! {
@@ -53,6 +53,59 @@ pub(crate) fn reset_thread_cache() {
 /// allocation, which is unique while the node is alive.
 fn cache_node_id<T>(cache: &Arc<RwLock<T>>) -> usize {
     Arc::as_ptr(cache) as usize
+}
+
+// Java `Math.min`/`Math.max`/`Mth.clamp` for `float`, reproduced exactly:
+// unlike Rust's `f32::min`/`max` they propagate NaN and order `-0.0` below
+// `+0.0` (the density nodes use them, and aquifer/surface decisions compare
+// against zero, so the sign of a zero result matters).
+
+#[inline]
+fn java_min(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        a
+    } else if b.is_nan() {
+        b
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn java_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        a
+    } else if b.is_nan() {
+        b
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            0.0
+        } else {
+            -0.0
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Java `Mth.clamp(value, min, max)`: `value < min ? min : Math.min(value, max)`.
+#[inline]
+fn java_clamp(value: f32, min: f32, max: f32) -> f32 {
+    if value < min {
+        min
+    } else {
+        java_min(value, max)
+    }
 }
 
 /// Piecewise cubic Hermite spline used for Overworld `offset`, `factor`, and `jaggedness`.
@@ -95,6 +148,42 @@ impl CubicSpline {
             }
         }
         last.1
+    }
+
+    /// Evaluates the spline in vanilla's `float` density precision.
+    ///
+    /// Control locations, values and derivatives come from JSON as `f64`;
+    /// they are narrowed to `f32` once here, and the Hermite blend runs in
+    /// `f32` with the same operation order as [`Self::eval`]. The result is
+    /// the spline node's `f32` output (vanilla's `CubicSpline` is
+    /// float-valued).
+    #[must_use]
+    pub fn eval_f32(&self, x: f32) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        let (first_x, first_v, first_d) = self.points[0];
+        let (first_x, first_v, first_d) = (first_x as f32, first_v as f32, first_d as f32);
+        if x <= first_x {
+            return first_v + first_d * (x - first_x);
+        }
+        let (last_x, last_v, last_d) = self.points[self.points.len() - 1];
+        let (last_x, last_v, last_d) = (last_x as f32, last_v as f32, last_d as f32);
+        if x >= last_x {
+            return last_v + last_d * (x - last_x);
+        }
+        for window in self.points.windows(2) {
+            let (x0, v0, d0) = (window[0].0 as f32, window[0].1 as f32, window[0].2 as f32);
+            let (x1, v1, d1) = (window[1].0 as f32, window[1].1 as f32, window[1].2 as f32);
+            if x >= x0 && x <= x1 {
+                let dx = (x1 - x0).max(1e-9);
+                let t = (x - x0) / dx;
+                let a = d0 * dx - (v1 - v0);
+                let b = -d1 * dx + (v1 - v0);
+                return (1.0 - t) * v0 + t * v1 + t * (1.0 - t) * (a * (1.0 - t) + b * t);
+            }
+        }
+        last_v
     }
 
     /// Overworld `offset` spline driven by continentalness.
@@ -162,6 +251,15 @@ impl SplineValue {
             Self::Function(df) => df.compute(x, y, z),
         }
     }
+
+    /// Float-precision variant of [`Self::eval`]; constants narrow to `f32`.
+    fn eval_f32(&self, x: i32, y: i32, z: i32) -> f32 {
+        match self {
+            Self::Constant(v) => *v as f32,
+            Self::Spline(tree) => tree.eval_f32(x, y, z),
+            Self::Function(df) => df.compute_float(x, y, z),
+        }
+    }
 }
 
 impl SplineTree {
@@ -186,6 +284,41 @@ impl SplineTree {
             if value >= *x0 && value <= *x1 {
                 let value0 = v0.eval(x, y, z);
                 let value1 = v1.eval(x, y, z);
+                let dx = (x1 - x0).max(1e-9);
+                let t = (value - x0) / dx;
+                let a = d0 * dx - (value1 - value0);
+                let b = -d1 * dx + (value1 - value0);
+                return (1.0 - t) * value0 + t * value1 + t * (1.0 - t) * (a * (1.0 - t) + b * t);
+            }
+        }
+        0.0
+    }
+
+    /// Float-precision variant of [`Self::eval`] used by the density tree.
+    #[must_use]
+    pub fn eval_f32(&self, x: i32, y: i32, z: i32) -> f32 {
+        let value = self.coordinate.compute_float(x, y, z);
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        let (first_x, first_v, first_d) = &self.points[0];
+        let (first_x, first_d) = (*first_x as f32, *first_d as f32);
+        if value <= first_x {
+            return first_v.eval_f32(x, y, z) + first_d * (value - first_x);
+        }
+        let last = &self.points[self.points.len() - 1];
+        let (last_x, last_d) = (last.0 as f32, last.2 as f32);
+        if value >= last_x {
+            return last.1.eval_f32(x, y, z) + last_d * (value - last_x);
+        }
+        for window in self.points.windows(2) {
+            let (x0, v0, d0) = (&window[0].0, &window[0].1, &window[0].2);
+            let (x1, v1, d1) = (&window[1].0, &window[1].1, &window[1].2);
+            let (x0, d0) = (*x0 as f32, *d0 as f32);
+            let (x1, d1) = (*x1 as f32, *d1 as f32);
+            if value >= x0 && value <= x1 {
+                let value0 = v0.eval_f32(x, y, z);
+                let value1 = v1.eval_f32(x, y, z);
                 let dx = (x1 - x0).max(1e-9);
                 let t = (value - x0) / dx;
                 let a = d0 * dx - (value1 - value0);
@@ -318,13 +451,40 @@ pub enum DensityFunction {
 
 impl DensityFunction {
     /// Evaluates this density function at block coordinates `(x, y, z)`.
+    ///
+    /// Vanilla 26.3 evaluates density functions in `float`. This widens the
+    /// node's `f32` result to `f64` exactly once at the public boundary; the
+    /// whole subtree is evaluated by [`Self::compute_float`] only, so no node
+    /// is ever visited twice (there is no separate `f64` pass).
     #[must_use]
     pub fn compute(&self, x: i32, y: i32, z: i32) -> f64 {
+        f64::from(self.compute_float(x, y, z))
+    }
+
+    /// Evaluates this density function with vanilla's `float` semantics.
+    ///
+    /// Every node returns an `f32`. Integer block coordinates convert
+    /// exactly; JSON-derived scalar parameters and child values are narrowed
+    /// to `f32` where the node consumes them. The only `f64` work left is
+    /// inside samplers that are inherently `double` in Java
+    /// ([`NormalNoise::sample`], [`BlendedNoise::sample_vanilla`], the
+    /// `Math.sqrt` of `distance_to_point`); their result is narrowed once at
+    /// the node boundary. See the conversion notes on each match arm.
+    #[must_use]
+    fn compute_float(&self, x: i32, y: i32, z: i32) -> f32 {
         match self {
-            Self::Constant(v) => *v,
+            // JSON constant is a double in Java; the node's float output narrows it.
+            Self::Constant(v) => *v as f32,
+            // Coordinates and scales are float; the sampler is double, so the
+            // widened coordinates go in and its result narrows on return.
             Self::Noise(n, xz, ys) => {
-                n.sample(f64::from(x) * xz, f64::from(y) * ys, f64::from(z) * xz)
+                let sx = f64::from(x as f32 * *xz as f32);
+                let sy = f64::from(y as f32 * *ys as f32);
+                let sz = f64::from(z as f32 * *xz as f32);
+                n.sample(sx, sy, sz) as f32
             }
+            // Shifts are float nodes; the scaled coordinate sum is float, the
+            // sampler result narrows on return.
             Self::ShiftedNoise {
                 noise,
                 xz_scale,
@@ -333,12 +493,14 @@ impl DensityFunction {
                 shift_y,
                 shift_z,
             } => {
-                let sx = f64::from(x) * xz_scale + shift_x.compute(x, y, z);
-                let sy = f64::from(y) * y_scale + shift_y.compute(x, y, z);
-                let sz = f64::from(z) * xz_scale + shift_z.compute(x, y, z);
-                noise.sample(sx, sy, sz)
+                let sx = x as f32 * *xz_scale as f32 + shift_x.compute_float(x, y, z);
+                let sy = y as f32 * *y_scale as f32 + shift_y.compute_float(x, y, z);
+                let sz = z as f32 * *xz_scale as f32 + shift_z.compute_float(x, y, z);
+                noise.sample(f64::from(sx), f64::from(sy), f64::from(sz)) as f32
             }
-            Self::Spline(input, spline) => spline.eval(input.compute(x, y, z)),
+            // Spline coordinate and Hermite blend are float (see `eval_f32`).
+            Self::Spline(input, spline) => spline.eval_f32(input.compute_float(x, y, z)),
+            // Comparison promotes the float input to double against the JSON bounds.
             Self::RangeChoice {
                 input,
                 min_inclusive,
@@ -346,54 +508,61 @@ impl DensityFunction {
                 when_in_range,
                 when_out_of_range,
             } => {
-                let v = input.compute(x, y, z);
-                if v >= *min_inclusive && v < *max_exclusive {
-                    when_in_range.compute(x, y, z)
+                let v = input.compute_float(x, y, z);
+                if f64::from(v) >= *min_inclusive && f64::from(v) < *max_exclusive {
+                    when_in_range.compute_float(x, y, z)
                 } else {
-                    when_out_of_range.compute(x, y, z)
+                    when_out_of_range.compute_float(x, y, z)
                 }
             }
-            Self::Add(a, b) => a.compute(x, y, z) + b.compute(x, y, z),
-            Self::Sub(a, b) => a.compute(x, y, z) - b.compute(x, y, z),
-            Self::Mul(a, b) => a.compute(x, y, z) * b.compute(x, y, z),
-            Self::Div(a, b) => a.compute(x, y, z) / b.compute(x, y, z),
-            Self::Negate(inner) => -inner.compute(x, y, z),
-            Self::Min(a, b) => a.compute(x, y, z).min(b.compute(x, y, z)),
-            Self::Max(a, b) => a.compute(x, y, z).max(b.compute(x, y, z)),
-            Self::Abs(a) => a.compute(x, y, z).abs(),
+            Self::Add(a, b) => a.compute_float(x, y, z) + b.compute_float(x, y, z),
+            Self::Sub(a, b) => a.compute_float(x, y, z) - b.compute_float(x, y, z),
+            Self::Mul(a, b) => a.compute_float(x, y, z) * b.compute_float(x, y, z),
+            Self::Div(a, b) => a.compute_float(x, y, z) / b.compute_float(x, y, z),
+            Self::Negate(inner) => -inner.compute_float(x, y, z),
+            Self::Min(a, b) => java_min(a.compute_float(x, y, z), b.compute_float(x, y, z)),
+            Self::Max(a, b) => java_max(a.compute_float(x, y, z), b.compute_float(x, y, z)),
+            Self::Abs(a) => a.compute_float(x, y, z).abs(),
             Self::Square(a) => {
-                let v = a.compute(x, y, z);
+                let v = a.compute_float(x, y, z);
                 v * v
             }
             Self::Cube(a) => {
-                let v = a.compute(x, y, z);
+                let v = a.compute_float(x, y, z);
                 v * v * v
             }
             Self::HalfNegative(a) => {
-                let v = a.compute(x, y, z);
+                let v = a.compute_float(x, y, z);
                 if v < 0.0 { v * 0.5 } else { v }
             }
             Self::QuarterNegative(a) => {
-                let v = a.compute(x, y, z);
+                let v = a.compute_float(x, y, z);
                 if v < 0.0 { v * 0.25 } else { v }
             }
             Self::Squeeze(a) => {
-                let c = a.compute(x, y, z).clamp(-1.0, 1.0);
-                c * 0.5 - (c * c * c) / 24.0
+                // Java order: clamp, then d / 2 - d * d * d / 24.
+                let c = java_clamp(a.compute_float(x, y, z), -1.0, 1.0);
+                c / 2.0 - c * c * c / 24.0
             }
-            Self::Clamp(a, min_v, max_v) => a.compute(x, y, z).clamp(*min_v, *max_v),
+            // JSON bounds are doubles; the clamp itself runs in float.
+            Self::Clamp(a, min_v, max_v) => {
+                java_clamp(a.compute_float(x, y, z), *min_v as f32, *max_v as f32)
+            }
+            // Endpoint values narrow to float; the fraction and lerp are float.
             Self::YClampedGradient {
                 from_y,
                 to_y,
                 from_value,
                 to_value,
             } => {
+                let from_value = *from_value as f32;
+                let to_value = *to_value as f32;
                 if y <= *from_y {
-                    *from_value
+                    from_value
                 } else if y >= *to_y {
-                    *to_value
+                    to_value
                 } else {
-                    let t = f64::from(y - *from_y) / f64::from(*to_y - *from_y);
+                    let t = (y - *from_y) as f32 / (*to_y - *from_y) as f32;
                     from_value + t * (to_value - from_value)
                 }
             }
@@ -425,7 +594,7 @@ impl DensityFunction {
                 let snapped_x = cell_x * 4;
                 let snapped_y = cell_y * 8;
                 let snapped_z = cell_z * 4;
-                let value = inner.compute(snapped_x, snapped_y, snapped_z);
+                let value = inner.compute_float(snapped_x, snapped_y, snapped_z);
                 DENSITY_CACHE.with(|ctx| {
                     let mut ctx = ctx.borrow_mut();
                     let entries = ctx.flat.entry(node).or_default();
@@ -455,7 +624,7 @@ impl DensityFunction {
                 }) {
                     return value;
                 }
-                let value = inner.compute(x, y, z);
+                let value = inner.compute_float(x, y, z);
                 DENSITY_CACHE.with(|ctx| {
                     let mut ctx = ctx.borrow_mut();
                     let entries = ctx.column.entry(node).or_default();
@@ -485,7 +654,7 @@ impl DensityFunction {
                 }) {
                     return value;
                 }
-                let value = inner.compute(x, y, z);
+                let value = inner.compute_float(x, y, z);
                 DENSITY_CACHE.with(|ctx| {
                     let mut ctx = ctx.borrow_mut();
                     if let Some(&(cx, cy, cz, stored)) = ctx.once.get(&node) {
@@ -497,15 +666,24 @@ impl DensityFunction {
                     value
                 })
             }
-            Self::Interpolated(inner) => inner.compute(x, y, z),
-            Self::SplineTree(tree) => tree.eval(x, y, z),
+            Self::Interpolated(inner) => inner.compute_float(x, y, z),
+            Self::SplineTree(tree) => tree.eval_f32(x, y, z),
+            // Coordinates are float; the sampler is double, narrowed on return,
+            // then scaled by the float literal.
             Self::ShiftA(noise) => {
-                noise.sample(f64::from(x) * 0.25, 0.0, f64::from(z) * 0.25) * 4.0
+                let sx = f64::from(x as f32 * 0.25);
+                let sz = f64::from(z as f32 * 0.25);
+                (noise.sample(sx, 0.0, sz) as f32) * 4.0
             }
             Self::ShiftB(noise) => {
-                noise.sample(f64::from(z) * 0.25, f64::from(x) * 0.25, 0.0) * 4.0
+                let sx = f64::from(z as f32 * 0.25);
+                let sy = f64::from(x as f32 * 0.25);
+                (noise.sample(sx, sy, 0.0) as f32) * 4.0
             }
-            Self::Blended(noise) => noise.sample_vanilla(f64::from(x), f64::from(y), f64::from(z)),
+            // Blended noise stays double internally and narrows here.
+            Self::Blended(noise) => {
+                noise.sample_vanilla(f64::from(x), f64::from(y), f64::from(z)) as f32
+            }
             Self::FindTopSurface {
                 input,
                 lower_bound,
@@ -513,25 +691,27 @@ impl DensityFunction {
                 cell_height,
             } => {
                 let step = (*cell_height).max(1);
-                let lower = lower_bound.compute(x, y, z).floor() as i32;
-                let mut top_y = upper_bound.compute(x, y, z).floor() as i32;
+                let lower = lower_bound.compute_float(x, y, z).floor() as i32;
+                let mut top_y = upper_bound.compute_float(x, y, z).floor() as i32;
                 while top_y >= lower {
-                    if input.compute(x, top_y, z) > 0.0 {
-                        return f64::from(top_y);
+                    if input.compute_float(x, top_y, z) > 0.0 {
+                        return top_y as f32;
                     }
                     top_y -= step;
                 }
-                f64::from(lower)
+                lower as f32
             }
-            Self::SliceY { coordinate, input } => input.compute(x, *coordinate, z),
+            Self::SliceY { coordinate, input } => input.compute_float(x, *coordinate, z),
+            // Components are float; `Math.sqrt` is double-only in Java, so the
+            // float sum is widened for the root and narrowed on return.
             Self::DistanceToPoint { point } => {
-                let dx = f64::from(x) - point[0];
-                let dy = f64::from(y) - point[1];
-                let dz = f64::from(z) - point[2];
-                (dx * dx + dy * dy + dz * dz).sqrt()
+                let dx = x as f32 - point[0] as f32;
+                let dy = y as f32 - point[1] as f32;
+                let dz = z as f32 - point[2] as f32;
+                f64::from(dx * dx + dy * dy + dz * dz).sqrt() as f32
             }
-            Self::EndOuterIslands(islands) => islands.density_value(x, z),
-            Self::Shared(inner) => inner.compute(x, y, z),
+            Self::EndOuterIslands(islands) => islands.density_value(x, z) as f32,
+            Self::Shared(inner) => inner.compute_float(x, y, z),
         }
     }
 }
@@ -646,13 +826,18 @@ impl EndIslandNoise {
 }
 
 /// Chunk-level `4x8` cell trilinear density interpolator (`Y = -64..320`).
+///
+/// The lattice, the cell fractions and the trilinear blend are all `f32`,
+/// mirroring vanilla 26.3's float noise chunk; [`Self::sample_local`] widens
+/// the interpolated result to `f64` for the callers that still compare in
+/// double.
 pub struct NoiseChunk {
     cell_width: i32,
     cell_height: i32,
     min_y: i32,
     cells_xz: usize,
     cells_y: usize,
-    grid: Vec<f64>,
+    grid: Vec<f32>,
 }
 
 impl NoiseChunk {
@@ -688,7 +873,7 @@ impl NoiseChunk {
                     let wy = min_y + (gy as i32) * cell_height;
                     let wz = base_z + (gz as i32) * cell_width;
                     let idx = (gx * cells_xz + gz) * cells_y + gy;
-                    grid[idx] = final_density.compute(wx, wy, wz);
+                    grid[idx] = final_density.compute_float(wx, wy, wz);
                 }
             }
         }
@@ -704,17 +889,24 @@ impl NoiseChunk {
     }
 
     /// Trilinearly interpolates density at local chunk `(lx, wy, lz)`.
+    ///
+    /// The blend is performed in `f32`; the result is widened to `f64`.
     #[must_use]
     pub fn sample_local(&self, lx: usize, wy: i32, lz: usize) -> f64 {
+        f64::from(self.sample_local_f32(lx, wy, lz))
+    }
+
+    /// `f32` trilinear interpolation at local chunk `(lx, wy, lz)`.
+    #[must_use]
+    fn sample_local_f32(&self, lx: usize, wy: i32, lz: usize) -> f32 {
         let gx = (lx / (self.cell_width as usize)).min(self.cells_xz - 2);
         let gz = (lz / (self.cell_width as usize)).min(self.cells_xz - 2);
         let gy = (((wy - self.min_y).max(0) as usize) / (self.cell_height as usize))
             .min(self.cells_y - 2);
 
-        let fx = ((lx % (self.cell_width as usize)) as f64) / f64::from(self.cell_width);
-        let fz = ((lz % (self.cell_width as usize)) as f64) / f64::from(self.cell_width);
-        let fy =
-            (((wy - self.min_y).max(0) % self.cell_height) as f64) / f64::from(self.cell_height);
+        let fx = ((lx % (self.cell_width as usize)) as f32) / self.cell_width as f32;
+        let fz = ((lz % (self.cell_width as usize)) as f32) / self.cell_width as f32;
+        let fy = (((wy - self.min_y).max(0) % self.cell_height) as f32) / self.cell_height as f32;
 
         let at =
             |x: usize, y: usize, z: usize| self.grid[(x * self.cells_xz + z) * self.cells_y + y];
@@ -760,17 +952,27 @@ mod tests {
         }
     }
 
+    /// `DistanceToPoint` sums in `f32` and only the root runs in `f64`, so
+    /// integer-squared distances that are exact in `f32` differ from the old
+    /// all-`f64` result by the root's final `f32` rounding.
+    fn distance_expected(sum_of_squares: f32) -> f64 {
+        f64::from(sum_of_squares.sqrt())
+    }
+
     #[test]
     fn flat_cache_snaps_to_cell_origin() {
         let cache = flat_cache();
         // Cell (4..8, 8..16, 4..8): every point in the cell resolves to the
         // origin corner (4, 8, 4), distance sqrt(16 + 64 + 16).
-        let expected = 96.0_f64.sqrt();
+        let expected = distance_expected(96.0);
         assert_eq!(cache.compute(5, 9, 6), expected);
         assert_eq!(cache.compute(7, 15, 7), expected);
         assert_eq!(cache.compute(4, 8, 4), expected);
         // A neighbouring cell is unaffected.
-        assert_eq!(cache.compute(8, 16, 12), (64.0 + 256.0 + 144.0_f64).sqrt());
+        assert_eq!(
+            cache.compute(8, 16, 12),
+            distance_expected(64.0 + 256.0 + 144.0)
+        );
     }
 
     #[test]
@@ -780,12 +982,12 @@ mod tests {
         // not to -4 (the old clamped key cell).
         assert_eq!(
             cache.compute(-16, -64, -16),
-            (256.0 + 4096.0 + 256.0_f64).sqrt()
+            distance_expected(256.0 + 4096.0 + 256.0)
         );
         // Points in the floor cell [-8, -5) x [8, 16) share the snapped
         // origin (-8, 8, -8).
         let negative = flat_cache();
-        let expected = 192.0_f64.sqrt();
+        let expected = distance_expected(192.0);
         assert_eq!(negative.compute(-6, 9, -6), expected);
         assert_eq!(negative.compute(-5, 15, -7), expected);
     }
@@ -830,9 +1032,9 @@ mod tests {
         // Three distinct negative floor cells in the same chunk (-1, -1),
         // so only the cell part of the key separates them: A snaps to
         // (-4, -8, -4), B to (-8, -16, -8), C to (-16, -64, -16).
-        let expected_a = 96.0_f64.sqrt();
-        let expected_b = 384.0_f64.sqrt();
-        let expected_c = 4608.0_f64.sqrt();
+        let expected_a = distance_expected(96.0);
+        let expected_b = distance_expected(384.0);
+        let expected_c = distance_expected(4608.0);
         let points: [((i32, i32, i32), f64); 9] = [
             ((-1, -1, -1), expected_a),
             ((-4, -8, -4), expected_a),
@@ -869,7 +1071,7 @@ mod tests {
     #[test]
     fn flat_cache_concurrent_compute_is_deterministic_per_cell() {
         let cache = Arc::new(flat_cache());
-        let expected = 96.0_f64.sqrt();
+        let expected = distance_expected(96.0);
         let points = [
             (4, 8, 4),
             (5, 9, 6),
@@ -926,8 +1128,99 @@ mod tests {
             cache: Arc::new(RwLock::new(FxHashMap::default())),
         };
         let first = cache.compute(1, 10, 1);
-        assert_eq!(first, (1.0 + 100.0 + 1.0_f64).sqrt());
+        assert_eq!(first, distance_expected(1.0 + 100.0 + 1.0));
         assert_eq!(cache.compute(1, 20, 1), first);
+    }
+
+    #[test]
+    fn float_nodes_round_at_every_node_boundary() {
+        // 2^24 + 1 is not representable in f32: the add node rounds back to
+        // 2^24, so subtracting 2^24 yields 0 where a single f64 pass is 1.
+        let tree = DensityFunction::Sub(
+            Box::new(DensityFunction::Add(
+                Box::new(DensityFunction::Constant(16_777_216.0)),
+                Box::new(DensityFunction::Constant(1.0)),
+            )),
+            Box::new(DensityFunction::Constant(16_777_216.0)),
+        );
+        assert_eq!(tree.compute(0, 0, 0), 0.0);
+        let f64_value = (16_777_216.0_f64 + 1.0) - 16_777_216.0;
+        assert_eq!(f64_value, 1.0);
+        assert_ne!(tree.compute(0, 0, 0), f64_value);
+    }
+
+    #[test]
+    fn min_max_follow_java_nan_and_signed_zero() {
+        let min = |a: f64, b: f64| {
+            DensityFunction::Min(
+                Box::new(DensityFunction::Constant(a)),
+                Box::new(DensityFunction::Constant(b)),
+            )
+            .compute(0, 0, 0)
+        };
+        let max = |a: f64, b: f64| {
+            DensityFunction::Max(
+                Box::new(DensityFunction::Constant(a)),
+                Box::new(DensityFunction::Constant(b)),
+            )
+            .compute(0, 0, 0)
+        };
+        // Rust's f32::min/max would return the non-NaN operand; Java keeps NaN.
+        assert!(min(f64::NAN, 1.0).is_nan());
+        assert!(min(1.0, f64::NAN).is_nan());
+        assert!(max(f64::NAN, 1.0).is_nan());
+        assert!(max(1.0, f64::NAN).is_nan());
+        // Java orders -0.0 below +0.0 regardless of argument order.
+        assert!(min(0.0, -0.0).is_sign_negative());
+        assert!(min(-0.0, 0.0).is_sign_negative());
+        assert!(max(-0.0, 0.0).is_sign_positive());
+        assert!(max(0.0, -0.0).is_sign_positive());
+    }
+
+    #[test]
+    fn noise_chunk_lattice_is_float_and_exact_at_grid_points() {
+        let density = DensityFunction::Constant(0.1);
+        let chunk = NoiseChunk::for_chunk_sized(0, 0, &density, -64, 384, 4, 8);
+        // The lattice stores the f32 rounding of 0.1, not the f64 value.
+        let expected = f64::from(0.1_f32);
+        assert_ne!(expected, 0.1);
+        assert_eq!(chunk.sample_local(0, -64, 0), expected);
+        assert_eq!(chunk.sample_local(15, 319, 15), expected);
+        // Interpolating a constant is exact regardless of the fraction.
+        assert_eq!(chunk.sample_local(2, -60, 6), expected);
+    }
+
+    #[test]
+    fn density_evaluation_is_deterministic_across_threads() {
+        let tree = Arc::new(DensityFunction::Add(
+            Box::new(DensityFunction::Mul(
+                Box::new(DensityFunction::Constant(1.1)),
+                Box::new(DensityFunction::Constant(3.3)),
+            )),
+            Box::new(DensityFunction::Spline(
+                Box::new(DensityFunction::Constant(0.37)),
+                CubicSpline::overworld_offset(),
+            )),
+        ));
+        fn hash(tree: &DensityFunction) -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for x in (-8..8).step_by(4) {
+                for y in (-64..64).step_by(8) {
+                    for z in (-8..8).step_by(4) {
+                        tree.compute(x, y, z).to_bits().hash(&mut hasher);
+                    }
+                }
+            }
+            hasher.finish()
+        }
+        let expected = hash(&tree);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let tree = Arc::clone(&tree);
+                scope.spawn(move || assert_eq!(hash(&tree), expected));
+            }
+        });
     }
 
     #[test]
