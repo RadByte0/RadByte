@@ -317,6 +317,42 @@ const PROCEDURAL_SETS: &[PlacementSet] = &[
 ];
 
 impl StructureKind {
+    /// Canonical `minecraft:` structure id used when a start is persisted in
+    /// the chunk's `structures.starts` compound.
+    ///
+    /// One [`StructureKind`] can back several vanilla ids (e.g. village
+    /// variants, ocean-ruin colours); persistence stores the canonical id and
+    /// the exact variant is rebuilt from the start's chunk/biome, so this is
+    /// a stable label, not a variant selector. Extension kinds use their
+    /// RadByte id where vanilla has none.
+    #[must_use]
+    pub fn persisted_id(self) -> &'static str {
+        match self {
+            Self::RuinedPortal => "minecraft:ruined_portal",
+            Self::Village => "minecraft:village_plains",
+            Self::Mineshaft => "minecraft:mineshaft",
+            Self::DesertPyramid => "minecraft:desert_pyramid",
+            Self::JunglePyramid => "minecraft:jungle_pyramid",
+            Self::PillagerOutpost => "minecraft:pillager_outpost",
+            Self::Stronghold => "minecraft:stronghold",
+            Self::Shipwreck => "minecraft:shipwreck",
+            Self::OceanRuin => "minecraft:ocean_ruin_warm",
+            Self::AbandonedCamp => "minecraft:campsite",
+            Self::Igloo => "minecraft:igloo",
+            Self::SwampHut => "minecraft:swamp_hut",
+            Self::BuriedTreasure => "minecraft:buried_treasure",
+            Self::OceanMonument => "minecraft:monument",
+            Self::WoodlandMansion => "minecraft:mansion",
+            Self::TrailRuins => "minecraft:trail_ruins",
+            Self::TrialChambers => "minecraft:trial_chambers",
+            Self::AncientCity => "minecraft:ancient_city",
+            Self::ShipwreckBeached => "minecraft:shipwreck_beached",
+            Self::OceanRuinCold => "minecraft:ocean_ruin_cold",
+            Self::OceanRuinWarm => "minecraft:ocean_ruin_warm",
+            Self::MineshaftMesa => "minecraft:mineshaft_mesa",
+        }
+    }
+
     /// Substring matched against `structure/*.nbt` template keys for this kind.
     #[must_use]
     pub fn template_keyword(self) -> &'static str {
@@ -356,12 +392,90 @@ pub struct BoundingBox {
     pub max_z: i32,
 }
 
+impl BoundingBox {
+    /// Smallest box containing both inputs.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            min_z: self.min_z.min(other.min_z),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+            max_z: self.max_z.max(other.max_z),
+        }
+    }
+
+    /// Whether the two boxes share at least one block position.
+    #[must_use]
+    pub fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+            && self.min_z <= other.max_z
+            && self.max_z >= other.min_z
+    }
+
+    /// Whether `other` lies entirely inside this box.
+    #[must_use]
+    pub fn contains(self, other: Self) -> bool {
+        self.min_x <= other.min_x
+            && self.min_y <= other.min_y
+            && self.min_z <= other.min_z
+            && self.max_x >= other.max_x
+            && self.max_y >= other.max_y
+            && self.max_z >= other.max_z
+    }
+
+    /// Shifts the box by a world offset.
+    #[must_use]
+    pub fn translated(self, dx: i32, dy: i32, dz: i32) -> Self {
+        Self {
+            min_x: self.min_x.saturating_add(dx),
+            min_y: self.min_y.saturating_add(dy),
+            min_z: self.min_z.saturating_add(dz),
+            max_x: self.max_x.saturating_add(dx),
+            max_y: self.max_y.saturating_add(dy),
+            max_z: self.max_z.saturating_add(dz),
+        }
+    }
+
+    /// Whether the box overlaps chunk `(cx, cz)` in the horizontal plane
+    /// (Y is ignored: start-layer piece boxes span the world vertically).
+    #[must_use]
+    pub fn intersects_chunk_xz(self, cx: i32, cz: i32) -> bool {
+        let min_cx = cx * 16;
+        let min_cz = cz * 16;
+        self.min_x <= min_cx + 15
+            && self.max_x >= min_cx
+            && self.min_z <= min_cz + 15
+            && self.max_z >= min_cz
+    }
+}
+
+/// One structure start (WG-17: a start carries its assembled piece boxes).
 #[derive(Debug, Clone)]
 pub struct StructureStart {
     pub kind: StructureKind,
     pub chunk_x: i32,
     pub chunk_z: i32,
+    /// Union of [`Self::pieces`], kept for callers that only need the
+    /// overall envelope.
     pub bounds: BoundingBox,
+    /// Bounding boxes of the assembled pieces. Reference resolution
+    /// intersects these instead of a per-kind half-extent estimate.
+    pub pieces: Vec<BoundingBox>,
+}
+
+impl StructureStart {
+    /// Whether any assembled piece overlaps chunk `(cx, cz)`.
+    #[must_use]
+    pub fn intersects_chunk(&self, cx: i32, cz: i32) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| piece.intersects_chunk_xz(cx, cz))
+    }
 }
 
 /// Mixes the world seed with region coordinates and a per-purpose salt.
@@ -599,14 +713,48 @@ pub fn structure_half_extent_blocks(kind: StructureKind) -> i32 {
     }
 }
 
+/// Maximum horizontal extent (half-x, half-z) of the assembled pieces for
+/// `kind`, used only to bound the reference scan. The decisive reference
+/// test is [`StructureStart::intersects_chunk`] against the piece boxes.
+#[must_use]
+fn structure_piece_extent_blocks(kind: StructureKind) -> (i32, i32) {
+    match kind {
+        StructureKind::Village => (VILLAGE_HOUSE_HALF_X + 18, VILLAGE_HOUSE_HALF_Z + 22),
+        StructureKind::OceanMonument => (28, 28),
+        StructureKind::WoodlandMansion => (17, 13),
+        StructureKind::AncientCity => (20, 16),
+        StructureKind::TrialChambers => (16, 18),
+        StructureKind::Stronghold => (6, 11),
+        StructureKind::TrailRuins => (9, 7),
+        StructureKind::DesertPyramid => (10, 10),
+        StructureKind::JunglePyramid => (6, 6),
+        StructureKind::SwampHut => (3, 3),
+        StructureKind::Mineshaft | StructureKind::MineshaftMesa => (16, 16),
+        StructureKind::BuriedTreasure => (2, 2),
+        StructureKind::OceanRuin | StructureKind::OceanRuinCold | StructureKind::OceanRuinWarm => {
+            (6, 5)
+        }
+        StructureKind::Shipwreck | StructureKind::ShipwreckBeached => (6, 2),
+        StructureKind::RuinedPortal => (3, 2),
+        StructureKind::PillagerOutpost => (3, 3),
+        _ => {
+            let half = structure_half_extent_blocks(kind);
+            (half, half)
+        }
+    }
+}
+
 /// Chunk distance from a start chunk within which a chunk may intersect
-/// the start's bounding box (origin sits at the start chunk's centre).
+/// the start's assembled piece boxes (origin sits at the start chunk's
+/// centre). A conservative bound: actual references are filtered with
+/// [`StructureStart::intersects_chunk`].
 #[must_use]
 pub fn structure_reach_chunks(kind: StructureKind) -> i32 {
     // The near edge of chunk `r` away sits `r*16 - 8` blocks from the
     // origin centre (the origin is the start chunk's centre block), so
-    // chunk `r` can intersect the footprint iff `r*16 - 8 <= half`.
-    ((structure_half_extent_blocks(kind) + 8) / 16).max(1)
+    // chunk `r` can intersect the footprint iff `r*16 - 8 <= extent`.
+    let (ex, ez) = structure_piece_extent_blocks(kind);
+    ((ex.max(ez) + 8) / 16).max(1)
 }
 
 /// How one vanilla structure id is covered (W2 ledger: no silent skip).
@@ -785,20 +933,98 @@ pub fn overworld_structure_kinds() -> Vec<StructureKind> {
     kinds
 }
 
-/// Bounds (XZ at least) for a start at chunk `(scx, scz)` whose centre is
-/// the structure origin. Y is left as the full world range here; placement
-/// narrows it once a height sampler is available.
-fn start_bounds(kind: StructureKind, scx: i32, scz: i32) -> BoundingBox {
-    let half = structure_half_extent_blocks(kind);
-    let (wx, wz) = (scx * 16 + 8, scz * 16 + 8);
+/// A piece box centred on the start origin, spanning the world vertically
+/// (Y is resolved at placement from the height sampler, so start-layer
+/// piece boxes are horizontal envelopes).
+fn xz_piece_box(centre_x: i32, centre_z: i32, half_x: i32, half_z: i32) -> BoundingBox {
     BoundingBox {
-        min_x: wx - half,
+        min_x: centre_x - half_x,
         min_y: MIN_WORLD_Y,
-        min_z: wz - half,
-        max_x: wx + half,
+        min_z: centre_z - half_z,
+        max_x: centre_x + half_x,
         max_y: MAX_WORLD_Y_MINUS_1,
-        max_z: wz + half,
+        max_z: centre_z + half_z,
     }
+}
+
+/// Assembled piece boxes (relative to the start origin) for `kind`. Temple
+/// kinds are one box matching the procedural builder; villages are the well
+/// plus the jigsaw-lite building slots (and their union, so a jigsaw
+/// assembly constrained to the union is always referenced).
+fn relative_piece_boxes(kind: StructureKind, seed: i64, rx: i32, rz: i32) -> Vec<BoundingBox> {
+    let single = |hx: i32, hz: i32| vec![xz_piece_box(0, 0, hx, hz)];
+    match kind {
+        StructureKind::Village => {
+            let mut boxes = vec![xz_piece_box(0, 0, 2, 2)];
+            for building in village_layout(seed, rx, rz) {
+                boxes.push(xz_piece_box(
+                    building.offset_x,
+                    building.offset_z,
+                    VILLAGE_HOUSE_HALF_X,
+                    VILLAGE_HOUSE_HALF_Z,
+                ));
+            }
+            let union = boxes
+                .iter()
+                .copied()
+                .reduce(BoundingBox::union)
+                .expect("village always has a well piece");
+            boxes.push(union);
+            boxes
+        }
+        StructureKind::OceanMonument => single(28, 28),
+        StructureKind::WoodlandMansion => single(17, 13),
+        StructureKind::AncientCity => single(20, 16),
+        // The hall plus the south corridor stub (z 13..=18).
+        StructureKind::TrialChambers => vec![BoundingBox {
+            min_x: -16,
+            min_y: MIN_WORLD_Y,
+            min_z: -12,
+            max_x: 16,
+            max_y: MAX_WORLD_Y_MINUS_1,
+            max_z: 18,
+        }],
+        StructureKind::Stronghold => vec![BoundingBox {
+            min_x: -6,
+            min_y: MIN_WORLD_Y,
+            min_z: -5,
+            max_x: 6,
+            max_y: MAX_WORLD_Y_MINUS_1,
+            max_z: 11,
+        }],
+        StructureKind::TrailRuins => single(9, 7),
+        StructureKind::DesertPyramid => single(10, 10),
+        StructureKind::JunglePyramid => single(6, 6),
+        StructureKind::SwampHut => single(3, 3),
+        StructureKind::Mineshaft | StructureKind::MineshaftMesa => single(16, 16),
+        StructureKind::BuriedTreasure => single(2, 2),
+        StructureKind::OceanRuin | StructureKind::OceanRuinCold | StructureKind::OceanRuinWarm => {
+            single(6, 5)
+        }
+        StructureKind::Shipwreck | StructureKind::ShipwreckBeached => single(6, 2),
+        StructureKind::RuinedPortal => single(3, 2),
+        StructureKind::PillagerOutpost => single(3, 3),
+        _ => {
+            let (hx, hz) = structure_piece_extent_blocks(kind);
+            single(hx, hz)
+        }
+    }
+}
+
+/// Absolute piece boxes for a start at chunk `(scx, scz)`.
+fn start_pieces(
+    kind: StructureKind,
+    seed: i64,
+    rx: i32,
+    rz: i32,
+    scx: i32,
+    scz: i32,
+) -> Vec<BoundingBox> {
+    let (ox, oz) = (scx * 16 + 8, scz * 16 + 8);
+    relative_piece_boxes(kind, seed, rx, rz)
+        .into_iter()
+        .map(|piece| piece.translated(ox, 0, oz))
+        .collect()
 }
 
 /// Salt for the village multi-building assembly draw.
@@ -1062,15 +1288,24 @@ fn candidate_for(
     let bare = origin_biome
         .strip_prefix("minecraft:")
         .unwrap_or(origin_biome);
-    let make = |kind: StructureKind, region_x: i32, region_z: i32| CandidateStart {
-        start: StructureStart {
-            kind,
-            chunk_x,
-            chunk_z,
-            bounds: start_bounds(kind, chunk_x, chunk_z),
-        },
-        region_x,
-        region_z,
+    let make = |kind: StructureKind, region_x: i32, region_z: i32| {
+        let pieces = start_pieces(kind, seed, region_x, region_z, chunk_x, chunk_z);
+        let bounds = pieces
+            .iter()
+            .copied()
+            .reduce(BoundingBox::union)
+            .expect("every start has at least one piece");
+        CandidateStart {
+            start: StructureStart {
+                kind,
+                chunk_x,
+                chunk_z,
+                bounds,
+                pieces,
+            },
+            region_x,
+            region_z,
+        }
     };
     match kind {
         StructureKind::Stronghold => {
@@ -1216,6 +1451,7 @@ fn structure_candidates_with_count(
                 }
                 let biome = biome_at(scx * 16 + 8, scz * 16 + 8);
                 if let Some(candidate) = candidate_for(kind, seed, scx, scz, biome)
+                    && candidate.start.intersects_chunk(cx, cz)
                     && !out.iter().any(|c: &CandidateStart| {
                         c.start.kind == candidate.start.kind
                             && c.start.chunk_x == candidate.start.chunk_x
@@ -1233,6 +1469,7 @@ fn structure_candidates_with_count(
             examined += 1;
             if let Some(candidate) =
                 candidate_for(StructureKind::Stronghold, seed, cx + dx, cz + dz, "")
+                && candidate.start.intersects_chunk(cx, cz)
             {
                 out.push(candidate);
             }
@@ -1247,6 +1484,7 @@ fn structure_candidates_with_count(
         examined += 1;
         let biome = biome_at(cx * 16 + 8, cz * 16 + 8);
         if let Some(candidate) = candidate_for(kind, seed, cx, cz, biome)
+            && candidate.start.intersects_chunk(cx, cz)
             && !out.iter().any(|c| c.start.kind == candidate.start.kind)
         {
             out.push(candidate);
@@ -1255,8 +1493,489 @@ fn structure_candidates_with_count(
     (out, examined)
 }
 
-/// A structure template whose palette entries have been resolved to block state IDs.
+/// A structure-template entity (`entities` list of a vanilla template):
+/// entity type, template-local position and rotation.
 #[derive(Debug, Clone, PartialEq)]
+pub struct TemplateEntity {
+    /// Entity type id, e.g. `minecraft:villager`.
+    pub entity_type: String,
+    /// Template-local position in blocks (fractional, like vanilla).
+    pub position: [f64; 3],
+    /// `[yaw, pitch]` in degrees.
+    pub rotation: [f32; 2],
+    /// Extra entity NBT (profession, variant, …), if any.
+    pub nbt: Option<NbtTag>,
+}
+
+/// An entity produced by stamping a template, handed to the world entity
+/// layer (see [`place_structures_in_chunk_with_templates_reporting`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateEntitySpawn {
+    /// Entity type id, e.g. `minecraft:villager`.
+    pub entity_type: String,
+    /// World position in blocks (fractional, like vanilla).
+    pub position: [f64; 3],
+    /// `[yaw, pitch]` in degrees, rotated with the piece.
+    pub rotation: [f32; 2],
+    /// Extra entity NBT, if any.
+    pub nbt: Option<NbtTag>,
+}
+
+/// Upper bound on persisted starts decoded from one chunk's
+/// `structures.starts` compound.
+pub const MAX_PERSISTED_STARTS_PER_CHUNK: usize = 64;
+/// Upper bound on `Children` pieces decoded per persisted start.
+pub const MAX_PIECES_PER_START: usize = 1024;
+/// Upper bound on chunk positions decoded per start `references` array or
+/// per structure id in the chunk-level `References` compound.
+pub const MAX_STRUCTURE_REFERENCES: usize = 4096;
+/// Upper bound on entities decoded from a chunk's root `Entities` list.
+pub const MAX_TEMPLATE_ENTITIES_PER_CHUNK: usize = 4096;
+/// Upper bound on a persisted structure/entity id string length.
+pub const MAX_PERSISTED_ID_LEN: usize = 256;
+
+/// One structure start persisted in a chunk's `structures.starts` compound.
+///
+/// NBT shape (vanilla-compatible fields only; unknown per-start fields are
+/// preserved by the chunk exporter's merge, see
+/// [`crate::world_core::anvil::ChunkColumn::structure_starts`]):
+///
+/// ```text
+/// <kind_id>: {
+///     id: String,                 // redundant copy of the compound key
+///     ChunkX: Int,                // start chunk
+///     ChunkZ: Int,
+///     Children: [ { BB: IntArray [minX, minY, minZ, maxX, maxY, maxZ] }, ... ],
+///     references: LongArray,      // packed ChunkPos set (optional)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedStructureStart {
+    /// Compound key, e.g. `minecraft:village_plains`.
+    pub kind_id: String,
+    /// Chunk the start is anchored in.
+    pub chunk_x: i32,
+    /// Chunk the start is anchored in.
+    pub chunk_z: i32,
+    /// Assembled piece bounding boxes (`Children[].BB`).
+    pub pieces: Vec<BoundingBox>,
+    /// Chunk positions referencing this start (`references` long set).
+    pub references: Vec<(i32, i32)>,
+}
+
+/// Packs a chunk position into a vanilla `ChunkPos` long (X in the low 32
+/// bits, Z in the high 32 bits, both two's complement).
+#[must_use]
+pub fn pack_chunk_pos(x: i32, z: i32) -> i64 {
+    (u64::from(x as u32) | (u64::from(z as u32) << 32)) as i64
+}
+
+/// Unpacks a vanilla `ChunkPos` long (see [`pack_chunk_pos`]).
+#[must_use]
+pub fn unpack_chunk_pos(packed: i64) -> (i32, i32) {
+    let bits = packed as u64;
+    (
+        (bits & 0xFFFF_FFFF) as u32 as i32,
+        (bits >> 32) as u32 as i32,
+    )
+}
+
+/// Reads a `BB` tag as a bounding box: `IntArray` of at least six values
+/// (vanilla) or a list of ints (tolerant). Degenerate/negative-size boxes are
+/// rejected so a malformed file cannot produce an inverted envelope.
+#[must_use]
+fn bounding_box_from_nbt(tag: &NbtTag) -> Option<BoundingBox> {
+    let values: Vec<i32> = match tag {
+        NbtTag::IntArray(values) => values.clone(),
+        NbtTag::List(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                NbtTag::Int(v) => Some(*v),
+                _ => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    let [min_x, min_y, min_z, max_x, max_y, max_z] = values.get(0..6)?.try_into().ok()?;
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return None;
+    }
+    Some(BoundingBox {
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+    })
+}
+
+/// Decodes a packed `ChunkPos` long array, bounded and deduplicated.
+fn chunk_positions_from_nbt(tag: Option<&NbtTag>) -> Vec<(i32, i32)> {
+    let Some(NbtTag::LongArray(longs)) = tag else {
+        return Vec::new();
+    };
+    let mut out: Vec<(i32, i32)> = longs
+        .iter()
+        .take(MAX_STRUCTURE_REFERENCES)
+        .map(|&packed| unpack_chunk_pos(packed))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+impl PersistedStructureStart {
+    /// Encodes this start as its `structures.starts.<kind_id>` compound.
+    #[must_use]
+    pub fn to_nbt(&self) -> NbtTag {
+        let mut map = BTreeMap::new();
+        map.insert("id".to_owned(), NbtTag::String(self.kind_id.clone()));
+        map.insert("ChunkX".to_owned(), NbtTag::Int(self.chunk_x));
+        map.insert("ChunkZ".to_owned(), NbtTag::Int(self.chunk_z));
+        map.insert(
+            "Children".to_owned(),
+            NbtTag::List(
+                self.pieces
+                    .iter()
+                    .map(|piece| {
+                        let mut child = BTreeMap::new();
+                        child.insert(
+                            "BB".to_owned(),
+                            NbtTag::IntArray(vec![
+                                piece.min_x,
+                                piece.min_y,
+                                piece.min_z,
+                                piece.max_x,
+                                piece.max_y,
+                                piece.max_z,
+                            ]),
+                        );
+                        NbtTag::Compound(child)
+                    })
+                    .collect(),
+            ),
+        );
+        if !self.references.is_empty() {
+            map.insert(
+                "references".to_owned(),
+                NbtTag::LongArray(
+                    self.references
+                        .iter()
+                        .map(|&(x, z)| pack_chunk_pos(x, z))
+                        .collect(),
+                ),
+            );
+        }
+        NbtTag::Compound(map)
+    }
+
+    /// Decodes a `structures.starts.<kind_id>` compound. Foreign or
+    /// truncated shapes (missing chunk coords, non-array `BB`, oversized
+    /// lists) are dropped field by field, never panicking.
+    #[must_use]
+    pub fn from_nbt(kind_id: &str, tag: &NbtTag) -> Option<Self> {
+        if kind_id.is_empty() || kind_id.len() > MAX_PERSISTED_ID_LEN {
+            return None;
+        }
+        let NbtTag::Compound(map) = tag else {
+            return None;
+        };
+        let (chunk_x, chunk_z) = match (map.get("ChunkX"), map.get("ChunkZ")) {
+            (Some(NbtTag::Int(x)), Some(NbtTag::Int(z))) => (*x, *z),
+            _ => return None,
+        };
+        let pieces = match map.get("Children") {
+            Some(NbtTag::List(children)) => children
+                .iter()
+                .take(MAX_PIECES_PER_START)
+                .filter_map(|child| match child {
+                    NbtTag::Compound(c) => c.get("BB").and_then(bounding_box_from_nbt),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(Self {
+            kind_id: kind_id.to_owned(),
+            chunk_x,
+            chunk_z,
+            pieces,
+            references: chunk_positions_from_nbt(map.get("references")),
+        })
+    }
+}
+
+/// Encodes a chunk's `structures.References` compound (structure id ->
+/// packed start chunk positions).
+#[must_use]
+pub fn structure_references_to_nbt(references: &BTreeMap<String, Vec<(i32, i32)>>) -> NbtTag {
+    let mut map = BTreeMap::new();
+    for (kind_id, chunks) in references {
+        if kind_id.is_empty() || kind_id.len() > MAX_PERSISTED_ID_LEN {
+            continue;
+        }
+        map.insert(
+            kind_id.clone(),
+            NbtTag::LongArray(
+                chunks
+                    .iter()
+                    .take(MAX_STRUCTURE_REFERENCES)
+                    .map(|&(x, z)| pack_chunk_pos(x, z))
+                    .collect(),
+            ),
+        );
+    }
+    NbtTag::Compound(map)
+}
+
+/// Decodes a chunk's `structures.References` compound, tolerating non-compound
+/// and non-long-array entries.
+#[must_use]
+pub fn structure_references_from_nbt(tag: Option<&NbtTag>) -> BTreeMap<String, Vec<(i32, i32)>> {
+    let mut out = BTreeMap::new();
+    let Some(NbtTag::Compound(map)) = tag else {
+        return out;
+    };
+    for (kind_id, value) in map {
+        if kind_id.is_empty() || kind_id.len() > MAX_PERSISTED_ID_LEN {
+            continue;
+        }
+        let chunks = chunk_positions_from_nbt(Some(value));
+        if !chunks.is_empty() {
+            out.insert(kind_id.clone(), chunks);
+        }
+    }
+    out
+}
+
+/// Decodes the `starts` compound into persisted starts, keeping at most
+/// [`MAX_PERSISTED_STARTS_PER_CHUNK`] entries and dropping malformed ones.
+#[must_use]
+pub fn structure_starts_from_nbt(tag: Option<&NbtTag>) -> Vec<PersistedStructureStart> {
+    let Some(NbtTag::Compound(map)) = tag else {
+        return Vec::new();
+    };
+    map.iter()
+        .take(MAX_PERSISTED_STARTS_PER_CHUNK)
+        .filter_map(|(kind_id, value)| PersistedStructureStart::from_nbt(kind_id, value))
+        .collect()
+}
+
+fn nbt_number(tag: &NbtTag) -> Option<f64> {
+    match tag {
+        NbtTag::Byte(v) => Some(f64::from(*v)),
+        NbtTag::Short(v) => Some(f64::from(*v)),
+        NbtTag::Int(v) => Some(f64::from(*v)),
+        NbtTag::Long(v) => Some(*v as f64),
+        NbtTag::Float(v) => Some(f64::from(*v)),
+        NbtTag::Double(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn nbt_number_list(tag: Option<&NbtTag>, len: usize) -> Option<Vec<f64>> {
+    let Some(NbtTag::List(items)) = tag else {
+        return None;
+    };
+    if items.len() < len {
+        return None;
+    }
+    items.iter().take(len).map(nbt_number).collect()
+}
+
+/// Encodes template entity spawns as the chunk root's `Entities` list
+/// (vanilla pre-entity-region shape: `id` + `Pos` + `Rotation`, extra
+/// template NBT merged underneath).
+#[must_use]
+pub fn template_entities_to_nbt(entities: &[TemplateEntitySpawn]) -> NbtTag {
+    NbtTag::List(
+        entities
+            .iter()
+            .take(MAX_TEMPLATE_ENTITIES_PER_CHUNK)
+            .map(|entity| {
+                let mut map = match &entity.nbt {
+                    Some(NbtTag::Compound(extra)) => extra.clone(),
+                    _ => BTreeMap::new(),
+                };
+                // The positional identity always wins over template extras.
+                map.insert("id".to_owned(), NbtTag::String(entity.entity_type.clone()));
+                map.insert(
+                    "Pos".to_owned(),
+                    NbtTag::List(entity.position.iter().map(|&v| NbtTag::Double(v)).collect()),
+                );
+                map.insert(
+                    "Rotation".to_owned(),
+                    NbtTag::List(entity.rotation.iter().map(|&v| NbtTag::Float(v)).collect()),
+                );
+                NbtTag::Compound(map)
+            })
+            .collect(),
+    )
+}
+
+/// Decodes the chunk root's `Entities` list into template entity spawns.
+/// Entries without a bounded `id` or a three-value numeric `Pos` are skipped;
+/// remaining keys are kept as extra NBT.
+#[must_use]
+pub fn template_entities_from_nbt(tag: Option<&NbtTag>) -> Vec<TemplateEntitySpawn> {
+    let Some(NbtTag::List(items)) = tag else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .take(MAX_TEMPLATE_ENTITIES_PER_CHUNK)
+        .filter_map(|item| {
+            let NbtTag::Compound(map) = item else {
+                return None;
+            };
+            let entity_type = match map.get("id") {
+                Some(NbtTag::String(id)) if !id.is_empty() && id.len() <= MAX_PERSISTED_ID_LEN => {
+                    id.clone()
+                }
+                _ => return None,
+            };
+            let position = nbt_number_list(map.get("Pos"), 3)?;
+            let rotation = nbt_number_list(map.get("Rotation"), 2)
+                .map(|values| [values[0] as f32, values[1] as f32])
+                .unwrap_or([0.0, 0.0]);
+            let extra: BTreeMap<String, NbtTag> = map
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_str() != "id" && key.as_str() != "Pos" && key.as_str() != "Rotation"
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            Some(TemplateEntitySpawn {
+                entity_type,
+                position: [position[0], position[1], position[2]],
+                rotation,
+                nbt: if extra.is_empty() {
+                    None
+                } else {
+                    Some(NbtTag::Compound(extra))
+                },
+            })
+        })
+        .collect()
+}
+
+/// Starts anchored in one chunk plus that chunk's `References` map, ready to
+/// be stored on an [`crate::world_core::anvil::ChunkColumn`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersistedChunkStructures {
+    /// Starts anchored in the chunk (`structures.starts`).
+    pub starts: Vec<PersistedStructureStart>,
+    /// Start chunk positions touching the chunk per structure id
+    /// (`structures.References`).
+    pub references: BTreeMap<String, Vec<(i32, i32)>>,
+}
+
+/// Starts anchored in chunk `(cx, cz)` plus the chunk's `References` map,
+/// ready to be stored on an [`crate::world_core::anvil::ChunkColumn`].
+///
+/// This is the persistence view of the same pure decision layer as
+/// [`structure_starts_with_count`]: anchored starts are the candidates whose
+/// `(chunk_x, chunk_z)` is this chunk, and each start's `references` set is
+/// every chunk within its reach whose pieces it intersects. The map is the
+/// inverse view (structure id -> start chunks touching this chunk). Bounded:
+/// the candidate scan is the existing `9 x GRID_KINDS + O(1)` and the
+/// reference fill is `(2 * reach + 1)^2` per anchored start.
+#[must_use]
+pub fn persisted_structures_for_chunk(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+) -> PersistedChunkStructures {
+    let (candidates, _examined) = structure_candidates_with_count(seed, cx, cz, biome_at);
+    let mut starts = Vec::new();
+    let mut references: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
+    for candidate in &candidates {
+        let start = &candidate.start;
+        let kind_id = start.kind.persisted_id().to_owned();
+        references
+            .entry(kind_id.clone())
+            .or_default()
+            .push((start.chunk_x, start.chunk_z));
+        if start.chunk_x != cx || start.chunk_z != cz {
+            continue;
+        }
+        let reach = structure_reach_chunks(start.kind);
+        let mut start_references = Vec::new();
+        for dx in -reach..=reach {
+            for dz in -reach..=reach {
+                if start.intersects_chunk(cx + dx, cz + dz) {
+                    start_references.push((cx + dx, cz + dz));
+                }
+            }
+        }
+        starts.push(PersistedStructureStart {
+            kind_id,
+            chunk_x: start.chunk_x,
+            chunk_z: start.chunk_z,
+            pieces: start.pieces.clone(),
+            references: start_references,
+        });
+    }
+    for chunks in references.values_mut() {
+        chunks.sort_unstable();
+        chunks.dedup();
+    }
+    starts.sort_by(|a, b| {
+        a.kind_id
+            .cmp(&b.kind_id)
+            .then(a.chunk_x.cmp(&b.chunk_x))
+            .then(a.chunk_z.cmp(&b.chunk_z))
+    });
+    PersistedChunkStructures { starts, references }
+}
+
+/// How a template treats liquid blocks it overlaps.
+///
+/// Vanilla templates store this as `liquid_settings`
+/// (`apply_waterlogging` / `ignore_waterlogging`). The datapack loader does
+/// not currently read it (audit: [`super::datapack::StructureTemplate`] has
+/// no such field), so resolved templates always carry the default
+/// [`Self::Apply`]. Because resolved templates hold final block-state IDs,
+/// waterlogging is already baked into the palette state; the setting is
+/// carried so a future loader + property-aware stamper can honour
+/// [`Self::Ignore`] without changing this API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiquidSettings {
+    /// Apply the template's waterlogged states (vanilla default).
+    #[default]
+    Apply,
+    /// Keep the world's existing liquid instead of the template's.
+    Ignore,
+}
+
+/// One template processor rule, applied to a template's blocks before it is
+/// stamped.
+///
+/// Vanilla processor lists (`worldgen/processor_list/*.json`) are not loaded
+/// by the datapack today (audit: [`super::datapack::StructureTemplate`] has no
+/// processor field), so resolved templates carry an empty list. Rules are
+/// expressed over resolved block-state IDs because that is all a resolved
+/// template retains:
+///
+/// - [`Self::BlockIgnore`] drops matching blocks (vanilla `block_ignore`),
+///   e.g. skipping jigsaw or air blocks.
+/// - [`Self::BlockRotate`] / [`Self::BlockMirror`] remap a state to the
+///   pre-resolved equivalent for the piece's rotation/mirror (vanilla
+///   `block_rot` / `block_mirror` plus `jigsaw_replacement`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessorRule {
+    /// Skip blocks whose resolved state is `state`.
+    BlockIgnore { state: u16 },
+    /// Replace `from` with `to` when the piece is rotated.
+    BlockRotate { from: u16, to: u16 },
+    /// Replace `from` with `to` when the piece is mirrored.
+    BlockMirror { from: u16, to: u16 },
+}
+
+/// A structure template whose palette entries have been resolved to block state IDs.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedStructureTemplate {
     /// Template size `[x, y, z]` in blocks.
     pub size: [i32; 3],
@@ -1265,6 +1984,12 @@ pub struct ResolvedStructureTemplate {
     /// Block entities as `([x, y, z], NBT compound)` relative to the
     /// template origin, for positions whose block resolved.
     pub block_entities: Vec<([i32; 3], NbtTag)>,
+    /// Template entities (type, position, rotation), if the source carries them.
+    pub entities: Vec<TemplateEntity>,
+    /// Processor rules applied before stamping (empty without processor data).
+    pub processors: Vec<ProcessorRule>,
+    /// Liquid handling for overlapped liquid blocks.
+    pub liquid_settings: LiquidSettings,
 }
 
 /// Resolves every `structure/*.nbt` template in `pack` to block state IDs using `provider`.
@@ -1340,6 +2065,13 @@ pub fn resolve_structure_templates(
                 size: template.size,
                 blocks,
                 block_entities,
+                // Audit: the datapack template representation carries no
+                // entities, processor list or liquid settings today, so the
+                // resolved model starts empty/default. A loader can fill
+                // these fields later without changing stamping.
+                entities: Vec::new(),
+                processors: Vec::new(),
+                liquid_settings: LiquidSettings::Apply,
             },
         );
     }
@@ -1440,6 +2172,83 @@ pub fn transform_template_offset(
     rotation.apply(mirror.apply(offset, size), size)
 }
 
+/// Applies a template's processor rules to one block state.
+///
+/// [`ProcessorRule::BlockIgnore`] always applies; rotate/mirror remaps only
+/// apply when the piece is actually rotated/mirrored (vanilla `block_rot` /
+/// `block_mirror` semantics, expressed over pre-resolved state IDs).
+fn processed_template_state(
+    template: &ResolvedStructureTemplate,
+    state: u16,
+    rotation: Rotation,
+    mirror: Mirror,
+) -> Option<u16> {
+    let mut state = state;
+    for &rule in &template.processors {
+        match rule {
+            ProcessorRule::BlockIgnore { state: ignored } if ignored == state => return None,
+            ProcessorRule::BlockRotate { from, to }
+                if rotation != Rotation::None && from == state =>
+            {
+                state = to;
+            }
+            ProcessorRule::BlockMirror { from, to } if mirror != Mirror::None && from == state => {
+                state = to;
+            }
+            _ => {}
+        }
+    }
+    Some(state)
+}
+
+/// Fractional template-local position transform (entities sit between block
+/// cells, so mirror/rotation reflect about `size` rather than `size - 1`).
+#[must_use]
+fn transform_template_position(
+    position: [f64; 3],
+    size: [i32; 3],
+    rotation: Rotation,
+    mirror: Mirror,
+) -> [f64; 3] {
+    let [x, y, z] = position;
+    let (sx, sz) = (f64::from(size[0]), f64::from(size[2]));
+    let [x, y, z] = match mirror {
+        Mirror::None => [x, y, z],
+        Mirror::LeftRight => [sx - x, y, z],
+        Mirror::FrontBack => [x, y, sz - z],
+    };
+    match rotation {
+        Rotation::None => [x, y, z],
+        Rotation::Clockwise90 => [sz - z, y, x],
+        Rotation::Clockwise180 => [sx - x, y, sz - z],
+        Rotation::CounterClockwise90 => [z, y, sx - x],
+    }
+}
+
+/// Transforms an entity `[yaw, pitch]` with the piece's mirror/rotation.
+///
+/// Convention: mirroring negates yaw, each clockwise quarter turn adds 90°,
+/// normalized to `0..360`.
+#[must_use]
+fn transform_template_rotation(
+    rotation_deg: [f32; 2],
+    rotation: Rotation,
+    mirror: Mirror,
+) -> [f32; 2] {
+    let mut yaw = if mirror == Mirror::None {
+        rotation_deg[0]
+    } else {
+        -rotation_deg[0]
+    };
+    yaw += match rotation {
+        Rotation::None => 0.0,
+        Rotation::Clockwise90 => 90.0,
+        Rotation::Clockwise180 => 180.0,
+        Rotation::CounterClockwise90 => 270.0,
+    };
+    [yaw.rem_euclid(360.0), rotation_deg[1]]
+}
+
 /// Places `template` with its origin at world `(origin[0], origin[1], origin[2])`.
 ///
 /// `rotation` and `mirror` transform every block offset first; blocks outside
@@ -1450,6 +2259,7 @@ pub fn transform_template_offset(
 /// `LootTableSeed` derived from `(seed, world position)` so every chunk that
 /// rebuilds the structure binds the same chest contents.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn place_template_clipped(
     col: &mut ChunkColumn,
     seed: i64,
@@ -1460,11 +2270,50 @@ fn place_template_clipped(
     rotation: Rotation,
     mirror: Mirror,
 ) {
+    let mut discarded = Vec::new();
+    place_template_clipped_reporting(
+        col,
+        seed,
+        chunk_x,
+        chunk_z,
+        origin,
+        template,
+        rotation,
+        mirror,
+        &mut discarded,
+    );
+}
+
+/// [`place_template_clipped`] plus the template-entity hand-off: every
+/// entity that lands inside the generating chunk is appended to `spawns`.
+#[allow(clippy::too_many_arguments)]
+fn place_template_clipped_reporting(
+    col: &mut ChunkColumn,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    origin: [i32; 3],
+    template: &ResolvedStructureTemplate,
+    rotation: Rotation,
+    mirror: Mirror,
+    spawns: &mut Vec<TemplateEntitySpawn>,
+) {
     let min_wx = chunk_x * 16;
     let max_wx = min_wx + 15;
     let min_wz = chunk_z * 16;
     let max_wz = min_wz + 15;
-    for &([dx, dy, dz], state) in &template.blocks {
+    // Processor rules are applied once per template stamp (empty without
+    // processor data, in which case this is just a copy of the block list).
+    let processed: Vec<([i32; 3], u16)> = template
+        .blocks
+        .iter()
+        .filter_map(|&(pos, state)| {
+            processed_template_state(template, state, rotation, mirror).map(|state| (pos, state))
+        })
+        .collect();
+    let surviving_positions: std::collections::BTreeSet<[i32; 3]> =
+        processed.iter().map(|&(pos, _)| pos).collect();
+    for &([dx, dy, dz], state) in &processed {
         let [dx, dy, dz] = transform_template_offset([dx, dy, dz], template.size, rotation, mirror);
         let wx = origin[0].saturating_add(dx);
         let wy = origin[1].saturating_add(dy);
@@ -1478,6 +2327,9 @@ fn place_template_clipped(
         col.set_block((wx - min_wx) as usize, wy, (wz - min_wz) as usize, state);
     }
     for ([dx, dy, dz], nbt) in &template.block_entities {
+        if !template.processors.is_empty() && !surviving_positions.contains(&[*dx, *dy, *dz]) {
+            continue;
+        }
         let [dx, dy, dz] =
             transform_template_offset([*dx, *dy, *dz], template.size, rotation, mirror);
         let wx = origin[0].saturating_add(dx);
@@ -1523,6 +2375,29 @@ fn place_template_clipped(
             ) != identity
         });
         col.block_entities.push(entity);
+    }
+    for entity in &template.entities {
+        let position =
+            transform_template_position(entity.position, template.size, rotation, mirror);
+        let wx = f64::from(origin[0]) + position[0];
+        let wy = f64::from(origin[1]) + position[1];
+        let wz = f64::from(origin[2]) + position[2];
+        if wx < f64::from(min_wx)
+            || wx >= f64::from(max_wx + 1)
+            || wz < f64::from(min_wz)
+            || wz >= f64::from(max_wz + 1)
+        {
+            continue;
+        }
+        if !(f64::from(MIN_WORLD_Y)..f64::from(MAX_WORLD_Y_MINUS_1 + 1)).contains(&wy) {
+            continue;
+        }
+        spawns.push(TemplateEntitySpawn {
+            entity_type: entity.entity_type.clone(),
+            position: [wx, wy, wz],
+            rotation: transform_template_rotation(entity.rotation, rotation, mirror),
+            nbt: entity.nbt.clone(),
+        });
     }
 }
 
@@ -2279,6 +3154,443 @@ pub fn village_building_offsets(seed: i64, rx: i32, rz: i32) -> Vec<(i32, i32)> 
         .iter()
         .map(|b| (b.offset_x, b.offset_z))
         .collect()
+}
+
+/// Half extents of one village house piece: the 9×7 shell plus its roof
+/// overhang (`hx + 1`, `hz + 1` in [`build_village_house`]).
+const VILLAGE_HOUSE_HALF_X: i32 = 5;
+const VILLAGE_HOUSE_HALF_Z: i32 = 4;
+
+/// Salt for the deterministic jigsaw assembly stream.
+const STRUCTURE_JIGSAW_SALT: u64 = 0x5354_5255_4354_0020;
+/// Hard assembly limits: bounded depth and piece count per structure start.
+const JIGSAW_MAX_DEPTH: u32 = 5;
+const JIGSAW_MAX_PIECES: usize = 8;
+
+/// Horizontal/vertical connector facing of a jigsaw block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JigsawDirection {
+    North,
+    East,
+    South,
+    West,
+    Up,
+    Down,
+}
+
+impl JigsawDirection {
+    /// Facing named in a jigsaw block entity's `facing` field.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "north" => Self::North,
+            "east" => Self::East,
+            "south" => Self::South,
+            "west" => Self::West,
+            "up" => Self::Up,
+            "down" => Self::Down,
+            _ => return None,
+        })
+    }
+
+    /// Unit vector of the facing.
+    #[must_use]
+    pub fn vector(self) -> [i32; 3] {
+        match self {
+            Self::North => [0, 0, -1],
+            Self::East => [1, 0, 0],
+            Self::South => [0, 0, 1],
+            Self::West => [-1, 0, 0],
+            Self::Up => [0, 1, 0],
+            Self::Down => [0, -1, 0],
+        }
+    }
+
+    /// Inverse of [`Self::vector`].
+    #[must_use]
+    pub fn from_vector(v: [i32; 3]) -> Option<Self> {
+        Self::ALL.iter().copied().find(|d| d.vector() == v)
+    }
+
+    /// Every direction, in a fixed order.
+    pub const ALL: [Self; 6] = [
+        Self::North,
+        Self::East,
+        Self::South,
+        Self::West,
+        Self::Up,
+        Self::Down,
+    ];
+
+    /// The facing pointing back at this one.
+    #[must_use]
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::North => Self::South,
+            Self::South => Self::North,
+            Self::East => Self::West,
+            Self::West => Self::East,
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
+        }
+    }
+
+    /// Facing after the piece is rotated (mirror is applied first by
+    /// [`Self::mirrored`]).
+    #[must_use]
+    pub fn rotated(self, rotation: Rotation) -> Self {
+        let [x, y, z] = self.vector();
+        let [x, z] = match rotation {
+            Rotation::None => [x, z],
+            Rotation::Clockwise90 => [-z, x],
+            Rotation::Clockwise180 => [-x, -z],
+            Rotation::CounterClockwise90 => [z, -x],
+        };
+        Self::from_vector([x, y, z]).unwrap_or(self)
+    }
+
+    /// Facing after the piece is mirrored.
+    #[must_use]
+    pub fn mirrored(self, mirror: Mirror) -> Self {
+        let [x, y, z] = self.vector();
+        let [x, z] = match mirror {
+            Mirror::None => [x, z],
+            Mirror::LeftRight => [-x, z],
+            Mirror::FrontBack => [x, -z],
+        };
+        Self::from_vector([x, y, z]).unwrap_or(self)
+    }
+}
+
+/// How strictly a jigsaw connector must line up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JigsawJoint {
+    /// Target piece may roll around the connector axis to line up.
+    Rollable,
+    /// Target piece must already face the opposite way (no rolling).
+    Aligned,
+}
+
+/// One jigsaw connector extracted from a template's `minecraft:jigsaw`
+/// block entity (`name`/`target`/`pool`/`joint`/`facing`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JigsawConnector {
+    /// Template-local position of the jigsaw block.
+    pub pos: [i32; 3],
+    /// Outward facing of the connector.
+    pub facing: JigsawDirection,
+    /// This connector's name (matched by another connector's `target`).
+    pub name: String,
+    /// Name of the connector this one wants to attach to.
+    pub target: String,
+    /// Template pool to draw the next piece from.
+    pub pool: String,
+    /// Joint strictness.
+    pub joint: JigsawJoint,
+}
+
+/// One piece placed by jigsaw assembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JigsawPiece {
+    /// Template key in the resolved template map.
+    pub template: String,
+    /// Piece origin relative to the structure origin.
+    pub origin: [i32; 3],
+    /// Piece rotation.
+    pub rotation: Rotation,
+    /// Piece mirror (always [`Mirror::None`] for jigsaw pieces today).
+    pub mirror: Mirror,
+    /// Piece bounding box in assembly space (Y is template-relative).
+    pub bounds: BoundingBox,
+    /// Assembly depth (root is 0).
+    pub depth: u32,
+}
+
+/// Deterministic jigsaw assembly result for one structure start.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JigsawAssembly {
+    /// Placed pieces in placement order (root first).
+    pub pieces: Vec<JigsawPiece>,
+    /// Connectors that attached a piece.
+    pub attached: usize,
+    /// Candidate pieces rejected because they overlapped a placed piece.
+    pub rejected_collisions: usize,
+    /// Connectors rejected by the depth limit.
+    pub rejected_depth: usize,
+}
+
+/// Jigsaw connectors of one template, in deterministic order.
+#[must_use]
+pub fn template_jigsaw_connectors(template: &ResolvedStructureTemplate) -> Vec<JigsawConnector> {
+    let mut connectors: Vec<JigsawConnector> = template
+        .block_entities
+        .iter()
+        .filter_map(|(pos, nbt)| {
+            let NbtTag::Compound(map) = nbt else {
+                return None;
+            };
+            let string = |key: &str| match map.get(key) {
+                Some(NbtTag::String(value)) => Some(value.clone()),
+                _ => None,
+            };
+            if string("id").as_deref() != Some("minecraft:jigsaw") {
+                return None;
+            }
+            Some(JigsawConnector {
+                pos: *pos,
+                facing: JigsawDirection::from_name(&string("facing")?)?,
+                name: string("name").unwrap_or_default(),
+                target: string("target").unwrap_or_default(),
+                pool: string("pool").unwrap_or_default(),
+                joint: match string("joint").as_deref() {
+                    Some("aligned") => JigsawJoint::Aligned,
+                    _ => JigsawJoint::Rollable,
+                },
+            })
+        })
+        .collect();
+    connectors.sort_by(|a, b| {
+        (
+            a.pos,
+            a.facing as u8,
+            &a.name,
+            &a.target,
+            &a.pool,
+            a.joint as u8,
+        )
+            .cmp(&(
+                b.pos,
+                b.facing as u8,
+                &b.name,
+                &b.target,
+                &b.pool,
+                b.joint as u8,
+            ))
+    });
+    connectors
+}
+
+/// Templates that can fill `pool`, in deterministic order.
+///
+/// Pool membership JSON is not loaded by the datapack, so elements are
+/// matched by template-key prefix (`village/plains/houses/...` for
+/// `minecraft:village/plains/houses`); when no key matches, every template
+/// is offered so assembly still terminates with something.
+#[must_use]
+fn jigsaw_pool_elements(
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    pool: &str,
+) -> Vec<String> {
+    let bare = pool.strip_prefix("minecraft:").unwrap_or(pool);
+    let prefix = format!("{bare}/");
+    let mut out: Vec<String> = templates
+        .keys()
+        .filter(|key| {
+            let key = key.strip_prefix("minecraft:").unwrap_or(key);
+            key.starts_with(&prefix)
+        })
+        .cloned()
+        .collect();
+    if out.is_empty() {
+        out = templates.keys().cloned().collect();
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Bounding box of a template placed at `origin` with `rotation`.
+#[must_use]
+fn jigsaw_piece_bounds(
+    template: &ResolvedStructureTemplate,
+    origin: [i32; 3],
+    rotation: Rotation,
+) -> BoundingBox {
+    let size = rotation.rotated_size(template.size);
+    BoundingBox {
+        min_x: origin[0],
+        min_y: origin[1],
+        min_z: origin[2],
+        max_x: origin[0].saturating_add(size[0] - 1),
+        max_y: origin[1].saturating_add(size[1] - 1),
+        max_z: origin[2].saturating_add(size[2] - 1),
+    }
+}
+
+/// Whether two assembled pieces overlap by more than their shared connector
+/// block (boxes shrunk by one on every side must still intersect).
+#[must_use]
+fn jigsaw_pieces_conflict(a: BoundingBox, b: BoundingBox) -> bool {
+    let shrink = |box_: BoundingBox| BoundingBox {
+        min_x: box_.min_x + 1,
+        min_y: box_.min_y + 1,
+        min_z: box_.min_z + 1,
+        max_x: box_.max_x - 1,
+        max_y: box_.max_y - 1,
+        max_z: box_.max_z - 1,
+    };
+    shrink(a).intersects(shrink(b))
+}
+
+/// Deterministic jigsaw assembly for one structure start.
+///
+/// Starts from an element of the first non-empty root pool, then repeatedly
+/// attaches pieces: for each pending connector (fixed frontier order) it
+/// draws an element from the connector's target pool with the region-seeded
+/// stream, matches a connector by name, tries rotations in a drawn order,
+/// and skips candidates that collide with already-placed pieces or leave
+/// `envelope`. Depth and piece count are hard-capped, so cost is bounded by
+/// `max_pieces × connectors × rotations` regardless of world position.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn assemble_jigsaw(
+    seed: i64,
+    rx: i32,
+    rz: i32,
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    root_pools: &[&str],
+    envelope: Option<BoundingBox>,
+    max_depth: u32,
+    max_pieces: usize,
+) -> JigsawAssembly {
+    let mut assembly = JigsawAssembly::default();
+    if templates.is_empty() || max_pieces == 0 {
+        return assembly;
+    }
+    let mut rng =
+        Xoroshiro128PlusPlus::from_seed(region_seed(seed, rx, rz, STRUCTURE_JIGSAW_SALT) as i64);
+    let root_pool = root_pools
+        .iter()
+        .copied()
+        .find(|pool| !jigsaw_pool_elements(templates, pool).is_empty())
+        .unwrap_or("");
+    let root_elements = jigsaw_pool_elements(templates, root_pool);
+    if root_elements.is_empty() {
+        return assembly;
+    }
+    let root_key = &root_elements[rng.next_int_bounded(root_elements.len() as u32) as usize];
+    let root_template = &templates[root_key];
+    let root_rotation = Rotation::ALL[rng.next_int_bounded(4) as usize];
+    let root_bounds = jigsaw_piece_bounds(root_template, [0, 0, 0], root_rotation);
+    if envelope.is_some_and(|envelope| !envelope.contains(root_bounds)) {
+        return assembly;
+    }
+    assembly.pieces.push(JigsawPiece {
+        template: root_key.clone(),
+        origin: [0, 0, 0],
+        rotation: root_rotation,
+        mirror: Mirror::None,
+        bounds: root_bounds,
+        depth: 0,
+    });
+    // (piece index, connector index, depth of the connector's piece)
+    let mut frontier: std::collections::VecDeque<(usize, usize, u32)> =
+        std::collections::VecDeque::new();
+    for connector_index in 0..template_jigsaw_connectors(root_template).len() {
+        frontier.push_back((0, connector_index, 0));
+    }
+    while let Some((piece_index, connector_index, depth)) = frontier.pop_front() {
+        if assembly.pieces.len() >= max_pieces {
+            break;
+        }
+        if depth >= max_depth {
+            assembly.rejected_depth += 1;
+            continue;
+        }
+        let piece = &assembly.pieces[piece_index];
+        let piece_template = &templates[&piece.template];
+        let connectors = template_jigsaw_connectors(piece_template);
+        let Some(source) = connectors.get(connector_index) else {
+            continue;
+        };
+        let source_local = transform_template_offset(
+            source.pos,
+            piece_template.size,
+            piece.rotation,
+            piece.mirror,
+        );
+        let source_pos = [
+            piece.origin[0] + source_local[0],
+            piece.origin[1] + source_local[1],
+            piece.origin[2] + source_local[2],
+        ];
+        let source_facing = source.facing.mirrored(piece.mirror).rotated(piece.rotation);
+        if source.target.is_empty() && source.pool.is_empty() {
+            continue;
+        }
+        let pool = if source.pool.is_empty() {
+            source.target.clone()
+        } else {
+            source.pool.clone()
+        };
+        let elements = jigsaw_pool_elements(templates, &pool);
+        if elements.is_empty() {
+            continue;
+        }
+        let draw = rng.next_int_bounded(elements.len() as u32) as usize;
+        let roll = rng.next_int_bounded(4) as usize;
+        'candidates: for attempt in 0..elements.len() {
+            let key = &elements[(draw + attempt) % elements.len()];
+            let candidate = &templates[key];
+            let candidate_connectors = template_jigsaw_connectors(candidate);
+            let matching: Vec<&JigsawConnector> = candidate_connectors
+                .iter()
+                .filter(|connector| source.target.is_empty() || connector.name == source.target)
+                .collect();
+            for connector in matching {
+                for rotation_step in 0..4 {
+                    let rotation = Rotation::ALL[(roll + rotation_step) % 4];
+                    let target_facing = connector.facing.rotated(rotation);
+                    if target_facing != source_facing.opposite() {
+                        continue;
+                    }
+                    if source.joint == JigsawJoint::Aligned
+                        && connector.facing != source_facing.opposite()
+                    {
+                        continue;
+                    }
+                    let target_local = transform_template_offset(
+                        connector.pos,
+                        candidate.size,
+                        rotation,
+                        Mirror::None,
+                    );
+                    let origin = [
+                        source_pos[0] - target_local[0],
+                        source_pos[1] - target_local[1],
+                        source_pos[2] - target_local[2],
+                    ];
+                    let bounds = jigsaw_piece_bounds(candidate, origin, rotation);
+                    if envelope.is_some_and(|envelope| !envelope.contains(bounds)) {
+                        continue;
+                    }
+                    if assembly
+                        .pieces
+                        .iter()
+                        .any(|placed| jigsaw_pieces_conflict(placed.bounds, bounds))
+                    {
+                        assembly.rejected_collisions += 1;
+                        continue;
+                    }
+                    let new_index = assembly.pieces.len();
+                    assembly.pieces.push(JigsawPiece {
+                        template: key.clone(),
+                        origin,
+                        rotation,
+                        mirror: Mirror::None,
+                        bounds,
+                        depth: depth + 1,
+                    });
+                    assembly.attached += 1;
+                    for next in 0..candidate_connectors.len() {
+                        frontier.push_back((new_index, next, depth + 1));
+                    }
+                    break 'candidates;
+                }
+            }
+        }
+    }
+    assembly
 }
 
 /// Village well: cobble ring, corner posts and a plank cap at the origin.
@@ -3204,10 +4516,44 @@ pub fn place_structures_in_chunk_with_templates(
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
 ) {
+    let mut discarded = Vec::new();
+    place_structures_in_chunk_with_templates_reporting(
+        seed,
+        cx,
+        cz,
+        col,
+        biome_at,
+        height_at,
+        palette,
+        templates,
+        &mut discarded,
+    );
+}
+
+/// [`place_structures_in_chunk_with_templates`] plus the template-entity
+/// hand-off: entities placed by templates in this chunk are appended to
+/// `spawns` (in deterministic stamp order). The world integration point is
+/// `world_core/worldgen/vanilla/mod.rs::generate_chunk`'s structures stage
+/// (line ~1374) feeding the chunk's entity list, which `anvil::ChunkColumn`
+/// does not carry today (it only stores `block_entities`); entities are
+/// persisted through the region `entities` list handled by
+/// `world/mod.rs` and `net/mod.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_structures_in_chunk_with_templates_reporting(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    col: &mut ChunkColumn,
+    biome_at: &dyn Fn(i32, i32) -> &'static str,
+    height_at: &dyn Fn(i32, i32) -> i32,
+    palette: &StructurePalette,
+    templates: &BTreeMap<String, ResolvedStructureTemplate>,
+    spawns: &mut Vec<TemplateEntitySpawn>,
+) {
     let (candidates, _examined) = structure_candidates_with_count(seed, cx, cz, biome_at);
     for candidate in &candidates {
         place_candidate(
-            seed, cx, cz, col, biome_at, height_at, palette, templates, candidate,
+            seed, cx, cz, col, biome_at, height_at, palette, templates, candidate, spawns,
         );
     }
 }
@@ -3302,6 +4648,7 @@ fn place_candidate(
     palette: &StructurePalette,
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
     candidate: &CandidateStart,
+    spawns: &mut Vec<TemplateEntitySpawn>,
 ) {
     let start = &candidate.start;
     let (scx, scz) = (start.chunk_x, start.chunk_z);
@@ -3376,7 +4723,7 @@ fn place_candidate(
         }
         StructureKind::Village => {
             place_village(
-                seed, cx, cz, col, biome_at, wx, origin_y, wz, palette, templates, rx, rz,
+                seed, cx, cz, col, biome_at, wx, origin_y, wz, palette, templates, rx, rz, spawns,
             );
         }
         StructureKind::Igloo => {
@@ -3387,7 +4734,7 @@ fn place_candidate(
                     (templates.get("igloo/middle"), templates.get("igloo/top"))
             {
                 let (rotation, mirror) = structure_transform_at(seed, rx, rz);
-                place_template_clipped(
+                place_template_clipped_reporting(
                     col,
                     seed,
                     cx,
@@ -3396,9 +4743,10 @@ fn place_candidate(
                     template,
                     rotation,
                     mirror,
+                    spawns,
                 );
                 let mid_y = origin_y + template.size[1];
-                place_template_clipped(
+                place_template_clipped_reporting(
                     col,
                     seed,
                     cx,
@@ -3407,9 +4755,20 @@ fn place_candidate(
                     middle,
                     rotation,
                     mirror,
+                    spawns,
                 );
                 let top_y = mid_y + middle.size[1];
-                place_template_clipped(col, seed, cx, cz, [wx, top_y, wz], top, rotation, mirror);
+                place_template_clipped_reporting(
+                    col,
+                    seed,
+                    cx,
+                    cz,
+                    [wx, top_y, wz],
+                    top,
+                    rotation,
+                    mirror,
+                    spawns,
+                );
             }
         }
         StructureKind::DesertPyramid => {
@@ -3453,7 +4812,7 @@ fn place_candidate(
         | StructureKind::AbandonedCamp => {
             place_template_kind(
                 seed, cx, cz, col, biome_at, wx, surface_y, wz, palette, templates, rx, rz,
-                start.kind,
+                start.kind, spawns,
             );
         }
     }
@@ -3491,6 +4850,7 @@ fn place_village(
     templates: &BTreeMap<String, ResolvedStructureTemplate>,
     rx: i32,
     rz: i32,
+    spawns: &mut Vec<TemplateEntitySpawn>,
 ) {
     let biome_name = biome_at(wx, wz);
     let bare = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
@@ -3500,6 +4860,57 @@ fn place_village(
     // The foundation pad was already applied by the candidate's terrain
     // adaptation pass (BeardThin, 30-block footprint).
     build_village_well(col, cx, cz, wx, origin_y, wz, palette);
+    // Real jigsaw assembly when the variant's templates expose jigsaw
+    // connectors. The envelope is the jigsaw-lite piece union, so every
+    // assembled piece stays inside the reference boxes of the start layer.
+    if templates
+        .values()
+        .any(|template| !template_jigsaw_connectors(template).is_empty())
+    {
+        let envelope = relative_piece_boxes(StructureKind::Village, seed, rx, rz)
+            .into_iter()
+            .reduce(BoundingBox::union)
+            .expect("village always has a well piece");
+        let root_pools = [
+            format!("village/{folder}/town_centers"),
+            format!("village/{folder}/streets"),
+            format!("village/{folder}/houses"),
+        ];
+        let root_pools: Vec<&str> = root_pools.iter().map(String::as_str).collect();
+        let assembly = assemble_jigsaw(
+            seed,
+            rx,
+            rz,
+            templates,
+            &root_pools,
+            Some(envelope),
+            JIGSAW_MAX_DEPTH,
+            JIGSAW_MAX_PIECES,
+        );
+        if assembly.pieces.len() > 1 {
+            for piece in &assembly.pieces {
+                let Some(template) = templates.get(&piece.template) else {
+                    continue;
+                };
+                place_template_clipped_reporting(
+                    col,
+                    seed,
+                    cx,
+                    cz,
+                    [
+                        wx + piece.origin[0],
+                        origin_y + piece.origin[1],
+                        wz + piece.origin[2],
+                    ],
+                    template,
+                    piece.rotation,
+                    piece.mirror,
+                    spawns,
+                );
+            }
+            return;
+        }
+    }
     let layout = village_layout(seed, rx, rz);
     let house_keys = village_house_template_keys(templates, bare);
     if house_keys.is_empty() {
@@ -3533,7 +4944,7 @@ fn place_village(
         };
         let rotation = Rotation::ALL[(building.rotation % 4) as usize];
         let mirror = Mirror::ALL[(building.mirror % 3) as usize];
-        place_template_clipped(
+        place_template_clipped_reporting(
             col,
             seed,
             cx,
@@ -3542,6 +4953,7 @@ fn place_village(
             template,
             rotation,
             mirror,
+            spawns,
         );
     }
 }
@@ -3563,6 +4975,7 @@ fn place_template_kind(
     rx: i32,
     rz: i32,
     kind: StructureKind,
+    spawns: &mut Vec<TemplateEntitySpawn>,
 ) {
     let biome_name = biome_at(wx, wz);
     let template = template_for_kind(templates, kind, biome_name, seed, rx, rz);
@@ -3572,7 +4985,17 @@ fn place_template_kind(
     if let Some(template) = template {
         let (rotation, mirror) = structure_transform_at(seed, rx, rz);
         let y = if beached { origin_y - 2 } else { origin_y };
-        place_template_clipped(col, seed, cx, cz, [wx, y, wz], template, rotation, mirror);
+        place_template_clipped_reporting(
+            col,
+            seed,
+            cx,
+            cz,
+            [wx, y, wz],
+            template,
+            rotation,
+            mirror,
+            spawns,
+        );
         return;
     }
     let mut rng =
@@ -3653,6 +5076,7 @@ mod tests {
                 ([0, MAX_WORLD_Y_MINUS_1 - 64, 0], 109),
             ],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         place_template_clipped(
             &mut col,
@@ -3771,6 +5195,7 @@ mod tests {
             size: [1, 1, 4],
             blocks: vec![([0, 0, 0], 200)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         // A clockwise quarter turn moves the block to x = sz - 1 = 3.
         let mut inside = ChunkColumn::flat();
@@ -3820,6 +5245,7 @@ mod tests {
                     ("LootTable".to_owned(), loot_table.clone()),
                 ])),
             )],
+            ..ResolvedStructureTemplate::default()
         };
         let mut col = ChunkColumn::flat();
         place_template_clipped(
@@ -3918,6 +5344,7 @@ mod tests {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 1)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         let templates = BTreeMap::from([
             ("desert_pyramid".to_owned(), template.clone()),
@@ -4031,6 +5458,7 @@ mod tests {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], state)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         let mut templates = BTreeMap::new();
         templates.insert(
@@ -4115,6 +5543,7 @@ mod tests {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 1)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         let templates = BTreeMap::from([
             (
@@ -4161,6 +5590,7 @@ mod tests {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], 77)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         let templates = BTreeMap::from([("village/plains/houses/test_house".to_owned(), template)]);
         let seed = (0..10_000)
@@ -4213,6 +5643,7 @@ mod tests {
             size: [1, 1, 1],
             blocks: vec![([0, 0, 0], state)],
             block_entities: Vec::new(),
+            ..ResolvedStructureTemplate::default()
         };
         let templates = BTreeMap::from([
             ("igloo/bottom".to_owned(), part(11)),
@@ -5135,17 +6566,25 @@ mod tests {
         use rad_core::nbt::NbtTag as Tag;
         let palette = StructurePalette::default();
         let run = |kind: StructureKind, radius: i32| {
+            let pieces = start_pieces(kind, 42, 0, 0, 0, 0);
+            let bounds = pieces
+                .iter()
+                .copied()
+                .reduce(BoundingBox::union)
+                .expect("a start piece");
             let candidate = CandidateStart {
                 start: StructureStart {
                     kind,
                     chunk_x: 0,
                     chunk_z: 0,
-                    bounds: start_bounds(kind, 0, 0),
+                    bounds,
+                    pieces,
                 },
                 region_x: 0,
                 region_z: 0,
             };
             let mut entities = Vec::new();
+            let mut spawns = Vec::new();
             for cx in -radius..=radius {
                 for cz in -radius..=radius {
                     let mut col = ChunkColumn::flat();
@@ -5159,6 +6598,7 @@ mod tests {
                         &palette,
                         &BTreeMap::new(),
                         &candidate,
+                        &mut spawns,
                     );
                     entities.extend(col.block_entities);
                 }
@@ -5545,16 +6985,28 @@ mod tests {
     }
 
     #[test]
-    fn mansion_spill_within_half_extent_reach_is_rebuilt_by_neighbour_chunks() {
-        // Pins the half-extent reference reach, not WG-17 acceptance: the
-        // reference window still comes from `structure_reach_chunks`, which
-        // estimates the footprint per kind. For this seed every chunk in the
-        // estimated reach rebuilds the procedural mansion and nothing leaks
-        // two chunks out. Piece-box references remain known-missing (see
-        // `worldgen::KNOWN_MISSING`).
+    fn mansion_piece_boxes_reference_every_intersecting_chunk() {
+        // WG-17 acceptance: references come from the assembled piece boxes,
+        // not the old per-kind half-extent estimate. The mansion shell is
+        // ±17/±13 (walls + roof overhang), tighter than the ±20 estimate but
+        // still covering all eight neighbours; every intersecting chunk must
+        // rebuild mansion blocks and nothing may leak outside the union.
         let palette = StructurePalette::default();
         let (seed, scx, scz) = mansion_start();
         let origin = (scx * 16 + 8, scz * 16 + 8);
+        let start = structure_start_for_chunk(
+            StructureKind::WoodlandMansion,
+            seed,
+            scx,
+            scz,
+            "minecraft:dark_forest",
+        )
+        .expect("mansion start");
+        assert_eq!(start.pieces.len(), 1);
+        assert_eq!(start.bounds.max_x - origin.0, 17, "piece-box x extent");
+        assert_eq!(start.bounds.max_z - origin.1, 13, "piece-box z extent");
+        assert_eq!(start.bounds.min_x - origin.0, -17);
+        assert_eq!(start.bounds.min_z - origin.1, -13);
         // Only the mansion's origin biome is dark forest; every other
         // origin is a biome no structure can start in, so neighbour chunks
         // contain mansion blocks only (strongholds/mineshafts use other
@@ -5592,22 +7044,519 @@ mod tests {
             count
         };
 
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                assert!(
-                    mansion_blocks(dx, dz) > 0,
-                    "mansion spill missing in referenced chunk ({dx}, {dz})"
-                );
+        let mut intersecting = 0;
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let intersects = start
+                    .pieces
+                    .iter()
+                    .any(|piece| piece.intersects_chunk_xz(scx + dx, scz + dz));
+                let blocks = mansion_blocks(dx, dz);
+                if intersects {
+                    intersecting += 1;
+                    assert!(
+                        blocks > 0,
+                        "intersecting chunk ({dx}, {dz}) did not rebuild the mansion"
+                    );
+                } else {
+                    assert_eq!(
+                        blocks, 0,
+                        "mansion leaked into unreferenced chunk ({dx}, {dz})"
+                    );
+                }
             }
         }
-        // Two chunks out lies outside the mansion footprint: no reference,
-        // so no mansion blocks may leak there.
-        for (dx, dz) in [(2, 0), (-2, 0), (0, 2), (0, -2)] {
-            assert_eq!(
-                mansion_blocks(dx, dz),
+        assert_eq!(intersecting, 9, "mansion must reference its 3x3 window");
+    }
+
+    /// A jigsaw block entity NBT compound as vanilla templates store it.
+    fn jigsaw_nbt(facing: &str, name: &str, target: &str, pool: &str, joint: &str) -> NbtTag {
+        NbtTag::Compound(BTreeMap::from([
+            (
+                "id".to_owned(),
+                NbtTag::String("minecraft:jigsaw".to_owned()),
+            ),
+            ("facing".to_owned(), NbtTag::String(facing.to_owned())),
+            ("name".to_owned(), NbtTag::String(name.to_owned())),
+            ("target".to_owned(), NbtTag::String(target.to_owned())),
+            ("pool".to_owned(), NbtTag::String(pool.to_owned())),
+            ("joint".to_owned(), NbtTag::String(joint.to_owned())),
+        ]))
+    }
+
+    /// `(pos, facing, name, target, pool, joint)` of a fixture connector.
+    type ConnectorFixture = (
+        [i32; 3],
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    /// One template that is both a solid block and a jigsaw hub.
+    fn jigsaw_template(
+        size: [i32; 3],
+        state: u16,
+        connectors: Vec<ConnectorFixture>,
+    ) -> ResolvedStructureTemplate {
+        ResolvedStructureTemplate {
+            size,
+            blocks: vec![([0, 0, 0], state)],
+            block_entities: connectors
+                .into_iter()
+                .map(|(pos, facing, name, target, pool, joint)| {
+                    (pos, jigsaw_nbt(facing, name, target, pool, joint))
+                })
+                .collect(),
+            ..ResolvedStructureTemplate::default()
+        }
+    }
+
+    fn fixture_village_templates() -> BTreeMap<String, ResolvedStructureTemplate> {
+        BTreeMap::from([
+            (
+                "village/plains/town_centers/centre".to_owned(),
+                jigsaw_template(
+                    [5, 4, 5],
+                    10,
+                    vec![(
+                        [2, 1, 4],
+                        "south",
+                        "minecraft:town_centre",
+                        "minecraft:street",
+                        "village/plains/streets",
+                        "rollable",
+                    )],
+                ),
+            ),
+            (
+                "village/plains/streets/street".to_owned(),
+                jigsaw_template(
+                    [9, 4, 5],
+                    11,
+                    vec![
+                        (
+                            [4, 1, 0],
+                            "north",
+                            "minecraft:street",
+                            "minecraft:house",
+                            "village/plains/houses",
+                            "aligned",
+                        ),
+                        (
+                            [8, 1, 2],
+                            "east",
+                            "minecraft:street_end",
+                            "minecraft:terminator",
+                            "village/plains/terminators",
+                            "rollable",
+                        ),
+                    ],
+                ),
+            ),
+            (
+                "village/plains/houses/house".to_owned(),
+                jigsaw_template(
+                    [7, 4, 5],
+                    12,
+                    vec![([3, 1, 0], "north", "minecraft:house", "", "", "rollable")],
+                ),
+            ),
+            (
+                "village/plains/terminators/terminator".to_owned(),
+                jigsaw_template(
+                    [3, 4, 3],
+                    13,
+                    vec![([0, 1, 1], "west", "minecraft:terminator", "", "", "aligned")],
+                ),
+            ),
+        ])
+    }
+
+    #[test]
+    fn jigsaw_village_assembly_is_deterministic_and_bounded() {
+        let templates = fixture_village_templates();
+        let root_pools = ["village/plains/town_centers"];
+        let envelope = relative_piece_boxes(StructureKind::Village, 42, 0, 0)
+            .into_iter()
+            .reduce(BoundingBox::union)
+            .expect("village envelope");
+        let assemble = || {
+            assemble_jigsaw(
+                42,
                 0,
-                "mansion must not reach unreferenced chunk ({dx}, {dz})"
+                0,
+                &templates,
+                &root_pools,
+                Some(envelope),
+                JIGSAW_MAX_DEPTH,
+                JIGSAW_MAX_PIECES,
+            )
+        };
+        let first = assemble();
+        let second = assemble();
+        assert_eq!(first, second, "same-seed assembly must be reproducible");
+        assert!(
+            first.pieces.len() >= 3,
+            "expected town centre + street + house, got {:?}",
+            first.pieces
+        );
+        assert!(first.pieces.len() <= JIGSAW_MAX_PIECES);
+        assert!(first.attached >= 2, "expected at least two attachments");
+        for piece in &first.pieces {
+            assert!(
+                envelope.contains(piece.bounds),
+                "piece {:?} escaped the reference envelope",
+                piece.template
+            );
+            assert!(piece.depth <= JIGSAW_MAX_DEPTH);
+        }
+        // Frontier order is fixed, so the root is always first and the
+        // assembly never revisits a connector forever.
+        assert_eq!(
+            first.pieces[0].template,
+            "village/plains/town_centers/centre"
+        );
+        assert_eq!(first.pieces[0].depth, 0);
+        // Piece cap is a hard bound.
+        let capped = assemble_jigsaw(
+            42,
+            0,
+            0,
+            &templates,
+            &root_pools,
+            Some(envelope),
+            JIGSAW_MAX_DEPTH,
+            1,
+        );
+        assert_eq!(capped.pieces.len(), 1);
+    }
+
+    #[test]
+    fn template_entities_hand_off_transformed_spawns() {
+        let template = ResolvedStructureTemplate {
+            size: [4, 4, 4],
+            blocks: vec![([0, 0, 0], 1)],
+            block_entities: Vec::new(),
+            entities: vec![
+                TemplateEntity {
+                    entity_type: "minecraft:villager".to_owned(),
+                    position: [1.5, 1.0, 2.5],
+                    rotation: [90.0, 0.0],
+                    nbt: None,
+                },
+                // Far outside the generating chunk after placement.
+                TemplateEntity {
+                    entity_type: "minecraft:iron_golem".to_owned(),
+                    position: [30.0, 1.0, 2.5],
+                    rotation: [0.0, 0.0],
+                    nbt: None,
+                },
+            ],
+            ..ResolvedStructureTemplate::default()
+        };
+        let mut col = ChunkColumn::flat();
+        let mut spawns = Vec::new();
+        place_template_clipped_reporting(
+            &mut col,
+            0,
+            0,
+            0,
+            [8, 64, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+            &mut spawns,
+        );
+        assert_eq!(
+            spawns,
+            vec![TemplateEntitySpawn {
+                entity_type: "minecraft:villager".to_owned(),
+                position: [9.5, 65.0, 10.5],
+                rotation: [90.0, 0.0],
+                nbt: None,
+            }],
+            "only entities inside the chunk are handed off"
+        );
+        // Rebuilding the same chunk yields the same list.
+        let mut again = Vec::new();
+        place_template_clipped_reporting(
+            &mut col,
+            0,
+            0,
+            0,
+            [8, 64, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+            &mut again,
+        );
+        assert_eq!(again, spawns);
+        // Rotation transforms position (fractional) and yaw.
+        let mut rotated = Vec::new();
+        place_template_clipped_reporting(
+            &mut col,
+            0,
+            0,
+            0,
+            [8, 64, 8],
+            &template,
+            Rotation::Clockwise90,
+            Mirror::None,
+            &mut rotated,
+        );
+        assert_eq!(rotated.len(), 1);
+        assert_eq!(rotated[0].position, [9.5, 65.0, 9.5]);
+        assert_eq!(rotated[0].rotation[0], 180.0);
+        // The non-reporting entry point stays infallible and discards spawns.
+        place_template_clipped(
+            &mut col,
+            0,
+            0,
+            0,
+            [8, 64, 8],
+            &template,
+            Rotation::None,
+            Mirror::None,
+        );
+    }
+
+    #[test]
+    fn processor_rules_ignore_and_remap_template_states() {
+        let template = ResolvedStructureTemplate {
+            size: [3, 1, 1],
+            blocks: vec![([0, 0, 0], 10), ([1, 0, 0], 11), ([2, 0, 0], 12)],
+            processors: vec![
+                ProcessorRule::BlockIgnore { state: 11 },
+                ProcessorRule::BlockRotate { from: 12, to: 13 },
+                ProcessorRule::BlockMirror { from: 10, to: 14 },
+            ],
+            ..ResolvedStructureTemplate::default()
+        };
+        let mut rotated = ChunkColumn::flat();
+        place_template_clipped(
+            &mut rotated,
+            0,
+            0,
+            0,
+            [0, 64, 0],
+            &template,
+            Rotation::Clockwise180,
+            Mirror::None,
+        );
+        // 180° maps x -> 2 - x; ignored 11 never appears, 12 becomes 13.
+        assert_eq!(rotated.get_block(0, 64, 0), 13);
+        assert_eq!(rotated.get_block(2, 64, 0), 10);
+        assert_eq!(rotated.get_block(1, 64, 0), 0);
+
+        let mut mirrored = ChunkColumn::flat();
+        place_template_clipped(
+            &mut mirrored,
+            0,
+            0,
+            0,
+            [0, 64, 0],
+            &template,
+            Rotation::None,
+            Mirror::LeftRight,
+        );
+        // Mirror maps x -> 2 - x and applies the mirror remap; the rotate
+        // rule stays inactive without a rotation.
+        assert_eq!(mirrored.get_block(0, 64, 0), 12);
+        assert_eq!(mirrored.get_block(2, 64, 0), 14);
+        assert_eq!(mirrored.get_block(1, 64, 0), 0);
+    }
+
+    #[test]
+    fn chunk_pos_packing_roundtrips_signed_coordinates() {
+        for (x, z) in [
+            (0, 0),
+            (1, -1),
+            (-1, 1),
+            (i32::MIN, i32::MAX),
+            (12345, -67890),
+        ] {
+            assert_eq!(unpack_chunk_pos(pack_chunk_pos(x, z)), (x, z));
+        }
+    }
+
+    #[test]
+    fn persisted_structure_start_nbt_roundtrip_and_foreign_shapes() {
+        let start = PersistedStructureStart {
+            kind_id: "minecraft:village_plains".to_owned(),
+            chunk_x: -3,
+            chunk_z: 7,
+            pieces: vec![
+                BoundingBox {
+                    min_x: -4,
+                    min_y: MIN_WORLD_Y,
+                    min_z: -9,
+                    max_x: 20,
+                    max_y: MAX_WORLD_Y_MINUS_1,
+                    max_z: 8,
+                },
+                BoundingBox {
+                    min_x: 10,
+                    min_y: 60,
+                    min_z: 0,
+                    max_x: 11,
+                    max_y: 65,
+                    max_z: 1,
+                },
+            ],
+            references: vec![(-4, 8), (-3, 7), (-2, 7)],
+        };
+        let tag = start.to_nbt();
+        assert_eq!(
+            PersistedStructureStart::from_nbt(&start.kind_id, &tag),
+            Some(start)
+        );
+
+        // Wrong compound key type / missing coordinates: rejected, no panic.
+        assert_eq!(
+            PersistedStructureStart::from_nbt(
+                "minecraft:village_plains",
+                &NbtTag::String("x".into())
+            ),
+            None
+        );
+        let mut missing = BTreeMap::new();
+        missing.insert("ChunkX".to_owned(), NbtTag::Int(1));
+        assert_eq!(
+            PersistedStructureStart::from_nbt(
+                "minecraft:village_plains",
+                &NbtTag::Compound(missing)
+            ),
+            None
+        );
+        // Foreign Children/BB/references shapes: tolerated field by field.
+        let mut foreign = BTreeMap::new();
+        foreign.insert("ChunkX".to_owned(), NbtTag::Int(1));
+        foreign.insert("ChunkZ".to_owned(), NbtTag::Int(2));
+        foreign.insert(
+            "Children".to_owned(),
+            NbtTag::List(vec![
+                NbtTag::String("not-a-piece".into()),
+                NbtTag::Compound(BTreeMap::from([(
+                    "BB".to_owned(),
+                    NbtTag::IntArray(vec![1, 2]),
+                )])),
+            ]),
+        );
+        foreign.insert("references".to_owned(), NbtTag::Int(4));
+        foreign.insert("UnknownField".to_owned(), NbtTag::Long(9));
+        let decoded =
+            PersistedStructureStart::from_nbt("minecraft:test", &NbtTag::Compound(foreign))
+                .unwrap();
+        assert_eq!((decoded.chunk_x, decoded.chunk_z), (1, 2));
+        assert!(decoded.pieces.is_empty());
+        assert!(decoded.references.is_empty());
+        // Oversized id rejected.
+        assert_eq!(
+            PersistedStructureStart::from_nbt(&"x".repeat(MAX_PERSISTED_ID_LEN + 1), &tag),
+            None
+        );
+    }
+
+    #[test]
+    fn structure_references_nbt_roundtrip_and_malformed_tolerance() {
+        let mut references = BTreeMap::new();
+        references.insert("minecraft:village_plains".to_owned(), vec![(-1, 2), (0, 0)]);
+        references.insert("minecraft:mineshaft".to_owned(), vec![(5, -5)]);
+        let tag = structure_references_to_nbt(&references);
+        assert_eq!(structure_references_from_nbt(Some(&tag)), references);
+
+        // Non-compound, non-long-array and empty-id entries are dropped.
+        let mut malformed = BTreeMap::new();
+        malformed.insert("minecraft:village_plains".to_owned(), NbtTag::Int(1));
+        malformed.insert(String::new(), NbtTag::LongArray(vec![0]));
+        assert!(structure_references_from_nbt(Some(&NbtTag::Compound(malformed))).is_empty());
+        assert!(structure_references_from_nbt(Some(&NbtTag::List(vec![]))).is_empty());
+    }
+
+    #[test]
+    fn template_entities_nbt_roundtrip_and_malformed_entries() {
+        let entities = vec![
+            TemplateEntitySpawn {
+                entity_type: "minecraft:villager".to_owned(),
+                position: [12.5, 64.0, -3.25],
+                rotation: [90.0, 0.0],
+                nbt: Some(NbtTag::Compound(BTreeMap::from([(
+                    "Profession".to_owned(),
+                    NbtTag::String("minecraft:farmer".into()),
+                )]))),
+            },
+            TemplateEntitySpawn {
+                entity_type: "minecraft:witch".to_owned(),
+                position: [0.0, 70.0, 1.0],
+                rotation: [0.0, 0.0],
+                nbt: None,
+            },
+        ];
+        let tag = template_entities_to_nbt(&entities);
+        assert_eq!(template_entities_from_nbt(Some(&tag)), entities);
+
+        // Entries without a bounded id or a 3-value Pos are skipped.
+        let malformed = NbtTag::List(vec![
+            NbtTag::Compound(BTreeMap::from([(
+                "Pos".to_owned(),
+                NbtTag::List(vec![
+                    NbtTag::Double(0.0),
+                    NbtTag::Double(0.0),
+                    NbtTag::Double(0.0),
+                ]),
+            )])),
+            NbtTag::Compound(BTreeMap::from([
+                ("id".to_owned(), NbtTag::String("minecraft:pig".into())),
+                ("Pos".to_owned(), NbtTag::List(vec![NbtTag::Double(0.0)])),
+            ])),
+            NbtTag::String("not-an-entity".into()),
+        ]);
+        assert!(template_entities_from_nbt(Some(&malformed)).is_empty());
+    }
+
+    #[test]
+    fn persisted_structures_for_chunk_anchors_starts_and_references() {
+        let seed = 42;
+        let biome = |_: i32, _: i32| "minecraft:plains";
+        // Find a chunk with at least one anchored start by walking a small area.
+        let (cx, cz) = (0..64)
+            .flat_map(|x| (0..64).map(move |z| (x, z)))
+            .find(|&(x, z)| {
+                !persisted_structures_for_chunk(seed, x, z, &biome)
+                    .starts
+                    .is_empty()
+            })
+            .expect("some chunk in the search area has an anchored start");
+        let persisted = persisted_structures_for_chunk(seed, cx, cz, &biome);
+        assert!(!persisted.starts.is_empty());
+        for start in &persisted.starts {
+            assert_eq!((start.chunk_x, start.chunk_z), (cx, cz));
+            assert!(!start.pieces.is_empty());
+            // A start always references its own chunk.
+            assert!(start.references.contains(&(cx, cz)));
+            let id = &start.kind_id;
+            assert!(
+                persisted
+                    .references
+                    .get(id)
+                    .is_some_and(|chunks| chunks.contains(&(cx, cz)))
             );
         }
+        // Empty chunk: no anchored starts but still a valid (possibly empty) map.
+        let (ex, ez) = (0..64)
+            .flat_map(|x| (0..64).map(move |z| (x, z)))
+            .find(|&(x, z)| {
+                persisted_structures_for_chunk(seed, x, z, &biome)
+                    .starts
+                    .is_empty()
+            })
+            .expect("some chunk in the search area has no anchored start");
+        assert!(
+            persisted_structures_for_chunk(seed, ex, ez, &biome)
+                .starts
+                .is_empty()
+        );
     }
 }
