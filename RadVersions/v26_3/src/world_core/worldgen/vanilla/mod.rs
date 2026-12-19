@@ -963,36 +963,27 @@ impl VanillaOverworldGenerator {
         // Per-thread density caches are scoped to one chunk: drop the previous
         // chunk's entries before the noise chunk samples the density tree.
         density::reset_thread_cache();
-        let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
-        // Noise-based aquifer for this chunk; `None` keeps the heuristic fluid
-        // selection as the documented fallback.
-        let mut aquifer = self.build_aquifer();
-        let mut col =
-            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
-        let mut surface_ys = [MIN_WORLD_Y; 256];
-        let mut biomes = [VanillaBiome::Plains; 256];
-        let mut biome_names = ["minecraft:plains"; 256];
         let base_x = cx * 16;
         let base_z = cz * 16;
-        // The 3D blended-noise term on the chunk lattice: interpolating it per
-        // block is exact at lattice points and replaces a per-Y noise sample.
-        let blended_lattice = if self.datapack_density {
-            None
-        } else {
-            Some(self.blended_lattice(base_x, base_z))
-        };
-        // The data-driven ore pass is opt-in and only runs when the pack
-        // resolved features; trees/flora heuristics always run. Whether the
-        // heuristic ore noise is replaced is decided per column below, so an
-        // incomplete resolved set only suppresses heuristics where it has
-        // resolved ores.
-        let data_driven_ores = self.data_driven_features && !self.feature_set.by_biome.is_empty();
-
         let table = &self.biome_table;
-        let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
-        // Biome cells are sampled once for the whole chunk on the 4x4x4 grid.
-        // Only `depth` depends on Y, so each 16-column samples the other five
-        // climate components once and evaluates depth per Y level.
+        // Stage 1+2 (vanilla order, WG-03): structure starts and references
+        // are pure functions of (seed, chunk, biome at candidate origins),
+        // so resolve them before any terrain work. `structure_refs` is the
+        // per-chunk context the future beardifier hook must consume (see the
+        // terrain stage below); today it also gates the structures stage,
+        // which would otherwise rescan for candidates.
+        let biome_at = |wx: i32, wz: i32| {
+            self.biome_table
+                .lookup_name(self.sample_climate(wx, SEA_LEVEL, wz))
+        };
+        let structure_refs =
+            structures::structure_references_for_chunk(self.seed, cx, cz, &biome_at);
+        let mut col =
+            ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        // Stage 3: biomes. Cells are sampled once for the whole chunk on the
+        // 4x4x4 grid before terrain fill, on both paths. Only `depth` depends
+        // on Y, so each 4x4 column samples the other five climate components
+        // once and evaluates depth per Y band.
         if self.climate_router.is_some() {
             for bx in 0..4 {
                 for bz in 0..4 {
@@ -1007,7 +998,70 @@ impl VanillaOverworldGenerator {
                     }
                 }
             }
+        } else {
+            // Heuristic path (`VanillaOverworldGenerator::new`): the same
+            // per-column climate lookup the features pass consumes
+            // (`biome_names` below), but sampled per 4x4x4 cell so the depth
+            // component varies with Y. This path previously wrote only one
+            // SEA_LEVEL biome per column (identical at every Y); the oracle
+            // measured ~0% biome-cell match against vanilla fixtures.
+            for bx in 0..4 {
+                for bz in 0..4 {
+                    let wx = base_x + (bx as i32) * 4;
+                    let wz = base_z + (bz as i32) * 4;
+                    let fx = f64::from(wx) * 0.25;
+                    let fz = f64::from(wz) * 0.25;
+                    let two_d = Climate2D {
+                        temperature: self.temperature.sample(fx, 0.0, fz),
+                        humidity: self.humidity.sample(fx, 0.0, fz),
+                        continentalness: self.continentalness.sample(fx, 0.0, fz),
+                        erosion: self.erosion.sample(fx, 0.0, fz),
+                        weirdness: self.weirdness.sample(fx, 0.0, fz),
+                    };
+                    for world_by in 0..(OVERWORLD_SECTIONS * 4) {
+                        let wy = MIN_WORLD_Y + (world_by as i32) * 4;
+                        let depth = ((64.0 - f64::from(wy)) / 128.0).clamp(0.0, 1.0);
+                        let biome = lookup_biome(ClimatePoint {
+                            temperature: two_d.temperature,
+                            humidity: two_d.humidity,
+                            continentalness: two_d.continentalness,
+                            erosion: two_d.erosion,
+                            depth,
+                            weirdness: two_d.weirdness,
+                        });
+                        col.set_biome_cell(bx, world_by, bz, palette.biomes.overworld(biome));
+                    }
+                }
+            }
         }
+        // Stage 4: terrain. Beardifier (WG-02) hook point: `structure_refs`
+        // above must be handed to density evaluation here once `density.rs`
+        // gains a context hook (today `compute(x, y, z)` takes no context and
+        // `density_json` maps `minecraft:beardifier` to constant 0), so until
+        // then terrain is shaped around structures only by the post-terrain
+        // adaptation in the structures stage.
+        let noise_chunk = NoiseChunk::for_chunk(cx, cz, &self.final_density);
+        // Noise-based aquifer for this chunk; `None` keeps the heuristic fluid
+        // selection as the documented fallback.
+        let mut aquifer = self.build_aquifer();
+        let mut surface_ys = [MIN_WORLD_Y; 256];
+        let mut biomes = [VanillaBiome::Plains; 256];
+        let mut biome_names = ["minecraft:plains"; 256];
+        // The 3D blended-noise term on the chunk lattice: interpolating it per
+        // block is exact at lattice points and replaces a per-Y noise sample.
+        let blended_lattice = if self.datapack_density {
+            None
+        } else {
+            Some(self.blended_lattice(base_x, base_z))
+        };
+        // The data-driven ore pass is opt-in and only runs when the pack
+        // resolved features; trees/flora heuristics always run. Whether the
+        // heuristic ore noise is replaced is decided per column below, so an
+        // incomplete resolved set only suppresses heuristics where it has
+        // resolved ores.
+        let data_driven_ores = self.data_driven_features && !self.feature_set.by_biome.is_empty();
+
+        let surface_random = Xoroshiro128PlusPlus::from_seed(self.seed).fork_positional_factory();
         // Surface heights are needed for the whole chunk before the per-column
         // pass, because the steepness test reads the west and south neighbours.
         // The refined density of every column is computed here once and reused
@@ -1071,7 +1125,9 @@ impl VanillaOverworldGenerator {
                         (VanillaBiome::from_biome_name(name), name)
                     } else {
                         let biome = lookup_biome(self.sample_climate(wx, SEA_LEVEL, wz));
-                        col.set_biome_column(lx, lz, palette.biomes.overworld(biome));
+                        // Biome cells were written in the biome stage above;
+                        // this per-column lookup only feeds surface rules and
+                        // the features pass below.
                         (biome, biome.biome_name())
                     };
                 biomes[lx * 16 + lz] = surface_biome;
@@ -1294,9 +1350,41 @@ impl VanillaOverworldGenerator {
         // to this thread's free-list for the next chunk (8.19).
         return_column_density_scratch(column_densities);
 
+        // Stage 5: carvers (opt-in statistical mask; vanilla carvers are
+        // sibling-owned, see `carver.rs`).
         if self.statistical_carvers && !self.configured_carvers.is_empty() {
             self.apply_statistical_carvers(cx, cz, &mut col, palette);
         }
+        // Stage 6a: structures. Starts/references were resolved before
+        // terrain (stage 1+2); stamping runs now, before features, so
+        // terrain adaptation sees the finished terrain/surface and feature
+        // placement sees (and must not overwrite) structure blocks. The
+        // early references only gate the call: placement itself still
+        // rebuilds candidates through the structures API.
+        let height_at = |wx: i32, wz: i32| {
+            let lx = wx - base_x;
+            let lz = wz - base_z;
+            if (0..16).contains(&lx) && (0..16).contains(&lz) {
+                surface_ys[(lx as usize) * 16 + lz as usize]
+            } else {
+                self.surface_height_at(wx, wz)
+            }
+        };
+        if !structure_refs.is_empty() {
+            structures::place_structures_in_chunk_with_templates(
+                self.seed,
+                cx,
+                cz,
+                &mut col,
+                &biome_at,
+                &height_at,
+                &palette.structures,
+                &self.structure_templates,
+            );
+        }
+        // Stage 6b: features (data-driven ores, then decoration). Writes
+        // still clip to this chunk: `features.rs` has no 3x3-region sink
+        // yet, so cross-border feature blocks are dropped there.
         if data_driven_ores {
             features::place_ore_features(
                 self.seed,
@@ -1323,29 +1411,6 @@ impl VanillaOverworldGenerator {
             &biomes,
             &biome_names,
             &feature_palette,
-        );
-        let biome_at = |wx: i32, wz: i32| {
-            self.biome_table
-                .lookup_name(self.sample_climate(wx, SEA_LEVEL, wz))
-        };
-        let height_at = |wx: i32, wz: i32| {
-            let lx = wx - base_x;
-            let lz = wz - base_z;
-            if (0..16).contains(&lx) && (0..16).contains(&lz) {
-                surface_ys[(lx as usize) * 16 + lz as usize]
-            } else {
-                self.surface_height_at(wx, wz)
-            }
-        };
-        structures::place_structures_in_chunk_with_templates(
-            self.seed,
-            cx,
-            cz,
-            &mut col,
-            &biome_at,
-            &height_at,
-            &palette.structures,
-            &self.structure_templates,
         );
 
         col
@@ -1928,6 +1993,147 @@ mod tests {
                 .with_data_driven_features(true)
                 .data_driven_features
         );
+    }
+
+    /// Palette with a distinct non-zero registry ID per heuristic biome, so
+    /// an unwritten (zero) biome cell can never accidentally match.
+    fn distinct_biome_palette() -> VanillaBlockPalette {
+        let mut palette = VanillaBlockPalette::default();
+        palette.biomes.plains = 1;
+        palette.biomes.forest = 2;
+        palette.biomes.desert = 3;
+        palette.biomes.taiga = 4;
+        palette.biomes.snowy_plains = 5;
+        palette.biomes.badlands = 6;
+        palette.biomes.beach = 7;
+        palette.biomes.river = 8;
+        palette.biomes.ocean = 9;
+        palette.biomes.deep_ocean = 10;
+        palette.biomes.stony_peaks = 11;
+        palette.biomes.snowy_peaks = 12;
+        palette.biomes.lush_caves = 13;
+        palette.biomes.dripstone_caves = 14;
+        palette.biomes.deep_dark = 15;
+        palette
+    }
+
+    #[test]
+    fn heuristic_generator_populates_biome_cells_per_y_band() {
+        // Regression (oracle finding): the `new` path wrote no per-Y biome
+        // cells, measuring ~0% biome match against vanilla fixtures. Cells
+        // must now carry the per-cell climate lookup at every Y band.
+        let generator = VanillaOverworldGenerator::new(42);
+        let palette = distinct_biome_palette();
+        for (cx, cz) in [(0, 0), (2, -1)] {
+            let col = generator.generate_chunk(cx, cz, &palette);
+            for (bx, bz, world_by) in [
+                (0_i32, 0_i32, 0_usize),
+                (1, 2, 31),
+                (3, 3, 95),
+                (2, 1, 48),
+                (0, 3, 16),
+                (3, 0, 60),
+            ] {
+                let wx = cx * 16 + bx * 4;
+                let wz = cz * 16 + bz * 4;
+                let wy = MIN_WORLD_Y + (world_by as i32) * 4;
+                let expected = palette
+                    .biomes
+                    .overworld(lookup_biome(generator.sample_climate(wx, wy, wz)));
+                assert_ne!(expected, 0, "test palette must give every biome an ID");
+                assert_eq!(
+                    col.get_biome((bx * 4) as usize, wy, (bz * 4) as usize),
+                    expected,
+                    "biome cell mismatch at chunk ({cx},{cz}) cell ({bx},{world_by},{bz})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn datapack_router_populates_biome_cells_per_y_band() {
+        // The datapack path already wrote cells; pin that behaviour through
+        // the stage-3 biome pass with a constant climate router (every cell
+        // resolves the same static-table biome at a non-zero test ID).
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let mut pack = datapack::VanillaDatapack::fallback();
+        for name in [
+            "minecraft:temperature",
+            "minecraft:vegetation",
+            "minecraft:continentalness",
+            "minecraft:erosion",
+            "minecraft:ridge",
+        ] {
+            pack.noises.insert(
+                name.to_owned(),
+                datapack::NoiseDef {
+                    first_octave: Some(-7),
+                    amplitudes: Some(vec![1.0]),
+                    ..Default::default()
+                },
+            );
+        }
+        let settings = pack
+            .noise_settings
+            .get_mut("overworld")
+            .expect("overworld settings");
+        settings.noise_router.insert(
+            "final_density".to_owned(),
+            serde_json::json!({"type": "minecraft:constant", "argument": 1.0}),
+        );
+        for key in [
+            "temperature",
+            "vegetation",
+            "continents",
+            "erosion",
+            "depth",
+            "ridges",
+        ] {
+            settings.noise_router.insert(
+                key.to_owned(),
+                serde_json::json!({"type": "minecraft:constant", "argument": 0.5}),
+            );
+        }
+        let generator = VanillaOverworldGenerator::from_datapack_checked(7, &pack, &provider)
+            .expect("minimal datapack resolves");
+        assert!(
+            generator.climate_router.is_some(),
+            "test pack must resolve a climate router"
+        );
+        let mut palette = distinct_biome_palette();
+        palette.biomes.meadow = 16;
+        palette.biomes.savanna = 17;
+        palette.biomes.jungle = 18;
+        palette.biomes.swamp = 19;
+        palette.biomes.snowy_taiga = 20;
+        palette.biomes.ice_spikes = 21;
+        palette.biomes.flower_forest = 22;
+        palette.biomes.birch_forest = 23;
+        palette.biomes.dark_forest = 24;
+        palette.biomes.grove = 25;
+        palette.biomes.jagged_peaks = 26;
+        palette.biomes.snowy_slopes = 27;
+        palette.biomes.windswept_hills = 28;
+        palette.biomes.mushroom_fields = 29;
+        palette.biomes.old_growth_pine_taiga = 30;
+        palette.biomes.old_growth_spruce_taiga = 31;
+        let col = generator.generate_chunk(0, 0, &palette);
+        for (bx, bz, world_by) in [(0_i32, 0_i32, 0_usize), (2, 1, 48), (3, 3, 95)] {
+            let wx = bx * 4;
+            let wz = bz * 4;
+            let wy = MIN_WORLD_Y + (world_by as i32) * 4;
+            let name = generator
+                .biome_table
+                .lookup_name(generator.sample_climate(wx, wy, wz));
+            let expected = palette.biomes.by_name(name);
+            assert_ne!(expected, 0, "test palette must give biome {name} an ID");
+            assert_eq!(
+                col.get_biome((bx * 4) as usize, wy, (bz * 4) as usize),
+                expected,
+                "datapack biome cell mismatch at cell ({bx},{world_by},{bz})"
+            );
+        }
     }
 
     #[test]
