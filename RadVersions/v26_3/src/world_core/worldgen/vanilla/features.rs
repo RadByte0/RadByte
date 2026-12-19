@@ -8,16 +8,101 @@ use serde_json::Value;
 use super::biome::VanillaBiome;
 use super::datapack::{BlockStateRef, PlacedFeatureDef, VanillaDatapack};
 use super::random::Xoroshiro128PlusPlus;
-use crate::world_core::anvil::{ChunkColumn, MAX_WORLD_Y, MIN_WORLD_Y};
+use crate::world_core::anvil::{ChunkColumn, MIN_WORLD_Y};
+
+/// Hard cap on resolved feature positions per placed feature per chunk (perf bound).
+const MAX_FEATURE_POSITIONS_PER_CHUNK: usize = 1024;
+
+/// Maximum recursion depth followed through configured-feature selectors.
+const MAX_FEATURE_RECURSION: usize = 16;
+
+/// Read/write sink used by every data-driven feature executor.
+///
+/// Coordinates are absolute world block coordinates. The sink is the only way
+/// an executor touches the world, so a feature whose canopy, disk or ore blob
+/// spills over a chunk border writes into the neighbouring chunk instead of
+/// being clipped (the old `ChunkColumn`-only path dropped those writes).
+///
+/// The coordinator implements this over the 3x3 generation region in
+/// `vanilla/mod.rs`; [`ChunkColumnSink`] is the single-chunk adapter used by
+/// the existing ore entry point and by tests.
+pub trait RegionWriteSink {
+    /// Inclusive minimum world Y the region can address.
+    fn min_y(&self) -> i32;
+    /// Exclusive maximum world Y the region can address.
+    fn max_y(&self) -> i32;
+    /// Current block state at world coordinates, or air when outside the region.
+    fn get_block(&self, x: i32, y: i32, z: i32) -> u16;
+    /// Writes a block state at world coordinates. Out-of-region writes are dropped.
+    fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16);
+}
+
+/// [`RegionWriteSink`] over one [`ChunkColumn`], clipping to that chunk.
+///
+/// `chunk_x`/`chunk_z` locate the column in the world; reads and writes outside
+/// its 16x16 footprint are air/no-ops. This preserves the previous
+/// single-chunk behaviour for [`place_ore_features`] while the region sink is
+/// being wired into the generator.
+pub struct ChunkColumnSink<'a> {
+    column: &'a mut ChunkColumn,
+    chunk_x: i32,
+    chunk_z: i32,
+}
+
+impl<'a> ChunkColumnSink<'a> {
+    /// Wraps `column` at chunk coordinates `(chunk_x, chunk_z)`.
+    #[must_use]
+    pub fn new(column: &'a mut ChunkColumn, chunk_x: i32, chunk_z: i32) -> Self {
+        Self {
+            column,
+            chunk_x,
+            chunk_z,
+        }
+    }
+
+    /// Local `(x, z)` of world coordinates, when inside this chunk.
+    fn local(&self, x: i32, z: i32) -> Option<(usize, usize)> {
+        let lx = x - self.chunk_x * 16;
+        let lz = z - self.chunk_z * 16;
+        if (0..16).contains(&lx) && (0..16).contains(&lz) {
+            Some((lx as usize, lz as usize))
+        } else {
+            None
+        }
+    }
+}
+
+impl RegionWriteSink for ChunkColumnSink<'_> {
+    fn min_y(&self) -> i32 {
+        MIN_WORLD_Y
+    }
+
+    fn max_y(&self) -> i32 {
+        MAX_FEATURE_Y
+    }
+
+    fn get_block(&self, x: i32, y: i32, z: i32) -> u16 {
+        if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y) {
+            return 0;
+        }
+        match self.local(x, z) {
+            Some((lx, lz)) => self.column.get_block(lx, y, lz),
+            None => 0,
+        }
+    }
+
+    fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y) {
+            return;
+        }
+        if let Some((lx, lz)) = self.local(x, z) {
+            self.column.set_block(lx, y, lz, state);
+        }
+    }
+}
 
 /// Exclusive upper bound for placeable feature blocks (matching the world height).
 const MAX_FEATURE_Y: i32 = 320;
-
-/// Ordinal of the `underground_ores` decoration step in vanilla generation order.
-const ORE_STEP: u32 = 6;
-
-/// Hard cap on resolved ore positions per feature per chunk (perf bound).
-const MAX_ORE_POSITIONS_PER_FEATURE: usize = 1024;
 
 /// Hard cap on one ore blob's walk length (perf bound; vanilla sizes <= ~64).
 const MAX_ORE_BLOB_SIZE: i32 = 256;
@@ -3014,16 +3099,45 @@ pub enum BlockPredicate {
     AnyOf(Vec<Self>),
     /// Inverts the child (`minecraft:not`).
     Not(Box<Self>),
+    /// Matches a fixed set of states at an optional offset (`minecraft:matching_blocks`).
+    MatchBlocks {
+        /// Sorted block state IDs.
+        states: Vec<u16>,
+        /// Offset from the tested position.
+        offset: [i32; 3],
+    },
+    /// Matches fluid states at an optional offset (`minecraft:matching_fluids`).
+    MatchFluids {
+        /// Sorted block state IDs.
+        states: Vec<u16>,
+        /// Offset from the tested position.
+        offset: [i32; 3],
+    },
+    /// Approximate `minecraft:would_survive`: the cell is air and the block
+    /// below is not air. (The exact tag-driven check needs block tags this
+    /// predicate does not carry.)
+    WouldSurvive {
+        /// The state that would be placed (kept for diagnostics/tests).
+        state: u16,
+    },
+    /// Always matches (`minecraft:true`).
+    True,
+    /// Matches a non-air state (`minecraft:solid`).
+    Solid,
 }
 
 impl BlockPredicate {
     /// Evaluates the predicate against block state `state` at height `y`.
+    ///
+    /// Offset-carrying variants match the state at the tested cell itself;
+    /// use [`Self::matches_at`] when a sink is available to honour offsets.
     #[must_use]
     pub fn matches(&self, state: u16, y: i32) -> bool {
         match self {
-            Self::TagMatch { states, .. } | Self::BlockMatch { states, .. } => {
-                states.binary_search(&state).is_ok()
-            }
+            Self::TagMatch { states, .. }
+            | Self::BlockMatch { states, .. }
+            | Self::MatchBlocks { states, .. }
+            | Self::MatchFluids { states, .. } => states.binary_search(&state).is_ok(),
             Self::HeightMatch {
                 min_inclusive,
                 max_inclusive,
@@ -3031,6 +3145,42 @@ impl BlockPredicate {
             Self::AllOf(children) => children.iter().all(|child| child.matches(state, y)),
             Self::AnyOf(children) => children.iter().any(|child| child.matches(state, y)),
             Self::Not(child) => !child.matches(state, y),
+            Self::WouldSurvive { .. } | Self::True | Self::Solid => state != 0,
+        }
+    }
+
+    /// Evaluates the predicate against `sink` at world position `(x, y, z)`,
+    /// honouring per-variant offsets.
+    #[must_use]
+    pub fn matches_at<S: RegionWriteSink + ?Sized>(
+        &self,
+        sink: &S,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> bool {
+        match self {
+            Self::TagMatch { states, .. } | Self::BlockMatch { states, .. } => {
+                states.binary_search(&sink.get_block(x, y, z)).is_ok()
+            }
+            Self::HeightMatch {
+                min_inclusive,
+                max_inclusive,
+            } => (*min_inclusive..=*max_inclusive).contains(&y),
+            Self::MatchBlocks { states, offset } => states
+                .binary_search(&sink.get_block(x + offset[0], y + offset[1], z + offset[2]))
+                .is_ok(),
+            Self::MatchFluids { states, offset } => states
+                .binary_search(&sink.get_block(x + offset[0], y + offset[1], z + offset[2]))
+                .is_ok(),
+            Self::WouldSurvive { .. } => {
+                sink.get_block(x, y, z) == 0 && sink.get_block(x, y - 1, z) != 0
+            }
+            Self::True => true,
+            Self::Solid => sink.get_block(x, y, z) != 0,
+            Self::AllOf(children) => children.iter().all(|child| child.matches_at(sink, x, y, z)),
+            Self::AnyOf(children) => children.iter().any(|child| child.matches_at(sink, x, y, z)),
+            Self::Not(child) => !child.matches_at(sink, x, y, z),
         }
     }
 }
@@ -3069,7 +3219,7 @@ impl OreFeature {
 }
 
 /// A constant or uniform integer provider (`count` and similar modifiers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IntProvider {
     /// Always yields the same value.
     Constant(i32),
@@ -3080,6 +3230,30 @@ pub enum IntProvider {
         /// Inclusive maximum.
         max_inclusive: i32,
     },
+    /// Trapezoid distribution, approximated by the mean of two uniform draws.
+    Trapezoid {
+        /// Inclusive minimum.
+        min_inclusive: i32,
+        /// Inclusive maximum.
+        max_inclusive: i32,
+        /// Plateau width (parsed but not modelled by the approximation).
+        plateau: Option<i32>,
+    },
+    /// A uniform source clamped into an inclusive window (`minecraft:clamped`).
+    Clamped {
+        /// Inclusive minimum.
+        min_inclusive: i32,
+        /// Inclusive maximum.
+        max_inclusive: i32,
+        /// Underlying provider.
+        source: Box<Self>,
+    },
+    /// Weighted choice between constant values (`minecraft:weighted_list`).
+    ///
+    /// Entries are evaluated in JSON list order with cumulative weights, so
+    /// the draw is stable for a given RNG stream (the same ordering semantics
+    /// the existing placement chain relies on).
+    WeightedList(Vec<(u32, i32)>),
 }
 
 impl IntProvider {
@@ -3101,14 +3275,14 @@ impl IntProvider {
     }
 
     fn sample_inner(&self, rng: &mut Xoroshiro128PlusPlus, java31: bool) -> i32 {
-        match *self {
-            Self::Constant(value) => value,
+        match self {
+            Self::Constant(value) => *value,
             Self::Uniform {
                 min_inclusive,
                 max_inclusive,
             } => {
                 if max_inclusive <= min_inclusive {
-                    min_inclusive
+                    *min_inclusive
                 } else {
                     let span = (max_inclusive - min_inclusive) as u32;
                     let bound = span.saturating_add(1);
@@ -3119,6 +3293,53 @@ impl IntProvider {
                     };
                     min_inclusive + draw as i32
                 }
+            }
+            Self::Trapezoid {
+                min_inclusive,
+                max_inclusive,
+                ..
+            } => {
+                if max_inclusive <= min_inclusive {
+                    return *min_inclusive;
+                }
+                let span = (max_inclusive - min_inclusive) as u32;
+                let bound = span.saturating_add(1);
+                let draw = |rng: &mut Xoroshiro128PlusPlus| {
+                    (if java31 {
+                        rng.next_int_bounded_java31(bound)
+                    } else {
+                        rng.next_int_bounded(bound)
+                    }) as i32
+                };
+                let a = draw(rng);
+                let b = draw(rng);
+                min_inclusive + (a + b) / 2
+            }
+            Self::Clamped {
+                min_inclusive,
+                max_inclusive,
+                source,
+            } => source
+                .sample_inner(rng, java31)
+                .clamp(*min_inclusive, *max_inclusive),
+            Self::WeightedList(entries) => {
+                let total: u32 = entries.iter().map(|(weight, _)| *weight).sum();
+                if total == 0 {
+                    return entries.first().map_or(0, |(_, value)| *value);
+                }
+                let draw = if java31 {
+                    rng.next_int_bounded_java31(total)
+                } else {
+                    rng.next_int_bounded(total)
+                };
+                let mut cursor = draw;
+                for (weight, value) in entries {
+                    if cursor < *weight {
+                        return *value;
+                    }
+                    cursor -= *weight;
+                }
+                entries.last().map_or(0, |(_, value)| *value)
             }
         }
     }
@@ -3240,9 +3461,10 @@ pub enum HeightmapKind {
     WorldSurfaceWg,
     /// `OCEAN_FLOOR_WG`: first air above the highest non-air, non-fluid block.
     OceanFloorWg,
-    /// `MOTION_BLOCKING`: not modelled; needs the `blocks_motion_in_heightmap` tag.
+    /// `MOTION_BLOCKING`: highest block that blocks motion (resolved from the
+    /// `minecraft:blocks_motion` tag when the datapack/provider exposes it).
     MotionBlocking,
-    /// `MOTION_BLOCKING_NO_LEAVES`: not modelled; needs the motion-blocking tag minus leaves.
+    /// `MOTION_BLOCKING_NO_LEAVES`: motion-blocking minus the `minecraft:leaves` tag.
     MotionBlockingNoLeaves,
     /// `WORLD_SURFACE`: same predicate as [`Self::WorldSurfaceWg`].
     WorldSurface,
@@ -3267,35 +3489,35 @@ impl HeightmapKind {
         }
     }
 
-    /// Whether the heightmap can be computed from a [`ChunkColumn`].
-    ///
-    /// The motion-blocking variants need block tags (which blocks motion, which
-    /// blocks count as leaves) that this pipeline does not resolve, so they are
-    /// documented skips: the feature is not placed.
+    /// Whether the heightmap can be computed from a [`RegionWriteSink`].
     fn is_supported(self) -> bool {
-        matches!(
-            self,
-            Self::WorldSurfaceWg | Self::OceanFloorWg | Self::WorldSurface | Self::OceanFloor
-        )
+        true
     }
 
     /// Whether block `state` belongs to this heightmap's surface.
     ///
     /// `fluids` lists the block states treated as fluids by the ocean-floor
-    /// variants.
-    fn matches(self, state: u16, fluids: &[u16]) -> bool {
+    /// variants. `blocked` is the resolved motion-blocking state set; when it
+    /// is empty the motion variants fall back to "solid and not a fluid".
+    fn matches(self, state: u16, fluids: &[u16], blocked: &[u16]) -> bool {
         // Block state 0 is `minecraft:air` in the resolved registry.
         let solid = state != 0;
         match self {
             Self::WorldSurfaceWg | Self::WorldSurface => solid,
             Self::OceanFloorWg | Self::OceanFloor => solid && !fluids.contains(&state),
-            Self::MotionBlocking | Self::MotionBlockingNoLeaves => false,
+            Self::MotionBlocking | Self::MotionBlockingNoLeaves => {
+                if blocked.is_empty() {
+                    solid && !fluids.contains(&state)
+                } else {
+                    blocked.contains(&state)
+                }
+            }
         }
     }
 }
 
 /// One resolved placement modifier of a placed ore feature.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlacementModifier {
     /// Emits `count` copies of each position.
     Count(IntProvider),
@@ -3316,26 +3538,246 @@ pub enum PlacementModifier {
         kind: HeightmapKind,
         /// Block states treated as fluids by the ocean-floor variants.
         fluids: Vec<u16>,
+        /// Resolved motion-blocking states (empty falls back to solid non-fluid).
+        blocked: Vec<u16>,
+    },
+    /// Offsets each position by an independent X/Y/Z provider (`minecraft:offset`).
+    Offset {
+        /// X offset provider.
+        x: IntProvider,
+        /// Y offset provider.
+        y: IntProvider,
+        /// Z offset provider.
+        z: IntProvider,
+    },
+    /// Multiplies positions per layer (`minecraft:count_on_every_layer`).
+    CountOnEveryLayer(IntProvider),
+    /// Two-count noise gate (`minecraft:noise_threshold_count`).
+    ///
+    /// The position noise is approximated by a deterministic position hash
+    /// (documented approximation: the real biome noise field is not available
+    /// in the feature pipeline).
+    NoiseThresholdCount {
+        /// Count used above the noise threshold.
+        above_noise: i32,
+        /// Count used below the noise threshold.
+        below_noise: i32,
+        /// Threshold in `-1.0..=1.0`.
+        noise_level: f32,
+    },
+    /// Noise-scaled count (`minecraft:noise_based_count`), same approximation.
+    NoiseBasedCount {
+        /// Noise level scaling.
+        noise_level: f32,
+        /// Factor below the noise level.
+        below_noise: f32,
+        /// Factor above the noise level.
+        above_noise: f32,
+    },
+    /// Keeps positions whose water depth above the floor is at most the cap
+    /// (`minecraft:surface_water_depth_filter`).
+    SurfaceWaterDepthFilter {
+        /// Maximum water depth.
+        max_water_depth: i32,
+        /// Block states treated as fluids.
+        fluids: Vec<u16>,
+    },
+    /// Replaces the position list with a fixed set of local offsets
+    /// (`minecraft:fixed_placement`), used by tests and a few datapack entries.
+    FixedPlacement(Vec<(i32, i32, i32)>),
+}
+
+/// A resolved block-state provider (`{id: ...}`, `minecraft:weighted`, ...).
+///
+/// Properties are collapsed onto the block's default state: the registry
+/// provider exposes one state range per block, and the feature pipeline only
+/// addresses blocks by state id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateProvider {
+    /// Always yields the same state.
+    Simple(u16),
+    /// Weighted choice over nested providers, evaluated in JSON list order.
+    Weighted(Vec<(u32, Self)>),
+}
+
+impl StateProvider {
+    /// Samples one state, or `None` when every entry is empty.
+    #[must_use]
+    pub fn get(&self, rng: &mut Xoroshiro128PlusPlus) -> Option<u16> {
+        match self {
+            Self::Simple(state) => Some(*state),
+            Self::Weighted(entries) => {
+                let total: u32 = entries.iter().map(|(weight, _)| *weight).sum();
+                if total == 0 {
+                    return entries.first().and_then(|(_, entry)| entry.get(rng));
+                }
+                let mut cursor = rng.next_int_bounded_java31(total);
+                for (weight, entry) in entries {
+                    if cursor < *weight {
+                        return entry.get(rng);
+                    }
+                    cursor -= *weight;
+                }
+                entries.last().and_then(|(_, entry)| entry.get(rng))
+            }
+        }
+    }
+
+    /// Whether the provider has no usable state.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Simple(_) => false,
+            Self::Weighted(entries) => entries.is_empty(),
+        }
+    }
+}
+
+/// A resolved `minecraft:tree` configured feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeFeature {
+    /// Trunk block provider.
+    pub trunk: StateProvider,
+    /// Foliage block provider.
+    pub foliage: StateProvider,
+    /// Base trunk height.
+    pub base_height: i32,
+    /// First height randomizer.
+    pub height_rand_a: i32,
+    /// Second height randomizer.
+    pub height_rand_b: i32,
+    /// Foliage layer height.
+    pub foliage_height: IntProvider,
+    /// Vertical foliage offset.
+    pub foliage_offset: IntProvider,
+    /// Foliage radius.
+    pub foliage_radius: IntProvider,
+    /// Trunk width (2 for dark oak / giant trees).
+    pub trunk_width: i32,
+}
+
+/// A resolved `minecraft:disk` configured feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskFeature {
+    /// State provider for the disc.
+    pub state: StateProvider,
+    /// Blocks the disc may replace.
+    pub target: BlockPredicate,
+    /// Disc radius.
+    pub radius: IntProvider,
+    /// Half height of the disc.
+    pub half_height: i32,
+}
+
+/// A resolved `minecraft:spring_feature`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpringFeature {
+    /// Fluid state provider.
+    pub state: StateProvider,
+    /// Blocks the spring may attach to.
+    pub valid_blocks: Vec<u16>,
+}
+
+/// A resolved `minecraft:lake`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LakeFeature {
+    /// Fluid state provider.
+    pub fluid: StateProvider,
+    /// Barrier state provider.
+    pub barrier: StateProvider,
+}
+
+/// One branch of a selector feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectorEntry {
+    /// Weight (`weighted_random_selector`) or chance (`random_selector`).
+    pub weight: f32,
+    /// Placement applied to the branch before it runs.
+    pub placement: Vec<PlacementModifier>,
+    /// Branch feature.
+    pub feature: Box<ResolvedFeature>,
+}
+
+/// A resolved selector/composite feature.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectorFeature {
+    /// `minecraft:weighted_random_selector`.
+    Weighted(Vec<SelectorEntry>),
+    /// `minecraft:random_selector` (ordered chance roll, then a default).
+    Chance {
+        /// Ordered chance branches.
+        options: Vec<SelectorEntry>,
+        /// Fallback branch.
+        default: Option<Box<ResolvedFeature>>,
+    },
+    /// `minecraft:simple_random_selector`.
+    Uniform(Vec<SelectorEntry>),
+    /// `minecraft:random_boolean_selector`.
+    Boolean {
+        /// Branch on `true`.
+        on_true: Box<ResolvedFeature>,
+        /// Branch on `false`.
+        on_false: Box<ResolvedFeature>,
     },
 }
 
-/// A placed ore feature resolved to block state IDs.
+/// A configured feature resolved to typed data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedOreFeature {
-    /// Configured ore feature.
-    pub feature: OreFeature,
-    /// Ordered placement modifiers.
-    pub placement: Vec<PlacementModifier>,
+pub enum ResolvedFeature {
+    /// `minecraft:ore` / `minecraft:scattered_ore`.
+    Ore(OreFeature),
+    /// `minecraft:tree` and its selectors.
+    Tree(TreeFeature),
+    /// `minecraft:simple_block`.
+    SimpleBlock(StateProvider),
+    /// `minecraft:disk`.
+    Disk(DiskFeature),
+    /// `minecraft:spring_feature`.
+    Spring(SpringFeature),
+    /// `minecraft:lake`.
+    Lake(LakeFeature),
+    /// Selector / weighted / boolean wrappers.
+    Selector(SelectorFeature),
+    /// `minecraft:block_pile`.
+    BlockPile(StateProvider),
 }
 
-/// Data-driven placed ore features resolved per biome.
+impl ResolvedFeature {
+    /// Stable name of the resolved kind (for counters and tests).
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Ore(_) => "ore",
+            Self::Tree(_) => "tree",
+            Self::SimpleBlock(_) => "simple_block",
+            Self::Disk(_) => "disk",
+            Self::Spring(_) => "spring",
+            Self::Lake(_) => "lake",
+            Self::Selector(_) => "selector",
+            Self::BlockPile(_) => "block_pile",
+        }
+    }
+}
+
+/// One resolved placed feature: placement chain plus the configured feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedPlacedFeature {
+    /// Decoration step ordinal (0-based) the reference was listed under.
+    pub step: u32,
+    /// Ordered placement modifiers.
+    pub placement: Vec<PlacementModifier>,
+    /// Resolved configured feature.
+    pub feature: ResolvedFeature,
+}
+
+/// Data-driven placed features resolved per biome.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VanillaFeatureSet {
-    /// Ordered resolved ore features keyed by `minecraft:<biome>` name.
-    pub by_biome: BTreeMap<String, Vec<ResolvedOreFeature>>,
+    /// Ordered resolved placed features keyed by `minecraft:<biome>` name.
+    pub by_biome: BTreeMap<String, Vec<ResolvedPlacedFeature>>,
     /// Placed-feature references left to the heuristic path, keyed by
     /// `minecraft:<biome>`. Quarantined explicitly (W6): a reference is
-    /// either resolved as an ore or listed here, never silently skipped.
+    /// either resolved or listed here, never silently skipped.
     pub quarantined_by_biome: BTreeMap<String, Vec<String>>,
     /// Total biome feature references examined by [`Self::resolve`].
     pub total_references: usize,
@@ -3344,15 +3786,29 @@ pub struct VanillaFeatureSet {
 impl VanillaFeatureSet {
     /// Resolves the biome feature lists of `pack` against `provider`.
     ///
-    /// Only `minecraft:ore` and `minecraft:scattered_ore` configured features
-    /// are resolved for now; every other placed feature is recorded in
-    /// [`Self::quarantined_by_biome`] so the heuristic path's coverage is
-    /// explicit. Block tags come from
-    /// the provider when it exposes any, otherwise from the datapack's
-    /// `tags/block` JSON. When no tags or no biome feature lists exist the
-    /// resolved set stays empty and the heuristic ore decoration stays active.
+    /// Every placed-feature reference is resolved into a typed
+    /// [`ResolvedFeature`] when its configured feature and every placement
+    /// modifier are understood; otherwise it is recorded in
+    /// [`Self::quarantined_by_biome`] so the heuristic path's remaining
+    /// coverage is explicit. Block tags come from the provider when it
+    /// exposes any, otherwise from the datapack's `tags/block` JSON.
+    ///
+    /// String references to `worldgen/block_state_provider` entries cannot
+    /// resolve without that registry; use
+    /// [`Self::resolve_with_state_providers`] to supply it.
     #[must_use]
     pub fn resolve(pack: &VanillaDatapack, provider: &dyn RegistryProvider) -> Self {
+        Self::resolve_with_state_providers(pack, provider, &BTreeMap::new())
+    }
+
+    /// [`Self::resolve`] with the `worldgen/block_state_provider` registry
+    /// supplied as raw JSON keyed by `minecraft:<path>`.
+    #[must_use]
+    pub fn resolve_with_state_providers(
+        pack: &VanillaDatapack,
+        provider: &dyn RegistryProvider,
+        state_providers: &BTreeMap<String, Value>,
+    ) -> Self {
         let provider_tags: BTreeMap<String, Vec<String>> = provider
             .block_tags()
             .map(|tags| {
@@ -3377,14 +3833,22 @@ impl VanillaFeatureSet {
         for (name, biome) in &pack.biomes {
             let mut resolved = Vec::new();
             let mut quarantined = Vec::new();
-            for step in &biome.features {
-                for reference in step {
+            for (step, references) in biome.features.iter().enumerate() {
+                for reference in references {
                     total_references += 1;
                     let Some(placed) = lookup_placed_feature(pack, reference) else {
                         quarantined.push(format!("{reference} (missing placed feature)"));
                         continue;
                     };
-                    if let Some(feature) = resolve_placed_feature(pack, placed, &tags, provider) {
+                    if let Some(feature) = resolve_placed_feature(
+                        pack,
+                        placed,
+                        &tags,
+                        provider,
+                        state_providers,
+                        step as u32,
+                        0,
+                    ) {
                         resolved.push(feature);
                     } else {
                         quarantined.push(reference.clone());
@@ -3405,27 +3869,54 @@ impl VanillaFeatureSet {
         }
     }
 
-    /// Whether no biome has a resolved ore feature.
+    /// Whether no biome has a resolved feature.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_biome.is_empty()
     }
 
     /// Whether `biome` (a `minecraft:<name>` resource name) has at least one
-    /// resolved ore feature.
+    /// resolved feature.
     ///
-    /// The generator keeps the heuristic ore pass for columns whose biome is
-    /// not covered, so a partially resolved feature set never suppresses ores
-    /// everywhere.
+    /// The generator keeps the heuristic decoration pass for biomes that are
+    /// not covered, so a partially resolved feature set never suppresses the
+    /// fallback everywhere.
     #[must_use]
     pub fn covers_biome(&self, biome: &str) -> bool {
         self.by_biome.contains_key(biome)
     }
 
-    /// Number of biomes with at least one resolved ore feature.
+    /// Number of biomes with at least one resolved feature.
     #[must_use]
     pub fn len(&self) -> usize {
         self.by_biome.len()
+    }
+
+    /// Total number of resolved placed features across all biomes.
+    #[must_use]
+    pub fn resolved_len(&self) -> usize {
+        self.by_biome.values().map(Vec::len).sum()
+    }
+
+    /// Number of distinct resolved feature kinds (the ore-only baseline is 1).
+    #[must_use]
+    pub fn resolved_kind_count(&self) -> usize {
+        self.by_biome
+            .values()
+            .flatten()
+            .map(|entry| entry.feature.kind_name())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    /// Number of resolved entries of `kind` (see [`ResolvedFeature::kind_name`]).
+    #[must_use]
+    pub fn count_kind(&self, kind: &str) -> usize {
+        self.by_biome
+            .values()
+            .flatten()
+            .filter(|entry| entry.feature.kind_name() == kind)
+            .count()
     }
 
     /// Number of biome placed-feature references quarantined on the
@@ -3445,12 +3936,11 @@ impl VanillaFeatureSet {
             .collect()
     }
 
-    /// Whether every examined biome reference is either a resolved ore or
+    /// Whether every examined biome reference is either resolved or
     /// explicitly quarantined (the W6 "no silent skip" invariant).
     #[must_use]
     pub fn accounts_for_every_reference(&self) -> bool {
-        let resolved: usize = self.by_biome.values().map(Vec::len).sum();
-        resolved + self.quarantined_len() == self.total_references
+        self.resolved_len() + self.quarantined_len() == self.total_references
     }
 }
 
@@ -3536,24 +4026,498 @@ fn resolve_block_tags(
     cache
 }
 
-/// Resolves one placed feature into an [`ResolvedOreFeature`], skipping non-ore features.
+/// Resolves one placed feature into a [`ResolvedPlacedFeature`], or `None`
+/// when its configured feature or any placement modifier is unsupported.
 fn resolve_placed_feature(
     pack: &VanillaDatapack,
     placed: &PlacedFeatureDef,
     tags: &BTreeMap<String, Vec<u16>>,
     provider: &dyn RegistryProvider,
-) -> Option<ResolvedOreFeature> {
+    state_providers: &BTreeMap<String, Value>,
+    step: u32,
+    depth: usize,
+) -> Option<ResolvedPlacedFeature> {
+    if depth > MAX_FEATURE_RECURSION {
+        return None;
+    }
     let feature_json = match &placed.feature {
         Value::String(reference) => pack.features.get(&resource_name(reference))?,
         Value::Object(_) => &placed.feature,
         _ => return None,
     };
-    let feature = parse_ore_feature(feature_json, tags, provider)?;
+    let feature =
+        resolve_configured_feature(pack, feature_json, tags, provider, state_providers, depth)?;
     let mut placement = Vec::with_capacity(placed.placement.len());
     for modifier in &placed.placement {
         placement.push(parse_placement_modifier(modifier, tags, provider)?);
     }
-    Some(ResolvedOreFeature { feature, placement })
+    Some(ResolvedPlacedFeature {
+        step,
+        placement,
+        feature,
+    })
+}
+
+/// Resolves a configured-feature JSON value into a [`ResolvedFeature`].
+fn resolve_configured_feature(
+    pack: &VanillaDatapack,
+    json: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+    state_providers: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<ResolvedFeature> {
+    if depth > MAX_FEATURE_RECURSION {
+        return None;
+    }
+    let kind = json.get("type")?.as_str()?;
+    match bare_name(kind) {
+        "ore" | "scattered_ore" => Some(ResolvedFeature::Ore(parse_ore_feature(
+            json, tags, provider,
+        )?)),
+        "tree" => Some(ResolvedFeature::Tree(resolve_tree_feature(
+            json,
+            provider,
+            state_providers,
+            depth,
+        )?)),
+        "simple_block" => Some(ResolvedFeature::SimpleBlock(resolve_state_provider(
+            json.get("to_place")?,
+            provider,
+            state_providers,
+            depth,
+        )?)),
+        "disk" => Some(ResolvedFeature::Disk(DiskFeature {
+            state: resolve_state_provider(
+                json.get("state_provider")?,
+                provider,
+                state_providers,
+                depth,
+            )?,
+            target: parse_block_predicate(json.get("target")?, tags, provider)?,
+            radius: parse_int_provider(json.get("radius")?)?,
+            half_height: i32::try_from(json.get("half_height")?.as_i64()?).ok()?,
+        })),
+        "spring_feature" => {
+            let mut valid_blocks = Vec::new();
+            if let Some(blocks) = json.get("valid_blocks").and_then(Value::as_array) {
+                for block in blocks {
+                    if let Some(name) = block.as_str()
+                        && let Some(entry) = provider.block_by_name(name)
+                    {
+                        valid_blocks.push(entry.default_state);
+                    }
+                }
+            }
+            Some(ResolvedFeature::Spring(SpringFeature {
+                state: resolve_state_provider(
+                    json.get("state")?,
+                    provider,
+                    state_providers,
+                    depth,
+                )?,
+                valid_blocks,
+            }))
+        }
+        "lake" => Some(ResolvedFeature::Lake(LakeFeature {
+            fluid: resolve_state_provider(json.get("fluid")?, provider, state_providers, depth)?,
+            barrier: resolve_state_provider(
+                json.get("barrier")?,
+                provider,
+                state_providers,
+                depth,
+            )?,
+        })),
+        "block_pile" => Some(ResolvedFeature::BlockPile(resolve_state_provider(
+            json.get("state_provider")?,
+            provider,
+            state_providers,
+            depth,
+        )?)),
+        "random_selector" => {
+            let mut options = Vec::new();
+            for entry in json.get("features")?.as_array()? {
+                let weight = entry.get("chance")?.as_f64()? as f32;
+                let (placement, feature) = resolve_inline_feature(
+                    pack,
+                    entry.get("feature")?,
+                    tags,
+                    provider,
+                    state_providers,
+                    depth + 1,
+                )?;
+                options.push(SelectorEntry {
+                    weight,
+                    placement,
+                    feature: Box::new(feature),
+                });
+            }
+            let default = match json.get("default") {
+                Some(value) => {
+                    let (_, feature) = resolve_inline_feature(
+                        pack,
+                        value,
+                        tags,
+                        provider,
+                        state_providers,
+                        depth + 1,
+                    )?;
+                    Some(Box::new(feature))
+                }
+                None => None,
+            };
+            Some(ResolvedFeature::Selector(SelectorFeature::Chance {
+                options,
+                default,
+            }))
+        }
+        "weighted_random_selector" => {
+            let mut options = Vec::new();
+            for entry in json.get("features")?.as_array()? {
+                let weight = entry.get("weight")?.as_u64()? as u32;
+                let (placement, feature) = resolve_inline_feature(
+                    pack,
+                    entry.get("data")?,
+                    tags,
+                    provider,
+                    state_providers,
+                    depth + 1,
+                )?;
+                options.push(SelectorEntry {
+                    weight: weight as f32,
+                    placement,
+                    feature: Box::new(feature),
+                });
+            }
+            Some(ResolvedFeature::Selector(SelectorFeature::Weighted(
+                options,
+            )))
+        }
+        "simple_random_selector" => {
+            let mut options = Vec::new();
+            for value in json.get("features")?.as_array()? {
+                let (placement, feature) = resolve_inline_feature(
+                    pack,
+                    value,
+                    tags,
+                    provider,
+                    state_providers,
+                    depth + 1,
+                )?;
+                options.push(SelectorEntry {
+                    weight: 1.0,
+                    placement,
+                    feature: Box::new(feature),
+                });
+            }
+            Some(ResolvedFeature::Selector(SelectorFeature::Uniform(options)))
+        }
+        "random_boolean_selector" => {
+            let (_, on_true) = resolve_inline_feature(
+                pack,
+                json.get("feature_true")?,
+                tags,
+                provider,
+                state_providers,
+                depth + 1,
+            )?;
+            let (_, on_false) = resolve_inline_feature(
+                pack,
+                json.get("feature_false")?,
+                tags,
+                provider,
+                state_providers,
+                depth + 1,
+            )?;
+            Some(ResolvedFeature::Selector(SelectorFeature::Boolean {
+                on_true: Box::new(on_true),
+                on_false: Box::new(on_false),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an inline feature reference: a configured feature name, a placed
+/// feature name, or an inline `{feature, placement}` object.
+fn resolve_inline_feature(
+    pack: &VanillaDatapack,
+    value: &Value,
+    tags: &BTreeMap<String, Vec<u16>>,
+    provider: &dyn RegistryProvider,
+    state_providers: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<(Vec<PlacementModifier>, ResolvedFeature)> {
+    if depth > MAX_FEATURE_RECURSION {
+        return None;
+    }
+    match value {
+        Value::String(reference) => {
+            if let Some(json) = pack.features.get(&resource_name(reference)) {
+                return Some((
+                    Vec::new(),
+                    resolve_configured_feature(pack, json, tags, provider, state_providers, depth)?,
+                ));
+            }
+            let placed = lookup_placed_feature(pack, reference)?;
+            let resolved = resolve_placed_feature(
+                pack,
+                placed,
+                tags,
+                provider,
+                state_providers,
+                0,
+                depth + 1,
+            )?;
+            Some((resolved.placement, resolved.feature))
+        }
+        Value::Object(map) if map.contains_key("feature") && map.contains_key("placement") => {
+            let feature_json = match map.get("feature")? {
+                Value::String(reference) => pack.features.get(&resource_name(reference))?,
+                other => other,
+            };
+            let feature = resolve_configured_feature(
+                pack,
+                feature_json,
+                tags,
+                provider,
+                state_providers,
+                depth,
+            )?;
+            let mut placement = Vec::new();
+            for modifier in map.get("placement")?.as_array()? {
+                placement.push(parse_placement_modifier(modifier, tags, provider)?);
+            }
+            Some((placement, feature))
+        }
+        Value::Object(_) => Some((
+            Vec::new(),
+            resolve_configured_feature(pack, value, tags, provider, state_providers, depth)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Resolves a `minecraft:tree` configured feature.
+fn resolve_tree_feature(
+    json: &Value,
+    provider: &dyn RegistryProvider,
+    state_providers: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<TreeFeature> {
+    let trunk = resolve_state_provider(
+        json.get("trunk_provider")?,
+        provider,
+        state_providers,
+        depth,
+    )?;
+    let foliage = resolve_state_provider(
+        json.get("foliage_provider")?,
+        provider,
+        state_providers,
+        depth,
+    )?;
+    let trunk_placer = json.get("trunk_placer")?;
+    let trunk_type = trunk_placer
+        .get("type")
+        .and_then(Value::as_str)
+        .map(bare_name)
+        .unwrap_or("straight_trunk_placer");
+    let base_height = trunk_placer
+        .get("base_height")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(4);
+    let height_rand_a = trunk_placer
+        .get("height_rand_a")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(0);
+    let height_rand_b = trunk_placer
+        .get("height_rand_b")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(0);
+    let trunk_width = match trunk_type {
+        "dark_oak_trunk_placer" | "giant_trunk_placer" | "mega_jungle_trunk_placer" => 2,
+        _ => 1,
+    };
+    let foliage_placer = json.get("foliage_placer")?;
+    let foliage_height = foliage_placer
+        .get("height")
+        .and_then(parse_int_provider)
+        .unwrap_or(IntProvider::Constant(3));
+    let foliage_offset = foliage_placer
+        .get("offset")
+        .and_then(parse_int_provider)
+        .unwrap_or(IntProvider::Constant(0));
+    let foliage_radius = foliage_placer
+        .get("radius")
+        .and_then(parse_int_provider)
+        .unwrap_or(IntProvider::Constant(2));
+    Some(TreeFeature {
+        trunk,
+        foliage,
+        base_height,
+        height_rand_a,
+        height_rand_b,
+        foliage_height,
+        foliage_offset,
+        foliage_radius,
+        trunk_width,
+    })
+}
+
+/// Resolves a block-state provider JSON value to states.
+fn resolve_state_provider(
+    value: &Value,
+    provider: &dyn RegistryProvider,
+    named: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<StateProvider> {
+    if depth > MAX_FEATURE_RECURSION {
+        return None;
+    }
+    match value {
+        Value::String(name) => {
+            if let Some(json) = named.get(name) {
+                return resolve_state_provider(json, provider, named, depth + 1);
+            }
+            provider
+                .block_by_name(name)
+                .map(|entry| StateProvider::Simple(entry.default_state))
+        }
+        Value::Object(map) => {
+            if let Some(id) = map.get("id").and_then(Value::as_str) {
+                return provider
+                    .block_by_name(id)
+                    .map(|entry| StateProvider::Simple(entry.default_state));
+            }
+            match map.get("type").and_then(Value::as_str).map(bare_name) {
+                Some("weighted") => {
+                    let mut entries = Vec::new();
+                    for entry in map.get("entries")?.as_array()? {
+                        let weight = entry
+                            .get("weight")
+                            .and_then(Value::as_u64)
+                            .and_then(|weight| u32::try_from(weight).ok())?;
+                        let state =
+                            resolve_state_provider(entry.get("data")?, provider, named, depth + 1)?;
+                        entries.push((weight, state));
+                    }
+                    if entries.is_empty() {
+                        None
+                    } else {
+                        Some(StateProvider::Weighted(entries))
+                    }
+                }
+                Some("simple_state_provider") => {
+                    resolve_state_provider(map.get("state")?, provider, named, depth + 1)
+                }
+                Some("randomized_int") => {
+                    resolve_state_provider(map.get("source")?, provider, named, depth + 1)
+                }
+                Some("rotated") => {
+                    resolve_state_provider(map.get("state")?, provider, named, depth + 1)
+                }
+                Some("rule_based") => {
+                    if let Some(fallback) = map.get("fallback") {
+                        return resolve_state_provider(fallback, provider, named, depth + 1);
+                    }
+                    for rule in map.get("rules")?.as_array()? {
+                        if let Some(then) = rule.get("then")
+                            && let Some(state) =
+                                resolve_state_provider(then, provider, named, depth + 1)
+                        {
+                            return Some(state);
+                        }
+                    }
+                    None
+                }
+                // Noise-driven providers: collapse the candidate state list
+                // into a uniform weighted list. The exact noise field is not
+                // available here, but every candidate is a real resolved state.
+                Some("noise" | "dual_noise") => {
+                    weighted_from_states(map.get("states")?, provider, named, depth)
+                }
+                Some("noise_threshold") => {
+                    let mut entries = Vec::new();
+                    for key in ["default_state", "high_states", "low_states"] {
+                        if let Some(value) = map.get(key)
+                            && let Some(entry) =
+                                states_list_entry(value, provider, named, depth + 1)
+                        {
+                            entries.push(entry);
+                        }
+                    }
+                    combine_weighted(entries)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One weighted entry from a single state or a list of states.
+fn states_list_entry(
+    value: &Value,
+    provider: &dyn RegistryProvider,
+    named: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<StateProvider> {
+    match value {
+        Value::Array(states) => {
+            let mut entries = Vec::new();
+            for state in states {
+                if let Some(resolved) = resolve_state_provider(state, provider, named, depth) {
+                    entries.push((1, resolved));
+                }
+            }
+            if entries.is_empty() {
+                None
+            } else {
+                Some(StateProvider::Weighted(entries))
+            }
+        }
+        other => resolve_state_provider(other, provider, named, depth),
+    }
+}
+
+/// Weighted provider from a `states` list, all weights 1.
+fn weighted_from_states(
+    states: &Value,
+    provider: &dyn RegistryProvider,
+    named: &BTreeMap<String, Value>,
+    depth: usize,
+) -> Option<StateProvider> {
+    let mut entries = Vec::new();
+    for state in states.as_array()? {
+        if let Some(resolved) = resolve_state_provider(state, provider, named, depth + 1) {
+            entries.push((1, resolved));
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(StateProvider::Weighted(entries))
+    }
+}
+
+/// Flattens weighted providers into one weighted list.
+fn combine_weighted(entries: Vec<StateProvider>) -> Option<StateProvider> {
+    let mut flat = Vec::new();
+    for entry in entries {
+        match entry {
+            StateProvider::Weighted(list) => flat.extend(list),
+            simple => flat.push((1, simple)),
+        }
+    }
+    if flat.is_empty() {
+        None
+    } else {
+        Some(StateProvider::Weighted(flat))
+    }
 }
 
 /// Parses a `minecraft:ore` or `minecraft:scattered_ore` configured feature JSON.
@@ -3611,20 +4575,30 @@ fn parse_ore_feature(
 }
 
 /// Parses a block predicate JSON used by ore targets and `block_predicate_filter`.
+///
+/// Accepts both the legacy `predicate_type` spelling and the 26.3 `type`
+/// spelling, and both the `rules`/`rule` and `predicates`/`predicate` child keys.
 fn parse_block_predicate(
     json: &Value,
     tags: &BTreeMap<String, Vec<u16>>,
     provider: &dyn RegistryProvider,
 ) -> Option<BlockPredicate> {
-    let kind = json.get("predicate_type")?.as_str()?;
+    let kind = json
+        .get("predicate_type")
+        .or_else(|| json.get("type"))?
+        .as_str()?;
+    let offset = json.get("offset").and_then(parse_offset);
     match bare_name(kind) {
-        "tag_match" => {
+        "tag_match" | "matching_block_tag" => {
             let tag = json.get("tag")?.as_str()?.to_owned();
             let states = tags.get(&tag)?.clone();
             if states.is_empty() {
                 return None;
             }
-            Some(BlockPredicate::TagMatch { tag, states })
+            match offset {
+                Some(offset) => Some(BlockPredicate::MatchBlocks { states, offset }),
+                None => Some(BlockPredicate::TagMatch { tag, states }),
+            }
         }
         "height_match" => Some(BlockPredicate::HeightMatch {
             min_inclusive: i32::try_from(json.get("min_inclusive")?.as_i64()?).ok()?,
@@ -3636,6 +4610,20 @@ fn parse_block_predicate(
             let states: Vec<u16> = (entry.min_state..=entry.max_state).collect();
             Some(BlockPredicate::BlockMatch { block, states })
         }
+        "matching_blocks" => Some(BlockPredicate::MatchBlocks {
+            states: resolve_block_list(json.get("blocks")?, provider)?,
+            offset: offset.unwrap_or([0, 0, 0]),
+        }),
+        "matching_fluids" => Some(BlockPredicate::MatchFluids {
+            states: resolve_block_list(json.get("fluids")?, provider)?,
+            offset: offset.unwrap_or([0, 0, 0]),
+        }),
+        "would_survive" => {
+            let state = provider
+                .block_by_name(json.get("state")?.as_str()?)
+                .map(|entry| entry.default_state)?;
+            Some(BlockPredicate::WouldSurvive { state })
+        }
         "all_of" => Some(BlockPredicate::AllOf(parse_predicate_list(
             json, tags, provider,
         )?)),
@@ -3643,22 +4631,67 @@ fn parse_block_predicate(
             json, tags, provider,
         )?)),
         "not" => Some(BlockPredicate::Not(Box::new(parse_block_predicate(
-            json.get("rule")?,
+            json.get("rule").or_else(|| json.get("predicate"))?,
             tags,
             provider,
         )?))),
+        "true" => Some(BlockPredicate::True),
+        "solid" | "has_sturdy_face" => Some(BlockPredicate::Solid),
+        "replaceable" => Some(BlockPredicate::Not(Box::new(BlockPredicate::Solid))),
         _ => None,
     }
 }
 
-/// Parses the `rules` list of an `all_of`/`any_of` predicate.
+/// Parses an `[x, y, z]` offset array.
+fn parse_offset(value: &Value) -> Option<[i32; 3]> {
+    let array = value.as_array()?;
+    if array.len() != 3 {
+        return None;
+    }
+    Some([
+        i32::try_from(array[0].as_i64()?).ok()?,
+        i32::try_from(array[1].as_i64()?).ok()?,
+        i32::try_from(array[2].as_i64()?).ok()?,
+    ])
+}
+
+/// Resolves a block name or list of block names to sorted state IDs.
+fn resolve_block_list(value: &Value, provider: &dyn RegistryProvider) -> Option<Vec<u16>> {
+    let mut states = Vec::new();
+    let mut push = |name: &str| {
+        if let Some(entry) = provider.block_by_name(name) {
+            states.extend(entry.min_state..=entry.max_state);
+        }
+    };
+    match value {
+        Value::String(name) => push(name),
+        Value::Array(names) => {
+            for name in names {
+                push(name.as_str()?);
+            }
+        }
+        _ => return None,
+    }
+    if states.is_empty() {
+        return None;
+    }
+    states.sort_unstable();
+    states.dedup();
+    Some(states)
+}
+
+/// Parses the `rules`/`predicates` list of an `all_of`/`any_of` predicate.
 fn parse_predicate_list(
     json: &Value,
     tags: &BTreeMap<String, Vec<u16>>,
     provider: &dyn RegistryProvider,
 ) -> Option<Vec<BlockPredicate>> {
+    let list = json
+        .get("rules")
+        .or_else(|| json.get("predicates"))?
+        .as_array()?;
     let mut rules = Vec::new();
-    for rule in json.get("rules")?.as_array()? {
+    for rule in list {
         rules.push(parse_block_predicate(rule, tags, provider)?);
     }
     if rules.is_empty() { None } else { Some(rules) }
@@ -3676,6 +4709,33 @@ fn parse_int_provider(json: &Value) -> Option<IntProvider> {
                 min_inclusive: i32::try_from(map.get("min_inclusive")?.as_i64()?).ok()?,
                 max_inclusive: i32::try_from(map.get("max_inclusive")?.as_i64()?).ok()?,
             }),
+            "trapezoid" => Some(IntProvider::Trapezoid {
+                min_inclusive: i32::try_from(map.get("min_inclusive")?.as_i64()?).ok()?,
+                max_inclusive: i32::try_from(map.get("max_inclusive")?.as_i64()?).ok()?,
+                plateau: map
+                    .get("plateau")
+                    .and_then(Value::as_i64)
+                    .and_then(|value| i32::try_from(value).ok()),
+            }),
+            "clamped" => Some(IntProvider::Clamped {
+                min_inclusive: i32::try_from(map.get("min_inclusive")?.as_i64()?).ok()?,
+                max_inclusive: i32::try_from(map.get("max_inclusive")?.as_i64()?).ok()?,
+                source: Box::new(parse_int_provider(map.get("source")?)?),
+            }),
+            "weighted_list" => {
+                let mut entries = Vec::new();
+                for entry in map.get("distribution")?.as_array()? {
+                    entries.push((
+                        u32::try_from(entry.get("weight")?.as_u64()?).ok()?,
+                        i32::try_from(entry.get("data")?.as_i64()?).ok()?,
+                    ));
+                }
+                if entries.is_empty() {
+                    None
+                } else {
+                    Some(IntProvider::WeightedList(entries))
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -3745,12 +4805,109 @@ fn parse_placement_modifier(
         "block_predicate_filter" => Some(PlacementModifier::BlockPredicateFilter(
             parse_block_predicate(json.get("predicate")?, tags, provider)?,
         )),
-        "heightmap" => Some(PlacementModifier::Heightmap {
-            kind: HeightmapKind::parse(json.get("heightmap")?.as_str()?)?,
+        "heightmap" => {
+            let kind = HeightmapKind::parse(json.get("heightmap")?.as_str()?)?;
+            let blocked = match kind {
+                HeightmapKind::MotionBlocking => tags
+                    .get("minecraft:blocks_motion_in_heightmap")
+                    .or_else(|| tags.get("minecraft:blocks_motion"))
+                    .cloned()
+                    .unwrap_or_default(),
+                HeightmapKind::MotionBlockingNoLeaves => tags
+                    .get("minecraft:blocks_motion_in_heightmap_no_leaves")
+                    .cloned()
+                    .or_else(|| {
+                        let mut blocked = tags.get("minecraft:blocks_motion_in_heightmap")?.clone();
+                        if let Some(leaves) = tags.get("minecraft:leaves") {
+                            blocked.retain(|state| !leaves.contains(state));
+                        }
+                        Some(blocked)
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Some(PlacementModifier::Heightmap {
+                kind,
+                fluids: resolve_fluid_states(provider),
+                blocked,
+            })
+        }
+        "offset" => Some(PlacementModifier::Offset {
+            x: parse_offset_provider(json.get("x")?)?,
+            y: parse_offset_provider(json.get("y")?)?,
+            z: parse_offset_provider(json.get("z")?)?,
+        }),
+        "count_on_every_layer" => Some(PlacementModifier::CountOnEveryLayer(parse_int_provider(
+            json.get("count")?,
+        )?)),
+        "noise_threshold_count" => Some(PlacementModifier::NoiseThresholdCount {
+            above_noise: i32::try_from(json.get("above_noise")?.as_i64()?).ok()?,
+            below_noise: i32::try_from(json.get("below_noise")?.as_i64()?).ok()?,
+            noise_level: json.get("noise_level")?.as_f64()? as f32,
+        }),
+        "noise_based_count" => Some(PlacementModifier::NoiseBasedCount {
+            noise_level: json.get("noise_level")?.as_f64()? as f32,
+            below_noise: json.get("below_noise")?.as_f64()? as f32,
+            above_noise: json.get("above_noise")?.as_f64()? as f32,
+        }),
+        "surface_water_depth_filter" => Some(PlacementModifier::SurfaceWaterDepthFilter {
+            max_water_depth: i32::try_from(json.get("max_water_depth")?.as_i64()?).ok()?,
             fluids: resolve_fluid_states(provider),
         }),
+        "fixed_placement" => {
+            let mut positions = Vec::new();
+            for position in json.get("positions")?.as_array()? {
+                let array = position.as_array()?;
+                if array.len() != 3 {
+                    return None;
+                }
+                positions.push((
+                    i32::try_from(array[0].as_i64()?).ok()?,
+                    i32::try_from(array[1].as_i64()?).ok()?,
+                    i32::try_from(array[2].as_i64()?).ok()?,
+                ));
+            }
+            Some(PlacementModifier::FixedPlacement(positions))
+        }
         _ => None,
     }
+}
+
+/// Parses an offset provider (`x`/`y`/`z` of `minecraft:offset`).
+///
+/// 26.3 spells trapezoid bounds `min`/`max`, while `count` providers use
+/// `min_inclusive`/`max_inclusive`; both are accepted.
+fn parse_offset_provider(value: &Value) -> Option<IntProvider> {
+    if let Value::Object(map) = value {
+        match bare_name(map.get("type")?.as_str()?) {
+            "trapezoid" => {
+                return Some(IntProvider::Trapezoid {
+                    min_inclusive: i32::try_from(map.get("min")?.as_i64()?).ok()?,
+                    max_inclusive: i32::try_from(map.get("max")?.as_i64()?).ok()?,
+                    plateau: map
+                        .get("plateau")
+                        .and_then(Value::as_i64)
+                        .and_then(|value| i32::try_from(value).ok()),
+                });
+            }
+            "uniform" => {
+                let min = map
+                    .get("min_inclusive")
+                    .or_else(|| map.get("min"))
+                    .and_then(Value::as_i64)?;
+                let max = map
+                    .get("max_inclusive")
+                    .or_else(|| map.get("max"))
+                    .and_then(Value::as_i64)?;
+                return Some(IntProvider::Uniform {
+                    min_inclusive: i32::try_from(min).ok()?,
+                    max_inclusive: i32::try_from(max).ok()?,
+                });
+            }
+            _ => {}
+        }
+    }
+    parse_int_provider(value)
 }
 
 /// Block states that the ocean-floor heightmaps treat as fluids.
@@ -3789,6 +4946,39 @@ pub fn place_ore_features(
     biome_names: &[&str; 256],
     set: &VanillaFeatureSet,
 ) {
+    let mut sink = ChunkColumnSink::new(col, cx, cz);
+    place_feature_set(seed, cx, cz, biome_names, set, &mut sink, true);
+}
+
+/// Executes every resolved placed feature through `sink`.
+///
+/// This is the generalized replacement for [`place_ore_features`]: all
+/// resolved kinds run, and writes may leave the centre chunk when `sink`
+/// covers a wider region. RNG chain per entry: one
+/// [`set_feature_seed`] stream keyed by the running ordinal and the entry's
+/// decoration step; placement modifiers and the feature executor draw from it
+/// in JSON order.
+pub fn place_resolved_features<S: RegionWriteSink + ?Sized>(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_names: &[&str; 256],
+    set: &VanillaFeatureSet,
+    sink: &mut S,
+) {
+    place_feature_set(seed, cx, cz, biome_names, set, sink, false);
+}
+
+/// Shared driver for the ore-only and full feature passes.
+fn place_feature_set<S: RegionWriteSink + ?Sized>(
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    biome_names: &[&str; 256],
+    set: &VanillaFeatureSet,
+    sink: &mut S,
+    ore_only: bool,
+) {
     if set.by_biome.is_empty() {
         return;
     }
@@ -3796,7 +4986,7 @@ pub fn place_ore_features(
     let mut biomes: Vec<&str> = biome_names.to_vec();
     biomes.sort_unstable();
     biomes.dedup();
-    let mut attempted: Vec<&ResolvedOreFeature> = Vec::new();
+    let mut attempted: Vec<&ResolvedPlacedFeature> = Vec::new();
     let mut ordinal = 0_u32;
     for biome_name in biomes {
         let Some(features) = set.by_biome.get(biome_name) else {
@@ -3809,46 +4999,55 @@ pub fn place_ore_features(
                 continue;
             }
             attempted.push(resolved);
-            let mut rng = set_feature_seed(deco_seed, index, ORE_STEP);
-            place_resolved_ore(col, &mut rng, resolved);
+            if ore_only && !matches!(resolved.feature, ResolvedFeature::Ore(_)) {
+                continue;
+            }
+            let mut rng = set_feature_seed(deco_seed, index, resolved.step);
+            execute_placed(sink, &mut rng, resolved, cx * 16, cz * 16, 0);
         }
     }
 }
 
-/// Runs the placement modifier chain of one resolved feature and places each surviving ore blob.
-fn place_resolved_ore(
-    col: &mut ChunkColumn,
+/// Runs one placed feature's placement chain and executor.
+fn execute_placed<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
     rng: &mut Xoroshiro128PlusPlus,
-    resolved: &ResolvedOreFeature,
+    resolved: &ResolvedPlacedFeature,
+    origin_x: i32,
+    origin_z: i32,
+    depth: usize,
 ) {
-    let positions = run_placement(col, rng, &resolved.placement);
-    for (x, y, z) in positions {
-        place_ore_blob(col, rng, &resolved.feature, x, y, z);
-    }
+    let positions = run_placement(sink, rng, &resolved.placement, origin_x, origin_z);
+    execute_feature(sink, rng, &resolved.feature, &positions, depth);
 }
 
-/// Applies `placement` in order to a single position at the chunk origin and
-/// returns the surviving positions.
-///
-/// Positions start at `(0, 0, 0)` and are transformed in place, drawing from
-/// `rng` in JSON order. The chain stops early once no position survives.
-fn run_placement(
-    col: &ChunkColumn,
+/// Runs `placement` from the chunk's origin position.
+fn run_placement<S: RegionWriteSink + ?Sized>(
+    sink: &S,
     rng: &mut Xoroshiro128PlusPlus,
     placement: &[PlacementModifier],
+    origin_x: i32,
+    origin_z: i32,
 ) -> Vec<(i32, i32, i32)> {
-    let mut positions = vec![(0_i32, 0_i32, 0_i32)];
+    run_placement_from(sink, rng, placement, vec![(origin_x, 0, origin_z)])
+}
+
+/// Applies `placement` in order to `positions`, drawing from `rng` in JSON order.
+///
+/// The chain stops early once no position survives. The position list is capped
+/// at [`MAX_FEATURE_POSITIONS_PER_CHUNK`] after every modifier so a hostile
+/// datapack count cannot explode one feature.
+fn run_placement_from<S: RegionWriteSink + ?Sized>(
+    sink: &S,
+    rng: &mut Xoroshiro128PlusPlus,
+    placement: &[PlacementModifier],
+    mut positions: Vec<(i32, i32, i32)>,
+) -> Vec<(i32, i32, i32)> {
     for modifier in placement {
         match modifier {
             PlacementModifier::Count(count) => {
-                // `rng` here is the deco-seeded stream from
-                // `place_ore_features` (set_feature_seed), so placement draws
-                // use the Java-31 bounded variant.
                 let total = count.sample_java31(rng).max(0) as usize;
-                // Perf bound (spec §5): a hostile datapack `count` must not
-                // explode the per-chunk position list; vanilla counts are
-                // far below this cap.
-                let total = total.min(MAX_ORE_POSITIONS_PER_FEATURE / positions.len().max(1));
+                let total = total.min(MAX_FEATURE_POSITIONS_PER_CHUNK / positions.len().max(1));
                 let mut expanded = Vec::with_capacity(positions.len().saturating_mul(total));
                 for _ in 0..total {
                     expanded.extend_from_slice(&positions);
@@ -3876,39 +5075,108 @@ fn run_placement(
             }
             PlacementModifier::BlockPredicateFilter(predicate) => {
                 positions.retain(|&(x, y, z)| {
-                    let (Ok(x), Ok(z)) = (usize::try_from(x), usize::try_from(z)) else {
-                        return false;
-                    };
-                    if x >= 16 || z >= 16 {
-                        return false;
-                    }
                     // Vegetation-style filters check the block above the floor;
                     // accept either the position itself or the position above.
-                    predicate.matches(col.get_block(x, y, z), y)
-                        || predicate.matches(col.get_block(x, y + 1, z), y + 1)
+                    predicate.matches_at(sink, x, y, z) || predicate.matches_at(sink, x, y + 1, z)
                 });
             }
-            PlacementModifier::Heightmap { kind, fluids } => {
+            PlacementModifier::Heightmap {
+                kind,
+                fluids,
+                blocked,
+            } => {
                 let mut kept = Vec::with_capacity(positions.len());
                 for (x, _, z) in positions {
-                    let (Ok(ux), Ok(uz)) = (usize::try_from(x), usize::try_from(z)) else {
-                        continue;
-                    };
-                    if ux >= 16 || uz >= 16 {
-                        continue;
-                    }
-                    if let Some(y) = heightmap_y(col, ux, uz, *kind, fluids) {
+                    if let Some(y) = heightmap_y(sink, x, z, *kind, fluids, blocked) {
                         kept.push((x, y, z));
                     }
                 }
                 positions = kept;
             }
+            PlacementModifier::Offset { x, y, z } => {
+                for position in &mut positions {
+                    position.0 += x.sample_java31(rng);
+                    position.1 += y.sample_java31(rng);
+                    position.2 += z.sample_java31(rng);
+                }
+            }
+            PlacementModifier::CountOnEveryLayer(count) => {
+                let total = count.sample_java31(rng).max(0) as usize;
+                let total = total.min(MAX_FEATURE_POSITIONS_PER_CHUNK / positions.len().max(1));
+                let mut expanded = Vec::with_capacity(positions.len().saturating_mul(total));
+                for _ in 0..total {
+                    expanded.extend_from_slice(&positions);
+                }
+                positions = expanded;
+            }
+            PlacementModifier::NoiseThresholdCount {
+                above_noise,
+                below_noise,
+                noise_level,
+            } => {
+                let mut kept = Vec::with_capacity(positions.len());
+                for position in positions {
+                    let noise = position_noise(position.0, position.2);
+                    let copies = if noise >= *noise_level {
+                        *above_noise
+                    } else {
+                        *below_noise
+                    }
+                    .max(0) as usize;
+                    kept.extend(std::iter::repeat_n(position, copies));
+                }
+                positions = kept;
+            }
+            PlacementModifier::NoiseBasedCount {
+                noise_level,
+                below_noise,
+                above_noise,
+            } => {
+                let mut kept = Vec::with_capacity(positions.len());
+                for position in positions {
+                    let noise = position_noise(position.0, position.2);
+                    let factor = *noise_level + noise * *above_noise + (1.0 - noise) * *below_noise;
+                    let copies = factor.max(0.0).round() as usize;
+                    kept.extend(std::iter::repeat_n(position, copies));
+                }
+                positions = kept;
+            }
+            PlacementModifier::SurfaceWaterDepthFilter {
+                max_water_depth,
+                fluids,
+            } => {
+                positions.retain(|&(x, y, z)| {
+                    let mut depth = 0;
+                    let mut yy = y;
+                    while yy < sink.max_y() && fluids.contains(&sink.get_block(x, yy, z)) {
+                        depth += 1;
+                        yy += 1;
+                    }
+                    depth <= *max_water_depth
+                });
+            }
+            PlacementModifier::FixedPlacement(fixed) => {
+                positions = fixed.clone();
+            }
         }
+        positions.truncate(MAX_FEATURE_POSITIONS_PER_CHUNK);
         if positions.is_empty() {
             break;
         }
     }
     positions
+}
+
+/// Deterministic position noise in `-1.0..=1.0` (approximation for the
+/// biome-noise-driven count modifiers, whose noise field is not available).
+fn position_noise(x: i32, z: i32) -> f32 {
+    let mut hash = (x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((z as u32).wrapping_mul(0x85EB_CA77));
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x7FEB_352D);
+    hash ^= hash >> 15;
+    hash as f32 / u32::MAX as f32 * 2.0 - 1.0
 }
 
 /// First available Y above the heightmap surface of column `(x, z)`.
@@ -3917,24 +5185,22 @@ fn run_placement(
 /// the highest matching block, i.e. the Y of the first block *above* the
 /// surface (where a feature is placed). A column without a matching block
 /// yields [`MIN_WORLD_Y`].
-///
-/// `fluids` lists the block states treated as fluids by the ocean-floor
-/// variants. Returns `None` for heightmap kinds this pipeline does not model.
-fn heightmap_y(
-    col: &ChunkColumn,
-    x: usize,
-    z: usize,
+fn heightmap_y<S: RegionWriteSink + ?Sized>(
+    sink: &S,
+    x: i32,
+    z: i32,
     kind: HeightmapKind,
     fluids: &[u16],
+    blocked: &[u16],
 ) -> Option<i32> {
     if !kind.is_supported() {
         return None;
     }
     Some(
-        (MIN_WORLD_Y..MAX_WORLD_Y)
+        (sink.min_y()..sink.max_y())
             .rev()
-            .find(|&y| kind.matches(col.get_block(x, y, z), fluids))
-            .map_or(MIN_WORLD_Y, |y| y + 1),
+            .find(|&y| kind.matches(sink.get_block(x, y, z), fluids, blocked))
+            .map_or(sink.min_y(), |y| y + 1),
     )
 }
 
@@ -3958,8 +5224,28 @@ const ORE_BLOB_RADIUS_COEFF: f32 = 0.31;
 /// the thin one-cell-per-step spread instead. Air exposure is detected
 /// against block state `0` (`minecraft:air` in the resolved registry) and
 /// spends `discard_chance_on_air_exposure`.
+/// Places one `minecraft:ore` blob into the centre chunk (test/legacy adapter).
+#[cfg(test)]
 fn place_ore_blob(
     col: &mut ChunkColumn,
+    rng: &mut Xoroshiro128PlusPlus,
+    ore: &OreFeature,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+) {
+    let mut sink = ChunkColumnSink::new(col, 0, 0);
+    place_ore_blob_sink(&mut sink, rng, ore, ox, oy, oz);
+}
+
+/// Places one `minecraft:ore` blob at world `(ox, oy, oz)` through `sink`.
+///
+/// The blob is an ellipsoid walk: the centre lerps between two random
+/// endpoints `size` times and each step fills the sphere of the
+/// size-dependent radius around the centre. `scattered_ore` keeps the thin
+/// one-cell-per-step spread instead.
+fn place_ore_blob_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
     rng: &mut Xoroshiro128PlusPlus,
     ore: &OreFeature,
     ox: i32,
@@ -3969,15 +5255,10 @@ fn place_ore_blob(
     if ore.size <= 0 || ore.targets.is_empty() {
         return;
     }
-    // Perf bound (spec §5): clamp the blob walk so a datapack `size` cannot
-    // turn one feature into an unbounded per-chunk loop. Vanilla sizes are
-    // <= 64ish; 256 leaves generous headroom.
     let size = ore.size.min(MAX_ORE_BLOB_SIZE);
     let angle = rng.next_float() * std::f32::consts::PI;
     let (sin, cos) = angle.sin_cos();
     let spread = size as f32 / 8.0;
-    // `rng` is the same deco-seeded stream that ran the placement chain for
-    // this feature (see `place_resolved_ore`), so blob offsets use Java-31.
     let start = (
         ox as f32 + sin * spread,
         oy as f32 + rng.next_int_bounded_java31(3) as f32 - 1.0,
@@ -3998,15 +5279,12 @@ fn place_ore_blob(
             * (size as f32).sqrt();
         let r = radius.ceil() as i32;
         if ore.scattered {
-            // Thin spread: one jittered cell per step along the axis.
             let bound = (2 * r + 1) as u32;
             let x = center_x.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
             let y = center_y.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
             let z = center_z.round() as i32 + rng.next_int_bounded_java31(bound) as i32 - r;
-            try_place_ore_cell(col, rng, ore, x, y, z);
+            try_place_ore_cell(sink, rng, ore, x, y, z);
         } else {
-            // Filled ellipsoid: every cell of the step sphere whose centre is
-            // within the radius.
             let (cx, cy, cz) = (
                 center_x.round() as i32,
                 center_y.round() as i32,
@@ -4019,7 +5297,7 @@ fn place_ore_blob(
                         if dist2 > radius * radius {
                             continue;
                         }
-                        try_place_ore_cell(col, rng, ore, cx + dx, cy + dy, cz + dz);
+                        try_place_ore_cell(sink, rng, ore, cx + dx, cy + dy, cz + dz);
                     }
                 }
             }
@@ -4027,39 +5305,33 @@ fn place_ore_blob(
     }
 }
 
-/// Places one ore cell when it lies in the chunk and matches a target rule.
-fn try_place_ore_cell(
-    col: &mut ChunkColumn,
+/// Places one ore cell when it matches a target rule.
+fn try_place_ore_cell<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
     rng: &mut Xoroshiro128PlusPlus,
     ore: &OreFeature,
     x: i32,
     y: i32,
     z: i32,
 ) {
-    if !(0..16).contains(&x) || !(0..16).contains(&z) || !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&y)
-    {
+    if !(sink.min_y()..sink.max_y()).contains(&y) {
         return;
     }
-    let (ux, uz) = (x as usize, z as usize);
-    let current = col.get_block(ux, y, uz);
+    let current = sink.get_block(x, y, z);
     let Some(state) = ore.target_state(current, y) else {
         return;
     };
     if ore.discard_chance_on_air_exposure > 0.0
-        && air_exposed(col, x, y, z)
+        && air_exposed(sink, x, y, z)
         && rng.next_float() < ore.discard_chance_on_air_exposure
     {
         return;
     }
-    col.set_block(ux, y, uz, state);
+    sink.set_block(x, y, z, state);
 }
 
 /// Whether any of the six neighbours of `(x, y, z)` is air.
-///
-/// Block state `0` is treated as air (the resolved registry's `minecraft:air`).
-/// Positions outside the chunk horizontally are treated as solid and positions
-/// outside the world vertically as air.
-fn air_exposed(col: &ChunkColumn, x: i32, y: i32, z: i32) -> bool {
+fn air_exposed<S: RegionWriteSink + ?Sized>(sink: &S, x: i32, y: i32, z: i32) -> bool {
     let neighbours = [
         (x + 1, y, z),
         (x - 1, y, z),
@@ -4068,15 +5340,355 @@ fn air_exposed(col: &ChunkColumn, x: i32, y: i32, z: i32) -> bool {
         (x, y, z + 1),
         (x, y, z - 1),
     ];
-    neighbours.into_iter().any(|(nx, ny, nz)| {
-        if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
-            return false;
+    neighbours
+        .into_iter()
+        .any(|(nx, ny, nz)| sink.get_block(nx, ny, nz) == 0)
+}
+
+/// Executes a resolved feature at the surviving positions.
+fn execute_feature<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    feature: &ResolvedFeature,
+    positions: &[(i32, i32, i32)],
+    depth: usize,
+) {
+    if depth > MAX_FEATURE_RECURSION {
+        return;
+    }
+    match feature {
+        ResolvedFeature::Ore(ore) => {
+            for &(x, y, z) in positions {
+                place_ore_blob_sink(sink, rng, ore, x, y, z);
+            }
         }
-        if !(MIN_WORLD_Y..MAX_FEATURE_Y).contains(&ny) {
-            return true;
+        ResolvedFeature::Tree(tree) => {
+            for &(x, y, z) in positions {
+                place_tree_sink(sink, rng, tree, x, y, z);
+            }
         }
-        col.get_block(nx as usize, ny, nz as usize) == 0
-    })
+        ResolvedFeature::SimpleBlock(provider) => {
+            for &(x, y, z) in positions {
+                if sink.get_block(x, y, z) != 0 {
+                    continue;
+                }
+                if let Some(state) = provider.get(rng) {
+                    sink.set_block(x, y, z, state);
+                }
+            }
+        }
+        ResolvedFeature::Disk(disk) => {
+            for &(x, y, z) in positions {
+                place_disk_sink(sink, rng, disk, x, y, z);
+            }
+        }
+        ResolvedFeature::Spring(spring) => {
+            for &(x, y, z) in positions {
+                place_spring_sink(sink, rng, spring, x, y, z);
+            }
+        }
+        ResolvedFeature::Lake(lake) => {
+            for &(x, y, z) in positions {
+                place_lake_sink(sink, rng, lake, x, y, z);
+            }
+        }
+        ResolvedFeature::BlockPile(provider) => {
+            for &(x, y, z) in positions {
+                place_block_pile_sink(sink, rng, provider, x, y, z);
+            }
+        }
+        ResolvedFeature::Selector(selector) => {
+            for &position in positions {
+                execute_selector(sink, rng, selector, position, depth + 1);
+            }
+        }
+    }
+}
+
+/// Chooses one selector branch and runs it from `position`.
+fn execute_selector<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    selector: &SelectorFeature,
+    position: (i32, i32, i32),
+    depth: usize,
+) {
+    if depth > MAX_FEATURE_RECURSION {
+        return;
+    }
+    match selector {
+        SelectorFeature::Weighted(options) => {
+            if let Some(entry) = pick_weighted(options, rng) {
+                execute_selector_entry(sink, rng, entry, position, depth);
+            }
+        }
+        SelectorFeature::Chance { options, default } => {
+            let mut chosen = None;
+            for entry in options {
+                if rng.next_float() < entry.weight {
+                    chosen = Some(entry);
+                    break;
+                }
+            }
+            match chosen {
+                Some(entry) => execute_selector_entry(sink, rng, entry, position, depth),
+                None => {
+                    if let Some(feature) = default {
+                        execute_feature(sink, rng, feature, &[position], depth);
+                    }
+                }
+            }
+        }
+        SelectorFeature::Uniform(options) => {
+            if !options.is_empty() {
+                let index = rng.next_int_bounded_java31(options.len() as u32) as usize;
+                execute_selector_entry(sink, rng, &options[index], position, depth);
+            }
+        }
+        SelectorFeature::Boolean { on_true, on_false } => {
+            let feature = if rng.next_int_bounded_java31(2) == 0 {
+                on_true
+            } else {
+                on_false
+            };
+            execute_feature(sink, rng, feature, &[position], depth);
+        }
+    }
+}
+
+/// Runs one selector branch's own placement from `position`, then its feature.
+fn execute_selector_entry<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    entry: &SelectorEntry,
+    position: (i32, i32, i32),
+    depth: usize,
+) {
+    let positions = run_placement_from(sink, rng, &entry.placement, vec![position]);
+    execute_feature(sink, rng, &entry.feature, &positions, depth + 1);
+}
+
+/// Picks a weighted entry using cumulative weights in list order.
+fn pick_weighted<'a>(
+    entries: &'a [SelectorEntry],
+    rng: &mut Xoroshiro128PlusPlus,
+) -> Option<&'a SelectorEntry> {
+    let total: u32 = entries
+        .iter()
+        .map(|entry| entry.weight.max(0.0) as u32)
+        .sum();
+    if total == 0 {
+        return entries.first();
+    }
+    let mut cursor = rng.next_int_bounded_java31(total);
+    for entry in entries {
+        let weight = entry.weight.max(0.0) as u32;
+        if cursor < weight {
+            return Some(entry);
+        }
+        cursor -= weight;
+    }
+    entries.last()
+}
+
+/// Plants one resolved tree through `sink`, writing the whole trunk and canopy
+/// at world coordinates (the sink decides which chunks receive them).
+fn place_tree_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    tree: &TreeFeature,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if sink.get_block(x, y - 1, z) == 0 {
+        return;
+    }
+    let Some(trunk_state) = tree.trunk.get(rng) else {
+        return;
+    };
+    let Some(foliage_state) = tree.foliage.get(rng) else {
+        return;
+    };
+    let height = tree.base_height
+        + rng.next_int_bounded_java31(tree.height_rand_a.max(0) as u32 + 1) as i32
+        + rng.next_int_bounded_java31(tree.height_rand_b.max(0) as u32 + 1) as i32;
+    let width = tree.trunk_width.clamp(1, 3);
+    // Trunk cells must be free.
+    for dy in 0..height {
+        for dx in 0..width {
+            for dz in 0..width {
+                if sink.get_block(x + dx, y + dy, z + dz) != 0 {
+                    return;
+                }
+            }
+        }
+    }
+    for dy in 0..height {
+        for dx in 0..width {
+            for dz in 0..width {
+                sink.set_block(x + dx, y + dy, z + dz, trunk_state);
+            }
+        }
+    }
+    let top = y + height - 1 + tree.foliage_offset.sample_java31(rng);
+    let radius = tree.foliage_radius.sample_java31(rng).clamp(0, 8);
+    let layers = tree.foliage_height.sample_java31(rng).clamp(0, 16);
+    for layer in 0..=layers {
+        let layer_radius = if layer == layers {
+            0
+        } else {
+            (radius - layer / 2).max(0)
+        };
+        let ly = top - layer;
+        for dx in -layer_radius..=layer_radius {
+            for dz in -layer_radius..=layer_radius {
+                if dx * dx + dz * dz > layer_radius * layer_radius + 1 {
+                    continue;
+                }
+                if sink.get_block(x + dx, ly, z + dz) == 0 {
+                    sink.set_block(x + dx, ly, z + dz, foliage_state);
+                }
+            }
+        }
+    }
+}
+
+/// Places one resolved disk through `sink`.
+fn place_disk_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    disk: &DiskFeature,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let Some(state) = disk.state.get(rng) else {
+        return;
+    };
+    let radius = disk.radius.sample_java31(rng).clamp(0, 16);
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx * dx + dz * dz > radius * radius {
+                continue;
+            }
+            for dy in -disk.half_height..=disk.half_height {
+                let (px, py, pz) = (x + dx, y + dy, z + dz);
+                if disk.target.matches_at(sink, px, py, pz) {
+                    sink.set_block(px, py, pz, state);
+                }
+            }
+        }
+    }
+}
+
+/// Places one resolved spring through `sink`.
+fn place_spring_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    spring: &SpringFeature,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if !(sink.min_y() + 1..sink.max_y() - 1).contains(&y) || sink.get_block(x, y, z) != 0 {
+        return;
+    }
+    let below = sink.get_block(x, y - 1, z);
+    let above = sink.get_block(x, y + 1, z);
+    let attached = if spring.valid_blocks.is_empty() {
+        below != 0
+    } else {
+        spring.valid_blocks.contains(&below) || spring.valid_blocks.contains(&above)
+    };
+    if !attached {
+        return;
+    }
+    let Some(fluid) = spring.state.get(rng) else {
+        return;
+    };
+    sink.set_block(x, y, z, fluid);
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if sink.get_block(x + dx, y, z + dz) == 0 {
+            sink.set_block(x + dx, y, z + dz, fluid);
+        }
+    }
+    if sink.get_block(x, y - 1, z) == 0 {
+        sink.set_block(x, y - 1, z, fluid);
+    }
+}
+
+/// Places one resolved lake through `sink` as a bounded fluid disc.
+fn place_lake_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    lake: &LakeFeature,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    let Some(fluid) = lake.fluid.get(rng) else {
+        return;
+    };
+    let Some(barrier) = lake.barrier.get(rng) else {
+        return;
+    };
+    let radius = 3 + rng.next_int_bounded_java31(3) as i32;
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx * dx + dz * dz > radius * radius {
+                continue;
+            }
+            for dy in -1..=1 {
+                let (px, py, pz) = (x + dx, y + dy, z + dz);
+                let current = sink.get_block(px, py, pz);
+                if current == 0 {
+                    continue;
+                }
+                if dy == -1 {
+                    sink.set_block(px, py, pz, barrier);
+                } else {
+                    sink.set_block(px, py, pz, fluid);
+                }
+            }
+        }
+    }
+}
+
+/// Places a small pile of `provider` states above `(x, y, z)`.
+fn place_block_pile_sink<S: RegionWriteSink + ?Sized>(
+    sink: &mut S,
+    rng: &mut Xoroshiro128PlusPlus,
+    provider: &StateProvider,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let height = rng.next_int_bounded_java31(3) as i32;
+            for dy in 0..=height {
+                let (px, py, pz) = (x + dx, y + dy, z + dz);
+                if sink.get_block(px, py, pz) == 0
+                    && let Some(state) = provider.get(rng)
+                {
+                    sink.set_block(px, py, pz, state);
+                }
+            }
+        }
+    }
+}
+
+/// Per-column mask of biomes that still need the heuristic decoration path.
+///
+/// A column is `true` only when [`VanillaFeatureSet`] has no resolved feature
+/// for its biome, so heuristics stay a fallback for unresolved biomes/kinds
+/// instead of double-decorating covered ones. The coordinator gates
+/// `decorate_chunk_named` per column (or skips it for covered biomes) with
+/// this mask once the region sink is wired in `vanilla/mod.rs`.
+#[must_use]
+pub fn heuristic_fallback_mask(biome_names: &[&str; 256], set: &VanillaFeatureSet) -> [bool; 256] {
+    std::array::from_fn(|index| !set.covers_biome(biome_names[index]))
 }
 
 #[cfg(test)]
@@ -5314,6 +6926,14 @@ mod tests {
                 ("test:iron_ore", 3),
                 ("test:deepslate_iron_ore", 4),
                 ("test:granite", 5),
+                ("test:oak_log", 100),
+                ("test:oak_leaves", 101),
+                ("test:short_grass", 102),
+                ("test:sand", 103),
+                ("test:water", 104),
+                ("test:lava", 105),
+                ("test:dirt", 106),
+                ("test:grass_block", 107),
             ];
             Self {
                 blocks: entries
@@ -5531,25 +7151,28 @@ mod tests {
             .get("minecraft:plains")
             .expect("plains feature list");
         assert_eq!(list.len(), 1);
-        let resolved = &list[0];
-        assert_eq!(resolved.feature.size, 9);
-        assert_eq!(resolved.feature.discard_chance_on_air_exposure, 0.0);
-        assert_eq!(resolved.feature.targets.len(), 2);
-        assert_eq!(resolved.feature.targets[0].state, 3);
-        assert_eq!(resolved.feature.targets[1].state, 4);
-        assert_eq!(resolved.placement.len(), 4);
+        let entry = &list[0];
+        let ResolvedFeature::Ore(resolved) = &entry.feature else {
+            panic!("expected a resolved ore, got {:?}", entry.feature);
+        };
+        assert_eq!(resolved.size, 9);
+        assert_eq!(resolved.discard_chance_on_air_exposure, 0.0);
+        assert_eq!(resolved.targets.len(), 2);
+        assert_eq!(resolved.targets[0].state, 3);
+        assert_eq!(resolved.targets[1].state, 4);
+        assert_eq!(entry.placement.len(), 4);
         assert!(matches!(
-            resolved.placement[0],
+            entry.placement[0],
             PlacementModifier::Count(IntProvider::Constant(4))
         ));
-        assert!(matches!(resolved.placement[1], PlacementModifier::InSquare));
+        assert!(matches!(entry.placement[1], PlacementModifier::InSquare));
         assert!(matches!(
-            resolved.placement[2],
+            entry.placement[2],
             PlacementModifier::HeightRange(HeightProvider::Trapezoid { .. })
         ));
-        assert!(matches!(resolved.placement[3], PlacementModifier::Biome));
+        assert!(matches!(entry.placement[3], PlacementModifier::Biome));
 
-        let stone_target = &resolved.feature.targets[0];
+        let stone_target = &resolved.targets[0];
         // Plain stone matches at any height; deepslate does not.
         assert!(stone_target.predicate.matches(1, 10));
         assert!(stone_target.predicate.matches(1, 100));
@@ -5557,7 +7180,7 @@ mod tests {
         // Height-specific blocks only match inside the height window.
         assert!(stone_target.predicate.matches(5, 10));
         assert!(!stone_target.predicate.matches(5, 100));
-        let deepslate_target = &resolved.feature.targets[1];
+        let deepslate_target = &resolved.targets[1];
         assert!(deepslate_target.predicate.matches(2, -40));
         assert!(!deepslate_target.predicate.matches(1, -40));
     }
@@ -5616,11 +7239,13 @@ mod tests {
             .get("minecraft:plains")
             .expect("plains feature list");
         assert_eq!(list.len(), 2, "scattered_ore must not be dropped");
-        let scattered = &list[1];
-        assert_eq!(scattered.feature.size, 16);
-        assert_eq!(scattered.feature.targets.len(), 1);
-        assert_eq!(scattered.feature.targets[0].state, 5);
-        assert!(scattered.feature.targets[0].predicate.matches(1, 10));
+        let ResolvedFeature::Ore(scattered) = &list[1].feature else {
+            panic!("expected scattered ore, got {:?}", list[1].feature);
+        };
+        assert_eq!(scattered.size, 16);
+        assert_eq!(scattered.targets.len(), 1);
+        assert_eq!(scattered.targets[0].state, 5);
+        assert!(scattered.targets[0].predicate.matches(1, 10));
 
         let mut col = ore_column();
         place_ore_features(3, 0, 0, &mut col, &["minecraft:plains"; 256], &set);
@@ -5800,7 +7425,10 @@ mod tests {
 
         let set = VanillaFeatureSet::resolve(&pack, &provider);
         let resolved = &set.by_biome["minecraft:plains"][0];
-        let stone_target = &resolved.feature.targets[0];
+        let ResolvedFeature::Ore(resolved) = &resolved.feature else {
+            panic!("expected ore");
+        };
+        let stone_target = &resolved.targets[0];
         assert!(stone_target.predicate.matches(1, 10));
         assert!(!stone_target.predicate.matches(2, 10));
     }
@@ -5958,43 +7586,53 @@ mod tests {
     #[test]
     fn heightmap_placement_distinguishes_world_surface_from_ocean_floor() {
         let palette = FeaturePalette::default();
-        let col = water_column();
+        let mut col = water_column();
+        let sink = ChunkColumnSink::new(&mut col, 0, 0);
         let fluids = vec![palette.water];
         let mut rng = Xoroshiro128PlusPlus::from_seed(1);
         let surface = run_placement(
-            &col,
+            &sink,
             &mut rng,
             &[PlacementModifier::Heightmap {
                 kind: HeightmapKind::WorldSurfaceWg,
                 fluids: fluids.clone(),
+                blocked: Vec::new(),
             }],
+            0,
+            0,
         );
         // The highest non-air block is the water at Y=67, so the first air is Y=68.
         assert_eq!(surface, vec![(0, 68, 0)]);
         let floor = run_placement(
-            &col,
+            &sink,
             &mut rng,
             &[PlacementModifier::Heightmap {
                 kind: HeightmapKind::OceanFloorWg,
                 fluids,
+                blocked: Vec::new(),
             }],
+            0,
+            0,
         );
         // Water is a fluid, so the ocean floor is one above the grass at Y=64.
         assert_eq!(floor, vec![(0, 65, 0)]);
         // Without fluid states both heightmaps agree.
         let floor_without_fluids = run_placement(
-            &col,
+            &sink,
             &mut rng,
             &[PlacementModifier::Heightmap {
                 kind: HeightmapKind::OceanFloorWg,
                 fluids: Vec::new(),
+                blocked: Vec::new(),
             }],
+            0,
+            0,
         );
         assert_eq!(floor_without_fluids, vec![(0, 68, 0)]);
     }
 
     #[test]
-    fn heightmap_names_parse_and_motion_blocking_is_unsupported() {
+    fn heightmap_names_parse_and_motion_blocking_uses_tagged_states() {
         for name in [
             "WORLD_SURFACE_WG",
             "OCEAN_FLOOR_WG",
@@ -6008,8 +7646,14 @@ mod tests {
         assert!(HeightmapKind::parse("SUPERFLAT").is_none());
         assert!(HeightmapKind::WorldSurfaceWg.is_supported());
         assert!(HeightmapKind::OceanFloorWg.is_supported());
-        assert!(!HeightmapKind::MotionBlocking.is_supported());
-        assert!(!HeightmapKind::MotionBlockingNoLeaves.is_supported());
+        assert!(HeightmapKind::MotionBlocking.is_supported());
+        assert!(HeightmapKind::MotionBlockingNoLeaves.is_supported());
+        // Without a resolved tag, motion blocking falls back to solid non-fluid.
+        assert!(HeightmapKind::MotionBlocking.matches(1, &[2], &[]));
+        assert!(!HeightmapKind::MotionBlocking.matches(2, &[2], &[]));
+        // With a tag set only its members count.
+        assert!(HeightmapKind::MotionBlocking.matches(7, &[], &[7]));
+        assert!(!HeightmapKind::MotionBlocking.matches(1, &[], &[7]));
     }
 
     #[test]
@@ -6036,7 +7680,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_heightmap_type_places_nothing() {
+    fn motion_blocking_heightmap_places_above_the_surface() {
         let provider = OreTestProvider::new(true);
         let mut pack = ore_pack();
         pack.placed_features
@@ -6051,17 +7695,20 @@ mod tests {
         assert!(!set.is_empty(), "the feature still resolves");
         let mut col = ore_column();
         place_ore_features(5, 0, 0, &mut col, &["minecraft:plains"; 256], &set);
+        let mut placed = 0;
         for x in 0..16usize {
             for z in 0..16usize {
                 for y in MIN_WORLD_Y..MAX_FEATURE_Y {
-                    let state = col.get_block(x, y, z);
-                    assert!(
-                        state != 3 && state != 4,
-                        "unsupported heightmap still placed ore at ({x}, {y}, {z})"
-                    );
+                    if matches!(col.get_block(x, y, z), 3 | 4) {
+                        placed += 1;
+                    }
                 }
             }
         }
+        assert!(
+            placed > 0,
+            "motion blocking heightmap resolved but placed no ore"
+        );
     }
 
     #[test]
@@ -6077,5 +7724,326 @@ mod tests {
                 "heightmap": "SUPERFLAT"
             }));
         assert!(VanillaFeatureSet::resolve(&pack, &provider).is_empty());
+    }
+
+    /// Recording [`RegionWriteSink`] used to observe writes and coordinate
+    /// spill-over in tests.
+    struct RecordingSink {
+        blocks: BTreeMap<(i32, i32, i32), u16>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                blocks: BTreeMap::new(),
+            }
+        }
+
+        /// Ground plane at Y=64 (grass) over the centre chunk and stone below,
+        /// so tree/disk/spring executors have something to attach to.
+        fn with_ground() -> Self {
+            let mut sink = Self::new();
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 0..64 {
+                        sink.blocks.insert((x, y, z), 1);
+                    }
+                    sink.blocks.insert((x, 64, z), 107);
+                }
+            }
+            sink
+        }
+
+        fn writes_outside_centre_chunk(&self) -> usize {
+            self.blocks
+                .keys()
+                .filter(|(x, _, z)| !(0..16).contains(x) || !(0..16).contains(z))
+                .count()
+        }
+    }
+
+    impl RegionWriteSink for RecordingSink {
+        fn min_y(&self) -> i32 {
+            MIN_WORLD_Y
+        }
+
+        fn max_y(&self) -> i32 {
+            MAX_FEATURE_Y
+        }
+
+        fn get_block(&self, x: i32, y: i32, z: i32) -> u16 {
+            self.blocks.get(&(x, y, z)).copied().unwrap_or(0)
+        }
+
+        fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
+            self.blocks.insert((x, y, z), state);
+        }
+    }
+
+    /// Pack with one reference each of ore, tree, weighted patch, disk, spring,
+    /// lake and a weighted selector over the tree/patch placed features.
+    fn general_pack() -> VanillaDatapack {
+        let mut pack = ore_pack();
+        pack.biomes.get_mut("plains").expect("plains").features = vec![
+            vec!["minecraft:tree_test".to_owned()],
+            vec!["minecraft:patch_test".to_owned()],
+            vec!["minecraft:disk_test".to_owned()],
+            vec!["minecraft:spring_test".to_owned()],
+            vec!["minecraft:lake_test".to_owned()],
+            vec!["minecraft:selector_test".to_owned()],
+            vec!["minecraft:ore_test_iron".to_owned()],
+        ];
+        pack.features.insert(
+            "minecraft:tree_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:tree",
+                "trunk_provider": {"id": "test:oak_log"},
+                "foliage_provider": {"id": "test:oak_leaves"},
+                "trunk_placer": {
+                    "type": "minecraft:straight_trunk_placer",
+                    "base_height": 4,
+                    "height_rand_a": 2,
+                    "height_rand_b": 0
+                },
+                "foliage_placer": {
+                    "type": "minecraft:blob_foliage_placer",
+                    "height": 3,
+                    "offset": 0,
+                    "radius": 2
+                }
+            }),
+        );
+        pack.features.insert(
+            "minecraft:patch_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:simple_block",
+                "to_place": {
+                    "type": "minecraft:weighted",
+                    "entries": [
+                        {"data": "test:short_grass", "weight": 3},
+                        {"data": "test:sand", "weight": 1}
+                    ]
+                }
+            }),
+        );
+        pack.features.insert(
+            "minecraft:disk_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:disk",
+                "half_height": 1,
+                "radius": {"type": "minecraft:uniform", "min_inclusive": 1, "max_inclusive": 3},
+                "state_provider": {"id": "test:sand"},
+                "target": {"type": "minecraft:matching_blocks", "blocks": "test:stone"}
+            }),
+        );
+        pack.features.insert(
+            "minecraft:spring_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:spring_feature",
+                "state": {"id": "test:water"},
+                "valid_blocks": ["test:stone"]
+            }),
+        );
+        pack.features.insert(
+            "minecraft:lake_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:lake",
+                "fluid": {"id": "test:water"},
+                "barrier": {"id": "test:stone"}
+            }),
+        );
+        pack.features.insert(
+            "minecraft:selector_test".to_owned(),
+            serde_json::json!({
+                "type": "minecraft:weighted_random_selector",
+                "features": [
+                    {"weight": 1, "data": "minecraft:patch_test"},
+                    {"weight": 1, "data": "minecraft:tree_test"}
+                ]
+            }),
+        );
+        let placed = |feature: &str, placement: serde_json::Value| PlacedFeatureDef {
+            feature: serde_json::json!(feature),
+            placement: placement.as_array().cloned().unwrap_or_default(),
+        };
+        pack.placed_features.insert(
+            "tree_test".to_owned(),
+            placed(
+                "minecraft:tree_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 2},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:heightmap", "heightmap": "WORLD_SURFACE_WG"}
+                ]),
+            ),
+        );
+        pack.placed_features.insert(
+            "patch_test".to_owned(),
+            placed(
+                "minecraft:patch_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 8},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:heightmap", "heightmap": "WORLD_SURFACE_WG"}
+                ]),
+            ),
+        );
+        pack.placed_features.insert(
+            "disk_test".to_owned(),
+            placed(
+                "minecraft:disk_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 1},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:heightmap", "heightmap": "OCEAN_FLOOR_WG"}
+                ]),
+            ),
+        );
+        pack.placed_features.insert(
+            "spring_test".to_owned(),
+            placed(
+                "minecraft:spring_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 1},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:height_range", "height": {
+                        "type": "minecraft:uniform",
+                        "min_inclusive": {"absolute": 0},
+                        "max_inclusive": {"absolute": 64}
+                    }}
+                ]),
+            ),
+        );
+        pack.placed_features.insert(
+            "lake_test".to_owned(),
+            placed(
+                "minecraft:lake_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 1},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:height_range", "height": {
+                        "type": "minecraft:uniform",
+                        "min_inclusive": {"absolute": 0},
+                        "max_inclusive": {"absolute": 64}
+                    }}
+                ]),
+            ),
+        );
+        pack.placed_features.insert(
+            "selector_test".to_owned(),
+            placed(
+                "minecraft:selector_test",
+                serde_json::json!([
+                    {"type": "minecraft:count", "count": 2},
+                    {"type": "minecraft:in_square"},
+                    {"type": "minecraft:heightmap", "heightmap": "WORLD_SURFACE_WG"}
+                ]),
+            ),
+        );
+        pack
+    }
+
+    #[test]
+    fn generalized_resolution_covers_more_kinds_than_the_ore_only_baseline() {
+        let provider = OreTestProvider::new(true);
+        let ore_only = VanillaFeatureSet::resolve(&ore_pack(), &provider);
+        let general = VanillaFeatureSet::resolve(&general_pack(), &provider);
+        assert_eq!(ore_only.resolved_kind_count(), 1, "baseline is ore-only");
+        assert!(
+            general.resolved_kind_count() > ore_only.resolved_kind_count(),
+            "general resolution kinds {} did not exceed ore baseline {}",
+            general.resolved_kind_count(),
+            ore_only.resolved_kind_count()
+        );
+        for kind in [
+            "ore",
+            "tree",
+            "simple_block",
+            "disk",
+            "spring",
+            "lake",
+            "selector",
+        ] {
+            assert!(general.count_kind(kind) > 0, "missing resolved kind {kind}");
+        }
+        assert!(general.accounts_for_every_reference());
+        assert_eq!(general.quarantined_len(), 0, "all synthetic refs resolve");
+    }
+
+    #[test]
+    fn generalized_feature_placement_is_reproducible_per_seed_and_chunk() {
+        let provider = OreTestProvider::new(true);
+        let set = VanillaFeatureSet::resolve(&general_pack(), &provider);
+        let names = ["minecraft:plains"; 256];
+        let mut first = RecordingSink::with_ground();
+        let mut second = RecordingSink::with_ground();
+        place_resolved_features(7, 1, -2, &names, &set, &mut first);
+        place_resolved_features(7, 1, -2, &names, &set, &mut second);
+        assert_eq!(first.blocks, second.blocks, "same seed+chunk must match");
+        assert!(
+            !first.blocks.is_empty(),
+            "the general pass placed nothing at all"
+        );
+        let mut other = RecordingSink::with_ground();
+        place_resolved_features(8, 1, -2, &names, &set, &mut other);
+        assert_ne!(first.blocks, other.blocks, "a different seed must differ");
+    }
+
+    #[test]
+    fn region_sink_receives_writes_outside_the_centre_chunk() {
+        let tree = ResolvedFeature::Tree(TreeFeature {
+            trunk: StateProvider::Simple(100),
+            foliage: StateProvider::Simple(101),
+            base_height: 6,
+            height_rand_a: 0,
+            height_rand_b: 0,
+            foliage_height: IntProvider::Constant(3),
+            foliage_offset: IntProvider::Constant(0),
+            foliage_radius: IntProvider::Constant(2),
+            trunk_width: 1,
+        });
+        let set = VanillaFeatureSet {
+            by_biome: BTreeMap::from([(
+                "minecraft:plains".to_owned(),
+                vec![ResolvedPlacedFeature {
+                    step: 9,
+                    // Trunk at x=15: the radius-2 canopy reaches x=17.
+                    placement: vec![PlacementModifier::FixedPlacement(vec![(15, 65, 8)])],
+                    feature: tree,
+                }],
+            )]),
+            quarantined_by_biome: BTreeMap::new(),
+            total_references: 1,
+        };
+        let mut sink = RecordingSink::with_ground();
+        place_resolved_features(1, 0, 0, &["minecraft:plains"; 256], &set, &mut sink);
+        assert!(
+            sink.writes_outside_centre_chunk() > 0,
+            "sink saw no cross-chunk writes: {:?}",
+            sink.blocks
+                .keys()
+                .filter(|(x, _, _)| *x >= 16)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            sink.blocks.keys().any(|&(x, _, _)| x >= 16),
+            "canopy did not spill past x=15"
+        );
+    }
+
+    #[test]
+    fn heuristic_mask_only_covers_unresolved_biomes() {
+        let set = VanillaFeatureSet {
+            by_biome: BTreeMap::from([("minecraft:plains".to_owned(), Vec::new())]),
+            quarantined_by_biome: BTreeMap::new(),
+            total_references: 0,
+        };
+        let mut names = ["minecraft:desert"; 256];
+        for name in names.iter_mut().take(10) {
+            *name = "minecraft:plains";
+        }
+        let mask = heuristic_fallback_mask(&names, &set);
+        assert!(!mask[0], "a covered biome must not run heuristics");
+        assert!(mask[10], "an unresolved biome keeps the heuristic fallback");
     }
 }
