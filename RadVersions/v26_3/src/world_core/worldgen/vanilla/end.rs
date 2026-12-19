@@ -1813,6 +1813,331 @@ mod tests {
         );
     }
 
+    // TEMP PROBE (to be refined before final)
+    #[test]
+    fn probe_end_fixture() {
+        use rad_core::registry_provider::{
+            BlockRegistryEntry, RegistryTagSet, TagDefinition, VersionMetadata,
+        };
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Mutex as StdMutex;
+        #[derive(Default)]
+        struct Inner {
+            by_name: StdHashMap<String, BlockRegistryEntry>,
+            by_state: StdHashMap<u16, String>,
+            next_state: u16,
+            biomes: StdHashMap<String, i32>,
+            biome_names: Vec<String>,
+        }
+        struct P {
+            inner: StdMutex<Inner>,
+        }
+        impl P {
+            fn entry(&self, name: &str) -> BlockRegistryEntry {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(e) = g.by_name.get(name) {
+                    return e.clone();
+                }
+                let st = g.next_state;
+                g.next_state = g.next_state.saturating_add(1).max(1);
+                // first entry gets state 0 like oracle harness; keep simple: if st==1 and by_name empty use 0 handled by init next_state=0 then max? adjust below
+                let e = BlockRegistryEntry {
+                    block_id: st,
+                    name: name.to_owned(),
+                    default_state: st,
+                    min_state: st,
+                    max_state: st,
+                };
+                g.by_name.insert(name.to_owned(), e.clone());
+                g.by_state.insert(st, name.to_owned());
+                e
+            }
+            fn name_of(&self, st: u16) -> String {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .by_state
+                    .get(&st)
+                    .cloned()
+                    .unwrap_or_else(|| format!("state:{st}"))
+            }
+        }
+        impl RegistryProvider for P {
+            fn metadata(&self) -> VersionMetadata {
+                VersionMetadata {
+                    game_version: "26.3".into(),
+                    protocol_version: 777,
+                    world_data_version: 5023,
+                    source: "probe".into(),
+                    is_synthetic_fixture: true,
+                }
+            }
+            fn block_by_name(&self, name: &str) -> Option<BlockRegistryEntry> {
+                Some(self.entry(name))
+            }
+            fn block_by_state(&self, state: u16) -> Option<BlockRegistryEntry> {
+                let g = self.inner.lock().unwrap();
+                g.by_state.get(&state).map(|n| {
+                    g.by_name.get(n).cloned().unwrap_or(BlockRegistryEntry {
+                        block_id: state,
+                        name: n.clone(),
+                        default_state: state,
+                        min_state: state,
+                        max_state: state,
+                    })
+                })
+            }
+            fn state_with_properties(&self, state: u16, _p: &[(&str, &str)]) -> Option<u16> {
+                Some(state)
+            }
+            fn item_by_name(&self, _n: &str) -> Option<i32> {
+                Some(1)
+            }
+            fn item_name_by_id(&self, _id: i32) -> Option<&str> {
+                None
+            }
+            fn entity_by_name(&self, _n: &str) -> Option<i32> {
+                Some(1)
+            }
+            fn menu_by_name(&self, _n: &str) -> Option<i32> {
+                Some(1)
+            }
+            fn biome_by_name(&self, name: &str) -> Option<i32> {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(id) = g.biomes.get(name) {
+                    return Some(*id);
+                }
+                let id = g.biome_names.len() as i32;
+                g.biomes.insert(name.to_owned(), id);
+                g.biome_names.push(name.to_owned());
+                Some(id)
+            }
+            fn biome_name_by_id(&self, id: i32) -> Option<String> {
+                let g = self.inner.lock().unwrap();
+                usize::try_from(id)
+                    .ok()
+                    .and_then(|i| g.biome_names.get(i).cloned())
+            }
+            fn biome_names(&self) -> Option<Vec<String>> {
+                Some(self.inner.lock().unwrap().biome_names.clone())
+            }
+            fn block_tags(
+                &self,
+            ) -> Result<Vec<TagDefinition>, rad_core::registry_provider::RegistryProviderError>
+            {
+                Ok(vec![])
+            }
+            fn item_tags(
+                &self,
+            ) -> Result<Vec<TagDefinition>, rad_core::registry_provider::RegistryProviderError>
+            {
+                Ok(vec![])
+            }
+            fn core_registry_tags(
+                &self,
+            ) -> Result<Vec<RegistryTagSet>, rad_core::registry_provider::RegistryProviderError>
+            {
+                Ok(vec![])
+            }
+        }
+        let provider = P {
+            inner: StdMutex::new(Inner::default()),
+        };
+        // seed air as state 0 to mirror oracle harness first-encounter? explicitly:
+        let _air = provider.entry("minecraft:air");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../versions/26.3/server-26.3.jar");
+        let world_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/oracle_golden/seed42/world");
+        // The DIM1 fixture only contains chunks the vanilla server actually
+        // generated near the End spawn; absent coords are skipped rather than
+        // treated as failures (this is a diagnostic probe, not a parity gate).
+        let read_chunk = |cx: i32, cz: i32, provider: &P| -> Option<ChunkColumn> {
+            let payload = crate::world_core::anvil::AnvilRegion::read_subdir_chunk_payload_checked(
+                &world_dir,
+                "DIM1/region",
+                cx,
+                cz,
+            )
+            .ok()
+            .flatten()?;
+            ChunkColumn::decode_storage_bytes_checked_with(&payload, provider).ok()
+        };
+        let top = |col: &ChunkColumn, provider: &P, lx: usize, lz: usize| -> (i32, String) {
+            for y in (0..128).rev() {
+                let s = col.get_block(lx, y, lz);
+                let n = provider.name_of(s);
+                if n != "minecraft:air" {
+                    return (y, n);
+                }
+            }
+            (-1, "air".into())
+        };
+        for &(cx, cz) in &[
+            (0i32, 0i32),
+            (3, 3),
+            (6, 0),
+            (6, 6),
+            (10, 10),
+            (13, 13),
+            (1, 0),
+        ] {
+            let Some(col) = read_chunk(cx, cz, &provider) else {
+                println!("FIXTURE chunk=({cx},{cz}) absent");
+                continue;
+            };
+            let mut counts: StdHashMap<String, usize> = StdHashMap::new();
+            for y in 0..128 {
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        *counts
+                            .entry(provider.name_of(col.get_block(x, y, z)))
+                            .or_default() += 1;
+                    }
+                }
+            }
+            println!("FIXTURE chunk=({cx},{cz}) counts={counts:?}");
+            for &(lx, lz) in &[(0usize, 0usize), (8, 8), (15, 15)] {
+                println!(
+                    "  top at ({},{}) = {:?}",
+                    cx * 16 + lx as i32,
+                    cz * 16 + lz as i32,
+                    top(&col, &provider, lx, lz)
+                );
+            }
+        }
+        // axis profile z=0, x=0..224 step 8, and diagonal
+        println!("AXIS z=0 fixture tops:");
+        for wx in (0..=224).step_by(8) {
+            let cx = wx / 16;
+            let Some(col) = read_chunk(cx, 0, &provider) else {
+                continue;
+            };
+            println!(
+                "  x={wx} top={:?}",
+                top(&col, &provider, (wx % 16) as usize, 0)
+            );
+        }
+        println!("AXIS x=0 fixture tops (z step8):");
+        for wz in (0..=224).step_by(8) {
+            let cz = wz / 16;
+            let Some(col) = read_chunk(0, cz, &provider) else {
+                continue;
+            };
+            println!(
+                "  z={wz} top={:?}",
+                top(&col, &provider, 0, (wz % 16) as usize)
+            );
+        }
+        // our sampler bumps beyond 128
+        let sampler = EndIslandNoise::vanilla();
+        let mut bumps = Vec::new();
+        for wx in 0..224 {
+            for wz in 0..224 {
+                let d2 = wx * wx + wz * wz;
+                if d2 > 128 * 128 {
+                    let h = sampler.height_value(wx, wz);
+                    if h > 20.0 {
+                        bumps.push((h, wx, wz));
+                    }
+                }
+            }
+        }
+        bumps.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        println!(
+            "SAMPLER bumps dist>128 h>20 count={} top20={:?}",
+            bumps.len(),
+            &bumps[..bumps.len().min(20)]
+        );
+        // fixture solid columns dist>128
+        let mut solid_far = Vec::new();
+        for cz in 0..14 {
+            for cx in 0..14 {
+                let Some(col) = read_chunk(cx, cz, &provider) else {
+                    continue;
+                };
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let wx = cx * 16 + lx as i32;
+                        let wz = cz * 16 + lz as i32;
+                        if wx * wx + wz * wz > 160 * 160 {
+                            let (ty, name) = top(&col, &provider, lx, lz);
+                            if ty >= 0 {
+                                solid_far.push((ty, wx, wz, name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        solid_far.sort_by_key(|x| -x.0);
+        println!(
+            "FIXTURE solid dist>160 count={} top20={:?}",
+            solid_far.len(),
+            &solid_far[..solid_far.len().min(20)]
+        );
+        // datapack generator attempt
+        println!("jar exists={} path={}", root.exists(), root.display());
+        let pack = VanillaDatapack::load_from_jar_or_fallback(Some(&root));
+        println!(
+            "pack end settings={} density end/islands={:?} end_outer={:?}",
+            pack.noise_settings.contains_key("end"),
+            pack.density_functions.get("minecraft:end/islands"),
+            pack.density_functions.get("minecraft:end_outer_islands")
+        );
+        match VanillaEndGenerator::from_datapack_checked(42, &pack, &provider) {
+            Ok(generator_dp) => {
+                let pal = EndBlockPalette::default();
+                for &(cx, cz) in &[(0i32, 0i32), (3, 3), (6, 6)] {
+                    let col = generator_dp.generate_chunk(cx, cz, &pal);
+                    // top non-default-air in generated ids: use pal.air=0
+                    let mut tops = Vec::new();
+                    for &(lx, lz) in &[(0usize, 0usize), (8, 8), (15, 15)] {
+                        let mut t = -1;
+                        for y in (0..128).rev() {
+                            if col.get_block(lx, y, lz) != pal.air {
+                                t = y;
+                                break;
+                            }
+                        }
+                        tops.push(t);
+                    }
+                    println!("DATAPACK(unscaled/current) chunk=({cx},{cz}) tops={tops:?}");
+                }
+                println!("AXIS z=0 datapack tops:");
+                for wx in (0..=128).step_by(16) {
+                    let col = generator_dp.generate_chunk(wx / 16, 0, &pal);
+                    let mut t = -1;
+                    for y in (0..128).rev() {
+                        if col.get_block((wx % 16) as usize, y, 0) != pal.air {
+                            t = y;
+                            break;
+                        }
+                    }
+                    println!("  x={wx} top={t}");
+                }
+            }
+            Err(e) => println!("DATAPACK gen failed: {e}"),
+        }
+        // heuristic tops
+        let heur = VanillaEndGenerator::new(42);
+        let pal = EndBlockPalette::default();
+        for wx in (0..=128).step_by(16) {
+            let col = heur.generate_chunk(wx / 16, 0, &pal);
+            let mut t = -1;
+            for y in (0..128).rev() {
+                if col.get_block((wx % 16) as usize, y, 0) != pal.air {
+                    t = y;
+                    break;
+                }
+            }
+            println!(
+                "HEURISTIC x={wx} z=0 top={t} sampler_h={}",
+                sampler.height_value(wx, 0)
+            );
+        }
+    }
+
     #[test]
     fn missing_material_rule_file_is_an_error_not_silent_fallback() {
         let provider = synthetic_26_3_test_provider();
