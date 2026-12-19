@@ -65,7 +65,7 @@ the adaptation used for the runs below is:
 
 | Constraint | Spec (R-B2) | This dev-machine adaptation |
 |---|---|---|
-| Caging | cgroup 4c/8 GiB, no swap | None available — recorded as deviation; debug build; host load not gated (runs were single-purpose, machine otherwise idle) |
+| Caging | cgroup 4c/8 GiB, no swap | `scripts/bench-run.sh` applies a `systemd-run --user --scope -p CPUQuota=400% -p MemoryMax=8G` cage on Linux when systemd-run works, and falls back to an uncaged run with a loud warning (recorded in the JSON) when it does not. On this Windows dev machine there is still no caging — recorded as deviation; host load is sampled and stamped by the runner (see *Caging, validity, and publication gate* below) |
 | World | fresh per scenario, fixed seed | Fresh temp dir per experiment; flat world, `world_seed = 42` (flat ignores seed terrain), creative, peaceful |
 | View/sim | 10/10 | `view_distance = 4`, `simulation_distance = 4` (dev-machine practicality; chunk counts scale with this) |
 | Mode | offline | `forwarding_mode = "none"`, direct loopback, offline logins |
@@ -114,9 +114,11 @@ Planned, **not implemented** (R-B5 floor and beyond): redstone clocks,
 save-flush, 101×101 pregen, weak-hardware 1c/1GiB sprint+flight (R-B7),
 flying delivery, spread-out 100/250/500, staggered join ramp 100→5000,
 behaviour-matched vanilla/Paper pairs (R-B1 adjudication needs reference
-servers), publication gate vs last-published band (R-B6), tick-exact golden
-parity gates (R-B8). None of these numbers exist yet; do not quote targets
-from external projects as if measured here (spec §7.6).
+servers), tick-exact golden parity gates (R-B8). None of these numbers
+exist yet; do not quote targets from external projects as if measured here
+(spec §7.6). (The publication gate vs last-published band, R-B6, is
+implemented — see below — but its thresholds are uncalibrated defaults and
+no published history is committed yet.)
 
 ## Results (real runs, 2026-12-15)
 
@@ -193,13 +195,77 @@ starting the server, in the same stage dir, to measure first-attempt →
 first status-ping success across server boot. Warm-server runs (as above)
 report only ping latency.
 
+## Caging, validity, and publication gate
+
+`scripts/bench-run.sh` is the reproducible entry point (it wraps
+`rad-tools bench loadbot`; `benchmarks/README.md` documents the contract):
+
+- **Caging (Linux):** probes
+  `systemd-run --user --scope -p CPUQuota=400% -p MemoryMax=8G /bin/true`
+  and runs loadbot in that scope only when the probe succeeds. Any other
+  host (Windows dev machine, container without a systemd user session)
+  falls back to an uncaged run with a loud stderr warning; the JSON records
+  `bench_run.caging` either way. There is no Windows caging equivalent in
+  this harness — Windows numbers are uncaged dev measurements.
+- **Validity:** the runner samples the 1-minute load average from
+  `/proc/loadavg` before and after the run and stamps `validity: "invalid"`
+  when load/cores exceeds 1.0 on either sample (shared CI runners can trip
+  this legitimately), `"valid"` when sampled within limits, and
+  `"unknown"` off Linux. A run whose loadbot JSON is missing is not stored.
+- **Result store:** each run is wrapped (loadbot JSON preserved, plus a
+  `bench_run` envelope with scenario, hardware baseline, validity, host
+  load, caging, git sha, loadbot exit code) and written to
+  `benchmarks/results/runs/<timestamp>-<scenario>.json`, copied to
+  `benchmarks/results/latest.json`, and appended to the bounded
+  `benchmarks/results/history.json` (newest 100 by default). Generated files
+  are never hand-edited.
+- **Gate:** `scripts/bench-gate.sh` evaluates `latest.json` against
+  `benchmarks/gate.toml` and the published history: validity, hardware
+  baseline match, allowlisted errors, headline band vs the last published
+  run, regression band vs the median of the last three (noise floor also
+  required to block), and replicate spread. It exits non-zero and prints
+  every blocking reason when publication would be refused. The
+  `loadbot-gate` job in `.github/workflows/bench.yml` runs a walk-10
+  scenario end to end and then this gate, uploading `benchmarks/results/`
+  as the `loadbot-results-<sha>` artifact.
+
+### Results history
+
+Machine-readable history lives in `benchmarks/results/` (`runs/`,
+`latest.json`, `history.json`) — see `benchmarks/README.md`. No published
+history is committed yet: the first stored run for a scenario skips the
+bands (noted by the gate), and committing a published `history.json` is
+what arms the headline/median-of-3 comparisons in CI. The numbers in the
+*Results* table above predate the store and remain hand-transcribed from
+their original per-run JSON files; future published numbers should be
+transcribed from `benchmarks/results/` envelopes, never re-typed from
+console output.
+
+### Needed loadbot flags (RadTools-owned, not yet implemented)
+
+The runner stamps scenario/baseline and validity itself, but honest
+in-JSON measurement still needs RadTools-side support, reported here
+rather than edited from this change:
+
+- `--scenario <id>` and `--hardware-baseline <name>` inside the loadbot
+  JSON (today only the runner envelope carries them).
+- `--replicates N`: run the scenario N times in-process and emit per-
+  replicate metrics + spread, instead of relying on repeated invocations.
+- Host-load and cgroup profile/throttle counters in the JSON (the runner
+  stamps load and cage settings, but not kernel throttle counters).
+- Server-side MSPT/TPS and idle RSS/CPU metrics (R-M1/R-M2/R-M7, R-B4):
+  today only the bot-observed keepalive-gap proxy and optional Linux
+  server RSS sampling exist, which is why `ceilings` in `gate.toml` are
+  disabled.
+
 ## Limitations
 
 - Windows RSS is `n/a` (see above); Linux `/proc` sampling is implemented
   but unmeasured on this host.
-- No cgroup/Core-placement caging on this dev machine (R-B2 deviation) and
-  debug-profile numbers only — release + caged reruns are required before
-  any cross-server comparison (R-B1).
+- No cgroup caging on this Windows dev machine (R-B2 deviation; the Linux
+  runner path exists but is unmeasured here) and debug-profile numbers
+  only — release + caged reruns are required before any cross-server
+  comparison (R-B1). Windows runs are stamped `validity: unknown`.
 - Keepalive-gap percentiles need ≥35 s runs (15 s keepalive interval);
   short runs legitimately report `n=0`.
 - Bots join simultaneously (storm) with no stagger option yet; staggered
@@ -210,14 +276,20 @@ report only ping latency.
   (process terminated; its stdin was redirected, so console `stop` was
   unavailable — temp world, autosave disabled, no data depended on).
 
-## Publication gate (skeleton)
+## Publication gate
 
 `benchmarks/gate.toml` holds the publication-gate configuration
-(clean-room spec B6): headline band vs the last published run,
-regression band vs the median of the last three runs on the same
-hardware, maximum repeat spread, a known-error allowlist and
-per-scenario overrides. The thresholds there are **placeholders**, not
-calibrated RadByte numbers. A run is published only when every band
-passes; otherwise nothing is published and the reasons are printed.
-Machine-readable results and the generated report (spec B7) are not
-wired yet; this document is still edited by hand.
+(clean-room spec §8.4 / B6), documented field by field in the file and in
+`benchmarks/README.md`: validity rule, headline band vs the last published
+run, regression band vs the median of the last three runs on the same
+hardware baseline, noise floors, maximum repeat spread, a known-error
+allowlist (currently empty — the debug join-storm `failed_io` failure
+stays blocking), per-scenario widenings, and disabled R-M1/R-M2 ceilings.
+`scripts/bench-gate.sh` is the evaluator; the thresholds are initial
+**uncalibrated** defaults carried from the skeleton shape, to be
+recalibrated from repeated runs on one pinned lane. A run is published
+only when every check passes; otherwise nothing is published and the
+reasons are printed. The machine-readable store (`benchmarks/results/`)
+is wired through `scripts/bench-run.sh` and CI; a *generated* human report
+(spec B7) is not implemented yet — this document is still edited by hand
+for prose numbers, transcribed from stored envelopes.

@@ -1,39 +1,113 @@
-# Benchmark publication gate (skeleton; clean-room spec B6).
+# Benchmark publication gate (clean-room spec §8.4 measurement shape + R-M1/R-M2
+# regression rules; evaluated by scripts/bench-gate.sh, run by
+# scripts/bench-run.sh). See benchmarks/README.md for the evaluation algorithm
+# and docs/BENCHMARKS.md for methodology.
 #
 # A run may be published only when it is "normal":
-#   * headline metrics inside the band vs the last published run,
-#   * regression metrics inside the band vs the median of the last three
-#     published runs on the same hardware baseline,
-#   * repeat spread below max_spread,
-#   * no un-allowlisted error.
-# Otherwise nothing is published and the reasons are printed.
+#   * validity is not INVALID (host-load rule below),
+#   * no un-allowlisted error is present,
+#   * headline metrics are inside the band vs the last published run,
+#   * regression metrics are inside the band vs the median of the last three
+#     published runs on the same hardware baseline (R-M1/R-M2 style),
+#   * replicate spread is below the cap,
+#   * the hardware baseline matches the priors it is compared against.
+# Otherwise nothing is published and bench-gate.sh prints every reason and
+# exits non-zero.
 #
-# PLACEHOLDER THRESHOLDS: the numbers below are shape only, not calibrated
-# measurements. Calibrate them from repeated runs on one machine before any
-# automatic publication (docs/BENCHMARKS.md).
+# All gated metrics are "lower is better" (times, RSS). Improvements never
+# block. A metric blocks only when BOTH conditions hold: the relative change
+# exceeds its percent band AND the absolute delta exceeds the noise floor for
+# that metric. A metric absent from a run (e.g. RSS "n/a" off Linux) is
+# skipped with a note, never treated as zero.
+#
+# Metric names (loadbot `rad-tools.loadbot/v1` JSON paths; see
+# benchmarks/README.md):
+#   join_p95 / join_p50   join.latency.{p95_ms,p50_ms}
+#   keepalive_gap_p95     bot_observed_keepalive_gaps.interval.p95_ms
+#                         (MSPT *proxy*, NOT server MSPT; the skeleton's
+#                         `mspt_p95` name is kept only as a gate alias)
+#   rss_per_player        server_rss.last_bytes / bots.connected
+#   measure_start         measure_start.elapsed_ms (only when attempted+ok)
 
 schema_version = 1
 
+[validity]
+# Host-load validity, enforced by the runner and re-checked by the gate.
+# On Linux the runner samples /proc/loadavg 1-minute load before and after
+# the run; if load / cores exceeds this on either sample the run is stamped
+# INVALID and the gate blocks it. Off Linux there is no equivalent sample in
+# this harness: the run is stamped UNKNOWN (warned, not blocked here).
+max_load_per_core = 1.0
+# true: gate blocks INVALID runs. UNKNOWN runs still pass this check.
+require_valid = true
+
 [bands]
-# Relative change vs the last published run, percent, positive = slower.
-headline = { mspt_p95 = 10.0, join_p95 = 15.0, rss_per_player = 10.0 }
-# Relative change vs the median of the last three published runs.
-regression = { mspt_p95 = 5.0, join_p95 = 8.0, rss_per_player = 5.0 }
-# Maximum spread across repeated runs of the same scenario, percent.
-max_spread = { mspt_p95 = 5.0, join_p95 = 8.0, rss_per_player = 5.0 }
+# Relative change, percent, positive = slower. Headline = vs last published
+# run of the same scenario+baseline. Regression = vs median of last 3.
+# These are initial, uncalibrated defaults (carried from the skeleton shape);
+# recalibrate from repeated runs on one pinned lane before trusting them.
+headline = { join_p95 = 15.0, join_p50 = 15.0, keepalive_gap_p95 = 10.0, rss_per_player = 10.0, measure_start = 20.0 }
+regression = { join_p95 = 8.0, join_p50 = 8.0, keepalive_gap_p95 = 5.0, rss_per_player = 5.0, measure_start = 10.0 }
+# Maximum spread across replicates of the same scenario, percent of the
+# replicate median: (max - min) / median * 100. Source order: explicit
+# `bench_run.replicates` metrics in the run if present, else the last up-to-3
+# published runs of the same scenario (current run excluded: headline and
+# regression already judge it; spread judges baseline repeatability, so a
+# noisy-but-flat baseline cannot hide behind the noise floor).
+max_spread = { join_p95 = 8.0, join_p50 = 8.0, keepalive_gap_p95 = 5.0, rss_per_player = 5.0, measure_start = 15.0 }
+
+[noise_floors]
+# Absolute delta (same unit as the metric) that must ALSO be exceeded before
+# a percent band can block. Times are ms, rss_per_player is bytes.
+join_p95 = 20.0
+join_p50 = 10.0
+keepalive_gap_p95 = 250.0
+rss_per_player = 1048576.0
+measure_start = 50.0
 
 [hardware]
 # Comparisons across hardware baselines are refused, never approximated.
+# A baseline is the runner's --hardware-baseline stamp (e.g. "ci-ubuntu-latest",
+# a pinned dev lane name). Only a known mismatch blocks; a missing stamp warns.
 require_same_baseline = true
 
-[allowed_errors]
-# Known errors do not block publication, but each entry needs a reason and a
-# revisit trigger. Example:
+[replicates]
+# Spread is evaluated only with at least this many samples (explicit
+# replicates or prior runs including current); below it, spread is skipped.
+min_samples_for_spread = 2
+
+[ceilings]
+# R-M1/R-M2 absolute ceilings. DISABLED until a dedicated idle-RSS / cold+warm
+# start scenario produces these metrics honestly: today's loadbot RSS is
+# server-observed only when --server-pid is passed (Linux), and its
+# measure-start against a running server is a warm ping, not cold start.
+# When enabled, a present metric above its ceiling blocks publication.
+enabled = false
+server_rss_bytes = 134217728
+measure_start_ms = 2000.0
+
+# Known errors that do not block publication. Each entry needs a pattern
+# (case-insensitive substring matched against error strings collected from
+# the run: outcome, bots.outcomes_by_kind non-zero kinds, measure_start.error,
+# bench_run.errors), a reason, and a revisit trigger. An optional `scenario`
+# field scopes the entry to one scenario id (exact, or "<prefix>-*"), e.g. a
+# known error combination that is tolerated only for the debug join storm.
+# The list is intentionally empty today: the 2026-12-15 debug join-storm
+# `failed_io` failures stay blocking until a release-profile run exists.
+# Example shape:
 # [[allowed_errors.entry]]
-# pattern = "join storm: failed_io on debug build"
+# pattern = "failed_io"
+# scenario = "join-storm-100"
 # reason = "debug build on shared dev machine; re-measure in release"
 # revisit = "when the release-profile join storm run exists"
 
 [scenario_overrides]
-# Per-scenario band overrides, keyed by scenario id from docs/BENCHMARKS.md.
-# "join-storm-100" = { headline_mspt_p95 = 20.0 }
+# Per-scenario widenings, keyed by scenario id (runner --scenario stamp;
+# default "<mode>-<bots>"). Keys are exact, or a "<prefix>-*" wildcard.
+# Field shape: headline_<metric>_pct, regression_<metric>_pct,
+# max_spread_<metric>_pct, noise_floor_<metric>. Unlisted fields inherit
+# [bands]/[noise_floors]. Join storm is far noisier than the soak scenarios
+# (see docs/BENCHMARKS.md 2026-12-15 storm runs), hence the wider bands.
+"join-storm-100" = { headline_join_p95_pct = 40.0, regression_join_p95_pct = 25.0, max_spread_join_p95_pct = 40.0, noise_floor_join_p95 = 100.0 }
+"walk-10" = { headline_keepalive_gap_p95_pct = 15.0, regression_keepalive_gap_p95_pct = 10.0 }
+"idle-10" = { headline_measure_start_pct = 30.0, regression_measure_start_pct = 15.0 }

@@ -1,0 +1,2 @@
+# Placeholder so benchmarks/results/runs/ exists in a fresh checkout.
+# bench-run.sh writes timestamped run envelopes here; never edit by hand.
