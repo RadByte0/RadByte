@@ -2530,6 +2530,10 @@ impl WorldSim {
 }
 
 #[cfg(test)]
+#[path = "tests.rs"]
+mod ported_sim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
