@@ -2,20 +2,42 @@
 //!
 //! This module parses and models the datapack JSON (carver configuration,
 //! value providers and the carving mask), the candidate RNG chain that
-//! decides cave start positions ([`CarverRng`]), and the statistical worm
-//! mask ([`statistical_worm_mask`]) the generator may apply.
+//! decides cave and canyon start positions ([`CarverRng`]), and two mask
+//! builders built on the same worm walks:
 //!
-//! Default-on decision (Wave 20 §2.3/§3): the statistical pass stays
-//! **off by default** ([`STATISTICAL_CARVERS_ENABLED_BY_DEFAULT`]). It
-//! walks worms from an 9x9-chunk neighbourhood (81 start-chunk draws x
+//! * [`vanilla_carver_mask_with_budget`] (Wave 22 follow-up) — the
+//!   designated successor path. Starts for **both** carver types come from
+//!   [`CarverRng::vanilla_candidate`] (configuration-driven probability
+//!   gate, `count` provider and [`HeightProvider`] Y draws, per source
+//!   chunk), propagated from a bounded source-chunk neighbourhood
+//!   ([`sourced_carver_starts`]) so worms crossing chunk borders stamp
+//!   every chunk they reach, identically from any generation order.
+//! * [`statistical_worm_mask`] — the earlier gated placeholder, kept
+//!   unchanged (pinned hashes in the tests). It is identical to the
+//!   vanilla-style builder for a lone cave carver; its canyon starts use
+//!   a private stream instead of [`CarverRng`].
+//!
+//! Default-on decision: **both stay off by default**
+//! ([`STATISTICAL_CARVERS_ENABLED_BY_DEFAULT`],
+//! [`VANILLA_STYLE_CARVERS_ENABLED_BY_DEFAULT`]). The full budget walks
+//! worms from a 9x9-chunk neighbourhood (81 start-chunk draws x
 //! [`WORM_STEPS`] ellipsoid stamps per system) and the caller then scans
 //! the full 16x384x16 mask, which does not fit the 2.5 ms/chunk budget
-//! alongside density evaluation. The phase-order slot already exists in
-//! `vanilla/mod.rs` (base terrain -> aquifers -> carvers -> features ->
-//! structures, gated by `with_statistical_carvers`); flipping that default
-//! is a coordinator one-liner to make once a release bench proves the
-//! cost, ideally after the bounded-step variant
-//! ([`statistical_worm_mask_with_steps`]) is measured.
+//! alongside density evaluation; [`CarverBudget::BOUNDED`] (25 sources x
+//! 48 steps) is the measured-cost candidate, with its worst case given
+//! by [`worst_case_ellipsoids`]/[`worst_case_cells_set`]. The phase-order
+//! slot already exists in `vanilla/mod.rs` (base terrain -> aquifers ->
+//! carvers -> features -> structures, gated by
+//! `with_statistical_carvers`); flipping that default **and** switching
+//! the call site to [`vanilla_carver_mask_with_budget`] is a coordinator
+//! change in `mod.rs`, not in this file.
+//!
+//! Honesty limits (unchanged from Wave 20): the seed chain is still a
+//! *candidate* (0/168 traced fixtures matched), worm walks are a
+//! statistical model of the vanilla tunnel algorithm rather than a
+//! transcription of it, and the bounded source radius clips systems
+//! that start beyond it and wander in. Bit-exact vanilla carving still
+//! needs the `carver_golden` fixture of spec §8.2/W7.
 //!
 //! The JSON shapes mirror the 26.3 vanilla datapack under
 //! `data/minecraft/worldgen/carver/` and the public Minecraft Wiki
@@ -192,6 +214,27 @@ impl FloatProvider {
         }
     }
 
+    /// Least value this provider can sample.
+    #[must_use]
+    pub fn minimum(&self) -> f32 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Uniform { min_inclusive, .. } => min_inclusive,
+            Self::Trapezoid { min, .. } => min,
+        }
+    }
+
+    /// Greatest value this provider can sample (the exclusive bound for
+    /// `uniform`, used as a supremum in worst-case budgets).
+    #[must_use]
+    pub fn maximum(&self) -> f32 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Uniform { max_exclusive, .. } => max_exclusive,
+            Self::Trapezoid { max, .. } => max,
+        }
+    }
+
     /// Samples a value from `rng`, always inside the provider's bounds.
     pub fn sample(&self, rng: &mut Xoroshiro128PlusPlus) -> f32 {
         self.sample_with(rng)
@@ -282,6 +325,26 @@ impl IntProvider {
             other => Err(format!(
                 "int provider must be a number or an object, got '{other}'"
             )),
+        }
+    }
+
+    /// Least value this provider can sample.
+    #[must_use]
+    pub fn minimum(&self) -> i32 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Uniform { min_inclusive, .. }
+            | Self::VeryBiasedToBottom { min_inclusive, .. } => min_inclusive,
+        }
+    }
+
+    /// Greatest value this provider can sample.
+    #[must_use]
+    pub fn maximum(&self) -> i32 {
+        match *self {
+            Self::Constant(value) => value,
+            Self::Uniform { max_inclusive, .. }
+            | Self::VeryBiasedToBottom { max_inclusive, .. } => max_inclusive,
         }
     }
 
@@ -665,6 +728,17 @@ impl CarvingMask {
         self.words[index / 64] |= 1 << (index % 64);
     }
 
+    /// Clears the bit at the local position `(x, y, z)` (mask filters such
+    /// as top-material and aquifer-barrier protection).
+    ///
+    /// # Panics
+    ///
+    /// Panics when a coordinate is out of the `16 x 384 x 16` column.
+    pub fn clear(&mut self, x: usize, y: usize, z: usize) {
+        let index = Self::index(x, y, z);
+        self.words[index / 64] &= !(1 << (index % 64));
+    }
+
     /// Returns whether the local position `(x, y, z)` is set.
     ///
     /// # Panics
@@ -674,6 +748,13 @@ impl CarvingMask {
     pub fn get(&self, x: usize, y: usize, z: usize) -> bool {
         let index = Self::index(x, y, z);
         self.words[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    /// Bitwise union with `other` (combining split cave/canyon masks).
+    pub fn union_with(&mut self, other: &Self) {
+        for (word, other_word) in self.words.iter_mut().zip(other.words.iter()) {
+            *word |= *other_word;
+        }
     }
 
     /// Number of set positions.
@@ -837,9 +918,10 @@ pub enum CarverSeedChain {
 /// 4. For every count, draw `x = nextInt(16)`, `y` from the [`HeightProvider`]
 ///    and `z = nextInt(16)` in [`StartDrawOrder`].
 ///
-/// Only `minecraft:cave` carvers are modelled. Canyons have no `count` field
-/// and their start logic is outside the stage-2 tracer, so [`Self::starts`]
-/// returns nothing for them.
+/// Both `minecraft:cave` and `minecraft:canyon` carvers are modelled.
+/// Canyons have no `count` field, so their attempt is a single
+/// probability gate followed by one start draw ([`GatePlacement`] does
+/// not apply to them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CarverRng {
     world_seed: i64,
@@ -857,6 +939,21 @@ impl CarverRng {
             world_seed,
             ..Self::default()
         }
+    }
+
+    /// The vanilla-candidate chain used by [`vanilla_carver_mask_with_budget`]:
+    /// the best current hypothesis ([`CarverSeedChain::SeedChunkStride4Rows`],
+    /// [`StartDrawOrder::Xyz`], [`GatePlacement::BeforeCount`]). Still
+    /// *unconfirmed* against vanilla (0/168 traced fixtures matched), so
+    /// starts have the right distributions at candidate positions — this
+    /// constructor only names the designated default, it does not claim
+    /// bit-exactness.
+    #[must_use]
+    pub fn vanilla_candidate(world_seed: i64) -> Self {
+        Self::new(world_seed)
+            .with_chain(CarverSeedChain::SeedChunkStride4Rows)
+            .with_draw_order(StartDrawOrder::Xyz)
+            .with_gate(GatePlacement::BeforeCount)
     }
 
     /// Replaces the seed-derivation chain.
@@ -911,7 +1008,10 @@ impl CarverRng {
         }
     }
 
-    /// Predicted cave starts of chunk `(chunk_x, chunk_z)`.
+    /// Predicted starts of chunk `(chunk_x, chunk_z)` for one configured
+    /// carver: `count` provider starts for a cave ([`GatePlacement`]
+    /// applied), or at most one start for a canyon (single probability
+    /// gate, no `count` field in the vanilla schema).
     ///
     /// `min_y` and `height` are the world column bounds the [`HeightProvider`]
     /// resolves its anchors against (`-64` and `384` for the Overworld).
@@ -924,9 +1024,6 @@ impl CarverRng {
         min_y: i32,
         height: i32,
     ) -> Vec<CarverStart> {
-        let ConfiguredCarver::Cave(cave) = carver else {
-            return Vec::new();
-        };
         let mut starts = Vec::new();
         match self.chain {
             CarverSeedChain::SeedChunkStride4Rows
@@ -949,7 +1046,7 @@ impl CarverRng {
                         columns_first,
                         chunk_x,
                         chunk_z,
-                        cave,
+                        carver,
                         min_y,
                         height,
                         &mut starts,
@@ -962,7 +1059,7 @@ impl CarverRng {
                         let chunk_seed = next_legacy_long(&mut region_rng);
                         let mut rng = LegacyRandom::from_seed(chunk_seed);
                         let mut chunk_starts = Vec::new();
-                        self.attempt(&mut rng, cx, cz, cave, min_y, height, &mut chunk_starts);
+                        self.attempt(&mut rng, cx, cz, carver, min_y, height, &mut chunk_starts);
                         if cx == chunk_x && cz == chunk_z {
                             starts = chunk_starts;
                         }
@@ -976,7 +1073,7 @@ impl CarverRng {
                         columns_first,
                         chunk_x,
                         chunk_z,
-                        cave,
+                        carver,
                         min_y,
                         height,
                         &mut starts,
@@ -985,14 +1082,30 @@ impl CarverRng {
             }
             CarverSeedChain::PerChunkLargeFeature | CarverSeedChain::PerChunkXorPosition => {
                 let mut rng = LegacyRandom::from_seed(self.chunk_seed(chunk_x, chunk_z));
-                self.attempt(&mut rng, chunk_x, chunk_z, cave, min_y, height, &mut starts);
+                self.attempt(
+                    &mut rng,
+                    chunk_x,
+                    chunk_z,
+                    carver,
+                    min_y,
+                    height,
+                    &mut starts,
+                );
             }
             CarverSeedChain::XoroshiroPositional => {
                 let mut factory =
                     Xoroshiro128PlusPlus::from_seed(self.world_seed.wrapping_add(self.carver_salt))
                         .fork_positional_factory();
                 let mut rng = factory.fork_positional(chunk_x, 0, chunk_z);
-                self.attempt(&mut rng, chunk_x, chunk_z, cave, min_y, height, &mut starts);
+                self.attempt(
+                    &mut rng,
+                    chunk_x,
+                    chunk_z,
+                    carver,
+                    min_y,
+                    height,
+                    &mut starts,
+                );
             }
         }
         starts
@@ -1009,7 +1122,7 @@ impl CarverRng {
         columns_first: bool,
         target_x: i32,
         target_z: i32,
-        cave: &CaveCarverConfig,
+        carver: &ConfiguredCarver,
         min_y: i32,
         height: i32,
         out: &mut Vec<CarverStart>,
@@ -1017,7 +1130,7 @@ impl CarverRng {
         for index in 0..SEED_REGION_CHUNKS * SEED_REGION_CHUNKS {
             let (cx, cz) = region_chunk(region_x, region_z, index, columns_first);
             let mut chunk_starts = Vec::new();
-            self.attempt(rng, cx, cz, cave, min_y, height, &mut chunk_starts);
+            self.attempt(rng, cx, cz, carver, min_y, height, &mut chunk_starts);
             if cx == target_x && cz == target_z {
                 *out = chunk_starts;
             }
@@ -1031,34 +1144,49 @@ impl CarverRng {
         rng: &mut D,
         chunk_x: i32,
         chunk_z: i32,
-        cave: &CaveCarverConfig,
+        carver: &ConfiguredCarver,
         min_y: i32,
         height: i32,
         out: &mut Vec<CarverStart>,
     ) {
-        match self.gate {
-            GatePlacement::BeforeCount => {
-                if rng.next_float() < cave.probability {
+        match carver {
+            ConfiguredCarver::Cave(cave) => match self.gate {
+                GatePlacement::BeforeCount => {
+                    if rng.next_float() < cave.probability {
+                        let count = cave.count.sample_with(rng);
+                        for _ in 0..count {
+                            out.push(
+                                self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height),
+                            );
+                        }
+                    }
+                }
+                GatePlacement::PerStart => {
                     let count = cave.count.sample_with(rng);
                     for _ in 0..count {
-                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
+                        if rng.next_float() < cave.probability {
+                            out.push(
+                                self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height),
+                            );
+                        }
                     }
                 }
-            }
-            GatePlacement::PerStart => {
-                let count = cave.count.sample_with(rng);
-                for _ in 0..count {
+                GatePlacement::AfterCount => {
+                    let count = cave.count.sample_with(rng);
                     if rng.next_float() < cave.probability {
-                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
+                        for _ in 0..count {
+                            out.push(
+                                self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height),
+                            );
+                        }
                     }
                 }
-            }
-            GatePlacement::AfterCount => {
-                let count = cave.count.sample_with(rng);
-                if rng.next_float() < cave.probability {
-                    for _ in 0..count {
-                        out.push(self.draw_start(rng, chunk_x, chunk_z, &cave.y, min_y, height));
-                    }
+            },
+            // Canyons have no `count` field: one probability gate, then at
+            // most one start. GatePlacement therefore does not apply.
+            ConfiguredCarver::Canyon(canyon) => {
+                if rng.next_float() < canyon.probability {
+                    out.push(self.draw_start(rng, chunk_x, chunk_z, &canyon.y, min_y, height));
                 }
             }
         }
@@ -1269,6 +1397,519 @@ pub fn statistical_worm_mask_counted(
     (mask, counters)
 }
 
+/// Whether the vanilla-style carver pass should run by default.
+///
+/// `false` for the same reason as [`STATISTICAL_CARVERS_ENABLED_BY_DEFAULT`]:
+/// cost is bounded and counted ([`worst_case_ellipsoids`]) but not yet
+/// bench-proven inside the 2.5 ms/chunk budget, and the start chain is a
+/// candidate rather than confirmed. This records the intended successor
+/// of the statistical pass; the coordinator flips the generator flag in
+/// `vanilla/mod.rs` and points it at [`vanilla_carver_mask_with_budget`]
+/// (ideally [`CarverBudget::BOUNDED`]) once a release bench passes.
+pub const VANILLA_STYLE_CARVERS_ENABLED_BY_DEFAULT: bool = false;
+
+/// Largest source-chunk radius (in chunks) a [`CarverBudget`] may request.
+///
+/// The full statistical neighbourhood ([`WORM_NEIGHBOR_RADIUS`], 9x9 = 81
+/// source chunks) is the cap: larger radii would multiply the worst case
+/// quadratically for worms that statistically almost never reach.
+pub const MAX_VANILLA_SOURCE_RADIUS: i32 = WORM_NEIGHBOR_RADIUS;
+
+/// Bounded work budget for [`vanilla_carver_mask_with_budget`].
+///
+/// `worm_steps` caps each cave worm's walk (clamped to `1..=WORM_STEPS`,
+/// exactly like [`statistical_worm_mask_with_steps`]); canyon walks use
+/// the same budget scaled by `CANYON_STEPS_PER_WORM_STEP` (2).
+/// `source_radius_chunks` is the Chebyshev radius, in chunks, of source
+/// chunks whose starts are propagated into the target (clamped to
+/// `0..=MAX_VANILLA_SOURCE_RADIUS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarverBudget {
+    /// Cave walk length per system.
+    pub worm_steps: u32,
+    /// Source-chunk neighbourhood radius around the target chunk.
+    pub source_radius_chunks: i32,
+}
+
+impl CarverBudget {
+    /// Full-quality budget: identical parameters to [`statistical_worm_mask`]
+    /// (160 steps, 9x9 source neighbourhood). For a lone cave carver the
+    /// resulting mask is bit-identical to the statistical one.
+    pub const FULL: Self = Self {
+        worm_steps: WORM_STEPS,
+        source_radius_chunks: WORM_NEIGHBOR_RADIUS,
+    };
+
+    /// Bounded budget proposed as the default-on candidate: 48 steps from
+    /// a 5x5 source neighbourhood (25 sources). Worst-case ellipsoid
+    /// stamps drop ~13x versus [`Self::FULL`] (see [`worst_case_ellipsoids`])
+    /// at the cost of shorter, more localised systems.
+    pub const BOUNDED: Self = Self {
+        worm_steps: 48,
+        source_radius_chunks: 2,
+    };
+
+    /// Clamps the budget into the supported ranges. Builders and the
+    /// worst-case functions all sanitise first, so a bound computed for a
+    /// budget always covers the mask built with that same budget.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            worm_steps: self.worm_steps.clamp(1, WORM_STEPS),
+            source_radius_chunks: self
+                .source_radius_chunks
+                .clamp(0, MAX_VANILLA_SOURCE_RADIUS),
+        }
+    }
+}
+
+impl Default for CarverBudget {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+/// One start together with the chunk that sourced it — the unit vanilla
+/// propagates across chunk borders: a system is seeded by its *source*
+/// chunk, so recomputing it while generating any chunk it reaches stamps
+/// identical world cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcedCarverStart {
+    /// The start position (world coordinates).
+    pub start: CarverStart,
+    /// Chunk the start was drawn for.
+    pub source_chunk_x: i32,
+    /// Chunk the start was drawn for.
+    pub source_chunk_z: i32,
+    /// Index of the carver in the caller's carver list.
+    pub carver_index: usize,
+    /// Index of this start within its source chunk's starts for that carver.
+    pub system_index: usize,
+}
+
+/// Source-chunk offsets `(dcx, dcz)` in deterministic order (`dcx` outer,
+/// `dcz` inner, each `-radius..=radius`; negative radius means none).
+///
+/// # Reach note
+///
+/// A cave walk advances ~1 block/step with a wandering heading, so its
+/// *typical* displacement after `s` steps is far below `s` blocks; the
+/// radius is therefore a statistical reach, not a worst-case tangent
+/// bound (worst case `worm_steps` blocks, `3 * worm_steps` for canyons at
+/// the clamped distance factor). Systems starting beyond the radius that
+/// wander into the target are missed — an accepted approximation of
+/// vanilla's mask propagation, recorded here rather than hidden.
+#[must_use]
+pub fn source_chunk_offsets(radius: i32) -> Vec<(i32, i32)> {
+    let mut offsets = Vec::new();
+    for dcx in -radius..=radius {
+        for dcz in -radius..=radius {
+            offsets.push((dcx, dcz));
+        }
+    }
+    offsets
+}
+
+/// All configuration-driven starts from the `(2*radius+1)²` source chunks
+/// around `(target_x, target_z)`, with provenance, in
+/// [`source_chunk_offsets`] order (then carver order, then system order).
+/// Deterministic for a given model/carver list: generation order cannot
+/// change the result.
+#[must_use]
+pub fn sourced_carver_starts(
+    model: &CarverRng,
+    target_x: i32,
+    target_z: i32,
+    radius: i32,
+    carvers: &[ConfiguredCarver],
+    min_y: i32,
+    height: i32,
+) -> Vec<SourcedCarverStart> {
+    let mut sourced = Vec::new();
+    for (dcx, dcz) in source_chunk_offsets(radius) {
+        let (ncx, ncz) = (target_x + dcx, target_z + dcz);
+        for (carver_index, carver) in carvers.iter().enumerate() {
+            for (system_index, start) in model
+                .starts(ncx, ncz, carver, min_y, height)
+                .iter()
+                .enumerate()
+            {
+                sourced.push(SourcedCarverStart {
+                    start: *start,
+                    source_chunk_x: ncx,
+                    source_chunk_z: ncz,
+                    carver_index,
+                    system_index,
+                });
+            }
+        }
+    }
+    sourced
+}
+
+/// Builds the carving mask of one chunk on the vanilla-style path with
+/// [`CarverBudget::FULL`]. See [`vanilla_carver_mask_with_budget`].
+#[must_use]
+pub fn vanilla_carver_mask(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+) -> CarvingMask {
+    vanilla_carver_mask_with_budget(world_seed, chunk_x, chunk_z, carvers, CarverBudget::FULL)
+}
+
+/// [`vanilla_carver_mask`] plus deterministic work counters.
+#[must_use]
+pub fn vanilla_carver_mask_counted(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+) -> (CarvingMask, CarverWorkCounters) {
+    vanilla_carver_mask_counted_with_budget(
+        world_seed,
+        chunk_x,
+        chunk_z,
+        carvers,
+        CarverBudget::FULL,
+    )
+}
+
+/// Builds the carving mask of one chunk on the vanilla-style path under
+/// `budget`: starts for every configured carver (cave and canyon alike)
+/// are drawn by [`CarverRng::vanilla_candidate`] from each source chunk
+/// in the budget's neighbourhood, then walked in world coordinates and
+/// stamped into the target chunk. Cross-border systems therefore appear
+/// consistently in every chunk they reach, from any generation order.
+#[must_use]
+pub fn vanilla_carver_mask_with_budget(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+    budget: CarverBudget,
+) -> CarvingMask {
+    vanilla_carver_mask_counted_with_budget(world_seed, chunk_x, chunk_z, carvers, budget).0
+}
+
+/// [`vanilla_carver_mask_with_budget`] plus deterministic work counters
+/// (ellipsoids stamped, cells set — see [`CarverWorkCounters`]).
+#[must_use]
+pub fn vanilla_carver_mask_counted_with_budget(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+    budget: CarverBudget,
+) -> (CarvingMask, CarverWorkCounters) {
+    let (cave_mask, canyon_mask, counters) = vanilla_carver_masks_split_counted_with_budget(
+        world_seed, chunk_x, chunk_z, carvers, budget,
+    );
+    let mut mask = cave_mask;
+    mask.union_with(&canyon_mask);
+    (mask, counters)
+}
+
+/// Split variant of [`vanilla_carver_mask_counted_with_budget`]: returns
+/// the cave mask and the canyon mask separately (plus combined counters).
+///
+/// The split exists for mask filters with per-kind semantics in the
+/// caller — chiefly top-material protection ([`protect_top_material`]),
+/// which must seal cave systems below the surface layer but must not lid
+/// a canyon trench. A caller that needs no such filter uses the combined
+/// builders above.
+#[must_use]
+pub fn vanilla_carver_masks_split_counted_with_budget(
+    world_seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+    carvers: &[ConfiguredCarver],
+    budget: CarverBudget,
+) -> (CarvingMask, CarvingMask, CarverWorkCounters) {
+    let budget = budget.sanitized();
+    let mut cave_mask = CarvingMask::new();
+    let mut canyon_mask = CarvingMask::new();
+    let mut counters = CarverWorkCounters::default();
+    let model = CarverRng::vanilla_candidate(world_seed);
+    for sourced in sourced_carver_starts(
+        &model,
+        chunk_x,
+        chunk_z,
+        budget.source_radius_chunks,
+        carvers,
+        -64,
+        384,
+    ) {
+        let Some(carver) = carvers.get(sourced.carver_index) else {
+            continue;
+        };
+        let seed = worm_system_seed(
+            world_seed,
+            sourced.source_chunk_x,
+            sourced.source_chunk_z,
+            sourced.carver_index as i64,
+            sourced.system_index as i64,
+        );
+        let mut rng = Xoroshiro128PlusPlus::from_seed(seed);
+        match carver {
+            ConfiguredCarver::Cave(cave) => carve_worm_system(
+                &mut cave_mask,
+                chunk_x,
+                chunk_z,
+                cave,
+                &sourced.start,
+                &mut rng,
+                budget.worm_steps,
+                &mut counters,
+            ),
+            ConfiguredCarver::Canyon(canyon) => carve_canyon_system(
+                &mut canyon_mask,
+                chunk_x,
+                chunk_z,
+                canyon,
+                &sourced.start,
+                &mut rng,
+                budget.worm_steps,
+                &mut counters,
+            ),
+        }
+    }
+    (cave_mask, canyon_mask, counters)
+}
+
+/// Upper bound on ellipsoid stamps for `budget` over `carvers`: every
+/// source chunk contributes its provider-maximum system count (cave) or
+/// one system (canyon, probability gate assumed passed), each cave system
+/// stamps `steps + steps/ROOM_INTERVAL` ellipsoids (tunnel + rooms) and
+/// each canyon `2 * steps`. Sanitises `budget` first, so the bound covers
+/// exactly the budgeted builders.
+#[must_use]
+pub fn worst_case_ellipsoids(carvers: &[ConfiguredCarver], budget: CarverBudget) -> u64 {
+    let budget = budget.sanitized();
+    let sources = source_count(budget.source_radius_chunks);
+    let steps = u64::from(budget.worm_steps);
+    let rooms = steps / u64::from(ROOM_INTERVAL.max(1));
+    let per_source = carvers.iter().fold(0u64, |sum, carver| {
+        let systems = match carver {
+            ConfiguredCarver::Cave(cave) => u64::try_from(cave.count.maximum().max(0)).unwrap_or(0),
+            ConfiguredCarver::Canyon(_) => 1,
+        };
+        let per_system = match carver {
+            ConfiguredCarver::Cave(_) => steps.saturating_add(rooms),
+            ConfiguredCarver::Canyon(_) => {
+                steps.saturating_mul(u64::from(CANYON_STEPS_PER_WORM_STEP))
+            }
+        };
+        sum.saturating_add(systems.saturating_mul(per_system))
+    });
+    sources.saturating_mul(per_source)
+}
+
+/// Upper bound on mask cells set (the `cells_set` counter may count the
+/// same cell from several stamps, so this bounds *sets*, not unique
+/// cells) for `budget` over `carvers`, using provider-maximum radii
+/// mirrored from the walk clamps in `carve_worm_system` /
+/// `carve_canyon_system`. Sanitises `budget` first.
+#[must_use]
+pub fn worst_case_cells_set(carvers: &[ConfiguredCarver], budget: CarverBudget) -> u64 {
+    let budget = budget.sanitized();
+    let sources = source_count(budget.source_radius_chunks);
+    let steps = u64::from(budget.worm_steps);
+    let rooms = steps / u64::from(ROOM_INTERVAL.max(1));
+    let per_source = carvers.iter().fold(0u64, |sum, carver| {
+        let (systems, per_system_cells) = match carver {
+            ConfiguredCarver::Cave(cave) => {
+                let (tunnel, room) = cave_stamp_cell_bounds(cave);
+                (
+                    u64::try_from(cave.count.maximum().max(0)).unwrap_or(0),
+                    steps
+                        .saturating_mul(tunnel)
+                        .saturating_add(rooms.saturating_mul(room)),
+                )
+            }
+            ConfiguredCarver::Canyon(canyon) => (
+                1,
+                steps
+                    .saturating_mul(u64::from(CANYON_STEPS_PER_WORM_STEP))
+                    .saturating_mul(canyon_stamp_cell_bound(canyon)),
+            ),
+        };
+        sum.saturating_add(systems.saturating_mul(per_system_cells))
+    });
+    sources.saturating_mul(per_source)
+}
+
+/// Number of source chunks in a sanitised radius-`r` neighbourhood.
+fn source_count(radius: i32) -> u64 {
+    let side = u64::try_from(2 * radius.max(0) + 1).unwrap_or(0);
+    side.saturating_mul(side)
+}
+
+/// Cells in the axis-aligned bounding box of one ellipsoid stamp
+/// (`(2*ceil(r_h)+1)^2 * (2*ceil(r_v)+1)`), an upper bound on cells one
+/// stamp sets.
+fn ellipsoid_bbox_cells(rh: f32, rv: f32) -> u64 {
+    let rx = u64::try_from(rh.abs().ceil() as i64).unwrap_or(0);
+    let ry = u64::try_from(rv.abs().ceil() as i64).unwrap_or(0);
+    (2 * rx + 1)
+        .saturating_mul(2 * rx + 1)
+        .saturating_mul(2 * ry + 1)
+}
+
+/// (tunnel, room) bounding-box cell bounds for one cave system, mirroring
+/// the radius computation and clamps of `carve_worm_system` at provider
+/// maxima (including the `1 + 0.30` growth factor and room widening).
+fn cave_stamp_cell_bounds(cave: &CaveCarverConfig) -> (u64, u64) {
+    let thickness_scale = (0.6 + 0.2 * cave.thickness.maximum()).clamp(0.5, 1.8);
+    let grow = 1.3;
+    let rh =
+        cave.horizontal_radius_multiplier.maximum() * WORM_BASE_RADIUS * thickness_scale * grow;
+    let start_multiplier = cave
+        .start_vertical_radius_multiplier
+        .map_or(1.0, |provider| provider.maximum().clamp(0.5, 8.0));
+    let rv = cave.vertical_radius_multiplier.maximum()
+        * WORM_BASE_RADIUS
+        * thickness_scale
+        * grow
+        * start_multiplier;
+    let room_h = (rh * 2.4).max(2.0);
+    let room_v = (rv * cave.room_vertical_radius_multiplier.maximum().max(0.1) * 2.4).max(1.2);
+    (
+        ellipsoid_bbox_cells(rh, rv),
+        ellipsoid_bbox_cells(room_h, room_v),
+    )
+}
+
+/// Bounding-box cell bound for one canyon slice, mirroring the clamps of
+/// `carve_canyon_system` at provider maxima.
+fn canyon_stamp_cell_bound(canyon: &CanyonCarverConfig) -> u64 {
+    let horizontal = (1.2 * canyon.shape.horizontal_radius_factor.maximum()).clamp(0.6, 4.0)
+        * (0.7 + 0.15 * canyon.shape.thickness.maximum()).clamp(0.5, 1.6);
+    let vertical =
+        (canyon.shape.y_scale * canyon.shape.vertical_radius_default_factor).clamp(2.0, 10.0);
+    ellipsoid_bbox_cells(horizontal, vertical)
+}
+
+/// How many blocks below (and including) a column's surface block are
+/// protected from carving: the top-material layer.
+pub const TOP_PROTECTION_BLOCKS: i32 = 7;
+
+/// What applying a carver mask should do to one carved cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarveCellAction {
+    /// Replace the cell with air.
+    Carve,
+    /// Leave the cell's current block untouched (bedrock/fluid, aquifer
+    /// barrier stone, or restored top material).
+    Preserve,
+    /// Fill the cell with lava (aquifer lava, or above the carver's
+    /// resolved `lava_level`).
+    FillLava,
+}
+
+/// Resolves one mask cell against everything the caller knows that the
+/// mask cannot: the current block (`protected_material` — bedrock and
+/// fluids, which vanilla carvers never replace), the column's surface Y
+/// (top-material protection, [`TOP_PROTECTION_BLOCKS`]), the aquifer
+/// decision at the cell ([`super::aquifer::AquiferFluid`]) and the
+/// carver's resolved `lava_level`.
+///
+/// Precedence: preserve (protected material, aquifer `Solid` barrier, or
+/// inside the top layer) > aquifer lava / above-lava-level fill > carve.
+/// An aquifer `Water` cell is carved (an air pocket inside the flooded
+/// cell, matching carvers running after aquifers); `Air`/`None` carve
+/// subject to the lava fill. The caller in `vanilla/mod.rs` supplies
+/// `protected_material` from its palette and, for the aquifer, a
+/// `substance()` decision — see the module docs for the wiring point.
+#[must_use]
+pub fn resolve_carved_cell(
+    world_y: i32,
+    surface_y: Option<i32>,
+    aquifer: Option<super::aquifer::AquiferFluid>,
+    lava_level: Option<i32>,
+    protected_material: bool,
+) -> CarveCellAction {
+    use super::aquifer::AquiferFluid;
+    let in_top_layer = surface_y
+        .is_some_and(|surface| world_y <= surface && world_y > surface - TOP_PROTECTION_BLOCKS);
+    if protected_material || aquifer == Some(AquiferFluid::Solid) || in_top_layer {
+        return CarveCellAction::Preserve;
+    }
+    if aquifer == Some(AquiferFluid::Lava) {
+        return CarveCellAction::FillLava;
+    }
+    if aquifer == Some(AquiferFluid::Water) {
+        return CarveCellAction::Carve;
+    }
+    if lava_level.is_some_and(|level| world_y > level) {
+        return CarveCellAction::FillLava;
+    }
+    CarveCellAction::Carve
+}
+
+/// Clears every mask bit inside the top-material layer of its column:
+/// for each local column, the [`TOP_PROTECTION_BLOCKS`] blocks ending at
+/// `surface_ys[lx * 16 + lz]` (the same layout `vanilla/mod.rs` builds)
+/// are un-carved, so applying the mask afterwards restores/keeps the
+/// original surface blocks. Apply this to a *cave* mask (see
+/// [`vanilla_carver_masks_split_counted_with_budget`]); canyon cells
+/// above the surface layer are unaffected because only the top layer of
+/// each column is cleared, and a canyon caller that wants the trench
+/// open to the sky simply does not call this on the canyon mask.
+pub fn protect_top_material(mask: &mut CarvingMask, min_y: i32, surface_ys: &[i32]) {
+    for lx in 0..CARVING_MASK_WIDTH {
+        for lz in 0..CARVING_MASK_WIDTH {
+            let Some(&surface_y) = surface_ys.get(lx * CARVING_MASK_WIDTH + lz) else {
+                continue;
+            };
+            for world_y in (surface_y + 1 - TOP_PROTECTION_BLOCKS)..=surface_y {
+                let mask_y = world_y - min_y;
+                if (0..CARVING_MASK_HEIGHT as i32).contains(&mask_y) {
+                    mask.clear(lx, mask_y as usize, lz);
+                }
+            }
+        }
+    }
+}
+
+/// Clears every mask bit where `query` decides the aquifer barrier is
+/// stone ([`super::aquifer::AquiferFluid::Solid`]), keeping the barrier
+/// wall between two fluid bodies intact under the carve. `query` is
+/// called in deterministic `(lx, lz, my)` order with world coordinates;
+/// the caller supplies the density `Aquifer::substance` needs (the
+/// aquifer API itself takes `(x, y, z, density)` — at mask-apply time in
+/// `vanilla/mod.rs` that density must be re-sampled or captured during
+/// terrain fill; see the module docs).
+pub fn protect_aquifer_barrier<F>(
+    mask: &mut CarvingMask,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: i32,
+    mut query: F,
+) where
+    F: FnMut(i32, i32, i32) -> super::aquifer::AquiferFluid,
+{
+    for lx in 0..CARVING_MASK_WIDTH {
+        for lz in 0..CARVING_MASK_WIDTH {
+            for mask_y in 0..CARVING_MASK_HEIGHT {
+                if !mask.get(lx, mask_y, lz) {
+                    continue;
+                }
+                let world_y = min_y + mask_y as i32;
+                let fluid = query(
+                    chunk_x * CARVING_MASK_WIDTH as i32 + lx as i32,
+                    world_y,
+                    chunk_z * CARVING_MASK_WIDTH as i32 + lz as i32,
+                );
+                if fluid == super::aquifer::AquiferFluid::Solid {
+                    mask.clear(lx, mask_y, lz);
+                }
+            }
+        }
+    }
+}
+
 /// Walk-length ratio between canyon and cave worms at the same budget.
 const CANYON_STEPS_PER_WORM_STEP: u32 = 2;
 
@@ -1453,6 +2094,20 @@ fn stamp_ellipsoid(
 ) -> u64 {
     let (rx, ry, rz) = (rh.ceil() as i32, rv.ceil() as i32, rh.ceil() as i32);
     let (icx, icy, icz) = (cx.round() as i32, cy.round() as i32, cz.round() as i32);
+    // Cheap reject: an ellipsoid whose bounding box is disjoint from the
+    // target chunk sets nothing there (neighbouring worms spend most steps
+    // outside any one chunk). Mask- and counter-identical to the full scan.
+    let (min_wx, min_wz) = (chunk_x * 16, chunk_z * 16);
+    let min_wy = crate::world_core::anvil::MIN_WORLD_Y;
+    if icx + rx < min_wx
+        || icx - rx > min_wx + CARVING_MASK_WIDTH as i32 - 1
+        || icz + rz < min_wz
+        || icz - rz > min_wz + CARVING_MASK_WIDTH as i32 - 1
+        || icy + ry < min_wy
+        || icy - ry > min_wy + CARVING_MASK_HEIGHT as i32 - 1
+    {
+        return 0;
+    }
     // Vertical cutoff: only cells at or above centre + floor * r_v are carved.
     let cutoff_y = cy + floor_level * rv;
     let mut set = 0u64;
@@ -2023,23 +2678,36 @@ mod tests {
             assert!(rng.starts(0, 0, &never, -64, 384).is_empty());
             assert_eq!(rng.starts(0, 0, &always, -64, 384).len(), 3);
         }
-        // Canyons are outside the stage-2 start model.
-        let canyon = ConfiguredCarver::Canyon(CanyonCarverConfig {
-            probability: 1.0,
-            y,
-            lava_level: None,
-            shape: CanyonShapeConfig {
-                distance_factor: FloatProvider::Constant(1.0),
-                horizontal_radius_factor: FloatProvider::Constant(1.0),
-                thickness: FloatProvider::Constant(1.0),
-                vertical_radius_center_factor: 0.0,
-                vertical_radius_default_factor: 1.0,
-                width_smoothness: 3,
-                y_scale: 3.0,
-            },
-            vertical_rotation: None,
-        });
-        assert!(CarverRng::new(7).starts(0, 0, &canyon, -64, 384).is_empty());
+        // Canyons: one probability gate, at most one start, no count draw.
+        let canyon = |probability: f32| {
+            ConfiguredCarver::Canyon(CanyonCarverConfig {
+                probability,
+                y,
+                lava_level: None,
+                shape: CanyonShapeConfig {
+                    distance_factor: FloatProvider::Constant(1.0),
+                    horizontal_radius_factor: FloatProvider::Constant(1.0),
+                    thickness: FloatProvider::Constant(1.0),
+                    vertical_radius_center_factor: 0.0,
+                    vertical_radius_default_factor: 1.0,
+                    width_smoothness: 3,
+                    y_scale: 3.0,
+                },
+                vertical_rotation: None,
+            })
+        };
+        for gate in [
+            GatePlacement::BeforeCount,
+            GatePlacement::PerStart,
+            GatePlacement::AfterCount,
+        ] {
+            let rng = CarverRng::new(7).with_gate(gate);
+            assert!(rng.starts(0, 0, &canyon(0.0), -64, 384).is_empty());
+            let starts = rng.starts(0, 0, &canyon(1.0), -64, 384);
+            assert_eq!(starts.len(), 1, "{gate:?}");
+            assert_eq!(starts[0].y, 64);
+            assert_eq!(starts, rng.starts(0, 0, &canyon(1.0), -64, 384));
+        }
     }
 
     /// FNV-1a over the mask words plus the popcount: a stable fixture hash
@@ -2177,6 +2845,316 @@ mod tests {
         assert!(
             carve(&large_rooms) > carve(&small_rooms),
             "room multiplier must widen cheese rooms"
+        );
+    }
+
+    #[test]
+    fn vanilla_candidate_starts_are_deterministic_with_provenance() {
+        let cave = fixture_cave();
+        let canyon = fixture_canyon();
+        let carvers = [cave.clone(), canyon.clone()];
+        let model = CarverRng::vanilla_candidate(5);
+        // Radius 0 reproduces the plain per-chunk starts for both types.
+        let own = sourced_carver_starts(&model, 1, 1, 0, &carvers[1..], -64, 384);
+        assert_eq!(
+            own.iter().map(|s| s.start).collect::<Vec<_>>(),
+            model.starts(1, 1, &carvers[1], -64, 384)
+        );
+        // Full neighbourhood: deterministic, provenance matches the chunk
+        // each start was drawn inside, and every source chunk contributes.
+        let first = sourced_carver_starts(&model, 1, 1, 2, &carvers, -64, 384);
+        let second = sourced_carver_starts(&model, 1, 1, 2, &carvers, -64, 384);
+        assert_eq!(first, second, "sourced starts must be deterministic");
+        assert!(!first.is_empty());
+        for sourced in &first {
+            assert!(
+                (sourced.source_chunk_x * 16..sourced.source_chunk_x * 16 + 16)
+                    .contains(&sourced.start.x),
+                "start x {} outside its source chunk {}",
+                sourced.start.x,
+                sourced.source_chunk_x
+            );
+            assert!(
+                (sourced.source_chunk_z * 16..sourced.source_chunk_z * 16 + 16)
+                    .contains(&sourced.start.z),
+                "start z {} outside its source chunk {}",
+                sourced.start.z,
+                sourced.source_chunk_z
+            );
+            assert!(
+                (sourced.source_chunk_x - 1).abs() <= 2 && (sourced.source_chunk_z - 1).abs() <= 2,
+                "source ({}, {}) outside radius 2 of (1, 1)",
+                sourced.source_chunk_x,
+                sourced.source_chunk_z
+            );
+        }
+        assert_eq!(source_chunk_offsets(2).len(), 25);
+        assert!(source_chunk_offsets(-1).is_empty());
+    }
+
+    #[test]
+    fn vanilla_mask_matches_statistical_for_lone_cave_and_hashes_deterministically() {
+        let cave = fixture_cave();
+        let vanilla = vanilla_carver_mask_counted(5, 1, 1, std::slice::from_ref(&cave));
+        let vanilla_again = vanilla_carver_mask_counted(5, 1, 1, std::slice::from_ref(&cave));
+        assert_eq!(
+            vanilla, vanilla_again,
+            "same-seed vanilla mask hash equality"
+        );
+        assert_eq!(
+            mask_hash(&vanilla.0),
+            CAVE_MASK_FIXTURE_HASH,
+            "lone-cave vanilla mask must equal the pinned statistical mask"
+        );
+        assert_eq!(
+            vanilla.0,
+            statistical_worm_mask(5, 1, 1, std::slice::from_ref(&cave))
+        );
+        // Canyon starts now come from CarverRng, so the vanilla canyon mask
+        // is deterministic but need not equal the statistical pinned hash.
+        let canyon = fixture_canyon();
+        let first = vanilla_carver_mask(5, 1, 1, std::slice::from_ref(&canyon));
+        let second = vanilla_carver_mask(5, 1, 1, std::slice::from_ref(&canyon));
+        assert_eq!(first, second, "vanilla canyon mask must be deterministic");
+    }
+
+    #[test]
+    fn vanilla_split_masks_separate_cave_and_canyon_systems() {
+        let (cave_mask, canyon_mask, _) = vanilla_carver_masks_split_counted_with_budget(
+            5,
+            1,
+            1,
+            std::slice::from_ref(&fixture_cave()),
+            CarverBudget::FULL,
+        );
+        assert!(cave_mask.count() > 0);
+        assert_eq!(canyon_mask.count(), 0, "no canyon carver configured");
+        let (cave_mask, canyon_mask, _) = vanilla_carver_masks_split_counted_with_budget(
+            5,
+            1,
+            1,
+            std::slice::from_ref(&fixture_canyon()),
+            CarverBudget::FULL,
+        );
+        assert_eq!(cave_mask.count(), 0, "no cave carver configured");
+        let _ = canyon_mask;
+        // Combined builder is exactly the union of the split masks.
+        let carvers = [fixture_cave(), fixture_canyon()];
+        let (cave_mask, canyon_mask, _) = vanilla_carver_masks_split_counted_with_budget(
+            5,
+            1,
+            1,
+            &carvers,
+            CarverBudget::BOUNDED,
+        );
+        let mut union = cave_mask;
+        union.union_with(&canyon_mask);
+        assert_eq!(
+            union,
+            vanilla_carver_mask_with_budget(5, 1, 1, &carvers, CarverBudget::BOUNDED)
+        );
+    }
+
+    #[test]
+    fn cross_border_worm_stamps_identical_border_row_in_both_chunks() {
+        // Dense cave carver (gate always passes, 4 systems per source
+        // chunk) so border crossings are plentiful at a fixed seed.
+        let carver = ConfiguredCarver::Cave(test_cave(
+            1.0,
+            IntProvider::Constant(4),
+            HeightProvider::Constant(VerticalAnchor::Absolute(80)),
+        ));
+        let carvers = std::slice::from_ref(&carver);
+        // Search a small deterministic seed/pair space for an east-west or
+        // north-south border row carved on BOTH sides of the same world
+        // border at the same (y, lateral) line — a worm stamped in world
+        // coordinates, not clipped per chunk.
+        let mut found = false;
+        'outer: for seed in 0..8_i64 {
+            let budget = CarverBudget::FULL;
+            let west = vanilla_carver_mask_with_budget(seed, 0, 0, carvers, budget);
+            let east = vanilla_carver_mask_with_budget(seed, 1, 0, carvers, budget);
+            for my in 0..CARVING_MASK_HEIGHT {
+                for lz in 0..CARVING_MASK_WIDTH {
+                    if west.get(15, my, lz) && east.get(0, my, lz) {
+                        found = true;
+                        break 'outer;
+                    }
+                }
+            }
+            let north = vanilla_carver_mask_with_budget(seed, 0, 0, carvers, budget);
+            let south = vanilla_carver_mask_with_budget(seed, 0, 1, carvers, budget);
+            for my in 0..CARVING_MASK_HEIGHT {
+                for lx in 0..CARVING_MASK_WIDTH {
+                    if north.get(lx, my, 15) && south.get(lx, my, 0) {
+                        found = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        assert!(found, "no cross-border worm row found in the probed space");
+        // The same pair of chunk masks is reproduced exactly on rebuild
+        // (generation-order independence for the shared world cells).
+        let first = vanilla_carver_mask(3, 0, 0, carvers);
+        let second = vanilla_carver_mask(3, 0, 0, carvers);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn vanilla_budget_counters_stay_within_worst_case_bounds() {
+        let carvers = [fixture_cave(), fixture_canyon()];
+        for budget in [CarverBudget::FULL, CarverBudget::BOUNDED] {
+            let (mask, counters) =
+                vanilla_carver_mask_counted_with_budget(5, 1, 1, &carvers, budget);
+            assert!(
+                counters.ellipsoids <= worst_case_ellipsoids(&carvers, budget),
+                "{budget:?}: ellipsoids {} exceeds worst case {}",
+                counters.ellipsoids,
+                worst_case_ellipsoids(&carvers, budget)
+            );
+            assert!(
+                counters.cells_set <= worst_case_cells_set(&carvers, budget),
+                "{budget:?}: cells_set {} exceeds worst case {}",
+                counters.cells_set,
+                worst_case_cells_set(&carvers, budget)
+            );
+            assert!(counters.cells_set >= mask.count() as u64);
+        }
+        // Bounded budget does strictly less work than the full budget and
+        // sanitising an out-of-range budget clamps it to the full bounds.
+        let (_, bounded) =
+            vanilla_carver_mask_counted_with_budget(5, 1, 1, &carvers, CarverBudget::BOUNDED);
+        let (_, full) =
+            vanilla_carver_mask_counted_with_budget(5, 1, 1, &carvers, CarverBudget::FULL);
+        assert!(
+            bounded.ellipsoids < full.ellipsoids,
+            "bounded {} must stamp fewer ellipsoids than full {}",
+            bounded.ellipsoids,
+            full.ellipsoids
+        );
+        let absurd = CarverBudget {
+            worm_steps: u32::MAX,
+            source_radius_chunks: 99,
+        };
+        assert_eq!(absurd.sanitized(), CarverBudget::FULL);
+        assert_eq!(
+            worst_case_ellipsoids(&carvers, absurd),
+            worst_case_ellipsoids(&carvers, CarverBudget::FULL)
+        );
+        assert_eq!(
+            worst_case_cells_set(&carvers, absurd),
+            worst_case_cells_set(&carvers, CarverBudget::FULL)
+        );
+    }
+
+    #[test]
+    fn top_material_protection_clears_only_the_top_layer() {
+        let mut mask = CarvingMask::new();
+        // Surface at world y=100 in every column; carve y=93..=105.
+        for world_y in 93..=105_i32 {
+            mask.set(3, (world_y + 64) as usize, 4);
+            mask.set(3, (world_y + 64) as usize, 5);
+        }
+        let mut surface_ys = [100_i32; 256];
+        surface_ys[3 * 16 + 5] = 90;
+        protect_top_material(&mut mask, -64, &surface_ys);
+        // Column z=4 (surface 100): top 7 = y 94..=100 cleared, y=93 and
+        // everything above the surface untouched.
+        for world_y in 94..=100_i32 {
+            assert!(
+                !mask.get(3, (world_y + 64) as usize, 4),
+                "top-layer y={world_y} must be protected"
+            );
+        }
+        assert!(mask.get(3, (93 + 64) as usize, 4), "below the layer carves");
+        assert!(
+            mask.get(3, (101 + 64) as usize, 4),
+            "above surface unaffected"
+        );
+        // Column z=5 (surface 90): its top layer is y 84..=90, so a carved
+        // y=90 cell clears while the carved 93..=105 cells stay.
+        mask.set(3, (90 + 64) as usize, 5);
+        protect_top_material(&mut mask, -64, &surface_ys);
+        assert!(mask.get(3, (100 + 64) as usize, 5));
+        assert!(
+            !mask.get(3, (90 + 64) as usize, 5),
+            "y=90 is the surface block of column z=5 and must be protected"
+        );
+    }
+
+    #[test]
+    fn aquifer_barrier_protection_clears_only_solid_cells() {
+        use super::super::aquifer::AquiferFluid;
+        let mut mask = CarvingMask::new();
+        mask.set(1, 128, 2);
+        mask.set(2, 128, 2);
+        mask.set(3, 128, 2);
+        protect_aquifer_barrier(&mut mask, 0, 0, -64, |x, y, z| {
+            assert_eq!((y, z), (64, 2));
+            if x == 2 {
+                AquiferFluid::Solid
+            } else if x == 3 {
+                AquiferFluid::Water
+            } else {
+                AquiferFluid::Air
+            }
+        });
+        assert!(mask.get(1, 128, 2), "dry cell still carved");
+        assert!(!mask.get(2, 128, 2), "barrier solid cell preserved");
+        assert!(mask.get(3, 128, 2), "water cell still carved");
+    }
+
+    #[test]
+    fn resolve_carved_cell_precedence_is_preserve_then_lava_then_carve() {
+        use super::super::aquifer::AquiferFluid;
+        // Protected material and aquifer barrier always preserve.
+        assert_eq!(
+            resolve_carved_cell(0, None, None, None, true),
+            CarveCellAction::Preserve
+        );
+        assert_eq!(
+            resolve_carved_cell(0, None, Some(AquiferFluid::Solid), Some(-54), false),
+            CarveCellAction::Preserve
+        );
+        // Top layer preserves surface material (y in surface-6..=surface).
+        assert_eq!(
+            resolve_carved_cell(100, Some(100), None, None, false),
+            CarveCellAction::Preserve
+        );
+        assert_eq!(
+            resolve_carved_cell(94, Some(100), None, None, false),
+            CarveCellAction::Preserve
+        );
+        assert_eq!(
+            resolve_carved_cell(93, Some(100), None, None, false),
+            CarveCellAction::Carve
+        );
+        assert_eq!(
+            resolve_carved_cell(101, Some(100), None, None, false),
+            CarveCellAction::Carve
+        );
+        // Aquifer lava fills; aquifer water carves; above the resolved
+        // lava level fills with lava, at/below it carves.
+        assert_eq!(
+            resolve_carved_cell(0, None, Some(AquiferFluid::Lava), None, false),
+            CarveCellAction::FillLava
+        );
+        assert_eq!(
+            resolve_carved_cell(0, None, Some(AquiferFluid::Water), Some(-54), false),
+            CarveCellAction::Carve
+        );
+        assert_eq!(
+            resolve_carved_cell(-53, None, None, Some(-54), false),
+            CarveCellAction::FillLava
+        );
+        assert_eq!(
+            resolve_carved_cell(-54, None, None, Some(-54), false),
+            CarveCellAction::Carve
+        );
+        assert_eq!(
+            resolve_carved_cell(0, None, Some(AquiferFluid::Air), None, false),
+            CarveCellAction::Carve
         );
     }
 }
