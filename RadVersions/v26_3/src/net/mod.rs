@@ -776,6 +776,16 @@ impl ServerState {
             },
         ));
         let (play_dispatch, play_inputs) = tokio::sync::mpsc::channel(1024);
+        // Spawn finder: only for persisted worlds and only when the loaded
+        // metadata has no explicit spawn (zero default) -- an in-memory test
+        // world must not generate chunks just by being constructed.
+        let backing_world_dir = world_dir.is_some();
+        let mut world = WorldState::new_with_registries(world_dir, Arc::clone(&registries))
+            .with_generator(generator)
+            .with_worldgen_guests(worldgen_guests);
+        if backing_world_dir {
+            world.resolve_spawn_point(&mut level_meta);
+        }
         Self {
             play_dispatch,
             play_inputs: std::sync::Mutex::new(Some(play_inputs)),
@@ -795,11 +805,7 @@ impl ServerState {
             portal_state: RwLock::new(FxHashMap::default()),
             loaded_extra_chunks: RwLock::new(loaded_extra_chunks),
             live_inventories: RwLock::new(FxHashMap::default()),
-            world: RwLock::new(
-                WorldState::new_with_registries(world_dir, Arc::clone(&registries))
-                    .with_generator(generator)
-                    .with_worldgen_guests(worldgen_guests),
-            ),
+            world: RwLock::new(world),
             containers: RwLock::new(containers),
             access: RwLock::new(access),
             level_meta: RwLock::new(level_meta),

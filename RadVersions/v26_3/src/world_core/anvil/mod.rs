@@ -21,6 +21,9 @@ use rad_core::types::{Encode, VarInt};
 
 use crate::world_core::worldgen::DimensionId;
 use crate::world_core::worldgen::OVERWORLD_SECTIONS;
+use crate::world_core::worldgen::vanilla::structures::{
+    self as structure_data, PersistedStructureStart, TemplateEntitySpawn,
+};
 
 /// Minimum world Y coordinate in standard Overworld.
 pub const MIN_WORLD_Y: i32 = -64;
@@ -271,6 +274,22 @@ pub struct ChunkColumn {
     pub vanilla_light: Option<Box<VanillaChunkLight>>,
     /// Biome IDs per section (`4x4x4` cells each), parallel to `sections`.
     pub biomes: Vec<SectionBiomes>,
+    /// Persisted structure starts anchored in this chunk, decoded from /
+    /// exported to the vanilla `structures.starts` compound.
+    ///
+    /// Only the vanilla Anvil NBT path carries these; the compact `RAD1`
+    /// sidecar format remains block-only.
+    pub structure_starts: Vec<PersistedStructureStart>,
+    /// Persisted structure references for this chunk (`structures.References`,
+    /// structure id -> start chunk positions). Same storage-path caveat as
+    /// [`Self::structure_starts`].
+    pub structure_references: std::collections::BTreeMap<String, Vec<(i32, i32)>>,
+    /// Entities produced during generation (template spawns), exported to the
+    /// chunk root's `Entities` list. Modern vanilla stores entities in a
+    /// separate `entities/*.mca` region; this carrier keeps them with the
+    /// column so the generation result and the save path can hand them off,
+    /// and the root list is the shape both eras understand.
+    pub entities: Vec<TemplateEntitySpawn>,
     /// Whether this chunk has unsaved modifications.
     pub dirty: bool,
     /// Monotonic mutation revision for race-free async saves.
@@ -627,6 +646,9 @@ impl ChunkColumn {
             block_ticks: Vec::new(),
             vanilla_light: None,
             biomes,
+            structure_starts: Vec::new(),
+            structure_references: std::collections::BTreeMap::new(),
+            entities: Vec::new(),
             dirty: false,
             revision: 0,
         })
@@ -646,6 +668,9 @@ impl ChunkColumn {
             block_ticks: Vec::new(),
             vanilla_light: None,
             biomes: vec![SectionBiomes::default(); OVERWORLD_SECTIONS],
+            structure_starts: Vec::new(),
+            structure_references: std::collections::BTreeMap::new(),
+            entities: Vec::new(),
             dirty: false,
             revision: 0,
         }
@@ -661,6 +686,9 @@ impl ChunkColumn {
             block_ticks: Vec::new(),
             vanilla_light: None,
             biomes,
+            structure_starts: Vec::new(),
+            structure_references: std::collections::BTreeMap::new(),
+            entities: Vec::new(),
             dirty: false,
             revision: 0,
         }
@@ -1502,6 +1530,9 @@ impl ChunkColumn {
             block_ticks: Vec::new(),
             vanilla_light: None,
             biomes,
+            structure_starts: Vec::new(),
+            structure_references: std::collections::BTreeMap::new(),
+            entities: Vec::new(),
             dirty: false,
             revision: 0,
         })
@@ -1576,6 +1607,21 @@ impl ChunkColumn {
                 .collect(),
             _ => Vec::new(),
         };
+        // Structure starts/references and generation entities ride on the
+        // column so a save can write them back. Bounded and tolerant: a
+        // foreign `structures` shape yields empty vectors instead of an
+        // import error (only the block sections are load-critical).
+        let structures_tag = match root.get("structures") {
+            Some(NbtTag::Compound(map)) => Some(map),
+            _ => None,
+        };
+        let structure_starts = structure_data::structure_starts_from_nbt(
+            structures_tag.and_then(|map| map.get("starts")),
+        );
+        let structure_references = structure_data::structure_references_from_nbt(
+            structures_tag.and_then(|map| map.get("References")),
+        );
+        let entities = structure_data::template_entities_from_nbt(root.get("Entities"));
 
         let mut section_biomes = Vec::new();
         let mut unmapped_properties: Vec<String> = Vec::new();
@@ -1783,6 +1829,9 @@ impl ChunkColumn {
                 block_ticks,
                 vanilla_light,
                 biomes,
+                structure_starts,
+                structure_references,
+                entities,
                 dirty: false,
                 revision: 0,
             },
@@ -2068,6 +2117,51 @@ impl ChunkColumn {
             );
         } else if template_raw_nbt.is_none() {
             root.remove("block_ticks");
+        }
+        // Structure starts/references: merge into any template `structures`
+        // compound so unknown ids and unknown per-start fields survive. When
+        // the column carries nothing, the template compound is left exactly
+        // as-is (pass-through), and a fresh column writes no tag at all.
+        if !self.structure_starts.is_empty() || !self.structure_references.is_empty() {
+            let mut structures_tag = match root.remove("structures") {
+                Some(NbtTag::Compound(map)) => map,
+                _ => BTreeMap::new(),
+            };
+            if !self.structure_starts.is_empty() {
+                let mut starts = match structures_tag.remove("starts") {
+                    Some(NbtTag::Compound(map)) => map,
+                    _ => BTreeMap::new(),
+                };
+                for start in &self.structure_starts {
+                    starts.insert(start.kind_id.clone(), start.to_nbt());
+                }
+                structures_tag.insert("starts".to_owned(), NbtTag::Compound(starts));
+            }
+            if !self.structure_references.is_empty() {
+                let mut references = match structures_tag.remove("References") {
+                    Some(NbtTag::Compound(map)) => map,
+                    _ => BTreeMap::new(),
+                };
+                if let NbtTag::Compound(encoded) =
+                    structure_data::structure_references_to_nbt(&self.structure_references)
+                {
+                    for (kind_id, value) in encoded {
+                        references.insert(kind_id, value);
+                    }
+                }
+                structures_tag.insert("References".to_owned(), NbtTag::Compound(references));
+            }
+            root.insert("structures".to_owned(), NbtTag::Compound(structures_tag));
+        }
+        // Generation entities: the root `Entities` list (see
+        // `ChunkColumn::entities`). Empty columns preserve a template list.
+        if !self.entities.is_empty() {
+            root.insert(
+                "Entities".to_owned(),
+                structure_data::template_entities_to_nbt(&self.entities),
+            );
+        } else if template_raw_nbt.is_none() {
+            root.remove("Entities");
         }
 
         let mut out = BytesMut::new();

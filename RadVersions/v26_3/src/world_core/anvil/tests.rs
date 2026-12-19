@@ -702,3 +702,222 @@ fn vanilla_import_tracks_unmapped_properties_without_panicking() {
     );
     assert!(ChunkColumn::decode_storage_bytes_checked_with(b"not zlib", &provider).is_err());
 }
+
+#[test]
+fn structure_starts_and_references_export_import_roundtrip_preserving_foreign_tags() {
+    use crate::world_core::worldgen::vanilla::structures::{
+        BoundingBox, PersistedStructureStart, pack_chunk_pos,
+    };
+    use rad_core::nbt::{NbtTag, decode_named_nbt, encode_named_nbt};
+    use std::collections::BTreeMap;
+
+    let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
+    let mut col = ChunkColumn::flat();
+    col.structure_starts = vec![
+        PersistedStructureStart {
+            kind_id: "minecraft:village_plains".to_owned(),
+            chunk_x: 2,
+            chunk_z: -3,
+            pieces: vec![BoundingBox {
+                min_x: 24,
+                min_y: MIN_WORLD_Y,
+                min_z: -56,
+                max_x: 60,
+                max_y: MAX_WORLD_Y_MINUS_1,
+                max_z: -20,
+            }],
+            references: vec![(1, -3), (2, -3), (2, -2)],
+        },
+        PersistedStructureStart {
+            kind_id: "minecraft:mineshaft".to_owned(),
+            chunk_x: 2,
+            chunk_z: -3,
+            pieces: vec![BoundingBox {
+                min_x: 32,
+                min_y: 10,
+                min_z: -48,
+                max_x: 48,
+                max_y: 40,
+                max_z: -32,
+            }],
+            references: vec![(2, -3)],
+        },
+        PersistedStructureStart {
+            kind_id: "minecraft:ancient_city".to_owned(),
+            chunk_x: 2,
+            chunk_z: -3,
+            pieces: vec![BoundingBox {
+                min_x: 20,
+                min_y: -80,
+                min_z: -60,
+                max_x: 52,
+                max_y: -20,
+                max_z: -28,
+            }],
+            references: vec![(1, -4), (2, -3)],
+        },
+    ];
+    col.structure_references = BTreeMap::from([
+        (
+            "minecraft:village_plains".to_owned(),
+            vec![(1, -3), (2, -3), (2, -2)],
+        ),
+        ("minecraft:mineshaft".to_owned(), vec![(2, -3)]),
+        ("minecraft:ancient_city".to_owned(), vec![(1, -4), (2, -3)]),
+    ]);
+
+    // Template carries a foreign start (no chunk coords, so it is preserved but
+    // not imported), a foreign reference value, and an unrelated structures
+    // field. All must survive the merge untouched.
+    let foreign_start = NbtTag::Compound(BTreeMap::from([
+        ("id".to_owned(), NbtTag::String("minecraft:unknown".into())),
+        ("Custom".to_owned(), NbtTag::Long(7)),
+    ]));
+    let foreign_reference = NbtTag::String("keep".into());
+    let mut template_starts = BTreeMap::new();
+    template_starts.insert("minecraft:unknown".to_owned(), foreign_start.clone());
+    let mut template_references = BTreeMap::new();
+    template_references.insert("minecraft:unknown".to_owned(), foreign_reference.clone());
+    let mut template_structures = BTreeMap::new();
+    template_structures.insert("starts".to_owned(), NbtTag::Compound(template_starts));
+    template_structures.insert(
+        "References".to_owned(),
+        NbtTag::Compound(template_references),
+    );
+    template_structures.insert("Other".to_owned(), NbtTag::String("keep".into()));
+    let mut template_root = BTreeMap::new();
+    template_root.insert(
+        "structures".to_owned(),
+        NbtTag::Compound(template_structures),
+    );
+    let mut template_raw = BytesMut::new();
+    encode_named_nbt("", &NbtTag::Compound(template_root), &mut template_raw).unwrap();
+
+    let raw = col
+        .export_to_vanilla_nbt_with(Some(&template_raw), 2, -3, &provider)
+        .unwrap();
+    let (_, NbtTag::Compound(root)) = decode_named_nbt(&mut raw.as_slice()).unwrap() else {
+        panic!("exported chunk must be a named compound");
+    };
+    let Some(NbtTag::Compound(structures)) = root.get("structures") else {
+        panic!("structures tag missing");
+    };
+    let Some(NbtTag::Compound(starts)) = structures.get("starts") else {
+        panic!("starts compound missing");
+    };
+    assert_eq!(starts.get("minecraft:unknown"), Some(&foreign_start));
+    assert_eq!(
+        starts.get("minecraft:village_plains"),
+        Some(&col.structure_starts[0].to_nbt())
+    );
+    let Some(NbtTag::Compound(references)) = structures.get("References") else {
+        panic!("References compound missing");
+    };
+    assert_eq!(
+        references.get("minecraft:unknown"),
+        Some(&foreign_reference)
+    );
+    assert_eq!(
+        references.get("minecraft:village_plains"),
+        Some(&NbtTag::LongArray(vec![
+            pack_chunk_pos(1, -3),
+            pack_chunk_pos(2, -3),
+            pack_chunk_pos(2, -2),
+        ]))
+    );
+    assert_eq!(
+        structures.get("Other"),
+        Some(&NbtTag::String("keep".into()))
+    );
+
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&raw, &provider).unwrap();
+    // Import yields starts in compound-key (structure id) order.
+    let mut expected_starts = col.structure_starts.clone();
+    expected_starts.sort_by(|a, b| a.kind_id.cmp(&b.kind_id));
+    assert_eq!(imported.column.structure_starts, expected_starts);
+    assert_eq!(
+        imported.column.structure_references,
+        col.structure_references
+    );
+}
+
+#[test]
+fn template_entities_export_as_entities_list_and_reimport() {
+    use crate::world_core::worldgen::vanilla::structures::TemplateEntitySpawn;
+    use rad_core::nbt::{NbtTag, decode_named_nbt};
+    use std::collections::BTreeMap;
+
+    let provider = crate::world_core::test_support::synthetic_26_3_test_provider();
+    let mut col = ChunkColumn::flat();
+    let entities = vec![
+        TemplateEntitySpawn {
+            entity_type: "minecraft:villager".to_owned(),
+            position: [12.5, 64.0, -3.25],
+            rotation: [90.0, 0.0],
+            nbt: Some(NbtTag::Compound(BTreeMap::from([(
+                "Profession".to_owned(),
+                NbtTag::String("minecraft:farmer".into()),
+            )]))),
+        },
+        TemplateEntitySpawn {
+            entity_type: "minecraft:witch".to_owned(),
+            position: [0.0, 70.0, 1.0],
+            rotation: [0.0, 0.0],
+            nbt: None,
+        },
+    ];
+    col.entities = entities.clone();
+
+    let raw = col
+        .export_to_vanilla_nbt_with(None, 0, 0, &provider)
+        .unwrap();
+    let (_, NbtTag::Compound(root)) = decode_named_nbt(&mut raw.as_slice()).unwrap() else {
+        panic!("exported chunk must be a named compound");
+    };
+    let Some(NbtTag::List(list)) = root.get("Entities") else {
+        panic!("Entities list missing");
+    };
+    assert_eq!(list.len(), 2);
+    let Some(NbtTag::Compound(first)) = list.first() else {
+        panic!("entity entries are compounds");
+    };
+    assert_eq!(
+        first.get("id"),
+        Some(&NbtTag::String("minecraft:villager".into()))
+    );
+    assert_eq!(
+        first.get("Pos"),
+        Some(&NbtTag::List(vec![
+            NbtTag::Double(12.5),
+            NbtTag::Double(64.0),
+            NbtTag::Double(-3.25),
+        ]))
+    );
+    assert_eq!(
+        first.get("Profession"),
+        Some(&NbtTag::String("minecraft:farmer".into()))
+    );
+
+    let imported =
+        ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&raw, &provider).unwrap();
+    assert_eq!(imported.column.entities, entities);
+
+    // An empty column leaves a template `Entities` list untouched.
+    let preserved = NbtTag::List(vec![NbtTag::Compound(BTreeMap::from([(
+        "id".to_owned(),
+        NbtTag::String("minecraft:pig".into()),
+    )]))]);
+    let mut template_root = BTreeMap::new();
+    template_root.insert("Entities".to_owned(), preserved.clone());
+    let mut template_raw = BytesMut::new();
+    rad_core::nbt::encode_named_nbt("", &NbtTag::Compound(template_root), &mut template_raw)
+        .unwrap();
+    let passthrough = ChunkColumn::flat()
+        .export_to_vanilla_nbt_with(Some(&template_raw), 0, 0, &provider)
+        .unwrap();
+    let (_, NbtTag::Compound(root)) = decode_named_nbt(&mut passthrough.as_slice()).unwrap() else {
+        panic!("exported chunk must be a named compound");
+    };
+    assert_eq!(root.get("Entities"), Some(&preserved));
+}

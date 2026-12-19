@@ -305,6 +305,226 @@ impl Climate2D {
     }
 }
 
+/// Dimension-type window loaded from `worldgen/dimension_type/*.json`.
+///
+/// The three-variant [`DimensionId`](super::DimensionId) enum stays the
+/// dispatch key for the built-in dimensions this round (WG-10 remainder:
+/// dimensions are not fully data-driven yet); this type only carries the
+/// vertical window the pack declares for a known dimension. Generation still
+/// uses the compiled Overworld window, so a custom `height` is attached and
+/// reported but not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DimensionTypeData {
+    /// Lowest block Y of the dimension.
+    pub min_y: i32,
+    /// Height in blocks.
+    pub height: i32,
+    /// Logical height used by portals and respawns.
+    pub logical_height: i32,
+}
+
+impl DimensionTypeData {
+    /// Built-in Overworld window.
+    pub const OVERWORLD: Self = Self {
+        min_y: -64,
+        height: 384,
+        logical_height: 384,
+    };
+    /// Built-in Nether window.
+    pub const NETHER: Self = Self {
+        min_y: 0,
+        height: 256,
+        logical_height: 128,
+    };
+    /// Built-in End window.
+    pub const END: Self = Self {
+        min_y: 0,
+        height: 256,
+        logical_height: 256,
+    };
+
+    /// Compiled fallback for `dimension`.
+    #[must_use]
+    pub const fn for_dimension(dimension: super::DimensionId) -> Self {
+        match dimension {
+            super::DimensionId::Overworld => Self::OVERWORLD,
+            super::DimensionId::Nether => Self::NETHER,
+            super::DimensionId::End => Self::END,
+        }
+    }
+
+    /// Window declared by `pack` for `dimension`, falling back per field to
+    /// the compiled value when the pack is absent or omits it.
+    #[must_use]
+    pub fn from_datapack(pack: &datapack::VanillaDatapack, dimension: super::DimensionId) -> Self {
+        let base = Self::for_dimension(dimension);
+        let Some(declared) = pack.dimension_type_for(dimension.resource_name()) else {
+            return base;
+        };
+        Self {
+            min_y: declared.min_y.unwrap_or(base.min_y),
+            height: declared.height.unwrap_or(base.height),
+            logical_height: declared.logical_height.unwrap_or(base.logical_height),
+        }
+    }
+}
+
+/// Dimension-type data for every built-in dimension, loaded once from a
+/// datapack. The enum remains the key; see [`DimensionTypeData`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DimensionRegistry {
+    overworld: DimensionTypeData,
+    nether: DimensionTypeData,
+    end: DimensionTypeData,
+}
+
+impl DimensionRegistry {
+    /// Loads the window of each known dimension from `pack` (compiled
+    /// fallbacks where the pack has no entry).
+    #[must_use]
+    pub fn from_datapack(pack: &datapack::VanillaDatapack) -> Self {
+        Self {
+            overworld: DimensionTypeData::from_datapack(pack, super::DimensionId::Overworld),
+            nether: DimensionTypeData::from_datapack(pack, super::DimensionId::Nether),
+            end: DimensionTypeData::from_datapack(pack, super::DimensionId::End),
+        }
+    }
+
+    /// Window attached to `dimension`.
+    #[must_use]
+    pub const fn get(&self, dimension: super::DimensionId) -> DimensionTypeData {
+        match dimension {
+            super::DimensionId::Overworld => self.overworld,
+            super::DimensionId::Nether => self.nether,
+            super::DimensionId::End => self.end,
+        }
+    }
+}
+
+impl Default for DimensionRegistry {
+    fn default() -> Self {
+        Self {
+            overworld: DimensionTypeData::OVERWORLD,
+            nether: DimensionTypeData::NETHER,
+            end: DimensionTypeData::END,
+        }
+    }
+}
+
+/// Datapack-derived random-spread grid for one structure kind.
+///
+/// Resolved from `worldgen/structure_set/*.json` (spacing, separation and
+/// salt); the built-in tables in `structures.rs` remain the fallback when the
+/// pack defines no set for the kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructureGridPlacement {
+    /// Grid cell size in chunks.
+    pub spacing: i32,
+    /// Minimum gap between neighbouring starts, in chunks.
+    pub separation: i32,
+    /// Per-set salt mixed into the region seed.
+    pub salt: u64,
+}
+
+/// Structure kind a coverage-ledger id maps to, if it is generated here.
+fn structure_kind_for_id(id: &str) -> Option<structures::StructureKind> {
+    structures::STRUCTURE_COVERAGE
+        .iter()
+        .find_map(|(name, coverage)| {
+            if *name != id {
+                return None;
+            }
+            match coverage {
+                structures::StructureCoverage::Generated(kind)
+                | structures::StructureCoverage::Extension(kind, _) => Some(*kind),
+                _ => None,
+            }
+        })
+}
+
+/// Resolves per-kind random-spread grids from the datapack's structure sets.
+///
+/// Only `random_spread` placements with both `spacing` and `separation` are
+/// wired; concentric-ring sets (strongholds) and spacing-1 frequency sets keep
+/// their dedicated built-in paths. The first set naming a kind wins (sets are
+/// visited in key order, so this is deterministic).
+fn structure_placement_from_datapack(
+    pack: &datapack::VanillaDatapack,
+) -> Vec<(structures::StructureKind, StructureGridPlacement)> {
+    let mut out: Vec<(structures::StructureKind, StructureGridPlacement)> = Vec::new();
+    for set in pack.structure_sets.values() {
+        let placement = &set.placement;
+        if !placement.kind.is_empty() && !placement.kind.ends_with("random_spread") {
+            continue;
+        }
+        let (Some(spacing), Some(separation)) = (placement.spacing, placement.separation) else {
+            continue;
+        };
+        if spacing <= 0 || separation < 0 || separation >= spacing {
+            continue;
+        }
+        let grid = StructureGridPlacement {
+            spacing,
+            separation,
+            salt: u64::from(placement.salt),
+        };
+        for weighted in &set.structures {
+            let Some(kind) = structure_kind_for_id(&weighted.structure) else {
+                continue;
+            };
+            if !out.iter().any(|(existing, _)| *existing == kind) {
+                out.push((kind, grid));
+            }
+        }
+    }
+    out
+}
+
+/// Resolves each structure's allowed biomes from its JSON `biomes` list and
+/// the `has_structure/*` biome tags (nested tag references followed with a
+/// depth cap and duplicate filtering).
+fn structure_biomes_from_datapack(pack: &datapack::VanillaDatapack) -> Vec<(String, Vec<String>)> {
+    fn collect_tag(
+        pack: &datapack::VanillaDatapack,
+        tag: &str,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let Some(values) = pack.structure_biome_tag(tag) else {
+            return;
+        };
+        for value in values {
+            if let Some(nested) = value.strip_prefix('#') {
+                collect_tag(pack, nested, depth - 1, out);
+            } else if !out.iter().any(|existing| existing == value) {
+                out.push(value.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (id, def) in &pack.structure_defs {
+        let Some(biomes) = &def.biomes else {
+            continue;
+        };
+        let mut resolved = Vec::new();
+        for entry in biomes.entries() {
+            if let Some(tag) = entry.strip_prefix('#') {
+                collect_tag(pack, tag, 8, &mut resolved);
+            } else if !resolved.iter().any(|existing| existing == entry) {
+                resolved.push(entry.to_owned());
+            }
+        }
+        if !resolved.is_empty() {
+            out.push((id.clone(), resolved));
+        }
+    }
+    out
+}
+
 /// Pure-Rust vanilla Overworld chunk generator (`Y = -64..320`, sea level `64`).
 #[derive(Debug, Clone)]
 pub struct VanillaOverworldGenerator {
@@ -372,6 +592,18 @@ pub struct VanillaOverworldGenerator {
     /// oracle A/B supports enabling it (the vanilla seed chain is unknown,
     /// so starts are statistically distributed but misplaced).
     statistical_carvers: bool,
+    /// Dimension-type window attached from `worldgen/dimension_type`.
+    dimension_type: DimensionTypeData,
+    /// Per-kind random-spread grids resolved from `worldgen/structure_set`.
+    ///
+    /// Empty without a datapack. The reference gate consumes them; block
+    /// stamping still resolves through `structures.rs`'s own placement until
+    /// that module accepts external candidates (WG-09 remainder), so built-in
+    /// starts are always kept as well.
+    structure_placement: Vec<(structures::StructureKind, StructureGridPlacement)>,
+    /// Biome bindings per structure id, resolved from structure JSON and
+    /// `has_structure/*` tags.
+    structure_biomes: Vec<(String, Vec<String>)>,
 }
 
 impl VanillaOverworldGenerator {
@@ -490,6 +722,9 @@ impl VanillaOverworldGenerator {
             leaf_litter_state: None,
             resolved_decorations: None,
             statistical_carvers: false,
+            dimension_type: DimensionTypeData::OVERWORLD,
+            structure_placement: Vec::new(),
+            structure_biomes: Vec::new(),
         }
     }
 
@@ -708,6 +943,18 @@ impl VanillaOverworldGenerator {
 
         let mut resolved_decorations = features::FeaturePalette::default();
         resolved_decorations.resolve_provider_blocks(provider);
+        // WG-11: a multi-noise parameter list reached through the dimension
+        // graph drives the biome lookup table when present; the static
+        // Overworld table stays the fallback.
+        let biome_table = pack
+            .biome_parameter_report("minecraft:overworld")
+            .and_then(|report| OverworldBiomeTable::from_report_json(&report).ok())
+            .unwrap_or_else(|| OverworldBiomeTable::overworld().clone());
+        // WG-10: attach the declared vertical window to the fixed enum.
+        let dimension_type = DimensionTypeData::from_datapack(pack, super::DimensionId::Overworld);
+        // WG-09: structure-set grids and biome bindings (empty without them).
+        let structure_placement = structure_placement_from_datapack(pack);
+        let structure_biomes = structure_biomes_from_datapack(pack);
         let generator = Self {
             seed,
             surface_depth_random: Xoroshiro128PlusPlus::from_seed(seed).fork_positional_factory(),
@@ -730,7 +977,7 @@ impl VanillaOverworldGenerator {
             datapack_density: true,
             preliminary_surface_level,
             climate_router,
-            biome_table: OverworldBiomeTable::overworld().clone(),
+            biome_table,
             surface_rule,
             surface_noises,
             biome_temperatures,
@@ -749,6 +996,9 @@ impl VanillaOverworldGenerator {
                 .map(|entry| entry.default_state),
             resolved_decorations: Some(resolved_decorations),
             statistical_carvers: false,
+            dimension_type,
+            structure_placement,
+            structure_biomes,
         };
         Ok(generator)
     }
@@ -763,6 +1013,109 @@ impl VanillaOverworldGenerator {
         &self,
     ) -> &std::collections::BTreeMap<String, carver::ConfiguredCarver> {
         &self.configured_carvers
+    }
+
+    /// Dimension-type window attached to this generator (WG-10).
+    #[must_use]
+    pub const fn dimension_type(&self) -> DimensionTypeData {
+        self.dimension_type
+    }
+
+    /// Datapack random-spread grid for `kind`, when the pack defined a set.
+    #[must_use]
+    pub fn structure_placement(
+        &self,
+        kind: structures::StructureKind,
+    ) -> Option<StructureGridPlacement> {
+        self.structure_placement
+            .iter()
+            .find_map(|(existing, grid)| (*existing == kind).then_some(*grid))
+    }
+
+    /// Number of datapack-grid starts referencing chunk `(cx, cz)`.
+    ///
+    /// Computed from the `worldgen/structure_set` grids and the
+    /// `has_structure` biome bindings. Block stamping still resolves through
+    /// `structures.rs`'s own candidate scan (WG-09 remainder), so this gate is
+    /// strictly additive: it never removes a built-in reference.
+    fn datapack_structure_reference_count(
+        &self,
+        cx: i32,
+        cz: i32,
+        biome_at: &dyn Fn(i32, i32) -> &'static str,
+    ) -> usize {
+        self.structure_placement
+            .iter()
+            .map(|(kind, grid)| {
+                self.datapack_start_chunks_for_chunk(*kind, *grid, cx, cz, biome_at)
+                    .len()
+            })
+            .sum()
+    }
+
+    /// Datapack-grid start chunks of `kind` whose footprint may touch
+    /// `(cx, cz)`.
+    ///
+    /// The region scan has the same shape as the built-in one (radius from
+    /// reach/spacing), so the extra work is bounded by the number of wired
+    /// kinds and never scans more than 9 regions per kind.
+    fn datapack_start_chunks_for_chunk(
+        &self,
+        kind: structures::StructureKind,
+        grid: StructureGridPlacement,
+        cx: i32,
+        cz: i32,
+        biome_at: &dyn Fn(i32, i32) -> &'static str,
+    ) -> Vec<(i32, i32)> {
+        let reach = structures::structure_reach_chunks(kind);
+        let (rx0, rz0) = (cx.div_euclid(grid.spacing), cz.div_euclid(grid.spacing));
+        let region_radius = reach.div_euclid(grid.spacing) + 1;
+        let mut out = Vec::new();
+        for drx in -region_radius..=region_radius {
+            for drz in -region_radius..=region_radius {
+                let (scx, scz) = structures::region_structure_chunk(
+                    self.seed,
+                    rx0 + drx,
+                    rz0 + drz,
+                    grid.spacing,
+                    grid.separation,
+                    grid.salt,
+                );
+                if (scx - cx).abs() > reach || (scz - cz).abs() > reach {
+                    continue;
+                }
+                let biome = biome_at(scx * 16 + 8, scz * 16 + 8);
+                if !self.datapack_biome_allows(kind, biome) {
+                    continue;
+                }
+                out.push((scx, scz));
+            }
+        }
+        out
+    }
+
+    /// Whether the datapack biome binding for `kind` allows `biome`.
+    ///
+    /// A kind may be covered by several structure ids with their own
+    /// bindings; the biome is allowed when any binding lists it. Returns
+    /// `true` when the pack has no binding for the kind, so the built-in gate
+    /// stays in charge.
+    fn datapack_biome_allows(&self, kind: structures::StructureKind, biome: &str) -> bool {
+        let bare = biome.strip_prefix("minecraft:").unwrap_or(biome);
+        let mut has_binding = false;
+        for (id, allowed) in &self.structure_biomes {
+            if structure_kind_for_id(id) != Some(kind) {
+                continue;
+            }
+            has_binding = true;
+            if allowed.iter().any(|entry| {
+                let entry = entry.strip_prefix("minecraft:").unwrap_or(entry);
+                entry == bare
+            }) {
+                return true;
+            }
+        }
+        !has_binding
     }
 
     /// Forks a deterministic RNG for a named vanilla noise key (e.g. `minecraft:continentalness`)
@@ -978,8 +1331,18 @@ impl VanillaOverworldGenerator {
         };
         let structure_refs =
             structures::structure_references_for_chunk(self.seed, cx, cz, &biome_at);
+        // Datapack structure-set references (additive: stamping still uses the
+        // built-in candidate scan, see `datapack_structure_reference_count`).
+        let datapack_structure_refs = self.datapack_structure_reference_count(cx, cz, &biome_at);
+        let persisted_structures =
+            structures::persisted_structures_for_chunk(self.seed, cx, cz, &biome_at);
         let mut col =
             ChunkColumn::from_sections(vec![ChunkSection::Uniform(0); OVERWORLD_SECTIONS]);
+        // Persisted starts/references ride on the column into the saved
+        // chunk NBT (`structures.starts` / `structures.References`), so a
+        // reload continues the same structure set instead of re-deriving it.
+        col.structure_starts = persisted_structures.starts;
+        col.structure_references = persisted_structures.references;
         // Stage 3: biomes. Cells are sampled once for the whole chunk on the
         // 4x4x4 grid before terrain fill, on both paths. Only `depth` depends
         // on Y, so each 4x4 column samples the other five climate components
@@ -1370,8 +1733,9 @@ impl VanillaOverworldGenerator {
                 self.surface_height_at(wx, wz)
             }
         };
-        if !structure_refs.is_empty() {
-            structures::place_structures_in_chunk_with_templates(
+        if !structure_refs.is_empty() || datapack_structure_refs > 0 {
+            let mut template_spawns = Vec::new();
+            structures::place_structures_in_chunk_with_templates_reporting(
                 self.seed,
                 cx,
                 cz,
@@ -1380,19 +1744,26 @@ impl VanillaOverworldGenerator {
                 &height_at,
                 &palette.structures,
                 &self.structure_templates,
+                &mut template_spawns,
             );
+            // Template entities join the chunk's Entities list (saved with
+            // the chunk; the net layer materialises them on load).
+            col.entities.extend(template_spawns);
         }
-        // Stage 6b: features (data-driven ores, then decoration). Writes
-        // still clip to this chunk: `features.rs` has no 3x3-region sink
-        // yet, so cross-border feature blocks are dropped there.
-        if data_driven_ores {
-            features::place_ore_features(
+        // Stage 6b: features. The datapack-resolved pass runs through the
+        // region sink (`ChunkColumnSink` clips to this chunk until the 3x3
+        // region driver lands, so cross-border writes are dropped there);
+        // heuristics fill only biomes the resolved set does not cover.
+        let fallback_mask = features::heuristic_fallback_mask(&biome_names, &self.feature_set);
+        if self.data_driven_features {
+            let mut sink = features::ChunkColumnSink::new(&mut col, cx, cz);
+            features::place_resolved_features(
                 self.seed,
                 cx,
                 cz,
-                &mut col,
                 &biome_names,
                 &self.feature_set,
+                &mut sink,
             );
         }
         let mut feature_palette = palette.features;
@@ -1402,16 +1773,18 @@ impl VanillaOverworldGenerator {
         if let Some(resolved) = &self.resolved_decorations {
             feature_palette.overlay_provider_resolved(resolved);
         }
-        features::decorate_chunk_named(
-            self.seed,
-            cx,
-            cz,
-            &mut col,
-            &surface_ys,
-            &biomes,
-            &biome_names,
-            &feature_palette,
-        );
+        if fallback_mask.iter().any(|&needs_heuristic| needs_heuristic) {
+            features::decorate_chunk_named(
+                self.seed,
+                cx,
+                cz,
+                &mut col,
+                &surface_ys,
+                &biomes,
+                &biome_names,
+                &feature_palette,
+            );
+        }
 
         col
     }
@@ -2147,5 +2520,261 @@ mod tests {
         );
         let (_sx, sy, _sz) = generator.find_spawn_position();
         assert!(sy > SEA_LEVEL);
+    }
+
+    /// Minimal resolvable datapack: the five climate noises and a constant
+    /// router (every climate component `0.5`, final density `1.0`).
+    fn minimal_datapack() -> datapack::VanillaDatapack {
+        let mut pack = datapack::VanillaDatapack::fallback();
+        for name in [
+            "minecraft:temperature",
+            "minecraft:vegetation",
+            "minecraft:continentalness",
+            "minecraft:erosion",
+            "minecraft:ridge",
+        ] {
+            pack.noises.insert(
+                name.to_owned(),
+                datapack::NoiseDef {
+                    first_octave: Some(-7),
+                    amplitudes: Some(vec![1.0]),
+                    ..Default::default()
+                },
+            );
+        }
+        let settings = pack
+            .noise_settings
+            .get_mut("overworld")
+            .expect("overworld settings");
+        settings.noise_router.insert(
+            "final_density".to_owned(),
+            serde_json::json!({"type": "minecraft:constant", "argument": 1.0}),
+        );
+        for key in [
+            "temperature",
+            "vegetation",
+            "continents",
+            "erosion",
+            "depth",
+            "ridges",
+        ] {
+            settings.noise_router.insert(
+                key.to_owned(),
+                serde_json::json!({"type": "minecraft:constant", "argument": 0.5}),
+            );
+        }
+        pack
+    }
+
+    /// Inserts the Overworld dimension entry pointing at `type`.
+    fn insert_overworld_dimension(pack: &mut datapack::VanillaDatapack, kind: &str) {
+        pack.dimensions.insert(
+            "minecraft:overworld".to_owned(),
+            datapack::DimensionDef {
+                kind: Some(kind.to_owned()),
+                generator: Some(datapack::DimensionGeneratorDef {
+                    kind: "minecraft:noise".to_owned(),
+                    biome_source: Some(datapack::BiomeSourceDef {
+                        kind: "minecraft:multi_noise".to_owned(),
+                        preset: Some("minecraft:overworld".to_owned()),
+                        biomes: None,
+                    }),
+                    settings: None,
+                }),
+            },
+        );
+    }
+
+    #[test]
+    fn datapack_biome_parameter_list_drives_biome_table() {
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let mut pack = minimal_datapack();
+        insert_overworld_dimension(&mut pack, "minecraft:overworld");
+        pack.multi_noise_parameter_lists.insert(
+            "minecraft:overworld".to_owned(),
+            datapack::MultiNoiseParameterListDef {
+                biomes: vec![datapack::MultiNoiseParameterEntry {
+                    biome: "minecraft:stony_peaks".to_owned(),
+                    parameters: serde_json::json!({
+                        "temperature": [-1.0, 1.0],
+                        "humidity": [-1.0, 1.0],
+                        "continentalness": [-1.0, 1.0],
+                        "erosion": [-1.0, 1.0],
+                        "depth": [-1.0, 1.0],
+                        "weirdness": [-1.0, 1.0],
+                        "offset": 0.0,
+                    }),
+                }],
+            },
+        );
+        let generator = VanillaOverworldGenerator::from_datapack_checked(7, &pack, &provider)
+            .expect("minimal datapack resolves");
+        // The single parameter entry covers every climate point, so the loaded
+        // list (not the static table) must answer the lookup.
+        assert_eq!(
+            generator
+                .biome_table
+                .lookup_name(generator.sample_climate(0, 64, 0)),
+            "minecraft:stony_peaks"
+        );
+    }
+
+    #[test]
+    fn datapack_dimension_type_attaches_to_known_dimensions() {
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let mut pack = minimal_datapack();
+        insert_overworld_dimension(&mut pack, "minecraft:overworld");
+        pack.dimension_types.insert(
+            "minecraft:overworld".to_owned(),
+            datapack::DimensionTypeDef {
+                min_y: Some(-64),
+                height: Some(384),
+                logical_height: Some(320),
+                ..Default::default()
+            },
+        );
+        let registry = DimensionRegistry::from_datapack(&pack);
+        assert_eq!(
+            registry
+                .get(crate::world_core::worldgen::DimensionId::Overworld)
+                .logical_height,
+            320
+        );
+        // Dimensions without a datapack entry keep the compiled window.
+        assert_eq!(
+            registry.get(crate::world_core::worldgen::DimensionId::Nether),
+            DimensionTypeData::NETHER
+        );
+        let generator = VanillaOverworldGenerator::from_datapack_checked(7, &pack, &provider)
+            .expect("minimal datapack resolves");
+        assert_eq!(generator.dimension_type().min_y, -64);
+        assert_eq!(generator.dimension_type().height, 384);
+        assert_eq!(generator.dimension_type().logical_height, 320);
+    }
+
+    #[test]
+    fn datapack_structure_sets_override_candidate_grid() {
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let mut pack = minimal_datapack();
+        pack.structure_sets.insert(
+            "minecraft:village".to_owned(),
+            datapack::StructureSetDef {
+                structures: vec![datapack::WeightedStructureDef {
+                    structure: "minecraft:village_plains".to_owned(),
+                    weight: 1,
+                }],
+                placement: datapack::StructurePlacementDef {
+                    kind: "minecraft:random_spread".to_owned(),
+                    salt: 10387312,
+                    spacing: Some(1),
+                    separation: Some(0),
+                    ..Default::default()
+                },
+            },
+        );
+        pack.structure_defs.insert(
+            "minecraft:village_plains".to_owned(),
+            datapack::StructureDef {
+                kind: "minecraft:jigsaw".to_owned(),
+                biomes: Some(datapack::BiomeListDef::One(
+                    "#minecraft:has_structure/village_plains".to_owned(),
+                )),
+                ..Default::default()
+            },
+        );
+        pack.structure_biome_tags.insert(
+            "minecraft:has_structure/village_plains".to_owned(),
+            vec!["minecraft:plains".to_owned()],
+        );
+        let generator = VanillaOverworldGenerator::from_datapack_checked(7, &pack, &provider)
+            .expect("minimal datapack resolves");
+        let grid = generator
+            .structure_placement(structures::StructureKind::Village)
+            .expect("village grid from datapack");
+        assert_eq!((grid.spacing, grid.separation, grid.salt), (1, 0, 10387312));
+
+        // Spacing 1 makes every chunk a region origin. At (100, 100) the
+        // built-in 34-chunk grid cannot produce a village start (region origins
+        // are multiples of 34 plus at most 26), so the reference can only come
+        // from the datapack grid.
+        let chunk = (100, 100);
+        let village = structures::StructureKind::Village;
+        let builtin = structures::structure_references_for_chunk(
+            generator.seed,
+            chunk.0,
+            chunk.1,
+            &|_, _| "minecraft:plains",
+        );
+        assert!(!builtin.iter().any(|start| start.kind == village
+            && start.chunk_x == chunk.0
+            && start.chunk_z == chunk.1));
+        assert!(
+            generator
+                .datapack_start_chunks_for_chunk(
+                    village,
+                    grid,
+                    chunk.0,
+                    chunk.1,
+                    &|_, _| "minecraft:plains"
+                )
+                .contains(&chunk)
+        );
+
+        // The has_structure tag gates the origin biome.
+        assert!(
+            !generator
+                .datapack_start_chunks_for_chunk(
+                    village,
+                    grid,
+                    chunk.0,
+                    chunk.1,
+                    &|_, _| "minecraft:desert"
+                )
+                .contains(&chunk)
+        );
+    }
+
+    /// Hash of every block state and biome cell of one generated column.
+    fn chunk_hash(col: &ChunkColumn) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                for wy in MIN_WORLD_Y..MIN_WORLD_Y + COLUMN_HEIGHT as i32 {
+                    col.get_block(lx, wy, lz).hash(&mut hasher);
+                }
+            }
+        }
+        for bx in 0..4usize {
+            for bz in 0..4usize {
+                for by in 0..(OVERWORLD_SECTIONS * 4) {
+                    let wy = MIN_WORLD_Y + (by as i32) * 4;
+                    col.get_biome(bx * 4, wy, bz * 4).hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    #[test]
+    fn datapack_path_chunk_hash_is_deterministic() {
+        let provider =
+            rad_core::registry_provider::SyntheticFixtureRegistryProvider::minimal_valid();
+        let pack = minimal_datapack();
+        let first = VanillaOverworldGenerator::from_datapack_checked(42, &pack, &provider)
+            .expect("minimal datapack resolves");
+        let second = VanillaOverworldGenerator::from_datapack_checked(42, &pack, &provider)
+            .expect("minimal datapack resolves");
+        let palette = VanillaBlockPalette::default();
+        for (cx, cz) in [(0, 0), (3, -2)] {
+            assert_eq!(
+                chunk_hash(&first.generate_chunk(cx, cz, &palette)),
+                chunk_hash(&second.generate_chunk(cx, cz, &palette)),
+                "datapack-path chunk ({cx},{cz}) must be deterministic"
+            );
+        }
     }
 }

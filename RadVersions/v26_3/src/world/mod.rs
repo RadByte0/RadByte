@@ -52,6 +52,11 @@ pub use crate::world_core::worldgen::OVERWORLD_SECTIONS;
 /// several players without forcing eviction on the join path.
 pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 1024;
 
+/// Default Overworld chunk radius searched for a spawn point when the world
+/// has no explicit saved spawn (see [`WorldState::resolve_spawn_point`]).
+/// 8 chunks keeps generation bounded to a 17x17 column area worst case.
+pub const DEFAULT_SPAWN_SEARCH_RADIUS: i32 = 8;
+
 /// Snapshot of a dirty chunk `(chunk_x, chunk_z, revision, zlib_payload)` ready for async disk write.
 /// `(dimension, chunk_x, chunk_z, revision, encoded_storage_bytes)` snapshot for async disk saving.
 pub type DirtyChunkSnapshot = (worldgen::DimensionId, i32, i32, u64, Vec<u8>);
@@ -167,6 +172,18 @@ impl Default for LevelMetadata {
 }
 
 impl LevelMetadata {
+    /// Returns `true` when the spawn fields still hold the zero/default
+    /// placeholder rather than an explicit saved spawn.
+    ///
+    /// The default is `(0, 64, 0)` ([`Self::default`]). A world saved with an
+    /// explicit spawn at exactly that position is indistinguishable from an
+    /// unset spawn after `level.dat` is parsed, so it is re-resolved; callers
+    /// that must preserve it can set the fields and skip the resolve.
+    #[must_use]
+    pub fn spawn_is_unset(&self) -> bool {
+        self.spawn_x == 0 && self.spawn_y == 64 && self.spawn_z == 0
+    }
+
     /// Loads `<world_dir>/level.dat` (gzipped Named NBT), returning defaults if missing.
     ///
     /// A present-but-corrupt file is quarantined to `level.dat.corrupt`
@@ -472,6 +489,13 @@ pub struct WorldState {
     /// pending `UpdateLight` packets for viewers (drained per edit flush by
     /// the net layer; see [`Self::drain_pending_light_updates`]).
     pending_light_updates: FxHashSet<ChunkCoord>,
+    /// Columns loaded from disk whose vanilla `DataVersion` predates
+    /// [`rad_version::WORLD_DATA_VERSION_26_3`] (plus legacy NBT chunks with
+    /// no `DataVersion` at all). The generator consults
+    /// [`Self::needs_blending`] when it generates a neighbour so old terrain
+    /// can be blended into new terrain. Cleared per coordinate on eviction
+    /// (a reload re-detects it) and wholesale on checkpoint restore.
+    needs_blending: FxHashSet<ChunkCoord>,
 }
 
 impl WorldState {
@@ -578,6 +602,7 @@ impl WorldState {
         self.packet_cache.clear();
         self.chunk_light.clear();
         self.pending_light_updates.clear();
+        self.needs_blending.clear();
         self.chunks = chunks;
         self.access_index = access_order
             .iter()
@@ -618,6 +643,7 @@ impl WorldState {
             packet_cache: Arc::new(anvil::ChunkPacketCache::new()),
             chunk_light: FxHashMap::default(),
             pending_light_updates: FxHashSet::default(),
+            needs_blending: FxHashSet::default(),
         }
     }
 
@@ -713,12 +739,12 @@ impl WorldState {
         cz: i32,
     ) -> LevelChunkWithLight {
         let light_tables = Arc::clone(&self.light_tables);
-        // Read/encode path: share the column Arc instead of `make_mut`,
-        // so encoding a chunk a streamer also holds never clones it.
-        let col = self.get_or_load_arc(dim, cx, cz);
         // Populate stored light once (lazy; never during generation) before
-        // borrowing neighbours below.
+        // borrowing neighbours below. `ensure_chunk_light` already loads the
+        // centre column, so clone its `Arc` from the store afterwards instead
+        // of running `get_or_load_arc` a second time for the same coordinate.
         let _ = self.ensure_chunk_light(dim, cx, cz);
+        let col = Arc::clone(&self.chunks[&(dim, cx, cz)]);
         let neighbors = [
             self.chunks.get(&(dim, cx - 1, cz)).map(|arc| &**arc),
             self.chunks.get(&(dim, cx + 1, cz)).map(|arc| &**arc),
@@ -1015,6 +1041,52 @@ impl WorldState {
         self.chunks.len()
     }
 
+    /// Returns `true` when `(dim, cx, cz)` was loaded from disk with an older
+    /// vanilla `DataVersion` and should be blended by the generator.
+    ///
+    /// This is the world-level hook for the generator's old-chunk blending
+    /// (`blend_alpha`/`blend_offset`/`blend_density`): query it for the chunk
+    /// being generated and its neighbours within vanilla's blending radius
+    /// before mixing old terrain into the new column. The set is populated by
+    /// [`Self::ensure_loaded`] (and the parallel generation wrappers) from the
+    /// on-disk `DataVersion`; RAD1-format payloads and fresh generation carry
+    /// no version and are never marked.
+    #[must_use]
+    pub fn needs_blending(&self, dim: worldgen::DimensionId, cx: i32, cz: i32) -> bool {
+        self.needs_blending.contains(&(dim, cx, cz))
+    }
+
+    /// Deterministically sorted coordinates currently marked for blending.
+    #[must_use]
+    pub fn needs_blending_coords(&self) -> Vec<ChunkCoord> {
+        let mut coords: Vec<ChunkCoord> = self.needs_blending.iter().copied().collect();
+        coords.sort_by_key(|c| (c.0 as u8, c.1, c.2));
+        coords
+    }
+
+    /// Explicitly marks `(dim, cx, cz)` for blending (or clears the mark with
+    /// `needs_blending = false`).
+    ///
+    /// Callers that load columns through [`Self::insert_generated_chunks`]
+    /// directly (the split generation path) have no `DataVersion` metadata on
+    /// the returned column; they can use this to record what they learned from
+    /// disk. The generator integration point is
+    /// [`Self::needs_blending`].
+    pub fn set_needs_blending(
+        &mut self,
+        dim: worldgen::DimensionId,
+        cx: i32,
+        cz: i32,
+        needs_blending: bool,
+    ) {
+        let coord = (dim, cx, cz);
+        if needs_blending {
+            self.needs_blending.insert(coord);
+        } else {
+            self.needs_blending.remove(&coord);
+        }
+    }
+
     /// Returns the root world directory when persistence is enabled.
     #[must_use]
     pub fn world_dir(&self) -> Option<&Path> {
@@ -1048,6 +1120,77 @@ impl WorldState {
         let lz = z.rem_euclid(16) as usize;
         // Read-only: an `Arc` clone, never a copy-on-write clone.
         self.get_or_load_arc(dim, cx, cz).get_block(lx, y, lz)
+    }
+
+    /// Searches outward from the origin for a safe Overworld spawn point.
+    ///
+    /// Returns `(x, y, z)` of the first column (ring by ring, deterministic
+    /// order; see [`find_spawn_point_in`]) whose highest non-air block has two
+    /// air blocks above it, with `y` at the feet position (ground + 1). The
+    /// search is clamped to `radius` chunks (`1..=32`, default
+    /// [`DEFAULT_SPAWN_SEARCH_RADIUS`]) and returns `None` when no candidate
+    /// exists within that bound.
+    ///
+    /// The one-entry scratch below keeps the current chunk's `Arc` alive while
+    /// scanning its 256 columns, so a column probe costs no repeated hash
+    /// lookup or `Arc` clone. It is a pure read cache: it is dropped when the
+    /// call returns and never outlives the search.
+    ///
+    /// Ground is approximated as any non-air block: this layer has no block
+    /// tags, so fluid avoidance and the noise-settings spawn target remain
+    /// generator scope (clean-room WG-16).
+    pub fn find_spawn_point(&mut self, radius: i32) -> Option<(i32, i32, i32)> {
+        let dim = worldgen::DimensionId::Overworld;
+        let min_y = dim.min_y();
+        let max_y = min_y + dim.height();
+        // Cloned so the probe closure can classify air states while also
+        // mutably loading chunks through `self`.
+        let registries = Arc::clone(&self.registries);
+        // (chunk_x, chunk_z, column) for the chunk most recently probed.
+        let mut scratch: Option<(i32, i32, Arc<ChunkColumn>)> = None;
+        find_spawn_point_in(radius, min_y, max_y, |x, y, z| {
+            let cx = x.div_euclid(16);
+            let cz = z.div_euclid(16);
+            let lx = x.rem_euclid(16) as usize;
+            let lz = z.rem_euclid(16) as usize;
+            let state = if let Some((sx, sz, col)) = &scratch
+                && (*sx, *sz) == (cx, cz)
+            {
+                col.get_block(lx, y, lz)
+            } else {
+                let col = self.get_or_load_arc(dim, cx, cz);
+                let state = col.get_block(lx, y, lz);
+                scratch = Some((cx, cz, col));
+                state
+            };
+            // Normalize every air state (air/cave_air/void_air) to the
+            // sentinel the pure search understands.
+            if registries.is_air_state(state) {
+                0
+            } else {
+                state
+            }
+        })
+    }
+
+    /// Resolves and applies the world spawn in `meta`.
+    ///
+    /// An explicit saved spawn (anything but the zero/default placeholder,
+    /// see [`LevelMetadata::spawn_is_unset`]) is preserved untouched. When the
+    /// spawn is unset, [`Self::find_spawn_point`] runs with
+    /// [`DEFAULT_SPAWN_SEARCH_RADIUS`] and the first hit is written back into
+    /// `meta`; if the search finds nothing the placeholder is kept.
+    ///
+    /// `meta` is not persisted here: the caller owns `level.dat` writing.
+    pub fn resolve_spawn_point(&mut self, meta: &mut LevelMetadata) -> (i32, i32, i32) {
+        if meta.spawn_is_unset()
+            && let Some((x, y, z)) = self.find_spawn_point(DEFAULT_SPAWN_SEARCH_RADIUS)
+        {
+            meta.spawn_x = x;
+            meta.spawn_y = y;
+            meta.spawn_z = z;
+        }
+        (meta.spawn_x, meta.spawn_y, meta.spawn_z)
     }
 
     /// Reads a cached block without loading or generating a chunk.
@@ -1474,8 +1617,24 @@ impl WorldState {
         dim: worldgen::DimensionId,
         generated: Vec<(i32, i32, ChunkColumn, bool)>,
     ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
+        let tagged = generated
+            .into_iter()
+            .map(|(cx, cz, col, protected)| (cx, cz, col, protected, None))
+            .collect();
+        self.insert_generated_chunks_tagged(dim, tagged)
+    }
+
+    /// [`Self::insert_generated_chunks`] carrying an optional on-disk
+    /// `DataVersion` per column. `Some(version)` updates the blending mark for
+    /// the coordinate (`version` older than the current one marks it);
+    /// `None` leaves any existing mark untouched.
+    fn insert_generated_chunks_tagged(
+        &mut self,
+        dim: worldgen::DimensionId,
+        generated: Vec<(i32, i32, ChunkColumn, bool, Option<i32>)>,
+    ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
         let mut results = Vec::with_capacity(generated.len());
-        for (cx, cz, col, protected) in generated {
+        for (cx, cz, col, protected, data_version) in generated {
             let key = (dim, cx, cz);
             if !self.chunks.contains_key(&key) {
                 self.evict_if_full();
@@ -1503,6 +1662,12 @@ impl WorldState {
                 // existing columns are never overwritten, above.)
                 self.packet_cache.remove_chunk(dim, cx, cz);
                 self.record_access(key);
+                if let Some(version) = data_version {
+                    self.needs_blending.remove(&key);
+                    if version < rad_version::WORLD_DATA_VERSION_26_3 {
+                        self.needs_blending.insert(key);
+                    }
+                }
                 let shared = Arc::new(col);
                 self.chunks.insert(key, Arc::clone(&shared));
                 results.push((cx, cz, shared));
@@ -1526,8 +1691,8 @@ impl WorldState {
         coords: Vec<(i32, i32)>,
     ) -> Vec<(i32, i32, Arc<ChunkColumn>)> {
         let handles = self.prepare_generation(dim);
-        let generated = handles.generate(coords);
-        self.insert_generated_chunks(dim, generated)
+        let generated = handles.generate_tagged(coords);
+        self.insert_generated_chunks_tagged(dim, generated)
     }
 
     /// Generates chunks in parallel with configurable batch size for optimal work-stealing.
@@ -1544,8 +1709,8 @@ impl WorldState {
             return self.generate_chunks_parallel(dim, coords);
         }
         let handles = self.prepare_generation(dim);
-        let generated = handles.generate_sized(coords, batch_size);
-        self.insert_generated_chunks(dim, generated)
+        let generated = handles.generate_sized_tagged(coords, batch_size);
+        self.insert_generated_chunks_tagged(dim, generated)
     }
 
     /// Advances the access counter and records `coord` as most-recently used
@@ -1582,9 +1747,17 @@ impl WorldState {
         if !self.chunks.contains_key(&(dim, cx, cz)) {
             self.evict_if_full();
             let handles = self.prepare_generation(dim);
-            let (col, protected) = handles.load_or_generate(cx, cz);
+            let (col, protected, data_version) = handles.load_or_generate_tagged(cx, cz);
             if protected {
                 self.protected_chunks.insert((dim, cx, cz));
+            }
+            // Old-chunk blending hook: a vanilla column loaded from disk
+            // older than the current DataVersion (or with no DataVersion at
+            // all) is recorded for the generator. RAD1 payloads and freshly
+            // generated columns report `None` and clear any stale mark.
+            self.needs_blending.remove(&(dim, cx, cz));
+            if data_version.is_some_and(|v| v < rad_version::WORLD_DATA_VERSION_26_3) {
+                self.needs_blending.insert((dim, cx, cz));
             }
             // Plan item A2: the freshly loaded/generated column's revision
             // can match a previous lifetime's packet-cache key (reload
@@ -1681,6 +1854,7 @@ impl WorldState {
                 self.forget_access(&coord);
                 self.chunk_light.remove(&coord);
                 self.pending_light_updates.remove(&coord);
+                self.needs_blending.remove(&coord);
                 // Column already gone from the store: its cached packets
                 // belong to a dead lifetime (plan item A2).
                 self.packet_cache.remove_chunk(coord.0, coord.1, coord.2);
@@ -1724,6 +1898,7 @@ impl WorldState {
             self.chunks.remove(&coord);
             self.chunk_light.remove(&coord);
             self.pending_light_updates.remove(&coord);
+            self.needs_blending.remove(&coord);
             // Plan item A2: drop this coordinate's cached packets with the
             // column. Without this a later reload (revision reset to the
             // loaded value) could hit the pre-eviction entry — e.g. the
@@ -2021,6 +2196,40 @@ pub struct GenerationHandles {
     worldgen: Option<Arc<crate::radon::WorldgenGuestRegistry>>,
 }
 
+/// Decodes a persisted chunk payload, reporting the stored vanilla
+/// `DataVersion` when the payload is vanilla NBT.
+///
+/// RAD1 payloads (RadByte's own storage format) carry no `DataVersion` and
+/// return `None`. A vanilla NBT chunk without a `DataVersion` tag reports
+/// `Some(0)` so callers treat it as pre-modern terrain (blending).
+///
+/// The payload is decompressed once here (bounded like the Anvil decoder) to
+/// dispatch on the NBT marker; RAD1 payloads are then handed to the shared
+/// decoder unchanged, so the legacy path decompresses twice but the vanilla
+/// path (the one that can need blending) decompresses once.
+fn decode_storage_payload_with_data_version(
+    compressed: &[u8],
+    provider: &dyn rad_core::registry_provider::RegistryProvider,
+) -> std::result::Result<(ChunkColumn, Option<i32>), anvil::AnvilDecodeError> {
+    use flate2::read::ZlibDecoder;
+
+    // Mirrors the Anvil decoder's 1 MiB uncompressed cap.
+    const MAX_RAW_BYTES: u64 = 1024 * 1024;
+    let mut dec = ZlibDecoder::new(compressed).take(MAX_RAW_BYTES + 1);
+    let mut raw = Vec::new();
+    if dec.read_to_end(&mut raw).is_err() || raw.len() as u64 > MAX_RAW_BYTES {
+        return Err(anvil::AnvilDecodeError::ForeignOrCorrupt);
+    }
+    if raw.first() == Some(&0x0A) {
+        let imported =
+            ChunkColumn::decode_vanilla_nbt_chunk_with_metadata_and_provider(&raw, provider)?;
+        Ok((imported.column, Some(imported.data_version.unwrap_or(0))))
+    } else {
+        let column = ChunkColumn::decode_storage_bytes_checked_with(compressed, provider)?;
+        Ok((column, None))
+    }
+}
+
 impl GenerationHandles {
     /// Generates one chunk column for these handles' dimension, reading Anvil
     /// storage first when the world is persisted.
@@ -2029,31 +2238,40 @@ impl GenerationHandles {
     /// on-disk payload was corrupt or foreign).
     #[must_use]
     pub fn load_or_generate(&self, cx: i32, cz: i32) -> (ChunkColumn, bool) {
+        let (column, protected, _) = self.load_or_generate_tagged(cx, cz);
+        (column, protected)
+    }
+
+    /// [`Self::load_or_generate`] plus the on-disk vanilla `DataVersion` when
+    /// the column was loaded from a vanilla NBT payload (`None` for RAD1
+    /// payloads and fresh generation). A missing `DataVersion` tag reports
+    /// `Some(0)`.
+    fn load_or_generate_tagged(&self, cx: i32, cz: i32) -> (ChunkColumn, bool, Option<i32>) {
         let Some(base_dir) = self.world_dir.as_deref() else {
-            return (self.generate_fresh_chunk(cx, cz), false);
+            return (self.generate_fresh_chunk(cx, cz), false, None);
         };
         let dir = dimension_dir_for(base_dir, self.dim);
         let provider_ref = self.provider.as_ref();
         match AnvilRegion::read_chunk_payload_checked(&dir, cx, cz) {
             Ok(Some(payload)) => {
-                match ChunkColumn::decode_storage_bytes_checked_with(&payload, provider_ref) {
-                    Ok(col) => (col, false),
+                match decode_storage_payload_with_data_version(&payload, provider_ref) {
+                    Ok((col, data_version)) => (col, false, data_version),
                     Err(_) => {
                         warn!(
                             dim = ?self.dim,
                             cx, cz, "chunk in .mca is foreign or corrupt; protecting from overwrite"
                         );
-                        (self.default_chunk(cx, cz), true)
+                        (self.default_chunk(cx, cz), true, None)
                     }
                 }
             }
-            Ok(None) => (self.generate_fresh_chunk(cx, cz), false),
+            Ok(None) => (self.generate_fresh_chunk(cx, cz), false, None),
             Err(_) => {
                 warn!(
                     dim = ?self.dim,
                     cx, cz, "chunk header/sector in .mca is corrupt; protecting from overwrite"
                 );
-                (self.default_chunk(cx, cz), true)
+                (self.default_chunk(cx, cz), true, None)
             }
         }
     }
@@ -2068,6 +2286,21 @@ impl GenerationHandles {
         generate_chunk_batch_parallel(coords, move |cx, cz| {
             let (col, protected) = handles.load_or_generate(cx, cz);
             (cx, cz, col, protected)
+        })
+    }
+
+    /// [`Self::generate`] carrying each column's on-disk `DataVersion`
+    /// (`None` for fresh generation and RAD1 payloads) so the world can track
+    /// old chunks for blending. Private: the public batch shape stays stable
+    /// for callers that do not care about blending.
+    fn generate_tagged(
+        &self,
+        coords: Vec<(i32, i32)>,
+    ) -> Vec<(i32, i32, ChunkColumn, bool, Option<i32>)> {
+        let handles = self.clone();
+        generate_chunk_batch_parallel(coords, move |cx, cz| {
+            let (col, protected, data_version) = handles.load_or_generate_tagged(cx, cz);
+            (cx, cz, col, protected, data_version)
         })
     }
 
@@ -2104,6 +2337,27 @@ impl GenerationHandles {
             move |cx, cz| {
                 let (col, protected) = handles.load_or_generate(cx, cz);
                 (cx, cz, col, protected)
+            },
+            batch_size,
+        )
+    }
+
+    /// [`Self::generate_sized`] carrying `DataVersion` metadata (see
+    /// [`Self::generate_tagged`]).
+    fn generate_sized_tagged(
+        &self,
+        coords: Vec<(i32, i32)>,
+        batch_size: usize,
+    ) -> Vec<(i32, i32, ChunkColumn, bool, Option<i32>)> {
+        if batch_size == 0 || batch_size >= coords.len() {
+            return self.generate_tagged(coords);
+        }
+        let handles = self.clone();
+        async_chunks::generate_chunk_batch_parallel_sized(
+            coords,
+            move |cx, cz| {
+                let (col, protected, data_version) = handles.load_or_generate_tagged(cx, cz);
+                (cx, cz, col, protected, data_version)
             },
             batch_size,
         )
@@ -2257,6 +2511,65 @@ pub fn chunks_in_radius(center_x: i32, center_z: i32, radius: i32) -> Vec<(i32, 
     coords
 }
 
+/// Deterministic spawn search over chunk rings around the origin.
+///
+/// For `r = 0..=radius` (clamped to `1..=32`), visits the chunks on ring `r`
+/// (`max(|dx|, |dz|) == r`) ordered by squared distance, then `z`, then `x`.
+/// Inside each chunk, columns are visited in `(x, z)` order and each column is
+/// scanned from the highest valid `y` down to `min_y`. A column is accepted
+/// when `get_block(x, y, z) != 0` (ground; air is state `0`) and
+/// `get_block(x, y + 1, z) == 0` and `get_block(x, y + 2, z) == 0`. The
+/// returned `y` is the feet position, i.e. `y + 1`.
+///
+/// `get_block` is called only for coordinates inside `min_y..max_y`; the
+/// function is pure with respect to its input closure, so equal closures see
+/// equal call sequences and return equal results.
+#[must_use]
+pub fn find_spawn_point_in<F>(
+    radius: i32,
+    min_y: i32,
+    max_y: i32,
+    mut get_block: F,
+) -> Option<(i32, i32, i32)>
+where
+    F: FnMut(i32, i32, i32) -> u16,
+{
+    let radius = radius.clamp(1, 32);
+    // Highest y that still leaves two blocks above it inside the window.
+    let top = max_y - 3;
+    if top < min_y {
+        return None;
+    }
+    for r in 0..=radius {
+        let mut ring: Vec<(i32, i32)> = Vec::new();
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx.abs().max(dz.abs()) == r {
+                    ring.push((dx, dz));
+                }
+            }
+        }
+        ring.sort_by_key(|&(dx, dz)| (dx * dx + dz * dz, dz, dx));
+        for (cx, cz) in ring {
+            for lx in 0..16 {
+                for lz in 0..16 {
+                    let x = cx * 16 + lx;
+                    let z = cz * 16 + lz;
+                    for y in (min_y..=top).rev() {
+                        if get_block(x, y, z) != 0
+                            && get_block(x, y + 1, z) == 0
+                            && get_block(x, y + 2, z) == 0
+                        {
+                            return Some((x, y + 1, z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2281,6 +2594,88 @@ mod tests {
         assert_eq!(ring.len(), 25);
         assert_eq!(ring[0], (0, 0));
         assert_eq!(chunks_in_radius(0, 0, 20).len(), 41 * 41);
+    }
+
+    #[test]
+    fn spawn_finder_is_deterministic_and_finds_flat_ground() {
+        let mut world = WorldState::new_with_registries(None, test_registries());
+        let first = world.find_spawn_point(DEFAULT_SPAWN_SEARCH_RADIUS);
+        let second = world.find_spawn_point(DEFAULT_SPAWN_SEARCH_RADIUS);
+        assert_eq!(first, second, "same world state must search identically");
+        // Flat columns are solid through y = 63, so the feet position is 64.
+        assert_eq!(first, Some((0, 64, 0)));
+
+        // An explicit saved spawn is preserved (no search, no overwrite).
+        let mut meta = LevelMetadata {
+            spawn_x: 12,
+            spawn_y: 70,
+            spawn_z: -3,
+            ..LevelMetadata::default()
+        };
+        assert!(!meta.spawn_is_unset());
+        assert_eq!(world.resolve_spawn_point(&mut meta), (12, 70, -3));
+        assert_eq!((meta.spawn_x, meta.spawn_y, meta.spawn_z), (12, 70, -3));
+
+        // The zero/default placeholder is resolved and written back.
+        let mut meta = LevelMetadata::default();
+        assert!(meta.spawn_is_unset());
+        assert_eq!(world.resolve_spawn_point(&mut meta), (0, 64, 0));
+        assert_eq!((meta.spawn_x, meta.spawn_y, meta.spawn_z), (0, 64, 0));
+    }
+
+    #[test]
+    fn spawn_finder_respects_radius_bound() {
+        // Ground only in chunk (2, 0), one block thick at y = 4.
+        let get_block = |x: i32, y: i32, z: i32| -> u16 {
+            u16::from((32..48).contains(&x) && (0..16).contains(&z) && y == 4)
+        };
+        assert_eq!(
+            find_spawn_point_in(1, -64, 320, get_block),
+            None,
+            "chunk (2, 0) is outside radius 1"
+        );
+        assert_eq!(
+            find_spawn_point_in(2, -64, 320, get_block),
+            Some((32, 5, 0)),
+            "radius 2 reaches the only ground column"
+        );
+    }
+
+    #[test]
+    fn old_data_version_chunks_are_marked_for_blending() {
+        let dir = unique_temp_dir("blending");
+        write_test_chunk_with_data_version(&dir, 0, 0, Some(3465));
+        write_test_chunk_with_data_version(&dir, 1, 0, Some(rad_version::WORLD_DATA_VERSION_26_3));
+        write_test_chunk_with_data_version(&dir, 2, 0, None);
+
+        let mut world = WorldState::new_with_registries(Some(dir.clone()), test_registries());
+        let dim = worldgen::DimensionId::Overworld;
+        let _ = world.get_block(0, 64, 0);
+        let _ = world.get_block(17, 64, 0);
+        let _ = world.get_block(33, 64, 0);
+
+        assert!(
+            world.needs_blending(dim, 0, 0),
+            "explicitly old DataVersion must be marked"
+        );
+        assert!(
+            !world.needs_blending(dim, 1, 0),
+            "current DataVersion needs no blending"
+        );
+        assert!(
+            world.needs_blending(dim, 2, 0),
+            "legacy NBT without DataVersion is treated as pre-modern"
+        );
+        assert_eq!(
+            world.needs_blending_coords(),
+            vec![(dim, 0, 0), (dim, 2, 0)]
+        );
+
+        // Explicit clearing is the generator's post-blend hook.
+        world.set_needs_blending(dim, 0, 0, false);
+        assert!(!world.needs_blending(dim, 0, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2946,6 +3341,34 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Exports a flat column as vanilla NBT, rewrites its `DataVersion`
+    /// (`None` removes the tag), and writes it as a zlib `.mca` payload.
+    fn write_test_chunk_with_data_version(dir: &Path, cx: i32, cz: i32, data_version: Option<i32>) {
+        let provider = crate::registries::synthetic_26_3_test_provider();
+        let raw = ChunkColumn::flat()
+            .export_to_vanilla_nbt_with(None, cx, cz, &provider)
+            .unwrap();
+        let mut cursor = raw.as_slice();
+        let (name, tag) = decode_named_nbt(&mut cursor).unwrap();
+        let NbtTag::Compound(mut root) = tag else {
+            panic!("exported chunk root must be a compound");
+        };
+        match data_version {
+            Some(version) => {
+                root.insert("DataVersion".to_owned(), NbtTag::Int(version));
+            }
+            None => {
+                root.remove("DataVersion");
+            }
+        }
+        let mut nbt = BytesMut::new();
+        encode_named_nbt(&name, &NbtTag::Compound(root), &mut nbt).unwrap();
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&nbt).unwrap();
+        let payload = encoder.finish().unwrap();
+        AnvilRegion::write_chunk_payload(dir, cx, cz, &payload).unwrap();
     }
 
     /// Writes a minimal extracted datapack that `from_datapack_checked` can
