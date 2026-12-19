@@ -13,7 +13,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-## [0.18.1] — 2026-12-16
+## [0.18.2] – 2026-12-19
+
+### Added
+
+- Vanilla-faithful world generation pipeline: vanilla stage order (structure starts/references and biomes before terrain), biome cells sampled per 4×4×4 on the heuristic path, a generalized datapack placed-feature framework (ore/tree/simple block/disk/spring/lake/block pile/selectors with the full placement-modifier set) behind a `RegionWriteSink`, datapack structure sets, dimensions, biome tags and multi-noise parameter lists, deterministic jigsaw assembly with piece-box structure references and template entity hand-off, End outer islands, template block entities and the `KNOWN_MISSING` table.
+- Real vanilla golden fixtures generated from Mojang's `server-26.3.jar` plus the `oracle_golden` parity harness (manifest/hash tests active, parity tests `#[ignore]`d for nightly runs).
+- Vanilla-style carver starts with cross-chunk propagation, budgeted carves and aquifer/top-material resolution (still opt-in).
+- Bench infrastructure: caging, host-load validity checks and a publication gate for loadbot runs.
+- Persisted structure starts/references (`structures.starts` / `structures.References`) and template entities in chunk NBT, plus a deterministic spawn finder and `needs_blending` detection from the on-disk `DataVersion`.
+- Gameplay: conserving 25-menu engine, full status-effect registry, swept projectiles, unified melee resolution and advancement triggers.
+- Storage: region-file robustness, player data preservation and cached header validation.
+- Ops: single-source toolchain pin, zero-retry nextest, provenance/release gates and a nightly workflow skeleton.
+- Structure coverage ledger, terrain adaptation, carver fidelity and loot-table metadata; persisted one-shot loot taken-set; scratch-reusing A*; quarantined vanilla block-ticks; persisted loot set wired into entity save/load; End-ship elytra guard.
+- 26 orphaned simulation tests resurrected and wired into the suite.
+
+### Changed
+
+- Density functions now evaluate with Java `float` semantics: one recursive `compute_float`, Java `Math.min`/`max` behaviour and an `f32` NoiseChunk lattice; `generate_chunk` stays within budget.
+- Per-state frame limits, 3-byte length-prefix cap, handshake intent preservation and accept backoff.
+- Wasmtime updated to 50.0.5 (RUSTSEC-2026-0691/0692/0693).
+- Lazy Mojang HTTP client and per-session buffer capacity release in the proxy.
+
+### Fixed
+
+- RadProxy dropped Play-state serverbound packets arriving while the connection is in Configuration instead of forwarding them to the backend, which failed with `DecoderException: Received unknown packet id 22` during a long resource-pack reload.
+- End DIM1 fixture diagnostic probe made tolerant of absent chunks.
+
+## [0.18.1] – 2026-12-16
 
 ### Added
 
