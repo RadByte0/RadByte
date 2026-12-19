@@ -56,3 +56,5 @@ radlimbo.toml
 ops.json
 whitelist.json
 
+
+!RadVersions/v26_3/tests/fixtures/oracle_golden/**/*.mca

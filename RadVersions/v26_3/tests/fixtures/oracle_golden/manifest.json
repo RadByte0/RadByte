@@ -1,0 +1,23 @@
+{
+  "format": "radbyte-oracle-golden-manifest-v1",
+  "source": {
+    "server_jar": "versions/26.3/server-26.3.jar",
+    "server_jar_sha256": "d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64",
+    "game_version": "26.3",
+    "data_version": 5023,
+    "generator": "vanilla-server-nogui (scripts/gen-oracle-fixtures.sh)"
+  },
+  "generation": {
+    "view_distance": 3,
+    "simulation_distance": 3,
+    "generate_structures": false,
+    "spawn_protection": 0,
+    "online_mode": false
+  },
+  "files": [
+    {"seed": 1, "dimension": "minecraft:overworld", "path": "seed1/world/region/r.0.0.mca", "region_rx": 0, "region_rz": 0, "size_bytes": 2129920, "sha256": "4bafe2092700d196116edf8cae0b9851da783f04a4c82ed04be90869f704df06"},
+    {"seed": 42, "dimension": "minecraft:the_nether", "path": "seed42/world/DIM-1/region/r.0.0.mca", "region_rx": 0, "region_rz": 0, "size_bytes": 831488, "sha256": "22304a74462a557255b6e5e788b55926e8aae559adecf009f120cb5f6a7c9fc1"},
+    {"seed": 42, "dimension": "minecraft:the_end", "path": "seed42/world/DIM1/region/r.0.0.mca", "region_rx": 0, "region_rz": 0, "size_bytes": 811008, "sha256": "fbc9a00ddb05f54f6839f91f6fba436d08e21940f4434e91730581161e9fbd54"},
+    {"seed": 42, "dimension": "minecraft:overworld", "path": "seed42/world/region/r.0.0.mca", "region_rx": 0, "region_rz": 0, "size_bytes": 925696, "sha256": "3ba696a646890b7664e4be6458a38e7442fb9fad695c7ec14cba1d95ac0a3b3e"}
+  ]
+}
