@@ -188,7 +188,7 @@ jobs:
           version: 0.15.0
       - name: Install cargo-zigbuild
         if: matrix.zigbuild
-        uses: taiki-e/install-action@c2464091cc405b0120dd3857384fa0f52970c98f # cargo-zigbuild
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # cargo-zigbuild
       - name: Build workspace (standard)
         if: "!matrix.zigbuild"
         env:
