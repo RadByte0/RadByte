@@ -479,7 +479,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push radbyte-server image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -488,7 +488,7 @@ jobs:
           push: true
           tags: ghcr.io/radbyte0/radbyte-server:${{ github.ref_name }}-${{ matrix.arch }}
       - name: Build and push radbyte-proxy image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -497,7 +497,7 @@ jobs:
           push: true
           tags: ghcr.io/radbyte0/radbyte-proxy:${{ github.ref_name }}-${{ matrix.arch }}
       - name: Build and push radbyte-limbo image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
