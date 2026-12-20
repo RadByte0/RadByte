@@ -12,6 +12,11 @@
 //! bash scripts/gen-oracle-fixtures.sh
 //! ```
 //!
+//! The generated `.mca` files are Minecraft runtime data and are NOT tracked
+//! in git (provenance gate G4); only `manifest.json` is. Every test below
+//! skips with a notice when the `.mca` files are absent, so a fresh clone and
+//! CI stay green and the parity run is opt-in after regenerating them.
+//!
 //! Parity tests are `#[ignore]`d: worldgen parity is aspirational today and
 //! these tests FAIL LOUDLY on any mismatch when run explicitly. They are not
 //! dead weight — `.github/workflows/nightly.yml` runs every ignored test
@@ -265,6 +270,28 @@ fn load_manifest() -> Manifest {
         .unwrap_or_else(|e| panic!("parse fixture manifest {}: {e}", path.display()))
 }
 
+/// Whether every manifest-listed `.mca` fixture exists on disk.
+fn fixtures_present(manifest: &Manifest) -> bool {
+    !manifest.files.is_empty()
+        && manifest
+            .files
+            .iter()
+            .all(|entry| fixtures_root().join(&entry.path).is_file())
+}
+
+/// Prints a skip notice and returns `true` when the untracked `.mca`
+/// fixtures are absent (Minecraft runtime data is deliberately not tracked).
+fn skip_without_fixtures() -> bool {
+    if fixtures_present(&load_manifest()) {
+        return false;
+    }
+    eprintln!(
+        "oracle fixtures absent (Minecraft runtime data is untracked in git); skipping. \
+         Regenerate with scripts/gen-oracle-fixtures.sh"
+    );
+    true
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -469,6 +496,9 @@ fn fixture_manifest_hashes_match() {
         manifest.format, "radbyte-oracle-golden-manifest-v1",
         "unexpected fixture manifest format"
     );
+    if skip_without_fixtures() {
+        return;
+    }
     assert!(
         !manifest.files.is_empty(),
         "fixture manifest lists no files; regenerate with scripts/gen-oracle-fixtures.sh"
@@ -532,6 +562,9 @@ fn fixture_manifest_hashes_match() {
 /// only — parity percentages are printed, never gated (see ignored tests).
 #[test]
 fn fixtures_load_and_oracle_harness_runs() {
+    if skip_without_fixtures() {
+        return;
+    }
     let manifest = load_manifest();
     let provider = Arc::new(LazyNameProvider::new());
     let provider_ref: &LazyNameProvider = &provider;
@@ -583,6 +616,9 @@ fn fixtures_load_and_oracle_harness_runs() {
 #[test]
 #[ignore = "golden worldgen parity (aspirational): run with --ignored --nocapture; nightly runs ignored tests"]
 fn vanilla_golden_overworld_parity_seed42() {
+    if skip_without_fixtures() {
+        return;
+    }
     let (chunks, exact, total) = run_overworld_golden(42);
     assert!(chunks > 0, "seed 42 golden run compared no chunks");
     assert!(total > 0, "seed 42 golden run compared no voxels");
@@ -599,6 +635,9 @@ fn vanilla_golden_overworld_parity_seed42() {
 #[test]
 #[ignore = "golden worldgen parity (aspirational): run with --ignored --nocapture; nightly runs ignored tests"]
 fn vanilla_golden_overworld_parity_seed1() {
+    if skip_without_fixtures() {
+        return;
+    }
     let (chunks, exact, total) = run_overworld_golden(1);
     assert!(chunks > 0, "seed 1 golden run compared no chunks");
     assert!(total > 0, "seed 1 golden run compared no voxels");

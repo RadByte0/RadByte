@@ -2660,29 +2660,27 @@ mod storage_boundary_tests {
     // reader accepts, all wrapping the same small NBT compound. This proves
     // the decode path against foreign encoders instead of only against
     // blocks this test file produced itself.
+    // The provenance gate forbids compile-time embedding, so fixtures are
+    // read at runtime from the crate source tree (they ship with the tests).
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/world_core/anvil/fixtures")
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read fixture {}: {e}", path.display()))
+    }
+
     #[test]
     fn checked_in_compression_fixtures_decode_to_the_same_payload() {
-        let raw = include_bytes!("fixtures/record_payload.raw");
-        for (compression, fixture) in [
-            (
-                COMPRESSION_GZIP,
-                &include_bytes!("fixtures/record_gzip.bin")[..],
-            ),
-            (
-                COMPRESSION_ZLIB,
-                &include_bytes!("fixtures/record_zlib.bin")[..],
-            ),
-            (
-                COMPRESSION_NONE,
-                &include_bytes!("fixtures/record_none.bin")[..],
-            ),
-            (
-                COMPRESSION_LZ4,
-                &include_bytes!("fixtures/record_lz4.bin")[..],
-            ),
+        let raw = fixture("record_payload.raw");
+        for (compression, name) in [
+            (COMPRESSION_GZIP, "record_gzip.bin"),
+            (COMPRESSION_ZLIB, "record_zlib.bin"),
+            (COMPRESSION_NONE, "record_none.bin"),
+            (COMPRESSION_LZ4, "record_lz4.bin"),
         ] {
+            let fixture = fixture(name);
             let world = temporary_world();
-            craft_region(&world, compression, fixture);
+            craft_region(&world, compression, &fixture);
             let read = AnvilRegion::read_chunk_payload_checked(&world, 0, 0)
                 .unwrap()
                 .unwrap();

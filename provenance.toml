@@ -485,6 +485,19 @@ fallback = "Test-only; removing the directory fails that one test (asserts >=4 r
 replacement_plan = "handwritten-ok"
 notes = "Directory artifact: size_bytes is the sum of the 13 files. Per-file SHA-256 (computed 2026-12-15) are listed in docs/PROVENANCE_CLEAN_ROOM.md Wave 11 section. Expected states encode observed vanilla block behaviour -- behavioural facts, handwritten scenarios, no bulk tables."
 
+[[artifact]]
+path = "RadVersions/v26_3/tests/fixtures/oracle_golden/manifest.json"
+kind = "handwritten"
+origin = "Project-authored fixture manifest (radbyte-oracle-golden-manifest-v1) written by scripts/gen-oracle-fixtures.sh: per-file dimension, region coordinates, size and SHA-256 of the vanilla server jar output, plus the pinning server-jar SHA-256. The .mca files it describes are Minecraft runtime data and are NOT tracked (provenance gate G4); they are regenerated on demand."
+sha256 = "14541f8f742124b49ec16544b20b13a792962a1bb017317994678defb880c2a1"
+size_bytes = 1439
+status = "present-tracked"
+risk = "low"
+consumers = ["rad-version-26-3"]
+fallback = "Test-only: RadVersions/v26_3/tests/oracle_golden.rs skips every test when the .mca files are absent, so removing the manifest fails only the manifest-loading tests"
+replacement_plan = "regenerate"
+notes = "Metadata about generated vanilla runtime data, not the data itself: no Minecraft content is redistributed. Regenerate together with the fixtures (scripts/gen-oracle-fixtures.sh); update sha256/size_bytes when it changes."
+
 # ---------------------------------------------------------------------------
 # Negative findings (searched, not present -- recorded so the absence is
 # auditable rather than assumed). These are not files; they document that
