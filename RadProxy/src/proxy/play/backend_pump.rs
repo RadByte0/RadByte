@@ -10,6 +10,10 @@ pub(super) async fn process_backend_buf(
     backend_buf: &mut BytesMut,
     out: &mut BytesMut,
     backend_state: &mut WireState,
+    client_state: WireState,
+    // Set when a Configuration frame was left in `backend_buf` because the
+    // client has not acknowledged `StartConfiguration` yet.
+    deferred: &mut bool,
     client_compression: Option<CompressionConfig>,
     backend_compression: Option<CompressionConfig>,
     commands_sent: &mut bool,
@@ -90,6 +94,18 @@ pub(super) async fn process_backend_buf(
         peek_frame_status(&backend_buf[consumed..], cfg.max_packet_size)
     {
         let frame_end = consumed + rel_end;
+        // A Configuration frame must not reach a client that has not yet
+        // acknowledged `StartConfiguration`: the client still decodes Play
+        // packet ids, so e.g. a Configuration keep-alive (0x04, i64) is read
+        // as `block_changed_ack` (0x04, VarInt) -- "found 7 bytes extra".
+        // Stop here and let the caller resume once the ack was processed.
+        if !legacy_protocol
+            && *backend_state == WireState::Configuration
+            && client_state == WireState::Play
+        {
+            *deferred = true;
+            break;
+        }
         frames_forwarded += 1;
         let frame = &backend_buf[consumed..frame_end];
         // One combined peek (256 = largest prefix any handler needs:

@@ -122,6 +122,44 @@ pub(super) async fn proxy_with_server_switch(
     // inflate state and the caller's scratch buffer are reused per frame.
     let mut client_peeker = FramePeeker::new();
     let mut backend_peeker = FramePeeker::new();
+    // Set when Configuration frames from the backend are waiting in
+    // `backend_buf` for the client's `ConfigurationAcknowledged`.
+    let mut backend_deferred = false;
+    // One expansion for both call sites (select branch and the resume after
+    // the ack): the argument list is long and must stay identical.
+    macro_rules! pump_backend {
+        () => {
+            process_backend_buf(
+                client,
+                backend,
+                client_buf,
+                &mut backend_buf,
+                &mut to_client_out,
+                backend_state,
+                *client_state,
+                &mut backend_deferred,
+                client_compression,
+                backend_compression,
+                &mut commands_sent,
+                pending_chat,
+                state,
+                peer_addr,
+                username,
+                current_server,
+                last_pos,
+                legacy_protocol,
+                protocol_version,
+                cfg,
+                &mut last_keepalive,
+                &mut peek_scratch,
+                &mut backend_peeker,
+                &mut recorder,
+                transcript_slot,
+                ui_tracker,
+            )
+            .await
+        };
+    }
 
     if !client_buf.is_empty()
         && let Err(exit) = process_client_buf(
@@ -158,33 +196,7 @@ pub(super) async fn proxy_with_server_switch(
     compact_buffer(&mut to_backend_out);
 
     if !backend_buf.is_empty()
-        && let Err(exit) = process_backend_buf(
-            client,
-            backend,
-            client_buf,
-            &mut backend_buf,
-            &mut to_client_out,
-            backend_state,
-            client_compression,
-            backend_compression,
-            &mut commands_sent,
-            pending_chat,
-            state,
-            peer_addr,
-            username,
-            current_server,
-            last_pos,
-            legacy_protocol,
-            protocol_version,
-            cfg,
-            &mut last_keepalive,
-            &mut peek_scratch,
-            &mut backend_peeker,
-            &mut recorder,
-            transcript_slot,
-            ui_tracker,
-        )
-        .await
+        && let Err(exit) = pump_backend!()
     {
         return exit;
     }
@@ -348,40 +360,24 @@ pub(super) async fn proxy_with_server_switch(
                 }
                 compact_buffer(client_buf);
                 compact_buffer(&mut to_backend_out);
+                // The client's `ConfigurationAcknowledged` (processed above)
+                // released Configuration frames the backend sent while the
+                // client still decoded Play ids.
+                if backend_deferred && *client_state == WireState::Configuration {
+                    backend_deferred = false;
+                    if let Err(exit) = pump_backend!() {
+                        return exit;
+                    }
+                    compact_buffer(&mut backend_buf);
+                    compact_buffer(&mut to_client_out);
+                }
             }
-            res = backend.read_buf(&mut backend_buf) => {
+            res = backend.read_buf(&mut backend_buf), if !backend_deferred => {
                 match res {
                     Ok(0) | Err(_) => return ProxyExit::BackendClosed { kick_reason: None },
                     Ok(_) => last_activity = tokio::time::Instant::now(),
                 }
-                if let Err(exit) = process_backend_buf(
-                    client,
-                    backend,
-                    client_buf,
-                    &mut backend_buf,
-                    &mut to_client_out,
-                    backend_state,
-                    client_compression,
-                    backend_compression,
-                    &mut commands_sent,
-                    pending_chat,
-                    state,
-                    peer_addr,
-                    username,
-                    current_server,
-                    last_pos,
-                    legacy_protocol,
-                    protocol_version,
-                    cfg,
-                    &mut last_keepalive,
-                    &mut peek_scratch,
-                    &mut backend_peeker,
-                    &mut recorder,
-                    transcript_slot,
-                    ui_tracker,
-                )
-                .await
-                {
+                if let Err(exit) = pump_backend!() {
                     return exit;
                 }
                 compact_buffer(&mut backend_buf);

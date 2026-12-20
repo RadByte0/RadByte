@@ -32,6 +32,19 @@ fn is_known_configuration_serverbound(id: i32) -> bool {
     (0..=9).contains(&id)
 }
 
+/// Whether a serverbound frame is impossible for the backend's current wire
+/// state. While the backend is in Configuration the only Play-state frame a
+/// client may still send is the `ConfigurationAcknowledged` ack: everything
+/// else was sent before the client processed `StartConfiguration` and would
+/// make the backend fail with `DecoderException: Received unknown packet id
+/// N`.
+fn is_invalid_for_backend_state(client: WireState, backend: WireState, id: i32) -> bool {
+    (client == WireState::Configuration && !is_known_configuration_serverbound(id))
+        || (backend == WireState::Configuration
+            && client == WireState::Play
+            && id != ConfigurationAcknowledged::ID)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn process_client_buf(
     client: &mut EncryptedStream,
@@ -176,9 +189,7 @@ pub(super) async fn process_client_buf(
                 peek_scratch,
             )
         {
-            if *client_state == WireState::Configuration
-                && !is_known_configuration_serverbound(peek_id)
-            {
+            if is_invalid_for_backend_state(*client_state, *backend_state, peek_id) {
                 if !dropped_unexpected_config {
                     dropped_unexpected_config = true;
                     warn!(
@@ -291,8 +302,7 @@ pub(super) async fn process_client_buf(
             return Err(ProxyExit::Closed);
         };
 
-        if *client_state == WireState::Configuration && !is_known_configuration_serverbound(pkt.id)
-        {
+        if is_invalid_for_backend_state(*client_state, *backend_state, pkt.id) {
             if !dropped_unexpected_config {
                 dropped_unexpected_config = true;
                 warn!(

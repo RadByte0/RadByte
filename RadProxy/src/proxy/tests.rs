@@ -5105,16 +5105,33 @@ async fn e2e_play_state_packet_dropped_during_configuration() {
         out.clear();
         encode_packet(&StartConfiguration, &mut out).unwrap();
         sock.write_all(&out).await.unwrap();
+        // Configuration keep-alive sent before the client acks: the client
+        // still decodes Play ids, where 0x04 is block_changed_ack (VarInt),
+        // so forwarding it yields "found 7 bytes extra". It must be deferred.
+        out.clear();
+        rad_core::codec::encode_frame_with_compression(4, &123i64.to_be_bytes(), &mut out, None)
+            .unwrap();
+        sock.write_all(&out).await.unwrap();
         // Wait for the client's Play ConfigurationAcknowledged.
+        let mut before_ack = Vec::new();
         loop {
             let f = read_next_frame(&mut sock, &mut buf, 65536)
                 .await
                 .unwrap()
                 .unwrap();
+            before_ack.push(f.id);
             if f.id == ConfigurationAcknowledged::ID {
                 break;
             }
         }
+        assert!(
+            !before_ack.contains(&22),
+            "Play custom_payload (22) sent before the ack must be dropped, got {before_ack:?}"
+        );
+        assert!(
+            !before_ack.contains(&4),
+            "Configuration keep-alive leaked to a Play client before its ack: {before_ack:?}"
+        );
         // Finish the reconfiguration and collect every frame the proxy
         // forwards until the client's finish ack: the bogus Play frame
         // must NOT be among them.
@@ -5213,10 +5230,43 @@ async fn e2e_play_state_packet_dropped_during_configuration() {
             break;
         }
     }
+    // Nothing from the backend may reach the client before the ack: the
+    // keep-alive it just sent is deferred. Negative check, so it cannot
+    // flake while the behaviour is correct (only a very slow buggy path
+    // could slip past the timeout).
+    let early = tokio::time::timeout(
+        Duration::from_secs(1),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await;
+    let early_id = match &early {
+        Ok(Ok(Some(f))) => Some(f.id),
+        _ => None,
+    };
+    assert!(
+        early.is_err(),
+        "backend Configuration frame reached the Play client before its ack: early_id={early_id:?}"
+    );
     out.clear();
+    // A Play-only frame smuggled right before the ack (mod traffic during a
+    // long resource-pack reload is the production trigger): the backend is
+    // already in Configuration, so it must be dropped.
+    rad_core::codec::encode_frame_with_compression(22, b"bogus-pre", &mut out, None).unwrap();
     encode_packet(&ConfigurationAcknowledged, &mut out).unwrap();
-    // A Play-only frame smuggled right after the ack (mod traffic during a
-    // long resource-pack reload is the production trigger).
+    client.write_all(&out).await.unwrap();
+
+    // The keep-alive the backend sent during the window is released only
+    // after the ack was processed, and before any later backend frame.
+    let ka = read_next_frame(&mut client, &mut in_buf, 65536)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ka.id, 4, "deferred Configuration keep-alive");
+    assert_eq!(ka.payload.len(), 8);
+    out.clear();
+    rad_core::codec::encode_frame_with_compression(4, &123i64.to_be_bytes(), &mut out, None)
+        .unwrap();
+    // A Play-only frame smuggled right after the ack.
     rad_core::codec::encode_frame_with_compression(22, b"bogus", &mut out, None).unwrap();
     client.write_all(&out).await.unwrap();
 
