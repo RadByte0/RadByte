@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.18.3] – 2026-12-20
+
+### Fixed
+
+- RadProxy held Configuration traffic until the client acknowledged a backend-initiated switch: a Configuration keep-alive no longer reaches a Play client as `block_changed_ack` ("found 7 bytes extra"), and Play packets sent before the ack no longer reach the Configuration backend ("unknown packet id 22").
+
 ## [0.18.2] – 2026-12-19
 
 ### Added
