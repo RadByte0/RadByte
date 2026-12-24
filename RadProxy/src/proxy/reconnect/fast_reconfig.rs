@@ -8,7 +8,8 @@ use std::net::SocketAddr;
 
 use bytes::BytesMut;
 use rad_core::codec::{
-    CompressionConfig, encode_frame_with_compression, encode_packet, encode_packet_with_compression,
+    CompressionConfig, decode_raw_frame_slice, encode_frame_with_compression, encode_packet,
+    encode_packet_with_compression,
 };
 use rad_core::error::{Error, Result};
 use rad_core::packet::Packet as _;
@@ -29,6 +30,7 @@ use crate::config::{ForwardingMode, ProxyConfig};
 use crate::net::stream::EncryptedStream;
 
 use super::super::login::compression_config;
+use super::super::play::{FramePeek, peek_frame_status};
 use super::super::{PlayerIdentity, read_next_frame_with_compression};
 
 /// Completes the Login phase with a new backend on behalf of a client that is
@@ -147,6 +149,42 @@ pub(crate) async fn complete_backend_login_for_switch(
     }
 }
 
+/// Drops complete frames already buffered past the client's
+/// `ConfigurationAcknowledged` whose IDs cannot be Configuration
+/// serverbound (vanilla `0x00..=0x09`): Play-state traffic queued by mods
+/// before the client processed `StartConfiguration`. Valid frames and a
+/// trailing partial frame stay buffered for the play-loop entry. Returns
+/// the dropped packet IDs.
+fn filter_leftover_configuration_frames(
+    buf: &mut BytesMut,
+    compression: Option<CompressionConfig>,
+    max_packet_size: usize,
+) -> Vec<i32> {
+    let mut kept = BytesMut::new();
+    let mut dropped = Vec::new();
+    let mut consumed = 0usize;
+    while let FramePeek::Ready(rel_end) = peek_frame_status(&buf[consumed..], max_packet_size) {
+        let frame_end = consumed + rel_end;
+        let Ok(pkt) =
+            decode_raw_frame_slice(&buf[consumed..frame_end], max_packet_size, compression)
+        else {
+            break;
+        };
+        if (0..=9).contains(&pkt.id) {
+            kept.extend_from_slice(&buf[consumed..frame_end]);
+        } else {
+            dropped.push(pkt.id);
+        }
+        consumed = frame_end;
+    }
+    if consumed > 0 {
+        kept.extend_from_slice(&buf[consumed..]);
+        buf.clear();
+        buf.extend_from_slice(&kept);
+    }
+    dropped
+}
+
 /// Transitions an active `Play` client back to `Configuration` state using
 /// [`StartConfiguration`] so `RadProxy` can connect them to a new backend server.
 pub(crate) async fn begin_server_switch(
@@ -185,6 +223,23 @@ pub(crate) async fn begin_server_switch(
         .ok_or(Error::UnexpectedEof { needed: 1 })?;
 
         if frame.id == ConfigurationAcknowledged::ID {
+            // Frames the client queued past its ack (read into the same
+            // chunk) can still be Play-state mod traffic (e.g. voice
+            // `custom_payload` 22) sent before it processed
+            // `StartConfiguration`: the next backend is in Configuration
+            // and rejects them with "unknown packet id N". Drop them here,
+            // with a full decode (authoritative IDs), before the switch.
+            let dropped = filter_leftover_configuration_frames(
+                client_buf,
+                compression,
+                config.max_packet_size,
+            );
+            if !dropped.is_empty() {
+                warn!(
+                    ?dropped,
+                    "dropped leftover non-Configuration frames buffered past the switch ack"
+                );
+            }
             return Ok(());
         }
     }
@@ -280,5 +335,53 @@ pub(crate) async fn parallel_switch_to_backend(
     match (client_res, backend_res) {
         (Ok(()), Some(backend)) => Some(backend),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod leftover_filter_tests {
+    use super::*;
+
+    fn frame(buf: &mut BytesMut, id: i32, payload: &[u8]) {
+        encode_frame_with_compression(id, payload, buf, None).unwrap();
+    }
+
+    fn remaining_ids(buf: &BytesMut) -> Vec<i32> {
+        let mut ids = Vec::new();
+        let mut consumed = 0usize;
+        while let FramePeek::Ready(rel_end) = peek_frame_status(&buf[consumed..], 1 << 20) {
+            let pkt =
+                decode_raw_frame_slice(&buf[consumed..consumed + rel_end], 1 << 20, None).unwrap();
+            ids.push(pkt.id);
+            consumed += rel_end;
+        }
+        ids
+    }
+
+    #[test]
+    fn drops_play_frames_past_the_ack_keeps_configuration_and_partial() {
+        let mut buf = BytesMut::new();
+        frame(&mut buf, 22, b"voice"); // Play custom_payload queued by a mod
+        frame(&mut buf, 0, b"info"); // Configuration client information
+        frame(&mut buf, 7, b"packs"); // Configuration known packs
+        // Trailing partial frame (length prefix only) must be preserved.
+        let mut partial = BytesMut::new();
+        frame(&mut partial, 2, b"brand");
+        buf.extend_from_slice(&partial[..2]);
+
+        let dropped = filter_leftover_configuration_frames(&mut buf, None, 1 << 20);
+        assert_eq!(dropped, vec![22]);
+        assert_eq!(remaining_ids(&buf), vec![0, 7]);
+        // Partial tail untouched at the end.
+        assert!(buf.ends_with(&partial[..2]));
+    }
+
+    #[test]
+    fn no_op_without_leftover_or_with_only_configuration_frames() {
+        let mut buf = BytesMut::new();
+        assert!(filter_leftover_configuration_frames(&mut buf, None, 1 << 20).is_empty());
+        frame(&mut buf, 3, b"");
+        assert!(filter_leftover_configuration_frames(&mut buf, None, 1 << 20).is_empty());
+        assert_eq!(remaining_ids(&buf), vec![3]);
     }
 }

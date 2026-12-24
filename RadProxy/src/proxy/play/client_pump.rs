@@ -43,6 +43,13 @@ fn is_invalid_for_backend_state(client: WireState, backend: WireState, id: i32) 
         || (backend == WireState::Configuration
             && client == WireState::Play
             && id != ConfigurationAcknowledged::ID)
+        // Adopted/pipelined entry mismatch: the backend is already in
+        // Configuration while the client still owes its Login ack. Only
+        // that ack may cross; anything else (e.g. a Play custom_payload
+        // queued by a mod) is unknown to the Configuration registry.
+        || (backend == WireState::Configuration
+            && client == WireState::Login
+            && id != LoginAcknowledged::ID)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +514,8 @@ pub(super) async fn process_client_buf(
 
 #[cfg(test)]
 mod keepalive_rtt_tests {
+    use rad_core::packet::Packet as _;
+
     use super::take_keepalive_rtt;
 
     #[test]
@@ -519,6 +528,57 @@ mod keepalive_rtt_tests {
         assert!(!super::is_known_configuration_serverbound(22));
         assert!(!super::is_known_configuration_serverbound(10));
         assert!(!super::is_known_configuration_serverbound(-1));
+    }
+
+    #[test]
+    fn invalid_for_backend_state_covers_switch_windows() {
+        use super::WireState;
+        // Backend-initiated switch: client still in Play, backend in
+        // Configuration -- only the ack may cross.
+        assert!(super::is_invalid_for_backend_state(
+            WireState::Play,
+            WireState::Configuration,
+            22
+        ));
+        assert!(!super::is_invalid_for_backend_state(
+            WireState::Play,
+            WireState::Configuration,
+            super::ConfigurationAcknowledged::ID
+        ));
+        // Client in Configuration: Play IDs dropped, vanilla set passes.
+        assert!(super::is_invalid_for_backend_state(
+            WireState::Configuration,
+            WireState::Configuration,
+            22
+        ));
+        assert!(!super::is_invalid_for_backend_state(
+            WireState::Configuration,
+            WireState::Configuration,
+            7
+        ));
+        // Adopted/pipelined mismatch: backend in Configuration, client
+        // still owes Login ack -- only that ack may cross.
+        assert!(super::is_invalid_for_backend_state(
+            WireState::Login,
+            WireState::Configuration,
+            22
+        ));
+        assert!(!super::is_invalid_for_backend_state(
+            WireState::Login,
+            WireState::Configuration,
+            super::LoginAcknowledged::ID
+        ));
+        // Both sides in Play/Login: nothing is invalid.
+        assert!(!super::is_invalid_for_backend_state(
+            WireState::Play,
+            WireState::Play,
+            22
+        ));
+        assert!(!super::is_invalid_for_backend_state(
+            WireState::Login,
+            WireState::Login,
+            super::LoginAcknowledged::ID
+        ));
     }
 
     #[test]

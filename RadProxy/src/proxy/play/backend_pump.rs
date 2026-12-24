@@ -101,6 +101,11 @@ pub(super) async fn process_backend_buf(
         // "found 7 bytes extra". Stop here and let the caller resume once
         // the client's ack was processed.
         if should_defer_backend_frame(client_state, *backend_state, legacy_protocol) {
+            warn!(
+                %username,
+                client_state = ?client_state,
+                "deferring backend Configuration frame(s) until the client acknowledges the switch"
+            );
             *deferred = true;
             break;
         }
