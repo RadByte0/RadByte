@@ -20,7 +20,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/RadByte0/RadByte"
 
 [workspace.dependencies]
-aes = "0.8"
+aes = "0.9"
 arc-swap = "1.7"
 base64 = "0.22"
 bytes = "1.10"
