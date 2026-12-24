@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.18.5] – 2026-12-24
+
+### Fixed
+
+- RadProxy server-switch window leak: leftover Play-state frames buffered past `ConfigurationAcknowledged` are now filtered before the switch (a Play `custom_payload` no longer reaches the Configuration backend as "unknown packet id 22"), the Login/Configuration state mismatch is covered by the same guard, and deferred Configuration traffic is logged once per switch.
+
 ## [0.18.4] – 2026-12-24
 
 ### Fixed
