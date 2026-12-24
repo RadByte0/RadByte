@@ -244,8 +244,7 @@ pub(super) async fn process_client_buf(
             }
             if *client_state == WireState::Play
                 && (peek_id == ChatCommand::ID
-                    || (protocol_version == rad_core::PROTOCOL_VERSION
-                        && peek_id == SIGNED_CHAT_COMMAND_ID))
+                    || (matches!(protocol_version, 777..=779) && peek_id == SIGNED_CHAT_COMMAND_ID))
             {
                 // Authoritative only when the full command string fits
                 // in the prefix; recognized proxy commands fall
@@ -358,7 +357,7 @@ pub(super) async fn process_client_buf(
                     last_pos.pitch = mv.pitch;
                     last_pos.valid = true;
                 } else if pkt.id == KeepAliveServerbound::ID
-                    && protocol_version == rad_core::PROTOCOL_VERSION
+                    && matches!(protocol_version, 777..=779)
                     && let Ok(ka) = KeepAliveServerbound::decode_body(&mut &pkt.payload[..])
                     && let Some(sent_at) = take_keepalive_rtt(last_keepalive, ka.id)
                 {
@@ -382,8 +381,7 @@ pub(super) async fn process_client_buf(
                 *client_state = WireState::Play;
             } else if *client_state == WireState::Play
                 && (pkt.id == ChatCommand::ID
-                    || (protocol_version == rad_core::PROTOCOL_VERSION
-                        && pkt.id == SIGNED_CHAT_COMMAND_ID))
+                    || (matches!(protocol_version, 777..=779) && pkt.id == SIGNED_CHAT_COMMAND_ID))
                 && let Some(cmd) = parse_proxy_command_payload(&pkt.payload)
             {
                 if cfg.log_command_executions {

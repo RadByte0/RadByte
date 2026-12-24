@@ -103,6 +103,16 @@ pub(super) async fn handle_login(
         return;
     }
 
+    // 26.4 (778) / 26.4.1 (779): login packet IDs/structures match 26.3 (777).
+    // Accept on the 26.3-compatible path; seamless reconnect stays 777-only.
+    if matches!(handshake.protocol_version.0, 778 | 779) {
+        tracing::info!(
+            peer_addr = %peer_addr,
+            protocol = handshake.protocol_version.0,
+            "accepting 26.4/26.4.1 client on 26.3-compatible login path"
+        );
+    }
+
     if cfg
         .banned_ips
         .contains(&crate::config::canonical_ip(peer_addr.ip()))
@@ -595,7 +605,7 @@ pub(super) async fn handle_login(
             }
             ProxyExit::BackendClosed { kick_reason } => {
                 let should_check_backend = client_state == WireState::Play
-                    && handshake.protocol_version.0 == rad_core::PROTOCOL_VERSION
+                    && matches!(handshake.protocol_version.0, 777..=779)
                     && cfg.seamless_restart;
                 let reason_matches_restart = kick_reason.as_ref().is_some_and(|r| {
                     let plain = super::play::format_nbt_reason(r);

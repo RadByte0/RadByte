@@ -138,7 +138,7 @@ pub(super) async fn process_backend_buf(
             if *backend_state == WireState::Play && peek_id == rad_core::packet::play::PlayLogin::ID
             {
                 saw_play_login = true;
-                if protocol_version == rad_core::PROTOCOL_VERSION && !*commands_sent {
+                if matches!(protocol_version, 777..=779) && !*commands_sent {
                     // Injection breaks the verbatim segment: stage the
                     // clean prefix *including* this frame, then append
                     // the injected packet after it, preserving order.
@@ -187,7 +187,7 @@ pub(super) async fn process_backend_buf(
             // raw-forward below (IDs differ).
             if *backend_state == WireState::Play
                 && peek_id == KeepAliveClientbound::ID
-                && protocol_version == rad_core::PROTOCOL_VERSION
+                && matches!(protocol_version, 777..=779)
                 && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &peek_scratch[..])
             {
                 *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
@@ -308,7 +308,7 @@ pub(super) async fn process_backend_buf(
 
             if *backend_state == WireState::Play
                 && pkt.id == KeepAliveClientbound::ID
-                && protocol_version == rad_core::PROTOCOL_VERSION
+                && matches!(protocol_version, 777..=779)
                 && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &pkt.payload[..])
             {
                 *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
@@ -517,7 +517,7 @@ pub(super) async fn process_backend_buf(
                 return Err(ProxyExit::Closed);
             }
         }
-        if protocol_version == rad_core::PROTOCOL_VERSION
+        if matches!(protocol_version, 777..=779)
             && *backend_state == WireState::Play
             && pkt.id == rad_core::packet::play::PlayLogin::ID
         {

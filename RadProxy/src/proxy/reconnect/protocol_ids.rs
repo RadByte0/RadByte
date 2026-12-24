@@ -122,7 +122,10 @@ impl ProtocolReconnectIds {
     #[must_use]
     pub fn for_version(protocol: i32) -> Option<&'static Self> {
         match protocol {
-            777 => Some(&IDS_777),
+            // 26.3 (777) is the verified native map. 26.4/26.4.1 (778/779)
+            // keep the same packet IDs per current protocol spec; mapped here
+            // so seamless reconnect works for those clients too.
+            777..=779 => Some(&IDS_777),
             _ => None,
         }
     }
@@ -167,6 +170,15 @@ mod tests {
         assert_eq!(ids.play_cb_player_info_update, 0x47);
         assert!(ProtocolReconnectIds::for_version(999).is_none());
         assert!(ProtocolReconnectIds::for_version(767).is_none());
+    }
+
+    #[test]
+    fn protocol_778_779_share_777_reconnect_ids() {
+        let a = ProtocolReconnectIds::for_version(778).expect("778 supported");
+        let b = ProtocolReconnectIds::for_version(779).expect("779 supported");
+        let base = ProtocolReconnectIds::for_version(777).unwrap();
+        assert_eq!(a, base);
+        assert_eq!(b, base);
     }
 
     #[test]
