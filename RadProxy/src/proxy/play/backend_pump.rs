@@ -95,14 +95,12 @@ pub(super) async fn process_backend_buf(
     {
         let frame_end = consumed + rel_end;
         // A Configuration frame must not reach a client that has not yet
-        // acknowledged `StartConfiguration`: the client still decodes Play
-        // packet ids, so e.g. a Configuration keep-alive (0x04, i64) is read
-        // as `block_changed_ack` (0x04, VarInt) -- "found 7 bytes extra".
-        // Stop here and let the caller resume once the ack was processed.
-        if !legacy_protocol
-            && *backend_state == WireState::Configuration
-            && client_state == WireState::Play
-        {
+        // acknowledged its way into Configuration: the client still decodes
+        // Play (or Login) packet ids, so e.g. a Configuration keep-alive
+        // (0x04, i64) is read as `block_changed_ack` (0x04, VarInt) --
+        // "found 7 bytes extra". Stop here and let the caller resume once
+        // the client's ack was processed.
+        if should_defer_backend_frame(client_state, *backend_state, legacy_protocol) {
             *deferred = true;
             break;
         }
@@ -605,6 +603,15 @@ pub(super) async fn process_backend_buf(
     Ok(())
 }
 
+/// Whether a backend frame must be held because the backend is already in
+/// Configuration while the client has not acknowledged its way there yet
+/// (backend-initiated `StartConfiguration`, or a Login/Configuration
+/// mismatch on adopted/pipelined session entry). Forwarding in that window
+/// makes the client decode Configuration ids with its Play/Login registry.
+fn should_defer_backend_frame(client: WireState, backend: WireState, legacy: bool) -> bool {
+    !legacy && backend == WireState::Configuration && client != WireState::Configuration
+}
+
 /// Peeks the channel string of a clientbound plugin-message payload
 /// (`String channel` + opaque data) without copying the data.
 fn peek_plugin_channel(payload: &[u8]) -> Option<&str> {
@@ -615,4 +622,48 @@ fn peek_plugin_channel(payload: &[u8]) -> Option<&str> {
         return None;
     }
     core::str::from_utf8(&slice[..len]).ok()
+}
+
+#[cfg(test)]
+mod defer_tests {
+    use super::*;
+
+    #[test]
+    fn defers_configuration_frames_until_client_acknowledges() {
+        // Backend-initiated reconfiguration: client still in Play.
+        assert!(should_defer_backend_frame(
+            WireState::Play,
+            WireState::Configuration,
+            false
+        ));
+        // Adopted/pipelined entry mismatch: client still in Login.
+        assert!(should_defer_backend_frame(
+            WireState::Login,
+            WireState::Configuration,
+            false
+        ));
+        // Client acknowledged into Configuration: forward.
+        assert!(!should_defer_backend_frame(
+            WireState::Configuration,
+            WireState::Configuration,
+            false
+        ));
+        // Backend still in Play/Login: nothing to defer.
+        assert!(!should_defer_backend_frame(
+            WireState::Play,
+            WireState::Play,
+            false
+        ));
+        assert!(!should_defer_backend_frame(
+            WireState::Login,
+            WireState::Login,
+            false
+        ));
+        // Legacy protocols have no Configuration phase.
+        assert!(!should_defer_backend_frame(
+            WireState::Play,
+            WireState::Configuration,
+            true
+        ));
+    }
 }
