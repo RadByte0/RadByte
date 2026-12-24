@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.18.4] – 2026-12-24
+
+### Fixed
+
+- RadProxy also defers Configuration frames for clients still in Login state (adopted/pipelined session entry with backend already in Configuration), not only Play: Configuration packets no longer reach a client that has not acknowledged its way into Configuration.
+
 ## [0.18.3] – 2026-12-20
 
 ### Fixed
