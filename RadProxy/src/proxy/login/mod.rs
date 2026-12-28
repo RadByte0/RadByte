@@ -104,7 +104,7 @@ pub(super) async fn handle_login(
     }
 
     // 26.4 (778) / 26.4.1 (779): login packet IDs/structures match 26.3 (777).
-    // Accept on the 26.3-compatible path; seamless reconnect stays 777-only.
+    // Accept on the 26.3-compatible path (reconnect IDs also share the 777 map).
     if matches!(handshake.protocol_version.0, 778 | 779) {
         tracing::info!(
             peer_addr = %peer_addr,

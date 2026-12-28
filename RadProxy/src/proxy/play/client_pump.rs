@@ -263,7 +263,7 @@ pub(super) async fn process_client_buf(
             // KeepAlive RTT: record only the 777 echo matching the
             // sent token; other protocols raw-forward (IDs differ).
             if *client_state == WireState::Play && peek_id == KeepAliveServerbound::ID {
-                if protocol_version != rad_core::PROTOCOL_VERSION {
+                if !matches!(protocol_version, 777..=779) {
                     if dirty {
                         out.extend_from_slice(frame);
                     }

@@ -205,8 +205,7 @@ pub(super) async fn process_backend_buf(
                 || ((peek_id == PlayDisconnect::ID || peek_id == ConfigurationDisconnect::ID)
                     && cfg.try_servers.is_empty()
                     && !cfg.seamless_restart)
-                || (peek_id == KeepAliveClientbound::ID
-                    && protocol_version != rad_core::PROTOCOL_VERSION);
+                || (peek_id == KeepAliveClientbound::ID && !matches!(protocol_version, 777..=779));
             // Transcript/UI observation needs the decoded payload for
             // Configuration packets (recorder active) and tracked Play
             // UI packets; those bypass the raw-forward shortcut.
