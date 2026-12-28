@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.18.6] – 2026-12-28
+
+### Added
+
+- Minecraft Java **26.4** (`778`) and **26.4.1** (`779`) protocol support in `RadCore` version registry and `RadProxy` (login, play, reconnect ID map, and KeepAlive RTT tracking).
+
 ## [0.18.5] – 2026-12-24
 
 ### Fixed
