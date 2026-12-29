@@ -2228,7 +2228,9 @@ async fn e2e_seamless_restart_freezes_player_and_reconnects() {
 async fn e2e_velocity_protocol_version_passthrough() {
     const CLIENT_PROTO: i32 = 769;
 
-    // 1. Status ping without passthrough mirrors the client's protocol version.
+    // 1. Status ping without passthrough advertises the proxy/backend native
+    // protocol (not the client's unsupported protocol) so incompatible clients
+    // don't appear "joinable".
     let status_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let status_addr = status_listener.local_addr().unwrap();
     let status_state = Arc::new(ProxyState::new(
@@ -2264,7 +2266,7 @@ async fn e2e_velocity_protocol_version_passthrough() {
         .unwrap();
     let status: StatusResponse = status_frame.decode_as().unwrap();
     let payload = status.parse_payload().unwrap();
-    assert_eq!(payload.version.protocol, CLIENT_PROTO);
+    assert_eq!(payload.version.protocol, rad_core::PROTOCOL_VERSION);
 
     // 2. Login forwards the client's protocol_version unchanged to the backend.
     let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

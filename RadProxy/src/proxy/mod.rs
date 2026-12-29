@@ -1310,10 +1310,15 @@ impl ProxyState {
             Vec::new()
         };
 
+        let advertised_protocol = passthrough
+            .as_ref()
+            .map(|p| p.version.protocol)
+            .filter(|p| *p > 0)
+            .unwrap_or(rad_core::PROTOCOL_VERSION);
         let mut payload = StatusPayload {
             version: StatusVersion {
                 name: "RadProxy".to_owned(),
-                protocol: client_protocol,
+                protocol: advertised_protocol,
             },
             players: Some(StatusPlayers {
                 max: cfg.max_players,
