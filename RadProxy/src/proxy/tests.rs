@@ -4187,15 +4187,36 @@ impl RtBackend {
     async fn collect_until_finish_ack(&mut self, ctx: &str) -> (RtFrames, bool) {
         let mut got: RtFrames = Vec::new();
         loop {
-            match rt_next(&mut self.sock, &mut self.buf, self.comp, ctx).await {
-                Some(frame) => {
-                    let done = frame.0 == rt_ids().sb_ack_finish_config;
-                    got.push(frame);
+            match tokio::time::timeout(
+                Duration::from_secs(RT_TIMEOUT_SECS),
+                read_next_frame_with_compression(&mut self.sock, &mut self.buf, 65536, self.comp),
+            )
+            .await
+            {
+                Ok(Ok(Some(frame))) => {
+                    let done = frame.id == rt_ids().sb_ack_finish_config;
+                    got.push((frame.id, Vec::from(&frame.payload[..])));
                     if done {
                         return (got, true);
                     }
                 }
-                None => return (got, false),
+                // On macOS/BSD, closing a socket with unread bytes (e.g. when
+                // the proxy aborts a silent attempt after an unknown cookie
+                // challenge before draining trailing frames) sends TCP RST
+                // instead of FIN. Treat peer reset/EOF as closed.
+                Ok(Ok(None)) => return (got, false),
+                Ok(Err(rad_core::error::Error::Io(ref e)))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return (got, false);
+                }
+                Ok(Err(e)) => panic!("{ctx}: frame read failed: {e:?}"),
+                Err(_) => panic!("{ctx}: timed out after {RT_TIMEOUT_SECS}s waiting for a frame"),
             }
         }
     }
