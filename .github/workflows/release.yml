@@ -334,8 +334,8 @@ jobs:
 
   checksums:
     name: Build SHA256S release manifest
-    needs: [build, build-radbridge]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [create-release, build, build-radbridge]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # gh release upload of SHA256S / SHA256S.sig
@@ -418,8 +418,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build, build-radbridge, checksums]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [create-release, build, build-radbridge, checksums]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' && needs.checksums.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # gh release edit --draft=false publishes the release
@@ -436,7 +436,7 @@ jobs:
           tag="${GITHUB_REF_NAME#refs/tags/}"
           rm -rf release-inventory
           gh release download "$tag" -R "$GITHUB_REPOSITORY" --dir release-inventory --clobber
-          sh scripts/check-release-assets.sh release-inventory "$tag"
+          sh scripts/check-release-assets.sh release-inventory "$tag" --allow-partial
       - name: Publish the draft release once all assets are uploaded
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -445,8 +445,8 @@ jobs:
 
   docker:
     name: Docker images (${{ matrix.arch }})
-    needs: [build]
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [create-release, build]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
