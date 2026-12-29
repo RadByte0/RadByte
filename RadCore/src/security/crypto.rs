@@ -1,7 +1,7 @@
 //! Minecraft stream encryption (`AES-128-CFB8`) and offline UUID helpers.
 
 use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
@@ -450,7 +450,6 @@ mod tests {
     #[test]
     fn aes_cfb8_batched_decrypt_matches_reference() {
         use cfb8::Decryptor;
-        use cfb8::cipher::BlockDecryptMut;
         use cfb8::cipher::KeyIvInit;
 
         let secret = [0xA5_u8; 16];
@@ -468,7 +467,7 @@ mod tests {
 
             let mut ref_out = cipher;
             for b in &mut ref_out {
-                dec_ref.decrypt_block_mut(core::slice::from_mut(b).into());
+                dec_ref.decrypt(core::slice::from_mut(b));
             }
 
             assert_eq!(fast_out, plain, "mismatch with plaintext at len={len}");
@@ -479,11 +478,8 @@ mod tests {
     #[test]
     fn aes_cfb8_encrypt_matches_reference_on_all_paths() {
         use cfb8::Encryptor;
-        use cfb8::cipher::BlockEncryptMut;
-        use cfb8::cipher::KeyIvInit;
+        use cfb8::cipher::{IvState, KeyIvInit};
         // Only the x86_64 AES-NI branch below reads the reference IV state.
-        #[cfg(target_arch = "x86_64")]
-        use cfb8::cipher::IvState;
 
         let secret = [0x5A_u8; 16];
         for len in [0_usize, 1, 15, 16, 17, 1024, 65536] {
@@ -492,7 +488,7 @@ mod tests {
             let mut expected = plain.clone();
             let mut reference = Encryptor::<Aes128>::new_from_slices(&secret, &secret).unwrap();
             for byte in &mut expected {
-                reference.encrypt_block_mut(core::slice::from_mut(byte).into());
+                reference.encrypt(core::slice::from_mut(byte));
             }
 
             // Runtime-selected path (AES-NI on x86_64 when available).

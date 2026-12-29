@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "3"
 members = [
     "RadON/abi",
@@ -20,12 +20,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/RadByte0/RadByte"
 
 [workspace.dependencies]
-aes = "0.8"
+aes = "0.9"
 arc-swap = "1.7"
 base64 = "0.22"
 bytes = "1.10"
 rayon = "1.10"
-cfb8 = "0.8"
+cfb8 = "0.9"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 fastnbt = "2.6.3"
 hmac = "0.13"
@@ -46,7 +46,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["serde", "v3"] }
-wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime"] }
 ed25519-dalek = "2"
 parking_lot = "0.13"
 rustc-hash = "2"
