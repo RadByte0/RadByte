@@ -1673,7 +1673,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rad-core"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "aes",
  "arc-swap",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "rad-limbo"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "rad-proxy"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "rad-server"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "bytes",
  "libloading",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "rad-tools"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "rad-version"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "flate2",
  "rad-core",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "rad-version-26-3"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "bytes",
  "criterion",
@@ -1829,18 +1829,18 @@ dependencies = [
 
 [[package]]
 name = "rad-version-26-4"
-version = "0.18.7"
+version = "0.18.8"
 
 [[package]]
 name = "radon"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "radon-abi",
 ]
 
 [[package]]
 name = "radon-abi"
-version = "0.18.7"
+version = "0.18.8"
 dependencies = [
  "sha2 0.11.3",
 ]

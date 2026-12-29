@@ -1,3 +1,10 @@
+## [0.18.8] - 2026-12-29
+
+### Fixed
+
+- RadProxy status ping now includes the Minecraft version in the version label (e.g. `RadProxy 26.3`, `RadProxy 26.4.1`) instead of bare `RadProxy`.
+- RadProxy in `online_mode = true` now sends a clean `LoginDisconnect` asking the player to switch Minecraft versions instead of sending an incompatible `EncryptionRequest` (`clientbound/minecraft:key` `DecoderException`) to unsupported protocol versions.
+
 ## [0.18.7] - 2026-12-29
 
 ### Fixed
