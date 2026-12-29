@@ -1315,9 +1315,13 @@ impl ProxyState {
             .map(|p| p.version.protocol)
             .filter(|p| *p > 0)
             .unwrap_or(rad_core::PROTOCOL_VERSION);
+        let version_name = format_status_version_name(
+            advertised_protocol,
+            passthrough.as_ref().map(|p| p.version.name.as_str()),
+        );
         let mut payload = StatusPayload {
             version: StatusVersion {
-                name: "RadProxy".to_owned(),
+                name: version_name,
                 protocol: advertised_protocol,
             },
             players: Some(StatusPlayers {
@@ -1966,4 +1970,24 @@ impl ResourcePackCache {
     pub(crate) fn remove(&self, pack_id: Uuid) {
         lock_recover(&self.loaded, "resource pack cache").remove(&pack_id);
     }
+}
+
+/// Formats the server-list `version.name` label as `"RadProxy <version>"`.
+pub(crate) fn format_status_version_name(
+    advertised_protocol: i32,
+    passthrough_name: Option<&str>,
+) -> String {
+    let pv = rad_core::protocol::version::ProtocolVersion::from(advertised_protocol);
+    if pv.is_known() {
+        return format!("RadProxy {}", pv.name());
+    }
+    if let Some(raw) = passthrough_name
+        && let Some(ver) = raw
+            .split_whitespace()
+            .rev()
+            .find(|tok| tok.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    {
+        return format!("RadProxy {ver}");
+    }
+    format!("RadProxy {}", rad_core::MINECRAFT_VERSION)
 }

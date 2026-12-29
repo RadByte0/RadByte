@@ -137,6 +137,21 @@ pub(super) async fn handle_login(
 
     // Perform online-mode RSA + AES-128-CFB8 + Mojang session authentication if enabled.
     let identity = if cfg.online_mode {
+        // RadProxy's `EncryptionRequest` (`clientbound/minecraft:key`) uses the
+        // 1.20.5–26.3 (`766..=777`) wire format (with `should_authenticate`).
+        // Pre-1.20.5 clients omit that bool, and 26.4/26.4.1 (`778`/`779`)
+        // changed the encryption handshake, so sending `EncryptionRequest`
+        // causes `DecoderException: Failed to decode packet 'clientbound/minecraft:key'`.
+        // Reject them cleanly with `LoginDisconnect` telling them to change version.
+        if !(766..=777).contains(&handshake.protocol_version.0) {
+            let reason = TextComponent::text(format!(
+                "Incompatible Minecraft version! Please change your game version to {}.",
+                rad_core::MINECRAFT_VERSION
+            ))
+            .color("red");
+            send_login_disconnect(&mut client, &reason, None).await;
+            return;
+        }
         match authenticate_online_client(&mut client, &mut read_buf, &login, peer_addr, state, cfg)
             .await
         {

@@ -5509,3 +5509,75 @@ async fn e2e_legacy_forwarding_accepts_long_nul_bearing_host() {
     assert_eq!(success.username, "LongHost");
     backend_task.await.unwrap();
 }
+
+#[test]
+fn status_version_name_includes_minecraft_version() {
+    assert_eq!(format_status_version_name(777, None), "RadProxy 26.3");
+    assert_eq!(format_status_version_name(778, None), "RadProxy 26.4");
+    assert_eq!(format_status_version_name(779, None), "RadProxy 26.4.1");
+    assert_eq!(
+        format_status_version_name(769, Some("Paper 1.21.4")),
+        "RadProxy 1.21.4"
+    );
+    assert_eq!(
+        format_status_version_name(769, Some("1.21.4")),
+        "RadProxy 1.21.4"
+    );
+    assert_eq!(format_status_version_name(999, None), "RadProxy 26.3");
+}
+
+#[tokio::test]
+async fn online_mode_incompatible_protocol_gets_clean_login_disconnect() {
+    for proto in [763, 778, 779] {
+        let mut cfg = test_config(None, ForwardingMode::None);
+        cfg.online_mode = true;
+        let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_connection(stream, peer, server_state).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut out = BytesMut::new();
+        encode_packet(
+            &Handshake {
+                protocol_version: VarInt(proto),
+                server_address: "localhost".into(),
+                server_port: addr.port(),
+                next_state: ConnectionState::Login,
+            },
+            &mut out,
+        )
+        .unwrap();
+        encode_packet(
+            &LoginStart {
+                username: "VersionCheck".into(),
+                player_uuid: offline_player_uuid("VersionCheck"),
+            },
+            &mut out,
+        )
+        .unwrap();
+        client.write_all(&out).await.unwrap();
+
+        let mut in_buf = BytesMut::new();
+        let frame = read_next_frame(&mut client, &mut in_buf, 65536)
+            .await
+            .unwrap()
+            .expect("proxy must reply with LoginDisconnect");
+        assert_eq!(
+            frame.id,
+            LoginDisconnect::ID,
+            "proto {proto} must receive LoginDisconnect, not EncryptionRequest"
+        );
+        let disc: LoginDisconnect = frame.decode_as().unwrap();
+        assert!(
+            disc.reason_json.contains("version") && disc.reason_json.contains("26.3"),
+            "unexpected disconnect reason for proto {proto}: {}",
+            disc.reason_json
+        );
+        server_task.await.unwrap();
+    }
+}
