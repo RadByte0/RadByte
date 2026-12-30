@@ -231,6 +231,194 @@ jobs:
           Remove-Item release-assets\*.sha256 -ErrorAction SilentlyContinue
           gh release upload "$env:GITHUB_REF_NAME" -R "$env:GITHUB_REPOSITORY" (Get-ChildItem release-assets -File).FullName --clobber
 
+  build-fallback:
+    name: Cross-compile fallback (ubuntu-latest)
+    needs: [create-release, meta, build]
+    # Runs only when one or more native build targets failed or were cancelled.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' && needs.build.result != 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release upload of fallback binaries
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Detect missing release targets
+        id: missing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets="$(gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+          linux=""
+          windows=""
+          macos=""
+          all=""
+          has_asset() {
+            echo "$assets" | grep -qxF "$1"
+          }
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            if ! has_asset "rad-server-${t}"; then
+              linux="${linux:+$linux }$t"
+              all="${all:+$all }$t"
+            fi
+          done
+          for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+            if ! has_asset "rad-server-${t}.exe"; then
+              windows="${windows:+$windows }$t"
+              all="${all:+$all }$t"
+            fi
+          done
+          for t in x86_64-apple-darwin aarch64-apple-darwin; do
+            if ! has_asset "rad-server-${t}"; then
+              macos="${macos:+$macos }$t"
+              all="${all:+$all }$t"
+            fi
+          done
+          echo "linux=${linux}" >> "$GITHUB_OUTPUT"
+          echo "windows=${windows}" >> "$GITHUB_OUTPUT"
+          echo "macos=${macos}" >> "$GITHUB_OUTPUT"
+          echo "all_targets=${all}" >> "$GITHUB_OUTPUT"
+          if [ -n "$all" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+            echo "Missing targets to cross-compile: ${all}"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "All 8 release targets are already uploaded."
+          fi
+      - name: Read toolchain pin
+        if: steps.missing.outputs.any == 'true'
+        id: pin
+        shell: bash
+        run: bash scripts/rust-toolchain-env.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.missing.outputs.any == 'true'
+        with:
+          targets: ${{ steps.missing.outputs.all_targets }}
+          toolchain: ${{ steps.pin.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.missing.outputs.any == 'true'
+        with:
+          shared-key: release-fallback-ubuntu
+          cache-on-failure: true
+      - name: Setup sccache
+        if: steps.missing.outputs.any == 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Setup Zig
+        if: steps.missing.outputs.linux != '' || steps.missing.outputs.macos != ''
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.0
+      - name: Install cargo-zigbuild
+        if: steps.missing.outputs.linux != '' || steps.missing.outputs.macos != ''
+        uses: taiki-e/install-action@c2464091cc405b0120dd3857384fa0f52970c98f # cargo-zigbuild
+        with:
+          tool: cargo-zigbuild
+      - name: Install cargo-xwin
+        if: steps.missing.outputs.windows != ''
+        uses: taiki-e/install-action@c2464091cc405b0120dd3857384fa0f52970c98f # cargo-xwin
+        with:
+          tool: cargo-xwin
+      - name: Cross-compile missing Linux targets (zigbuild)
+        if: steps.missing.outputs.linux != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          RADBYTE_RELEASE_TAG: ${{ github.ref_name }}
+          RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
+          TARGETS: ${{ steps.missing.outputs.linux }}
+        run: |
+          for target in $TARGETS; do
+            echo "::group::Fallback build ${target}"
+            flags=""
+            case "$target" in
+              x86_64-unknown-linux-gnu) flags="-C target-cpu=x86-64-v3" ;;
+              x86_64-unknown-linux-musl) flags="-C target-cpu=x86-64-v3 -C target-feature=-crt-static" ;;
+              aarch64-unknown-linux-musl) flags="-C target-feature=-crt-static" ;;
+            esac
+            RUSTFLAGS="$flags" cargo zigbuild --workspace --release --locked --target "$target"
+            rm -rf release-assets
+            cargo run --locked --release -p rad-tools -- stage-release "$target"
+            cargo run --locked --release -p rad-tools -- audit size-baseline release-assets
+            rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md release-assets/*.sha256
+            gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
+            echo "::endgroup::"
+          done
+      - name: Cross-compile missing Windows targets (cargo-xwin)
+        if: steps.missing.outputs.windows != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          RADBYTE_RELEASE_TAG: ${{ github.ref_name }}
+          RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
+          TARGETS: ${{ steps.missing.outputs.windows }}
+        run: |
+          for target in $TARGETS; do
+            echo "::group::Fallback build ${target}"
+            flags=""
+            case "$target" in
+              x86_64-pc-windows-msvc) flags="-C target-cpu=x86-64-v3" ;;
+            esac
+            RUSTFLAGS="$flags" cargo xwin build --workspace --release --locked --target "$target"
+            rm -rf release-assets
+            cargo run --locked --release -p rad-tools -- stage-release "$target"
+            cargo run --locked --release -p rad-tools -- audit size-baseline release-assets
+            rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md release-assets/*.sha256
+            gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
+            echo "::endgroup::"
+          done
+      - name: Cross-compile missing macOS targets (zigbuild + optional SDK)
+        if: steps.missing.outputs.macos != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOS_SDK_URL: ${{ secrets.MACOS_SDK_URL }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          RADBYTE_RELEASE_TAG: ${{ github.ref_name }}
+          RADBYTE_RELEASE_REPOSITORY: ${{ github.repository }}
+          TARGETS: ${{ steps.missing.outputs.macos }}
+        run: |
+          if [ -z "$MACOS_SDK_URL" ]; then
+            echo "::notice::Skipping macOS fallback cross-compile (${TARGETS}): set repository secret MACOS_SDK_URL to a private macOS SDK tarball to enable Linux->macOS fallback."
+            exit 0
+          fi
+          rm -rf /tmp/macos-sdk
+          mkdir -p /tmp/macos-sdk
+          curl --fail --silent --show-error --location --max-time 300 "$MACOS_SDK_URL" -o /tmp/macos-sdk.tar
+          tar -xf /tmp/macos-sdk.tar -C /tmp/macos-sdk
+          rm -f /tmp/macos-sdk.tar
+          sdk_dir="$(find /tmp/macos-sdk -maxdepth 3 -type d -name 'MacOSX*.sdk' | head -n 1)"
+          if [ -z "$sdk_dir" ]; then
+            echo "::error::Could not locate MacOSX*.sdk directory inside MACOS_SDK_URL archive."
+            exit 1
+          fi
+          export SDKROOT="$sdk_dir"
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          for target in $TARGETS; do
+            echo "::group::Fallback build ${target}"
+            flags=""
+            case "$target" in
+              x86_64-apple-darwin) flags="-C target-cpu=x86-64-v3" ;;
+            esac
+            RUSTFLAGS="$flags" cargo zigbuild --workspace --release --locked --target "$target"
+            rm -rf release-assets
+            cargo run --locked --release -p rad-tools -- stage-release "$target"
+            cargo run --locked --release -p rad-tools -- audit size-baseline release-assets
+            rm -f release-assets/LICENSE-MIT release-assets/LICENSE-APACHE release-assets/NOTICE release-assets/THIRD_PARTY_NOTICES.md release-assets/*.sha256
+            gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" release-assets/* --clobber
+            echo "::endgroup::"
+          done
+
   build-radbridge:
     name: Build RadBridge JAR
     needs: [meta, create-release]
@@ -334,7 +522,7 @@ jobs:
 
   checksums:
     name: Build SHA256S release manifest
-    needs: [create-release, build, build-radbridge]
+    needs: [create-release, build, build-fallback, build-radbridge]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -418,7 +606,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [create-release, build, build-radbridge, checksums]
+    needs: [create-release, build, build-fallback, build-radbridge, checksums]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.create-release.result == 'success' && needs.checksums.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
