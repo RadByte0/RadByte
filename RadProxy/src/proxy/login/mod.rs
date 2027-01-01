@@ -814,6 +814,7 @@ pub(super) async fn handle_login(
                                 &mut read_buf,
                                 client_compression,
                                 cfg,
+                                handshake.protocol_version.0,
                             )
                             .await
                             .is_ok()

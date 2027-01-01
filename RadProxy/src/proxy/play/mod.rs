@@ -308,7 +308,16 @@ pub(super) async fn proxy_with_server_switch(
                             if *client_state == WireState::Configuration {
                                 return ProxyExit::Switch { name, addr };
                             }
-                            if begin_server_switch(client, client_buf, client_compression, cfg).await.is_ok() {
+                            if begin_server_switch(
+                                client,
+                                client_buf,
+                                client_compression,
+                                cfg,
+                                protocol_version,
+                            )
+                            .await
+                            .is_ok()
+                            {
                                 *client_state = WireState::Configuration;
                                 return ProxyExit::Switch { name, addr };
                             }
@@ -378,7 +387,16 @@ pub(super) async fn proxy_with_server_switch(
                         format!("Server {ret_name} is back online, returning..."),
                     )
                     .await;
-                    if begin_server_switch(client, client_buf, client_compression, cfg).await.is_ok() {
+                    if begin_server_switch(
+                        client,
+                        client_buf,
+                        client_compression,
+                        cfg,
+                        protocol_version,
+                    )
+                    .await
+                    .is_ok()
+                    {
                         *client_state = WireState::Configuration;
                         return ProxyExit::Switch {
                             name: ret_name.clone(),

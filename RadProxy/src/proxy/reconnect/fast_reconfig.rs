@@ -8,8 +8,8 @@ use std::net::SocketAddr;
 
 use bytes::BytesMut;
 use rad_core::codec::{
-    CompressionConfig, decode_raw_frame_slice, encode_frame_with_compression, encode_packet,
-    encode_packet_with_compression,
+    CompressionConfig, decode_raw_frame_slice, encode_frame_with_compression,
+    encode_frame_with_compression_level, encode_packet, encode_packet_with_compression,
 };
 use rad_core::error::{Error, Result};
 use rad_core::packet::Packet as _;
@@ -213,12 +213,19 @@ pub(crate) async fn begin_server_switch(
     client_buf: &mut BytesMut,
     compression: Option<CompressionConfig>,
     config: &ProxyConfig,
+    protocol_version: i32,
 ) -> Result<()> {
+    let mut body = BytesMut::new();
+    StartConfiguration.encode_body(&mut body)?;
     let mut out = BytesMut::new();
-    encode_packet_with_compression(
-        &StartConfiguration,
+    // 778/779 shifted the clientbound Play IDs by +1, including
+    // StartConfiguration (777 ID 0x78 -> 0x79 on 26.4+).
+    encode_frame_with_compression_level(
+        super::super::play::PlayClientboundIds::for_protocol(protocol_version).start_configuration,
+        &body,
         &mut out,
         compression.map(|c| c.threshold),
+        None,
     )?;
     super::super::write_all_deadline(client, &out).await?;
 
@@ -320,6 +327,7 @@ pub(crate) async fn parallel_switch_to_backend(
     identity: &PlayerIdentity,
     cfg: &ProxyConfig,
     legacy_protocol: bool,
+    protocol_version: i32,
 ) -> Option<(TcpStream, Option<CompressionConfig>, BytesMut)> {
     let backend_fut = async {
         let mut stream = match backend_stream {
@@ -353,7 +361,13 @@ pub(crate) async fn parallel_switch_to_backend(
         .await?;
         Some((stream, compression, buf))
     };
-    let client_fut = begin_server_switch(client, client_buf, client_compression, cfg);
+    let client_fut = begin_server_switch(
+        client,
+        client_buf,
+        client_compression,
+        cfg,
+        protocol_version,
+    );
     // `tokio::join!` runs both branches concurrently (the client
     // `ConfigurationAcknowledged` wait overlaps the backend login);
     // `try_join!` is unusable here because the branches have different

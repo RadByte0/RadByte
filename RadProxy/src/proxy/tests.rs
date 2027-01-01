@@ -3410,6 +3410,7 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
         peer,
         "Alice",
         Some("lobby"),
+        PROTOCOL_VERSION,
     )
     .await;
     assert!(exit.is_none());
@@ -3435,6 +3436,7 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
         peer,
         "Alice",
         Some("lobby"),
+        PROTOCOL_VERSION,
     )
     .await;
     assert!(exit.is_none());
@@ -3472,6 +3474,7 @@ async fn bungee_privileged_revocation_mid_session_blocks_kick_player() {
         peer,
         "Alice",
         Some("lobby"),
+        PROTOCOL_VERSION,
     )
     .await;
     assert!(exit.is_none());
@@ -3533,6 +3536,7 @@ async fn bungee_unprivileged_backend_is_scoped_to_own_session_player() {
                 peer,
                 "Alice",
                 Some("lobby"),
+                PROTOCOL_VERSION,
             )
             .await
         };

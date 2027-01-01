@@ -144,6 +144,7 @@ pub async fn execute_reconnect(
         identity,
         cfg,
         legacy_protocol,
+        protocol,
     )
     .await
     {

@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use rad_core::codec::{
-    CompressionConfig, encode_frame_with_compression, encode_packet_with_compression,
+    CompressionConfig, encode_frame_with_compression, encode_frame_with_compression_level,
+    encode_packet_with_compression,
 };
+use rad_core::packet::Packet as _;
 use rad_core::packet::configuration::AcknowledgeFinishConfiguration;
 use rad_core::packet::handshake::Handshake;
 use rad_core::packet::play::KeepAliveClientbound;
@@ -333,13 +335,20 @@ pub async fn try_silent_reconnect(
             },
             _ = keepalive_tick.tick() => {
                 ka_id = ka_id.wrapping_add(1);
+                let ka = KeepAliveClientbound { id: ka_id };
+                let mut ka_body = BytesMut::new();
                 let mut out = BytesMut::new();
-                if encode_packet_with_compression(
-                    &KeepAliveClientbound { id: ka_id },
-                    &mut out,
-                    client_compression.map(|c| c.threshold),
-                )
-                .is_err()
+                let ka_encoded = ka.encode_body(&mut ka_body).and_then(|()| {
+                    encode_frame_with_compression_level(
+                        super::super::play::PlayClientboundIds::for_protocol(protocol)
+                            .keep_alive,
+                        &ka_body,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                        None,
+                    )
+                });
+                if ka_encoded.is_err()
                     || write_all_deadline(client, &out).await.is_err()
                 {
                     break 'pump Err(SilentReconnectResult::ClientClosed);

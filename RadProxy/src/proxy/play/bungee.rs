@@ -16,6 +16,7 @@ pub(in crate::proxy) async fn dispatch_bungee_request(
     peer_addr: SocketAddr,
     username: &str,
     current_server: Option<&str>,
+    protocol_version: i32,
 ) -> Option<ProxyExit> {
     // Read the LIVE config per backend plugin message (dispatch is
     // per-plugin-message, not per-packet, so this is cheap): revoking
@@ -48,9 +49,15 @@ pub(in crate::proxy) async fn dispatch_bungee_request(
                     return Some(ProxyExit::Closed);
                 }
                 out.clear();
-                if begin_server_switch(client, client_buf, client_compression, cfg)
-                    .await
-                    .is_ok()
+                if begin_server_switch(
+                    client,
+                    client_buf,
+                    client_compression,
+                    cfg,
+                    protocol_version,
+                )
+                .await
+                .is_ok()
                 {
                     return Some(ProxyExit::Switch { name, addr });
                 }

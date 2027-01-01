@@ -1,10 +1,11 @@
-## [0.18.9] - 2026-12-30
+## [0.18.9] - 2027-01-01
 
 ### Fixed
 
-- RadProxy online-mode login now supports Minecraft Java **26.4 / 26.4.1** (778/779): X25519+HKDF key exchange, deferred compression after LoginAcknowledged (26.4+ timing), Mojang hasJoined auth digest, and directional AES-CFB8 cipher setup.
-- RadProxy now maps 26.4/26.4.1 clientbound Play IDs (+1 shift, e.g. KeepAlive, SystemChat, Transfer, Disconnect, BossBar, SynchronizePlayerPosition) and uses 779 reconnect config/play IDs for 778|779.
-- Synthetic Play disconnect/chat/transfer/bossbar/hold packets now use the negotiated protocol's Play IDs instead of hardcoded 26.3 IDs.
+- RadProxy online-mode login now supports Minecraft Java **26.4 / 26.4.1** (`778`/`779`): X25519+HKDF key exchange, deferred compression after `LoginAcknowledged` (26.4+ timing), Mojang `hasJoined` auth digest, and directional AES-CFB8 cipher setup.
+- RadProxy now maps 26.4/26.4.1 clientbound Play IDs (+1 shift, verified against Mojang's 26.4.1 `packets.json`: `StartConfiguration` 0x78→0x79, `KeepAlive` 0x2D→0x2E, `Disconnect` 0x20→0x21, `SystemChat` 0x7C→0x7D, `Transfer` 0x84→0x85, `BossBar` 0x09→0x0A, `SynchronizePlayerPosition` 0x49→0x4A, `DeclareCommands` 0x10→0x11, `CustomPayload` 0x18→0x19, `Login` 0x32→0x33) and uses the 779 reconnect config/play ID table for `778|779`.
+- All proxy-synthesized Play packets now use the negotiated protocol's IDs instead of hardcoded 26.3 IDs: server-switch `StartConfiguration` (BungeeCord `/server`/`/send`-driven switches, auto-return and limbo escalation included), hold/restart `KeepAlive`/`BossBar`/position/chat/disconnect frames, silent-reconnect keepalives, and the transfer/chat/disconnect helpers.
+
 ## [0.18.8] - 2026-12-29
 
 ### Fixed

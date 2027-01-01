@@ -436,6 +436,7 @@ pub(super) async fn process_backend_buf(
                     peer_addr,
                     username,
                     current_server,
+                    protocol_version,
                 )
                 .await
                 {

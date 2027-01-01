@@ -30,9 +30,15 @@ pub(super) async fn handle_proxy_command(
                 state.resolve_named_target_for_user(username, &target_owned, cfg)
             {
                 client_buf.advance(frame_end);
-                if begin_server_switch(client, client_buf, client_compression, cfg)
-                    .await
-                    .is_ok()
+                if begin_server_switch(
+                    client,
+                    client_buf,
+                    client_compression,
+                    cfg,
+                    protocol_version,
+                )
+                .await
+                .is_ok()
                 {
                     *client_state = WireState::Configuration;
                     return Some(ProxyExit::Switch {

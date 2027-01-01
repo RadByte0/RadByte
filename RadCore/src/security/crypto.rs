@@ -335,6 +335,7 @@ pub struct SessionKeys264 {
 /// side A and `client_*` is side B in vanilla terms; the names feed the
 /// HKDF info strings exactly as vanilla builds them.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // mirrors vanilla's positional SessionKeyExchange inputs
 pub fn derive_session_keys_264(
     shared_secret: &[u8; 32],
     salt: i64,

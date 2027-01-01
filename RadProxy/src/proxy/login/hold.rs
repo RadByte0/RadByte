@@ -669,11 +669,18 @@ pub(crate) async fn hold_player_during_restart(
                 flags: 0,
             },
         };
+        let mut body = BytesMut::new();
         let mut out = BytesMut::new();
-        if encode_packet_with_compression(&pkt, &mut out, client_compression.map(|c| c.threshold))
-            .is_err()
-            || super::write_all_deadline(client, &out).await.is_err()
-        {
+        let encoded = pkt.encode_body(&mut body).and_then(|()| {
+            encode_frame_with_compression_level(
+                super::super::play::PlayClientboundIds::for_protocol(protocol_version).boss_bar,
+                &body,
+                &mut out,
+                client_compression.map(|c| c.threshold),
+                None,
+            )
+        });
+        if encoded.is_err() || super::write_all_deadline(client, &out).await.is_err() {
             return HoldResult::ClientClosed;
         }
     }
@@ -781,9 +788,15 @@ pub(crate) async fn hold_player_during_restart(
                                     remove_hold_bossbar(client, client_compression, protocol_version, bossbar_id)
                                         .await;
                                 }
-                                if begin_server_switch(client, read_buf, client_compression, cfg)
-                                    .await
-                                    .is_ok()
+                                if begin_server_switch(
+                                    client,
+                                    read_buf,
+                                    client_compression,
+                                    cfg,
+                                    protocol_version,
+                                )
+                                .await
+                                .is_ok()
                                 {
                                     warn_hold_control_dropped(dropped_controls);
                                     return HoldResult::Reconnected {
@@ -832,12 +845,20 @@ pub(crate) async fn hold_player_during_restart(
             }
             _ = keepalive_tick.tick() => {
                 ka_id = ka_id.wrapping_add(1);
+                let ka = KeepAliveClientbound { id: ka_id };
+                let mut ka_body = BytesMut::new();
                 let mut out = BytesMut::new();
-                if encode_packet_with_compression(
-                    &KeepAliveClientbound { id: ka_id },
-                    &mut out,
-                    client_compression.map(|c| c.threshold),
-                ).is_err() || super::write_all_deadline(client, &out).await.is_err() {
+                let ka_encoded = ka.encode_body(&mut ka_body).and_then(|()| {
+                    encode_frame_with_compression_level(
+                        super::super::play::PlayClientboundIds::for_protocol(protocol_version)
+                            .keep_alive,
+                        &ka_body,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                        None,
+                    )
+                });
+                if ka_encoded.is_err() || super::write_all_deadline(client, &out).await.is_err() {
                     return HoldResult::ClientClosed;
                 }
                 let _ = send_hold_chat(client, client_compression, protocol_version, &cfg.seamless_restart_message, true).await;
@@ -845,17 +866,23 @@ pub(crate) async fn hold_player_during_restart(
                     let total = cfg.seamless_restart_timeout_secs.max(1) as f32;
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f32();
                     let health = (rem / total).clamp(0.0, 1.0);
+                    let bar = rad_core::packet::play::BossBar {
+                        uuid: bossbar_id,
+                        action: rad_core::packet::play::BossBarAction::UpdateHealth { health },
+                    };
+                    let mut bar_body = BytesMut::new();
                     let mut bar_out = BytesMut::new();
-                    if encode_packet_with_compression(
-                        &rad_core::packet::play::BossBar {
-                            uuid: bossbar_id,
-                            action: rad_core::packet::play::BossBarAction::UpdateHealth { health },
-                        },
-                        &mut bar_out,
-                        client_compression.map(|c| c.threshold),
-                    )
-                    .is_ok()
-                    {
+                    let bar_encoded = bar.encode_body(&mut bar_body).and_then(|()| {
+                        encode_frame_with_compression_level(
+                            super::super::play::PlayClientboundIds::for_protocol(protocol_version)
+                                .boss_bar,
+                            &bar_body,
+                            &mut bar_out,
+                            client_compression.map(|c| c.threshold),
+                            None,
+                        )
+                    });
+                    if bar_encoded.is_ok() {
                         let _ = super::write_all_deadline(client, &bar_out).await;
                     }
                 }
