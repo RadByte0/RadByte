@@ -5926,3 +5926,65 @@ async fn offline_264_login_negotiate_defers_compression_until_ack() {
     backend_task.await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
 }
+
+#[tokio::test]
+async fn begin_server_switch_uses_protocol_specific_start_configuration_id() {
+    use rad_core::packet::play::{ConfigurationAcknowledged, StartConfiguration};
+
+    for (protocol, expected_id) in [
+        (PROTOCOL_VERSION, StartConfiguration::ID),
+        (778, StartConfiguration::ID + 1),
+        (779, StartConfiguration::ID + 1),
+    ] {
+        let (mut client, proxy_side) = bungee_test_tcp_pair().await;
+        let mut server = EncryptedStream::new(proxy_side);
+        let cfg = test_config(None, ForwardingMode::None);
+        let mut server_buf = BytesMut::new();
+
+        let switch = tokio::spawn(async move {
+            super::reconnect::fast_reconfig::begin_server_switch(
+                &mut server,
+                &mut server_buf,
+                None,
+                &cfg,
+                protocol,
+            )
+            .await
+        });
+
+        let mut client_buf = BytesMut::new();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_next_frame(&mut client, &mut client_buf, 65536),
+        )
+        .await
+        .expect("switch must send StartConfiguration within 2s")
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            frame.id, expected_id,
+            "StartConfiguration id for protocol {protocol}"
+        );
+
+        // The client acknowledges the switch (serverbound ack id is
+        // unchanged across 777..=779).
+        let mut ack = BytesMut::new();
+        rad_core::codec::encode_frame_with_compression(
+            ConfigurationAcknowledged::ID,
+            &[],
+            &mut ack,
+            None,
+        )
+        .unwrap();
+        client.write_all(&ack).await.unwrap();
+
+        let switch_result = tokio::time::timeout(Duration::from_secs(2), switch)
+            .await
+            .expect("switch task must finish after the ack")
+            .unwrap();
+        assert!(
+            switch_result.is_ok(),
+            "begin_server_switch failed for protocol {protocol}: {switch_result:?}"
+        );
+    }
+}
