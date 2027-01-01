@@ -9,8 +9,14 @@ use uuid::Uuid;
 /// Serializable snapshot of [`MinecraftCipher`] for zero-disconnect binary upgrades.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinecraftCipherState {
-    /// 16-byte AES-128 key (shared secret).
+    /// 16-byte AES-128 encryption key (the shared secret in the legacy
+    /// single-secret cipher; the `a_to_b` stream key in the 26.4+ cipher).
     pub key: [u8; 16],
+    /// 16-byte AES-128 decryption key (`b_to_a` stream key in 26.4+).
+    /// `None` in snapshots written before directional ciphers existed:
+    /// decryption then uses `key`, matching the legacy cipher exactly.
+    #[serde(default)]
+    pub decrypt_key: Option<[u8; 16]>,
     /// 16-byte CFB-8 encryptor feedback shift register.
     pub encrypt_iv: [u8; 16],
     /// 16-byte CFB-8 decryptor feedback shift register.
@@ -21,6 +27,7 @@ impl core::fmt::Debug for MinecraftCipherState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MinecraftCipherState")
             .field("key", &"[REDACTED]")
+            .field("decrypt_key", &"[REDACTED]")
             .field("encrypt_iv", &self.encrypt_iv)
             .field("decrypt_iv", &self.decrypt_iv)
             .finish()
@@ -33,11 +40,14 @@ impl core::fmt::Debug for MinecraftCipherState {
 /// and the initial 16-byte IV. State is preserved across consecutive `encrypt` / `decrypt` calls.
 #[derive(Clone)]
 pub struct MinecraftCipher {
-    key: [u8; 16],
-    aes: Aes128,
-    /// AES-128 encryption round keys (`round_keys[r]` for rounds 0..=10),
-    /// derived once from `key` for the x86_64 AES-NI fast path.
-    round_keys: [[u8; 16]; 11],
+    encrypt_key: [u8; 16],
+    decrypt_key: [u8; 16],
+    encrypt_aes: Aes128,
+    decrypt_aes: Aes128,
+    /// AES-128 encryption round keys (`round_keys[r]` for rounds 0..=10) for
+    /// the encryption direction, derived once for the x86_64 AES-NI fast path.
+    encrypt_round_keys: [[u8; 16]; 11],
+    decrypt_round_keys: [[u8; 16]; 11],
     encrypt_iv: [u8; 16],
     decrypt_iv: [u8; 16],
 }
@@ -48,16 +58,42 @@ impl MinecraftCipher {
     pub fn new(shared_secret: &[u8; 16]) -> Self {
         Self::from_snapshot(MinecraftCipherState {
             key: *shared_secret,
+            decrypt_key: None,
             encrypt_iv: *shared_secret,
             decrypt_iv: *shared_secret,
         })
     }
 
-    /// Captures the exact AES-128-CFB8 key and 16-byte feedback registers.
+    /// Creates a directional cipher: independent encryption/decryption keys
+    /// and IVs, as used by the 26.4+ (`778`/`779`) X25519 login flow where
+    /// each direction has its own HKDF-derived stream key and IV.
+    #[must_use]
+    pub fn new_directional(
+        encrypt_key: &[u8; 16],
+        encrypt_iv: &[u8; 16],
+        decrypt_key: &[u8; 16],
+        decrypt_iv: &[u8; 16],
+    ) -> Self {
+        Self {
+            encrypt_key: *encrypt_key,
+            decrypt_key: *decrypt_key,
+            encrypt_aes: Aes128::new_from_slice(encrypt_key)
+                .expect("16-byte AES-128 key is always valid"),
+            decrypt_aes: Aes128::new_from_slice(decrypt_key)
+                .expect("16-byte AES-128 key is always valid"),
+            encrypt_round_keys: aes128_round_keys(encrypt_key),
+            decrypt_round_keys: aes128_round_keys(decrypt_key),
+            encrypt_iv: *encrypt_iv,
+            decrypt_iv: *decrypt_iv,
+        }
+    }
+
+    /// Captures the exact AES-128-CFB8 keys and 16-byte feedback registers.
     #[must_use]
     pub fn snapshot(&self) -> MinecraftCipherState {
         MinecraftCipherState {
-            key: self.key,
+            key: self.encrypt_key,
+            decrypt_key: Some(self.decrypt_key),
             encrypt_iv: self.encrypt_iv,
             decrypt_iv: self.decrypt_iv,
         }
@@ -66,13 +102,8 @@ impl MinecraftCipher {
     /// Restores a [`MinecraftCipher`] from a previously captured [`MinecraftCipherState`].
     #[must_use]
     pub fn from_snapshot(state: MinecraftCipherState) -> Self {
-        Self {
-            key: state.key,
-            aes: Aes128::new_from_slice(&state.key).expect("16-byte AES-128 key is always valid"),
-            round_keys: aes128_round_keys(&state.key),
-            encrypt_iv: state.encrypt_iv,
-            decrypt_iv: state.decrypt_iv,
-        }
+        let decrypt_key = state.decrypt_key.unwrap_or(state.key);
+        Self::new_directional(&state.key, &state.encrypt_iv, &decrypt_key, &state.decrypt_iv)
     }
 
     /// Encrypts `data` in place, advancing the CFB-8 stream state.
@@ -81,7 +112,7 @@ impl MinecraftCipher {
         {
             if std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("sse2") {
                 // SAFETY: AES-NI and SSE2 support was detected at runtime.
-                unsafe { encrypt_aesni(&self.round_keys, &mut self.encrypt_iv, data) };
+                unsafe { encrypt_aesni(&self.encrypt_round_keys, &mut self.encrypt_iv, data) };
                 return;
             }
         }
@@ -94,7 +125,7 @@ impl MinecraftCipher {
         let mut iv_u128 = u128::from_be_bytes(self.encrypt_iv);
         for byte in data.iter_mut() {
             let mut block = aes::Block::from(iv_u128.to_be_bytes());
-            self.aes.encrypt_block(&mut block);
+            self.encrypt_aes.encrypt_block(&mut block);
             let cipher_byte = *byte ^ block[0];
             *byte = cipher_byte;
             iv_u128 = (iv_u128 << 8) | u128::from(cipher_byte);
@@ -122,7 +153,7 @@ impl MinecraftCipher {
                 b.into()
             });
 
-            self.aes.encrypt_blocks(&mut blocks);
+            self.decrypt_aes.encrypt_blocks(&mut blocks);
             for (j, byte) in chunk.iter_mut().enumerate() {
                 *byte ^= blocks[j][0];
             }
@@ -132,7 +163,7 @@ impl MinecraftCipher {
         for byte in remainder {
             let cipher_byte = *byte;
             let mut block = aes::Block::from(self.decrypt_iv);
-            self.aes.encrypt_block(&mut block);
+            self.decrypt_aes.encrypt_block(&mut block);
             *byte = cipher_byte ^ block[0];
             self.decrypt_iv.copy_within(1..16, 0);
             self.decrypt_iv[15] = cipher_byte;
@@ -145,12 +176,257 @@ impl Drop for MinecraftCipher {
         // Volatile writes keep the compiler from eliding the wipe of the
         // raw key, its expanded round keys, and the feedback registers.
         unsafe {
-            core::ptr::write_volatile(&mut self.key, [0u8; 16]);
-            core::ptr::write_volatile(&mut self.round_keys, [[0u8; 16]; 11]);
+            core::ptr::write_volatile(&mut self.encrypt_key, [0u8; 16]);
+            core::ptr::write_volatile(&mut self.decrypt_key, [0u8; 16]);
+            core::ptr::write_volatile(&mut self.encrypt_round_keys, [[0u8; 16]; 11]);
+            core::ptr::write_volatile(&mut self.decrypt_round_keys, [[0u8; 16]; 11]);
             core::ptr::write_volatile(&mut self.encrypt_iv, [0u8; 16]);
             core::ptr::write_volatile(&mut self.decrypt_iv, [0u8; 16]);
         }
     }
+}
+
+/// X.509 SubjectPublicKeyInfo prefix for an X25519 key (OID 1.3.101.110
+/// inside a SEQUENCE, then a BIT STRING header with 0 unused bits).
+const X25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x6E, 0x03, 0x21, 0x00,
+];
+
+/// Encodes a raw 32-byte X25519 public key as SubjectPublicKeyInfo DER,
+/// the wire format of the 26.4+ `key` login packets.
+#[must_use]
+pub fn x25519_public_key_der(raw: &[u8; 32]) -> [u8; 44] {
+    let mut der = [0u8; 44];
+    der[..12].copy_from_slice(&X25519_SPKI_PREFIX);
+    der[12..].copy_from_slice(raw);
+    der
+}
+
+/// Extracts the raw 32-byte key from an X25519 SubjectPublicKeyInfo DER
+/// blob. Returns `None` for anything that is not exactly the 44-byte form.
+#[must_use]
+pub fn x25519_public_key_raw(der: &[u8]) -> Option<[u8; 32]> {
+    let raw: &[u8; 32] = der.strip_prefix(&X25519_SPKI_PREFIX[..])?.try_into().ok()?;
+    Some(*raw)
+}
+
+/// Derives the X25519 public-key DER for a raw 32-byte private key.
+#[must_use]
+pub fn x25519_public_key_der_from_private(private_raw: &[u8; 32]) -> [u8; 44] {
+    let secret = x25519_dalek::StaticSecret::from(*private_raw);
+    let mut basepoint = [0u8; 32];
+    basepoint[0] = 9;
+    let public = secret.diffie_hellman(&x25519_dalek::PublicKey::from(basepoint));
+    x25519_public_key_der(public.as_bytes())
+}
+
+/// Computes the raw X25519 shared secret between `private_raw` and the
+/// peer's DER-encoded public key. Returns `None` for malformed keys and
+/// non-contributory (weak) peer keys.
+#[must_use]
+pub fn x25519_shared_secret(private_raw: &[u8; 32], peer_public_der: &[u8]) -> Option<[u8; 32]> {
+    let peer_raw = x25519_public_key_raw(peer_public_der)?;
+    let secret = x25519_dalek::StaticSecret::from(*private_raw);
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer_raw));
+    if shared.was_contributory() {
+        Some(*shared.as_bytes())
+    } else {
+        None
+    }
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = <Hmac<Sha256>>::new_from_slice(key).expect("HMAC accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
+    let prk = hmac_sha256(salt, &[ikm]);
+    let mut out = Vec::with_capacity(out_len);
+    let mut previous: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < out_len {
+        let block = hmac_sha256(&prk, &[&previous, info, &[counter]]);
+        out.extend_from_slice(&block);
+        previous = block.to_vec();
+        counter += 1;
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// `java.util.Random` (48-bit LCG) reimplementation, needed to reproduce
+/// the IV generation of the 26.4+ session crypto.
+struct JavaRandom {
+    seed: u64,
+}
+
+impl JavaRandom {
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: (seed as u64 ^ 0x5DEE_CE66D) & ((1u64 << 48) - 1),
+        }
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        self.seed = (self.seed.wrapping_mul(0x5DEE_CE66D).wrapping_add(0xB)) & ((1u64 << 48) - 1);
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    fn next_bytes_16(&mut self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut i = 0;
+        while i < out.len() {
+            let mut rnd = self.next(32);
+            let n = (out.len() - i).min(4);
+            for _ in 0..n {
+                out[i] = (rnd & 0xFF) as u8;
+                rnd >>= 8;
+                i += 1;
+            }
+        }
+        out
+    }
+}
+
+/// `java.util.Arrays.hashCode(byte[])`: `result = 31 * result + byte`
+/// (sign-extended) starting from 1.
+fn java_arrays_hash_code(bytes: &[u8]) -> i32 {
+    let mut result: i32 = 1;
+    for &b in bytes {
+        result = result.wrapping_mul(31).wrapping_add(i32::from(b as i8));
+    }
+    result
+}
+
+/// Session keys derived by the 26.4+ (`778`/`779`) X25519 login flow.
+/// Mirrors vanilla `SessionKeys` + `StreamCryptoUtils.IVGenerator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionKeys264 {
+    /// Server-to-client AES-128 stream key (`a_to_b`).
+    pub stream_a_to_b: [u8; 16],
+    /// Client-to-server AES-128 stream key (`b_to_a`).
+    pub stream_b_to_a: [u8; 16],
+    /// IV for the server-to-client stream.
+    pub iv_server_to_client: [u8; 16],
+    /// IV for the client-to-server stream.
+    pub iv_client_to_server: [u8; 16],
+    /// HMAC key for the Mojang authentication digest.
+    pub auth_key: [u8; 32],
+    /// HMAC key for the integrity digest.
+    pub integrity_key: [u8; 32],
+    /// Integrity digest the peer must prove knowledge of (32-byte signature).
+    pub integrity_digest: [u8; 32],
+    /// Base32-hex authentication digest sent to Mojang `hasJoined` as serverId.
+    pub auth_digest: String,
+}
+
+/// Derives 26.4+ session keys from an X25519 shared secret. `server_*` is
+/// side A and `client_*` is side B in vanilla terms; the names feed the
+/// HKDF info strings exactly as vanilla builds them.
+#[must_use]
+pub fn derive_session_keys_264(
+    shared_secret: &[u8; 32],
+    salt: i64,
+    protocol_version: i32,
+    authentication_requested: bool,
+    server_name: &str,
+    server_public_der: &[u8],
+    client_name: &str,
+    client_public_der: &[u8],
+) -> SessionKeys264 {
+    // HKDF salt: session salt followed by vanilla's static 24-byte salt
+    // (three big-endian longs added via two `addSalt` calls, which concatenate).
+    let mut hkdf_salt = Vec::with_capacity(32);
+    hkdf_salt.extend_from_slice(&salt.to_be_bytes());
+    for constant in [
+        3195254534265565831i64,
+        8302438179253405948i64,
+        6794457759077931664i64,
+    ] {
+        hkdf_salt.extend_from_slice(&constant.to_be_bytes());
+    }
+    let connection_params = format!("a={server_name};b={client_name};protocol={protocol_version}");
+    let auth_params = format!("a={server_name};b={client_name}");
+    let expand = |info: String, len: usize| -> Vec<u8> {
+        hkdf_sha256(shared_secret, &hkdf_salt, info.as_bytes(), len)
+    };
+    let stream_a_to_b: [u8; 16] = expand(format!("a_to_b;{connection_params}"), 16)
+        .try_into()
+        .expect("16-byte expand");
+    let stream_b_to_a: [u8; 16] = expand(format!("b_to_a;{connection_params}"), 16)
+        .try_into()
+        .expect("16-byte expand");
+    let auth_key: [u8; 32] = expand(format!("authenticate;{auth_params}"), 32)
+        .try_into()
+        .expect("32-byte expand");
+    let integrity_key: [u8; 32] = expand(format!("verify;{auth_params}"), 32)
+        .try_into()
+        .expect("32-byte expand");
+
+    let integrity_digest = hmac_sha256(
+        &integrity_key,
+        &[
+            &protocol_version.to_be_bytes(),
+            b"+",
+            &salt.to_be_bytes(),
+            b"+",
+            &[if authentication_requested { 1 } else { 2 }],
+            b"+",
+            server_name.as_bytes(),
+            b"+",
+            server_public_der,
+            b"+",
+            client_name.as_bytes(),
+            b"+",
+            client_public_der,
+        ],
+    );
+
+    let auth_mac = hmac_sha256(&auth_key, &[server_public_der, b"+", client_public_der]);
+    let auth_digest = base32_hex_encode(&auth_mac[..25]);
+
+    let mut random = JavaRandom::new(i64::from(java_arrays_hash_code(&integrity_digest)));
+    let iv_server_to_client = random.next_bytes_16();
+    let iv_client_to_server = random.next_bytes_16();
+
+    SessionKeys264 {
+        stream_a_to_b,
+        stream_b_to_a,
+        iv_server_to_client,
+        iv_client_to_server,
+        auth_key,
+        integrity_key,
+        integrity_digest,
+        auth_digest,
+    }
+}
+
+/// RFC 4648 base32hex encoding (alphabet `0-9A-V`), no padding. 25 input
+/// bytes encode to exactly 40 characters.
+fn base32_hex_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let mut out = String::with_capacity(data.len() * 8 / 5);
+    for chunk in data.chunks(5) {
+        let mut bits: u64 = 0;
+        for &b in chunk {
+            bits = (bits << 8) | u64::from(b);
+        }
+        let total_bits = chunk.len() * 8;
+        let chars = total_bits.div_ceil(5);
+        // Left-align the chunk bits in the emitted 5-bit groups.
+        let padded = bits << (chars * 5 - total_bits);
+        for i in (0..chars).rev() {
+            let idx = ((padded >> (i * 5)) & 31) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    out
 }
 
 /// AES-NI CFB-8 encryption: one AES round chain per byte, keeping the
@@ -510,7 +786,7 @@ mod tests {
                 let mut iv = cipher.encrypt_iv;
                 let mut accelerated = plain.clone();
                 // SAFETY: AES-NI and SSE2 support was detected above.
-                unsafe { encrypt_aesni(&cipher.round_keys, &mut iv, &mut accelerated) };
+                unsafe { encrypt_aesni(&cipher.encrypt_round_keys, &mut iv, &mut accelerated) };
                 assert_eq!(accelerated, expected, "AES-NI path mismatch at len={len}");
                 assert_eq!(
                     &iv[..],
@@ -525,6 +801,7 @@ mod tests {
     fn cipher_state_debug_redacts_key() {
         let state = MinecraftCipherState {
             key: [0xAB; 16],
+            decrypt_key: Some([0xCD; 16]),
             encrypt_iv: [0x01; 16],
             decrypt_iv: [0x02; 16],
         };
@@ -558,5 +835,109 @@ mod tests {
         assert_eq!(hash, "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1");
         let hash_pos = mojang_server_hash("", b"Notch", b"");
         assert_eq!(hash_pos, "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48");
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn x25519_and_session264_match_vanilla_jca_vectors() {
+        // Vectors produced by the JDK 25 JCA APIs (KeyAgreement "XDH",
+        // KDF "HKDF-SHA256", Mac "HmacSHA256", java.util.Random) following
+        // vanilla 26.4.1 `SessionKeyExchange.createSessionKeys`.
+        let server_priv: [u8; 32] = unhex(
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        )
+        .try_into()
+        .unwrap();
+        let server_pub_der = x25519_public_key_der_from_private(&server_priv);
+        assert_eq!(
+            server_pub_der.as_slice(),
+            unhex("302a300506032b656e03210007a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c").as_slice()
+        );
+        let client_pub_der =
+            unhex("302a300506032b656e0321005869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b");
+        let shared = x25519_shared_secret(&server_priv, &client_pub_der).expect("valid keys");
+        assert_eq!(
+            shared.as_slice(),
+            unhex("a84dc7c3c8f058b1b2dc4cd1e9b5dc0a7987f88b6a9564cde3391fc421159e77").as_slice()
+        );
+        // Weak peer keys are rejected, never panicking on untrusted input.
+        assert!(x25519_shared_secret(&server_priv, &x25519_public_key_der(&[0u8; 32])).is_none());
+        assert!(x25519_shared_secret(&server_priv, b"garbage").is_none());
+
+        let keys = derive_session_keys_264(
+            &shared,
+            0x0102030405060708,
+            779,
+            true,
+            "server",
+            &server_pub_der,
+            "AnarchByte",
+            &client_pub_der,
+        );
+        assert_eq!(keys.stream_a_to_b.as_slice(), unhex("3ca4ebf4c256c3e5f364d758db9f5edf").as_slice());
+        assert_eq!(keys.stream_b_to_a.as_slice(), unhex("32a1a3a95d55f738a671ebfe31252ccd").as_slice());
+        assert_eq!(
+            keys.auth_key.as_slice(),
+            unhex("22d2bf097b469cea716675879b20950ea55258cc4e20f5744e04eb077de58a05").as_slice()
+        );
+        assert_eq!(
+            keys.integrity_key.as_slice(),
+            unhex("b6aef10ef137303680d43b7fe0b112e72b60baf938c65af8350174073f79f23c").as_slice()
+        );
+        assert_eq!(
+            keys.integrity_digest.as_slice(),
+            unhex("de19cad17d0baeca81a4105a9a9b3bbdd2f00186dd4888ed9a6db5f7b0f71b77").as_slice()
+        );
+        assert_eq!(keys.auth_digest, "CTITUFTV7RAOAM32MPLJ36ACCQNANKINH2G4TMA5");
+        assert_eq!(
+            keys.iv_server_to_client.as_slice(),
+            unhex("5341c71f4f4845f4dd4f440b2e43d0c1").as_slice()
+        );
+        assert_eq!(
+            keys.iv_client_to_server.as_slice(),
+            unhex("67ac5e144d1697babe3b4c156e2211cf").as_slice()
+        );
+    }
+
+    #[test]
+    fn directional_cipher_roundtrips_and_snapshot_compat() {
+        let enc_key = [0x11u8; 16];
+        let dec_key = [0x22u8; 16];
+        let enc_iv = [0x33u8; 16];
+        let dec_iv = [0x44u8; 16];
+        let mut server = MinecraftCipher::new_directional(&enc_key, &enc_iv, &dec_key, &dec_iv);
+        // Client mirrors with swapped directions.
+        let mut client = MinecraftCipher::new_directional(&dec_key, &dec_iv, &enc_key, &enc_iv);
+        let mut msg = b"hello directional world".to_vec();
+        client.encrypt(&mut msg);
+        server.decrypt(&mut msg);
+        assert_eq!(msg, b"hello directional world");
+        let mut reply = b"reply bytes here".to_vec();
+        server.encrypt(&mut reply);
+        client.decrypt(&mut reply);
+        assert_eq!(reply, b"reply bytes here");
+
+        // Snapshot round-trips directional keys.
+        let mut a = MinecraftCipher::new_directional(&enc_key, &enc_iv, &dec_key, &dec_iv);
+        let mut wire = b"state check".to_vec();
+        a.encrypt(&mut wire);
+        let restored = MinecraftCipher::from_snapshot(a.snapshot());
+        assert_eq!(restored.snapshot(), a.snapshot());
+        // Legacy snapshot without decrypt_key behaves like `new`.
+        let legacy = MinecraftCipherState {
+            key: enc_key,
+            decrypt_key: None,
+            encrypt_iv: enc_iv,
+            decrypt_iv: enc_iv,
+        };
+        assert_eq!(
+            MinecraftCipher::from_snapshot(legacy).snapshot().decrypt_key,
+            Some(enc_key)
+        );
     }
 }

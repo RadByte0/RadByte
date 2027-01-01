@@ -44,9 +44,12 @@ pub(crate) async fn complete_backend_login_for_switch(
     peer_addr: SocketAddr,
     identity: &PlayerIdentity,
     cfg: &ProxyConfig,
+    protocol_version: i32,
 ) -> Option<(Option<CompressionConfig>, BytesMut)> {
+    let is_264 = matches!(protocol_version, 778 | 779);
     let mut backend_buf = BytesMut::with_capacity(2048);
     let mut backend_compression: Option<CompressionConfig> = None;
+    let mut pending_backend_compression: Option<CompressionConfig> = None;
     let deadline = tokio::time::Instant::now() + cfg.handshake_timeout;
 
     loop {
@@ -113,18 +116,33 @@ pub(crate) async fn complete_backend_login_for_switch(
                     return None;
                 };
                 if pkt.threshold.0 >= 0 {
-                    backend_compression = Some(compression_config(
+                    let comp = Some(compression_config(
                         pkt.threshold.0 as usize,
                         cfg.max_packet_size,
                     ));
+                    if is_264 {
+                        // 26.4+: compression starts only after our
+                        // acknowledgement, so LoginFinished still arrives
+                        // uncompressed. Hold it in pending.
+                        pending_backend_compression = comp;
+                    } else {
+                        backend_compression = comp;
+                    }
                 }
             }
             LoginSuccess::ID => {
                 let mut out = BytesMut::new();
+                // 26.4+: the acknowledgement itself is uncompressed; the
+                // pending compression activates right after it.
+                let ack_compression = if is_264 {
+                    None
+                } else {
+                    backend_compression
+                };
                 if encode_packet_with_compression(
                     &LoginAcknowledged,
                     &mut out,
-                    backend_compression.map(|c| c.threshold),
+                    ack_compression.map(|c| c.threshold),
                 )
                 .is_err()
                     || super::super::write_all_deadline(backend, &out)
@@ -133,7 +151,14 @@ pub(crate) async fn complete_backend_login_for_switch(
                 {
                     return None;
                 }
-                return Some((backend_compression, backend_buf));
+                return Some((
+                    if is_264 {
+                        pending_backend_compression
+                    } else {
+                        backend_compression
+                    },
+                    backend_buf,
+                ));
             }
             LoginDisconnect::ID => return None,
             EncryptionRequest::ID => {
@@ -322,8 +347,14 @@ pub(crate) async fn parallel_switch_to_backend(
         )
         .await
         .ok()?;
-        let (compression, buf) =
-            complete_backend_login_for_switch(&mut stream, peer_addr, identity, cfg).await?;
+        let (compression, buf) = complete_backend_login_for_switch(
+            &mut stream,
+            peer_addr,
+            identity,
+            cfg,
+            handshake.protocol_version.0,
+        )
+        .await?;
         Some((stream, compression, buf))
     };
     let client_fut = begin_server_switch(client, client_buf, client_compression, cfg);

@@ -5528,7 +5528,9 @@ fn status_version_name_includes_minecraft_version() {
 
 #[tokio::test]
 async fn online_mode_incompatible_protocol_gets_clean_login_disconnect() {
-    for proto in [763, 778, 779] {
+    // 763 (pre-1.20.5) and 780 (unknown future) stay incompatible;
+    // 778/779 moved to the X25519 flow and are covered separately below.
+    for proto in [763, 780] {
         let mut cfg = test_config(None, ForwardingMode::None);
         cfg.online_mode = true;
         let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
@@ -5580,4 +5582,331 @@ async fn online_mode_incompatible_protocol_gets_clean_login_disconnect() {
         );
         server_task.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn online_mode_264_sends_key_packet_and_checks_integrity_signature() {
+    for proto in [778, 779] {
+        // Correct-signature arm reaches the Mojang stage; tampered arm
+        // must stop at the generic verify failure. Both are disconnects
+        // (no real Mojang session in tests), distinguished by reason.
+        for tamper in [false, true] {
+            let mut cfg = test_config(None, ForwardingMode::None);
+            cfg.online_mode = true;
+            let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let server_task = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                handle_connection(stream, peer, server_state).await;
+            });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut out = BytesMut::new();
+            encode_packet(
+                &Handshake {
+                    protocol_version: VarInt(proto),
+                    server_address: "localhost".into(),
+                    server_port: addr.port(),
+                    next_state: ConnectionState::Login,
+                },
+                &mut out,
+            )
+            .unwrap();
+            encode_packet(
+                &LoginStart {
+                    username: "KeyCheck".into(),
+                    player_uuid: offline_player_uuid("KeyCheck"),
+                },
+                &mut out,
+            )
+            .unwrap();
+            client.write_all(&out).await.unwrap();
+
+            let mut in_buf = BytesMut::new();
+            let key_frame = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_next_frame(&mut client, &mut in_buf, 65536),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("proxy must send ClientboundKeyPacket");
+            assert_eq!(
+                key_frame.id,
+                ClientboundKeyPacket::ID,
+                "proto {proto} must receive the 26.4 key packet"
+            );
+            let key_req: ClientboundKeyPacket = key_frame.decode_as().unwrap();
+            assert_eq!(key_req.server_id, "server");
+            assert!(key_req.should_authenticate);
+            assert_eq!(key_req.public_key.len(), 44, "X25519 SPKI DER");
+
+            // Client side of the exchange, derived with RadCore crypto.
+            let client_priv: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+            let client_pub_der =
+                rad_core::crypto::x25519_public_key_der_from_private(&client_priv).to_vec();
+            let shared = rad_core::crypto::x25519_shared_secret(&client_priv, &key_req.public_key)
+                .expect("shared secret");
+            let keys = rad_core::crypto::derive_session_keys_264(
+                &shared,
+                key_req.salt,
+                proto,
+                true,
+                "server",
+                &key_req.public_key,
+                "KeyCheck",
+                &client_pub_der,
+            );
+            let mut signature = keys.integrity_digest;
+            if tamper {
+                signature[0] ^= 0xFF;
+            }
+            let mut out = BytesMut::new();
+            encode_packet(
+                &ServerboundKeyPacket {
+                    client_key: client_pub_der,
+                    signature,
+                },
+                &mut out,
+            )
+            .unwrap();
+            client.write_all(&out).await.unwrap();
+
+            let disc_frame = tokio::time::timeout(
+                Duration::from_secs(15),
+                read_next_frame(&mut client, &mut in_buf, 65536),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("proxy must disconnect after key exchange (no Mojang session in tests)");
+            assert_eq!(disc_frame.id, LoginDisconnect::ID, "proto {proto} tamper={tamper}");
+            let disc: LoginDisconnect = disc_frame.decode_as().unwrap();
+            if tamper {
+                assert!(
+                    disc.reason_json.contains("Failed to verify login"),
+                    "tampered signature must fail integrity check: {}",
+                    disc.reason_json
+                );
+            } else {
+                assert!(
+                    disc.reason_json.contains("Failed to verify username with Mojang"),
+                    "valid signature must reach the Mojang stage: {}",
+                    disc.reason_json
+                );
+            }
+            server_task.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_264_login_negotiate_defers_compression_until_ack() {
+    const PROTO: i32 = 779;
+    let comp = CompressionConfig::new(256);
+
+    // Mock 26.4.1 backend (offline): declares compression, sends
+    // LoginFinished+options uncompressed, expects the ack uncompressed,
+    // and only then speaks compressed Configuration/Play.
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_task = tokio::spawn(async move {
+        let (mut sock, _) = backend_listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let hs_frame = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_next_frame(&mut sock, &mut buf, 65536),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("handshake");
+        let hs: Handshake = hs_frame.decode_as().unwrap();
+        assert_eq!(hs.protocol_version, VarInt(PROTO));
+        let login_frame = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_next_frame(&mut sock, &mut buf, 65536),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("login start");
+        let login: LoginStart = login_frame.decode_as().unwrap();
+        assert_eq!(login.username, "Negotiate264");
+
+        let mut out = BytesMut::new();
+        encode_packet(&SetCompression { threshold: VarInt(256) }, &mut out).unwrap();
+        encode_packet(
+            &LoginSuccess264 {
+                uuid: login.player_uuid,
+                username: login.username.clone(),
+                properties: Vec::new(),
+                session_id: Uuid::nil(),
+                options: 2,
+            },
+            &mut out,
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+
+        // Ack must arrive uncompressed (deferred activation).
+        let ack = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_next_frame(&mut sock, &mut buf, 65536),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("login ack");
+        assert_eq!(ack.id, LoginAcknowledged::ID);
+
+        // Compressed from here on.
+        let mut out = BytesMut::new();
+        encode_packet_with_compression(&FinishConfiguration, &mut out, Some(256)).unwrap();
+        sock.write_all(&out).await.unwrap();
+
+        let ack_finish = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_next_frame_with_compression(&mut sock, &mut buf, 65536, Some(comp)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("ack finish configuration");
+        assert_eq!(ack_finish.id, AcknowledgeFinishConfiguration::ID);
+
+        // PlayLogin under the 779 clientbound id (777 id + 1).
+        let mut body = BytesMut::new();
+        rad_core::packet::Packet::encode_body(&test_play_login(), &mut body).unwrap();
+        let mut out = BytesMut::new();
+        encode_frame_with_compression(
+            rad_core::packet::play::PlayLogin::ID + 1,
+            &body,
+            &mut out,
+            Some(256),
+        )
+        .unwrap();
+        sock.write_all(&out).await.unwrap();
+
+        // Keep the socket open until the proxy closes it (client gone).
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_next_frame_with_compression(&mut sock, &mut buf, 65536, Some(comp)),
+        )
+        .await;
+    });
+
+    let cfg = test_config(Some(backend_addr), ForwardingMode::None);
+    let state = Arc::new(ProxyState::new(cfg, RadonManager::new(), None));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_state = Arc::clone(&state);
+    let server_task = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        handle_connection(stream, peer, server_state).await;
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut out = BytesMut::new();
+    encode_packet(
+        &Handshake {
+            protocol_version: VarInt(PROTO),
+            server_address: "localhost".into(),
+            server_port: addr.port(),
+            next_state: ConnectionState::Login,
+        },
+        &mut out,
+    )
+    .unwrap();
+    encode_packet(
+        &LoginStart {
+            username: "Negotiate264".into(),
+            player_uuid: offline_player_uuid("Negotiate264"),
+        },
+        &mut out,
+    )
+    .unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::new();
+    // Decompression declaration arrives uncompressed.
+    let decl = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("setup compression");
+    assert_eq!(decl.id, SetCompression::ID);
+    let decl_pkt: SetCompression = decl.decode_as().unwrap();
+    assert_eq!(decl_pkt.threshold, VarInt(256));
+
+    // LoginFinished still uncompressed, options flagging compression.
+    let finished_frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_next_frame(&mut client, &mut in_buf, 65536),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("login finished");
+    assert_eq!(finished_frame.id, LoginSuccess264::ID);
+    let finished: LoginSuccess264 = finished_frame.decode_as().unwrap();
+    assert_eq!(finished.username, "Negotiate264");
+    assert_eq!(finished.options, 2, "compression option must be flagged");
+
+    // Ack uncompressed; everything after it is compressed.
+    let mut out = BytesMut::new();
+    encode_packet(&LoginAcknowledged, &mut out).unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let finish_frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_next_frame_with_compression(&mut client, &mut in_buf, 65536, Some(comp)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("finish configuration (compressed)");
+    assert_eq!(finish_frame.id, FinishConfiguration::ID);
+
+    let mut out = BytesMut::new();
+    encode_packet_with_compression(&AcknowledgeFinishConfiguration, &mut out, Some(256)).unwrap();
+    client.write_all(&out).await.unwrap();
+
+    let play_login = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_next_frame_with_compression(&mut client, &mut in_buf, 65536, Some(comp)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("play login (compressed)");
+    assert_eq!(
+        play_login.id,
+        rad_core::packet::play::PlayLogin::ID + 1,
+        "779 PlayLogin id"
+    );
+
+    // Proxy-injected DeclareCommands must use the 779 id (777 id + 1).
+    let injected = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_next_frame_with_compression(&mut client, &mut in_buf, 65536, Some(comp)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("injected declare commands");
+    assert_eq!(
+        injected.id,
+        DeclareCommands::ID + 1,
+        "779 DeclareCommands id"
+    );
+
+    drop(client);
+    backend_task.await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
 }

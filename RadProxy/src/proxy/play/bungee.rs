@@ -171,6 +171,7 @@ pub(super) async fn send_transfer_for_state(
     compression: Option<CompressionConfig>,
     host: &str,
     port: u16,
+    protocol_version: i32,
 ) {
     let mut out = BytesMut::new();
     let res = match state {
@@ -182,14 +183,23 @@ pub(super) async fn send_transfer_for_state(
             &mut out,
             compression.map(|c| c.threshold),
         ),
-        WireState::Play => encode_packet_with_compression(
-            &rad_core::packet::play::PlayTransfer {
+        WireState::Play => {
+            let pkt = rad_core::packet::play::PlayTransfer {
                 host: host.to_owned(),
                 port: VarInt(i32::from(port)),
-            },
-            &mut out,
-            compression.map(|c| c.threshold),
-        ),
+            };
+            let mut body = BytesMut::new();
+            match pkt.encode_body(&mut body) {
+                Ok(()) => encode_frame_with_compression_level(
+                    super::PlayClientboundIds::for_protocol(protocol_version).play_transfer,
+                    &body,
+                    &mut out,
+                    compression.map(|c| c.threshold),
+                    None,
+                ),
+                Err(e) => Err(e),
+            }
+        }
         _ => return,
     };
     if res.is_ok() {

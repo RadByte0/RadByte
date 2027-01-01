@@ -135,15 +135,10 @@ pub(super) async fn handle_login(
         }
     }
 
-    // Perform online-mode RSA + AES-128-CFB8 + Mojang session authentication if enabled.
+    // Perform online-mode authentication if enabled: RSA + AES-128-CFB8
+    // for `766..=777`, X25519 + directional stream keys for `778`/`779`.
     let identity = if cfg.online_mode {
-        // RadProxy's `EncryptionRequest` (`clientbound/minecraft:key`) uses the
-        // 1.20.5–26.3 (`766..=777`) wire format (with `should_authenticate`).
-        // Pre-1.20.5 clients omit that bool, and 26.4/26.4.1 (`778`/`779`)
-        // changed the encryption handshake, so sending `EncryptionRequest`
-        // causes `DecoderException: Failed to decode packet 'clientbound/minecraft:key'`.
-        // Reject them cleanly with `LoginDisconnect` telling them to change version.
-        if !(766..=777).contains(&handshake.protocol_version.0) {
+        if !(766..=779).contains(&handshake.protocol_version.0) {
             let reason = TextComponent::text(format!(
                 "Incompatible Minecraft version! Please change your game version to {}.",
                 rad_core::MINECRAFT_VERSION
@@ -152,8 +147,16 @@ pub(super) async fn handle_login(
             send_login_disconnect(&mut client, &reason, None).await;
             return;
         }
-        match authenticate_online_client(&mut client, &mut read_buf, &login, peer_addr, state, cfg)
-            .await
+        match authenticate_online_client(
+            &mut client,
+            &mut read_buf,
+            &login,
+            peer_addr,
+            state,
+            cfg,
+            handshake.protocol_version.0,
+        )
+        .await
         {
             Ok(id) => id,
             Err(reason) => {
@@ -423,6 +426,7 @@ pub(super) async fn handle_login(
                     &state.backend_probes,
                     &state.metrics,
                     &mut control_rx,
+                    handshake.protocol_version.0,
                 )
                 .await
                 {
@@ -463,6 +467,7 @@ pub(super) async fn handle_login(
                 &mut client,
                 client_state,
                 client_compression,
+                handshake.protocol_version.0,
                 "Backend server is currently unavailable.",
             )
             .await;
@@ -540,27 +545,40 @@ pub(super) async fn handle_login(
                 }
 
                 if client_state == WireState::Configuration {
-                    let Some((backend_comp, buf)) =
-                        complete_backend_login_for_switch(&mut backend, peer_addr, &identity, cfg)
-                            .await
-                    else {
-                        break;
-                    };
-                    (backend_comp, buf, WireState::Configuration)
-                } else {
-                    let Some((client_comp, backend_comp, buf)) = negotiate_initial_backend_login(
-                        &mut client,
+                    let Some((backend_comp, buf)) = complete_backend_login_for_switch(
                         &mut backend,
                         peer_addr,
                         &identity,
                         cfg,
+                        handshake.protocol_version.0,
                     )
                     .await
                     else {
                         break;
                     };
+                    (backend_comp, buf, WireState::Configuration)
+                } else {
+                    let Some((client_comp, backend_comp, buf, ack_consumed)) =
+                        negotiate_initial_backend_login(
+                            &mut client,
+                            &mut read_buf,
+                            &mut backend,
+                            peer_addr,
+                            &identity,
+                            cfg,
+                            handshake.protocol_version.0,
+                        )
+                        .await
+                    else {
+                        break;
+                    };
                     client_compression = client_comp;
-                    if legacy_protocol {
+                    if ack_consumed {
+                        // 26.4+ flow already consumed the client's
+                        // LoginAcknowledged inside negotiate.
+                        client_state = WireState::Configuration;
+                        (backend_comp, buf, WireState::Configuration)
+                    } else if legacy_protocol {
                         client_state = WireState::Play;
                         (backend_comp, buf, WireState::Play)
                     } else {
@@ -676,6 +694,7 @@ pub(super) async fn handle_login(
                         &state.metrics,
                         &mut control_rx,
                         &identity.username,
+                        handshake.protocol_version.0,
                     )
                     .await
                     {
@@ -835,6 +854,7 @@ pub(super) async fn handle_login(
                         &mut client,
                         client_state,
                         client_compression,
+                        handshake.protocol_version.0,
                         reason,
                     )
                     .await;
@@ -842,8 +862,14 @@ pub(super) async fn handle_login(
                     // Final exit after a restart-hold timeout: send a
                     // clear disconnect instead of dropping the socket
                     // silently.
-                    send_hold_disconnect(&mut client, client_state, client_compression, reason)
-                        .await;
+                    send_hold_disconnect(
+                        &mut client,
+                        client_state,
+                        client_compression,
+                        handshake.protocol_version.0,
+                        reason,
+                    )
+                    .await;
                 }
                 break;
             }
@@ -1011,8 +1037,14 @@ mod disconnect_component_tests {
                 NbtTag::List(vec![NbtTag::String("!".into())]),
             ),
         ]));
-        send_component_disconnect_for_state(&mut stream, WireState::Play, None, reason.clone())
-            .await;
+        send_component_disconnect_for_state(
+            &mut stream,
+            WireState::Play,
+            None,
+            rad_core::PROTOCOL_VERSION,
+            reason.clone(),
+        )
+        .await;
         let packet = read_next_frame(&mut client, &mut BytesMut::new(), 65536)
             .await
             .unwrap()

@@ -23,6 +23,68 @@ pub(super) use commands::{
     format_glist_message, format_server_list_message, format_unknown_server_message,
     inspect_proxy_command, parse_proxy_command_payload,
 };
+/// Play-state clientbound packet IDs the backend pump interprets, per
+/// protocol. In 26.4+ (`778`/`779`) every interpreted clientbound Play
+/// packet shifted by +1 versus 26.3 (verified against Mojang's generated
+/// `packets.json`); serverbound IDs are unchanged. Configuration-state
+/// IDs the pump uses (plugin message, disconnect, finish) are also
+/// unchanged in 779 and stay RadCore constants.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlayClientboundIds {
+    pub(super) custom_payload: i32,
+    pub(super) keep_alive: i32,
+    pub(super) play_disconnect: i32,
+    pub(super) start_configuration: i32,
+    pub(super) declare_commands: i32,
+    pub(super) play_login: i32,
+    pub(super) synchronize_player_position: i32,
+    pub(super) system_chat: i32,
+    pub(super) play_transfer: i32,
+    pub(super) boss_bar: i32,
+}
+
+impl PlayClientboundIds {
+    pub(super) fn for_protocol(protocol_version: i32) -> Self {
+        let delta = if matches!(protocol_version, 778 | 779) {
+            1
+        } else {
+            0
+        };
+        Self {
+            custom_payload: PlayClientboundPluginMessage::ID + delta,
+            keep_alive: KeepAliveClientbound::ID + delta,
+            play_disconnect: PlayDisconnect::ID + delta,
+            start_configuration: StartConfiguration::ID + delta,
+            declare_commands: DeclareCommands::ID + delta,
+            play_login: rad_core::packet::play::PlayLogin::ID + delta,
+            synchronize_player_position: SynchronizePlayerPosition::ID + delta,
+            system_chat: SystemChatMessage::ID + delta,
+            play_transfer: rad_core::packet::play::PlayTransfer::ID + delta,
+            boss_bar: rad_core::packet::play::BossBar::ID + delta,
+        }
+    }
+}
+
+/// Encodes a `DeclareCommands` packet under the protocol's clientbound
+/// Play ID (RadCore's `Packet::ID` is the 777 value; 778/779 shifted +1).
+pub(super) fn encode_declare_commands_frame(
+    commands: &DeclareCommands,
+    out: &mut BytesMut,
+    compression: Option<usize>,
+    level: Option<u32>,
+    protocol_version: i32,
+) -> rad_core::error::Result<()> {
+    let mut body = BytesMut::new();
+    commands.encode_body(&mut body)?;
+    encode_frame_with_compression_level(
+        PlayClientboundIds::for_protocol(protocol_version).declare_commands,
+        &body,
+        out,
+        compression,
+        level,
+    )
+}
+
 /// Creates a Configuration transcript recorder when seamless reconnect
 /// is enabled for this protocol; `None` (zero allocation) otherwise.
 fn new_recorder(cfg: &ProxyConfig, protocol_version: i32) -> Option<TranscriptRecorder> {
@@ -254,7 +316,7 @@ pub(super) async fn proxy_with_server_switch(
                         }
                         PlayerControl::SystemChat(text) => {
                             if *client_state == WireState::Play {
-                                if send_system_chat(client, client_compression, text.to_string())
+                                if send_system_chat(client, client_compression, protocol_version, text.to_string())
                                     .await
                                     .is_err()
                                 {
@@ -265,11 +327,18 @@ pub(super) async fn proxy_with_server_switch(
                             }
                         }
                         PlayerControl::Kick(reason) => {
-                            send_disconnect_for_state(client, *client_state, client_compression, &reason).await;
+                            send_disconnect_for_state(
+                                client,
+                                *client_state,
+                                client_compression,
+                                protocol_version,
+                                &reason,
+                            )
+                            .await;
                             return ProxyExit::Closed;
                         }
                         PlayerControl::Transfer { host, port } => {
-                            send_transfer_for_state(client, *client_state, client_compression, &host, port).await;
+                            send_transfer_for_state(client, *client_state, client_compression, &host, port, protocol_version).await;
                             return ProxyExit::Closed;
                         }
                         PlayerControl::ForwardPluginMessage { channel, data } => {
@@ -305,6 +374,7 @@ pub(super) async fn proxy_with_server_switch(
                     let _ = send_system_chat(
                         client,
                         client_compression,
+                        protocol_version,
                         format!("Server {ret_name} is back online, returning..."),
                     )
                     .await;
@@ -319,7 +389,14 @@ pub(super) async fn proxy_with_server_switch(
                 }
             }
             _ = &mut read_sleep => {
-                send_disconnect_for_state(client, *client_state, client_compression, "Timed out").await;
+                send_disconnect_for_state(
+                    client,
+                    *client_state,
+                    client_compression,
+                    protocol_version,
+                    "Timed out",
+                )
+                .await;
                 return ProxyExit::Closed;
             }
             res = client.read_buf(client_buf) => {
@@ -515,7 +592,7 @@ pub(super) fn inspect_play_disconnect(
     compression: Option<CompressionConfig>,
 ) -> Option<String> {
     let pkt = decode_raw_frame_slice(raw_frame, DEFAULT_MAX_PACKET_SIZE, compression).ok()?;
-    if pkt.id != PlayDisconnect::ID {
+    if pkt.id != PlayDisconnect::ID && pkt.id != PlayDisconnect::ID + 1 {
         return None;
     }
     let body = PlayDisconnect::decode_body(&mut &pkt.payload[..]).ok()?;
@@ -525,14 +602,24 @@ pub(super) fn inspect_play_disconnect(
 pub(super) async fn send_system_chat(
     client: &mut EncryptedStream,
     compression: Option<CompressionConfig>,
+    protocol_version: i32,
     message: String,
 ) -> Result<()> {
     let pkt = SystemChatMessage {
         content: NbtTag::String(message),
         overlay: false,
     };
+    let mut body = BytesMut::new();
+    pkt.encode_body(&mut body)?;
     let mut out = BytesMut::new();
-    encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
+    // 778/779 shifted play clientbound IDs by +1 (system_chat 124 -> 125).
+    encode_frame_with_compression_level(
+        PlayClientboundIds::for_protocol(protocol_version).system_chat,
+        &body,
+        &mut out,
+        compression.map(|c| c.threshold),
+        None,
+    )?;
     super::write_all_deadline(client, &out).await?;
     Ok(())
 }

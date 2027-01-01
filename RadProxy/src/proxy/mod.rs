@@ -35,8 +35,10 @@ use rad_core::packet::configuration::{
 use rad_core::packet::handshake::{Handshake, HandshakeIntent};
 use rad_core::packet::limits::FrameLimits;
 use rad_core::packet::login::{
-    EncryptionRequest, EncryptionResponse, GameProfileProperty, LoginAcknowledged, LoginDisconnect,
-    LoginPluginRequest, LoginPluginResponse, LoginStart, LoginSuccess, SetCompression,
+    ClientboundApplyOptionsPacket, ClientboundKeyPacket, EncryptionRequest, EncryptionResponse,
+    GameProfileProperty, LoginAcknowledged, LoginDisconnect, LoginPluginRequest,
+    LoginPluginResponse, LoginStart, LoginSuccess, LoginSuccess264, ServerboundKeyPacket,
+    ServerboundOptionsAppliedPacket, SetCompression,
 };
 use rad_core::packet::play::{
     ChatCommand, ConfigurationAcknowledged, DeclareCommands, KeepAliveClientbound,
@@ -1314,7 +1316,17 @@ impl ProxyState {
             .as_ref()
             .map(|p| p.version.protocol)
             .filter(|p| *p > 0)
-            .unwrap_or(rad_core::PROTOCOL_VERSION);
+            .unwrap_or_else(|| {
+                // Without backend passthrough, advertise the client's own
+                // protocol only when this proxy actually supports it
+                // (777..=779); unsupported versions fall back to native so
+                // they don't appear joinable.
+                if (777..=779).contains(&client_protocol) {
+                    client_protocol
+                } else {
+                    rad_core::PROTOCOL_VERSION
+                }
+            });
         let version_name = format_status_version_name(
             advertised_protocol,
             passthrough.as_ref().map(|p| p.version.name.as_str()),

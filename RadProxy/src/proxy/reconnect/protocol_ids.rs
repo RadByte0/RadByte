@@ -116,16 +116,52 @@ static IDS_777: ProtocolReconnectIds = ProtocolReconnectIds {
     play_cb_player_info_update: PlayerInfoUpdate::ID,
 };
 
+/// 26.4.1 (`779`) IDs from Mojang's generated `packets.json` report
+/// (`778` shares this layout). Differences vs 777: config clientbound
+/// gained `post_effects` at 10 (store_cookie +1) and
+/// `custom_report_details` at 16 (server_links/clear/show +1, plus new
+/// `code_of_conduct`/`commands`); play clientbound interpreted packets
+/// shifted +1. Serverbound config/play IDs are unchanged.
+static IDS_779: ProtocolReconnectIds = ProtocolReconnectIds {
+    cb_cookie_request: 0x00,
+    cb_plugin_message: ConfigClientboundPluginMessage::ID,
+    cb_disconnect: ConfigurationDisconnect::ID,
+    cb_finish_config: FinishConfiguration::ID,
+    cb_keep_alive: 0x04,
+    cb_ping: 0x05,
+    cb_reset_chat: 0x06,
+    cb_registry_data: RegistryData::ID,
+    cb_remove_resource_pack: 0x08,
+    cb_add_resource_pack: 0x09,
+    cb_store_cookie: 0x0B,
+    cb_transfer: ConfigTransfer::ID,
+    cb_update_enabled_features: 0x0D,
+    cb_update_tags: ConfigUpdateTags::ID,
+    cb_known_packs: ClientboundKnownPacks::ID,
+    cb_server_links: 0x11,
+    cb_clear_dialog: 0x12,
+    cb_show_dialog: 0x13,
+    sb_client_info: 0x00,
+    sb_cookie_response: 0x01,
+    sb_plugin_message: 0x02,
+    sb_ack_finish_config: AcknowledgeFinishConfiguration::ID,
+    sb_keep_alive: 0x04,
+    sb_pong: 0x05,
+    sb_resource_pack_response: 0x06,
+    sb_known_packs: ServerboundKnownPacks::ID,
+    play_cb_boss_bar: 0x0A,
+    play_cb_player_info_remove: 0x47,
+    play_cb_player_info_update: 0x48,
+};
+
 impl ProtocolReconnectIds {
     /// Returns the reconnect packet IDs for `protocol`, or `None` when the
     /// protocol is not supported by the reconnect engine.
     #[must_use]
     pub fn for_version(protocol: i32) -> Option<&'static Self> {
         match protocol {
-            // 26.3 (777) is the verified native map. 26.4/26.4.1 (778/779)
-            // keep the same packet IDs per current protocol spec; mapped here
-            // so seamless reconnect works for those clients too.
-            777..=779 => Some(&IDS_777),
+            777 => Some(&IDS_777),
+            778 | 779 => Some(&IDS_779),
             _ => None,
         }
     }
@@ -173,12 +209,23 @@ mod tests {
     }
 
     #[test]
-    fn protocol_778_779_share_777_reconnect_ids() {
-        let a = ProtocolReconnectIds::for_version(778).expect("778 supported");
-        let b = ProtocolReconnectIds::for_version(779).expect("779 supported");
-        let base = ProtocolReconnectIds::for_version(777).unwrap();
-        assert_eq!(a, base);
-        assert_eq!(b, base);
+    fn protocol_778_779_use_779_reconnect_ids() {
+        // Values from Mojang's 26.4.1 generated packets.json report.
+        for protocol in [778, 779] {
+            let ids = ProtocolReconnectIds::for_version(protocol).expect("supported");
+            assert_eq!(ids.cb_store_cookie, 0x0B, "protocol {protocol}");
+            assert_eq!(ids.cb_transfer, 0x0C, "protocol {protocol}");
+            assert_eq!(ids.cb_known_packs, 0x0F, "protocol {protocol}");
+            assert_eq!(ids.cb_server_links, 0x11, "protocol {protocol}");
+            assert_eq!(ids.cb_clear_dialog, 0x12, "protocol {protocol}");
+            assert_eq!(ids.cb_show_dialog, 0x13, "protocol {protocol}");
+            assert_eq!(ids.play_cb_boss_bar, 0x0A, "protocol {protocol}");
+            assert_eq!(ids.play_cb_player_info_remove, 0x47, "protocol {protocol}");
+            assert_eq!(ids.play_cb_player_info_update, 0x48, "protocol {protocol}");
+            // Unchanged anchors stay identical to 777.
+            assert_eq!(ids.cb_registry_data, 0x07, "protocol {protocol}");
+            assert_eq!(ids.cb_update_tags, 0x0E, "protocol {protocol}");
+        }
     }
 
     #[test]

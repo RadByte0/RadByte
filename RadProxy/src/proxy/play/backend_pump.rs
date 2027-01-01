@@ -54,6 +54,7 @@ pub(super) async fn process_backend_buf(
     // metrics match the pre-direct-write behaviour.
     let mut pre_flushed_bytes: u64 = 0;
     let same_compression = client_compression == backend_compression;
+    let cb_ids = PlayClientboundIds::for_protocol(protocol_version);
     let mut saw_play_login = false;
 
     if legacy_protocol && same_compression {
@@ -122,9 +123,9 @@ pub(super) async fn process_backend_buf(
                 |id| {
                     // Channel peeks need a prefix; keepalive needs its i64
                     // token; everything else is ID-only or fully decoded.
-                    if id == PlayClientboundPluginMessage::ID {
+                    if id == cb_ids.custom_payload {
                         BACKEND_PEEK_PREFIX
-                    } else if id == KeepAliveClientbound::ID {
+                    } else if id == cb_ids.keep_alive {
                         16
                     } else {
                         0
@@ -135,8 +136,7 @@ pub(super) async fn process_backend_buf(
         {
             // PlayLogin needs no body inspection: raw-forward it and
             // inject proxy DeclareCommands exactly as the full path does.
-            if *backend_state == WireState::Play && peek_id == rad_core::packet::play::PlayLogin::ID
-            {
+            if *backend_state == WireState::Play && peek_id == cb_ids.play_login {
                 saw_play_login = true;
                 if matches!(protocol_version, 777..=779) && !*commands_sent {
                     // Injection breaks the verbatim segment: stage the
@@ -152,11 +152,12 @@ pub(super) async fn process_backend_buf(
                         .current_config()
                         .admins
                         .contains(&username.to_ascii_lowercase());
-                    encode_packet_with_compression_level(
+                    encode_declare_commands_frame(
                         &build_proxy_declare_commands(live_is_admin),
                         out,
                         client_compression.map(|c| c.threshold),
                         (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+                        protocol_version,
                     )
                     .map_err(|_| ProxyExit::Closed)?;
                     *commands_sent = true;
@@ -171,7 +172,7 @@ pub(super) async fn process_backend_buf(
             // channels raw-forward without full inflation. rp:r and
             // Bungee channels fall through to full decode below.
             if *backend_state == WireState::Play
-                && peek_id == PlayClientboundPluginMessage::ID
+                && peek_id == cb_ids.custom_payload
                 && let Some(channel) = peek_plugin_channel(peek_scratch)
                 && channel != "rp:r"
                 && channel != "bungeecord:main"
@@ -186,7 +187,7 @@ pub(super) async fn process_backend_buf(
             // KeepAlive RTT: stamp the 777 token; other protocols
             // raw-forward below (IDs differ).
             if *backend_state == WireState::Play
-                && peek_id == KeepAliveClientbound::ID
+                && peek_id == cb_ids.keep_alive
                 && matches!(protocol_version, 777..=779)
                 && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &peek_scratch[..])
             {
@@ -202,10 +203,10 @@ pub(super) async fn process_backend_buf(
             // non-777 keepalive (no RTT tracking).
             let dynamically_uninspected = (peek_id == ConfigClientboundPluginMessage::ID
                 && cfg.proxy_brand.is_none())
-                || ((peek_id == PlayDisconnect::ID || peek_id == ConfigurationDisconnect::ID)
+                || ((peek_id == cb_ids.play_disconnect || peek_id == ConfigurationDisconnect::ID)
                     && cfg.try_servers.is_empty()
                     && !cfg.seamless_restart)
-                || (peek_id == KeepAliveClientbound::ID && !matches!(protocol_version, 777..=779));
+                || (peek_id == cb_ids.keep_alive && !matches!(protocol_version, 777..=779));
             // Transcript/UI observation needs the decoded payload for
             // Configuration packets (recorder active) and tracked Play
             // UI packets; those bypass the raw-forward shortcut.
@@ -214,19 +215,19 @@ pub(super) async fn process_backend_buf(
                 || ui_tracker.observes_packet(peek_id);
             if !needs_observe_decode
                 && (dynamically_uninspected
-                    || !matches!(
-                        peek_id,
-                        StartConfiguration::ID
-                            | FinishConfiguration::ID
-                            | ConfigClientboundPluginMessage::ID
-                            | SynchronizePlayerPosition::ID
-                            | DeclareCommands::ID
-                            | PlayClientboundPluginMessage::ID
-                            | PlayDisconnect::ID
-                            | ConfigurationDisconnect::ID
-                            | KeepAliveClientbound::ID
-                            | rad_core::packet::play::PlayLogin::ID
-                    ))
+                    || ![
+                        cb_ids.start_configuration,
+                        FinishConfiguration::ID,
+                        ConfigClientboundPluginMessage::ID,
+                        cb_ids.synchronize_player_position,
+                        cb_ids.declare_commands,
+                        cb_ids.custom_payload,
+                        cb_ids.play_disconnect,
+                        ConfigurationDisconnect::ID,
+                        cb_ids.keep_alive,
+                        cb_ids.play_login,
+                    ]
+                    .contains(&peek_id))
             {
                 if dirty {
                     out.extend_from_slice(frame);
@@ -250,7 +251,7 @@ pub(super) async fn process_backend_buf(
         }
 
         if !legacy_protocol {
-            if *backend_state == WireState::Play && pkt.id == StartConfiguration::ID {
+            if *backend_state == WireState::Play && pkt.id == cb_ids.start_configuration {
                 // Backend-initiated reconfiguration.
                 *backend_state = WireState::Configuration;
                 *recorder = new_recorder(cfg, protocol_version);
@@ -294,7 +295,7 @@ pub(super) async fn process_backend_buf(
             }
 
             if *backend_state == WireState::Play
-                && pkt.id == SynchronizePlayerPosition::ID
+                && pkt.id == cb_ids.synchronize_player_position
                 && let Ok(pos) = SynchronizePlayerPosition::decode_body(&mut &pkt.payload[..])
             {
                 last_pos.x = pos.x;
@@ -306,14 +307,14 @@ pub(super) async fn process_backend_buf(
             }
 
             if *backend_state == WireState::Play
-                && pkt.id == KeepAliveClientbound::ID
+                && pkt.id == cb_ids.keep_alive
                 && matches!(protocol_version, 777..=779)
                 && let Ok(ka) = KeepAliveClientbound::decode_body(&mut &pkt.payload[..])
             {
                 *last_keepalive = Some((ka.id, tokio::time::Instant::now()));
             }
 
-            if *backend_state == WireState::Play && pkt.id == DeclareCommands::ID {
+            if *backend_state == WireState::Play && pkt.id == cb_ids.declare_commands {
                 *commands_sent = true;
                 if let Ok(backend_cmds) = DeclareCommands::decode_body(&mut &pkt.payload[..]) {
                     // Live admin state (reload may have granted/revoked
@@ -328,11 +329,12 @@ pub(super) async fn process_backend_buf(
                         out.extend_from_slice(&backend_buf[seg_start..consumed]);
                         dirty = true;
                     }
-                    if encode_packet_with_compression_level(
+                    if encode_declare_commands_frame(
                         &merged,
                         out,
                         client_compression.map(|c| c.threshold),
                         (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+                        protocol_version,
                     )
                     .is_ok()
                     {
@@ -345,7 +347,7 @@ pub(super) async fn process_backend_buf(
             // Peek the channel without copying the payload; decode only
             // for channels this proxy actually handles.
             let plugin_channel = if *backend_state == WireState::Play
-                && pkt.id == PlayClientboundPluginMessage::ID
+                && pkt.id == cb_ids.custom_payload
             {
                 peek_plugin_channel(&pkt.payload)
             } else {
@@ -448,7 +450,7 @@ pub(super) async fn process_backend_buf(
 
             if !cfg.try_servers.is_empty() || cfg.seamless_restart {
                 let kick_reason =
-                    if *backend_state == WireState::Play && pkt.id == PlayDisconnect::ID {
+                    if *backend_state == WireState::Play && pkt.id == cb_ids.play_disconnect {
                         PlayDisconnect::decode_body(&mut &pkt.payload[..])
                             .ok()
                             .map(|p| p.reason)
@@ -518,7 +520,7 @@ pub(super) async fn process_backend_buf(
         }
         if matches!(protocol_version, 777..=779)
             && *backend_state == WireState::Play
-            && pkt.id == rad_core::packet::play::PlayLogin::ID
+            && pkt.id == cb_ids.play_login
         {
             saw_play_login = true;
             if !*commands_sent {
@@ -533,11 +535,12 @@ pub(super) async fn process_backend_buf(
                     .current_config()
                     .admins
                     .contains(&username.to_ascii_lowercase());
-                encode_packet_with_compression_level(
+                encode_declare_commands_frame(
                     &build_proxy_declare_commands(live_is_admin),
                     out,
                     client_compression.map(|c| c.threshold),
                     (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
+                    protocol_version,
                 )
                 .map_err(|_| ProxyExit::Closed)?;
                 *commands_sent = true;
@@ -597,7 +600,7 @@ pub(super) async fn process_backend_buf(
 
     if saw_play_login
         && let Some(msg) = pending_chat.take()
-        && send_system_chat(client, client_compression, msg)
+        && send_system_chat(client, client_compression, protocol_version, msg)
             .await
             .is_err()
     {

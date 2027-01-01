@@ -14,6 +14,7 @@ pub(super) async fn handle_proxy_command(
     username: &str,
     current_server: Option<&str>,
     player_lang: &mut PlayerLocaleState,
+    protocol_version: i32,
 ) -> Option<ProxyExit> {
     use rad_core::i18n::{ClientLang, ClientMsg, translate};
     // Resolve permissions and routing from the live configuration so that
@@ -46,7 +47,7 @@ pub(super) async fn handle_proxy_command(
             } else {
                 format_unknown_server_message(&target_owned, username, cfg)
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -55,7 +56,7 @@ pub(super) async fn handle_proxy_command(
         }
         ProxyCommand::ServerList => {
             let msg = format_server_list_message(state, username, current_server, cfg);
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -64,7 +65,7 @@ pub(super) async fn handle_proxy_command(
         }
         ProxyCommand::Glist => {
             let msg = format_glist_message(state, username, cfg);
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -86,7 +87,7 @@ pub(super) async fn handle_proxy_command(
             } else {
                 translate(lang, ClientMsg::PlayerNotOnline(&target_owned))
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -122,7 +123,7 @@ pub(super) async fn handle_proxy_command(
             } else {
                 format_unknown_server_message(&server_owned, username, cfg)
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -134,6 +135,7 @@ pub(super) async fn handle_proxy_command(
                 if send_system_chat(
                     client,
                     client_compression,
+                    protocol_version,
                     translate(lang, ClientMsg::NoPermission("/alert")),
                 )
                 .await
@@ -159,7 +161,7 @@ pub(super) async fn handle_proxy_command(
             } else {
                 translate(lang, ClientMsg::PlayerNotOnline(target))
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -185,7 +187,7 @@ pub(super) async fn handle_proxy_command(
                     Err(err) => format!("Failed to ban {target}: {err}"),
                 }
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -208,7 +210,7 @@ pub(super) async fn handle_proxy_command(
                     Err(err) => format!("Failed to unban {target}: {err}"),
                 }
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -233,7 +235,7 @@ pub(super) async fn handle_proxy_command(
                     Err(err) => format!("Failed to ban IP {ip}: {err}"),
                 }
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -258,7 +260,7 @@ pub(super) async fn handle_proxy_command(
                     Err(err) => format!("Failed to unban IP {ip}: {err}"),
                 }
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -331,7 +333,7 @@ pub(super) async fn handle_proxy_command(
                     _ => "Usage: /whitelist <on|off|list|add <player>|remove <player>>".to_owned(),
                 }
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -397,7 +399,7 @@ pub(super) async fn handle_proxy_command(
                     snap.server_switches
                 )
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {
@@ -417,7 +419,7 @@ pub(super) async fn handle_proxy_command(
             } else {
                 translate(lang, ClientMsg::LangUsage)
             };
-            if send_system_chat(client, client_compression, msg)
+            if send_system_chat(client, client_compression, protocol_version, msg)
                 .await
                 .is_err()
             {

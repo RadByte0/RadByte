@@ -428,6 +428,7 @@ pub(super) async fn process_client_buf(
                     username,
                     current_server,
                     player_lang,
+                    protocol_version,
                 )
                 .await
                 {

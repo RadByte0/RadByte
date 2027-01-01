@@ -369,6 +369,213 @@ impl Packet for EncryptionResponse {
     }
 }
 
+/// Clientbound `Key` packet (`0x01`, 26.4+ / protocols `778`/`779`).
+///
+/// Replaces the RSA [`EncryptionRequest`] in 26.4+: the server sends a
+/// random `salt`, its X25519 public key (X.509 DER), and whether Mojang
+/// authentication is requested. The client answers with [`ServerboundKeyPacket264`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientboundKeyPacket {
+    /// Random session salt (signed 64-bit, big-endian on the wire).
+    pub salt: i64,
+    /// Server identifier string (vanilla servers send `"server"`).
+    pub server_id: String,
+    /// Server X25519 public key, X.509 SubjectPublicKeyInfo DER.
+    pub public_key: Vec<u8>,
+    /// Whether the client should authenticate with Mojang's session server.
+    pub should_authenticate: bool,
+}
+
+impl Packet for ClientboundKeyPacket {
+    const ID: i32 = 0x01;
+    const STATE: ConnectionState = ConnectionState::Login;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        if buf.remaining() < 8 {
+            return Err(Error::UnexpectedEof {
+                needed: 8 - buf.remaining(),
+            });
+        }
+        let salt = buf.get_i64();
+        let server_id = read_string(buf, 20)?;
+        let public_key = read_varint_bytes(buf, 384)?;
+        let should_authenticate = bool::decode(buf)?;
+        Ok(Self {
+            salt,
+            server_id,
+            public_key,
+            should_authenticate,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        buf.put_i64(self.salt);
+        write_string(buf, &self.server_id, 20)?;
+        write_varint_bytes(&self.public_key, buf)?;
+        self.should_authenticate.encode(buf)?;
+        Ok(())
+    }
+}
+
+/// Serverbound `Key` packet (`0x01`, 26.4+ / protocols `778`/`779`).
+///
+/// The client's ephemeral X25519 public key plus the 32-byte integrity
+/// digest proving both sides derived the same session keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerboundKeyPacket {
+    /// Client X25519 public key, X.509 SubjectPublicKeyInfo DER.
+    pub client_key: Vec<u8>,
+    /// Integrity signature (fixed 32 bytes, no length prefix).
+    pub signature: [u8; 32],
+}
+
+impl Packet for ServerboundKeyPacket {
+    const ID: i32 = 0x01;
+    const STATE: ConnectionState = ConnectionState::Login;
+    const DIRECTION: PacketDirection = PacketDirection::Serverbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        let client_key = read_varint_bytes(buf, 384)?;
+        if buf.remaining() < 32 {
+            return Err(Error::UnexpectedEof {
+                needed: 32 - buf.remaining(),
+            });
+        }
+        let mut signature = [0u8; 32];
+        buf.copy_to_slice(&mut signature);
+        Ok(Self {
+            client_key,
+            signature,
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        write_varint_bytes(&self.client_key, buf)?;
+        buf.put_slice(&self.signature);
+        Ok(())
+    }
+}
+
+/// Clientbound `Apply Options` packet (`0x06`, 26.4+).
+///
+/// Announces connection options (bit 0 = encryption, bit 1 = compression)
+/// that take effect once the client answers with
+/// [`ServerboundOptionsAppliedPacket`]. Encryption is applied on its own
+/// through this packet; compression rides on [`LoginSuccess264`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientboundApplyOptionsPacket {
+    /// Option flags byte (1 = encryption, 2 = compression).
+    pub options: u8,
+}
+
+impl Packet for ClientboundApplyOptionsPacket {
+    const ID: i32 = 0x06;
+    const STATE: ConnectionState = ConnectionState::Login;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        if buf.remaining() < 1 {
+            return Err(Error::UnexpectedEof { needed: 1 });
+        }
+        Ok(Self {
+            options: buf.get_u8(),
+        })
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        buf.put_u8(self.options);
+        Ok(())
+    }
+}
+
+/// Serverbound `Options Applied` packet (`0x05`, 26.4+): acknowledgement
+/// for [`ClientboundApplyOptionsPacket`]. Sent before encryption starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServerboundOptionsAppliedPacket;
+
+impl Packet for ServerboundOptionsAppliedPacket {
+    const ID: i32 = 0x05;
+    const STATE: ConnectionState = ConnectionState::Login;
+    const DIRECTION: PacketDirection = PacketDirection::Serverbound;
+
+    fn decode_body(_buf: &mut impl Buf) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn encode_body(&self, _buf: &mut impl BufMut) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Clientbound `Login Finished` packet (`0x02`, 26.4+ / protocols `778`/`779`):
+/// like [`LoginSuccess`], plus a trailing connection-options flags byte
+/// (bit 1 = compression takes effect after the client's acknowledgement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginSuccess264 {
+    /// Authenticated or offline player UUID.
+    pub uuid: Uuid,
+    /// Player username.
+    pub username: String,
+    /// Profile properties (skins, capes).
+    pub properties: Vec<GameProfileProperty>,
+    /// Server session UUID (16 bytes).
+    pub session_id: Uuid,
+    /// Connection option flags (1 = encryption, 2 = compression).
+    pub options: u8,
+}
+
+impl LoginSuccess264 {
+    /// Converts a legacy [`LoginSuccess`], attaching connection options.
+    #[must_use]
+    pub fn from_legacy(success: LoginSuccess, options: u8) -> Self {
+        Self {
+            uuid: success.uuid,
+            username: success.username,
+            properties: success.properties,
+            session_id: success.session_id,
+            options,
+        }
+    }
+
+    /// Converts back to the legacy [`LoginSuccess`] wire form (drops options).
+    #[must_use]
+    pub fn into_legacy(self) -> LoginSuccess {
+        LoginSuccess {
+            uuid: self.uuid,
+            username: self.username,
+            properties: self.properties,
+            session_id: self.session_id,
+        }
+    }
+}
+
+impl Packet for LoginSuccess264 {
+    const ID: i32 = 0x02;
+    const STATE: ConnectionState = ConnectionState::Login;
+    const DIRECTION: PacketDirection = PacketDirection::Clientbound;
+
+    fn decode_body(buf: &mut impl Buf) -> Result<Self> {
+        let legacy = LoginSuccess::decode_body(buf)?;
+        if buf.remaining() < 1 {
+            return Err(Error::UnexpectedEof { needed: 1 });
+        }
+        Ok(Self::from_legacy(legacy, buf.get_u8()))
+    }
+
+    fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
+        LoginSuccess {
+            uuid: self.uuid,
+            username: self.username.clone(),
+            properties: self.properties.clone(),
+            session_id: self.session_id,
+        }
+        .encode_body(buf)?;
+        buf.put_u8(self.options);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
@@ -411,5 +618,55 @@ mod tests {
         };
         resp.encode_body(&mut buf).unwrap();
         assert_eq!(EncryptionResponse::decode_body(&mut buf).unwrap(), resp);
+    }
+
+    #[test]
+    fn login264_packets_roundtrip() {
+        let key_req = ClientboundKeyPacket {
+            salt: 0x0102030405060708,
+            server_id: "server".into(),
+            public_key: vec![0x30, 0x2A, 0xAA],
+            should_authenticate: true,
+        };
+        let mut buf = BytesMut::new();
+        key_req.encode_body(&mut buf).unwrap();
+        // Salt is a big-endian i64 on the wire.
+        assert_eq!(&buf[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ClientboundKeyPacket::decode_body(&mut buf).unwrap(), key_req);
+
+        let key_resp = ServerboundKeyPacket {
+            client_key: vec![0x30, 0x2A],
+            signature: [7u8; 32],
+        };
+        let mut buf = BytesMut::new();
+        key_resp.encode_body(&mut buf).unwrap();
+        assert_eq!(
+            ServerboundKeyPacket::decode_body(&mut buf).unwrap(),
+            key_resp
+        );
+
+        let apply = ClientboundApplyOptionsPacket { options: 1 };
+        let mut buf = BytesMut::new();
+        apply.encode_body(&mut buf).unwrap();
+        assert_eq!(ClientboundApplyOptionsPacket::ID, 0x06);
+        assert_eq!(
+            ClientboundApplyOptionsPacket::decode_body(&mut buf).unwrap(),
+            apply
+        );
+
+        let finished = LoginSuccess264 {
+            uuid: Uuid::nil(),
+            username: "RadPlayer".into(),
+            properties: vec![],
+            session_id: Uuid::from_u128(9),
+            options: 2,
+        };
+        let mut buf = BytesMut::new();
+        finished.encode_body(&mut buf).unwrap();
+        assert_eq!(*buf.last().unwrap(), 2);
+        let decoded = LoginSuccess264::decode_body(&mut buf).unwrap();
+        assert_eq!(decoded, finished);
+        assert_eq!(decoded.clone().into_legacy().username, "RadPlayer");
+        assert_eq!(ServerboundOptionsAppliedPacket::ID, 0x05);
     }
 }

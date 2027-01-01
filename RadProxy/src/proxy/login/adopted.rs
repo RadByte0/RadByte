@@ -120,6 +120,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                 &mut client,
                 wire_state_from_code(sess.client_state),
                 client_compression,
+                sess.protocol_version,
                 &reason,
             )
             .await;
@@ -265,6 +266,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                         sess.peer_addr,
                         &identity,
                         &live_cfg,
+                        sess.protocol_version,
                     )
                     .await
                     else {
@@ -313,6 +315,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                 &state.metrics,
                                 &mut control_rx,
                                 &sess.username,
+                                sess.protocol_version,
                             )
                             .await
                             {
@@ -447,6 +450,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                     }
                                     let mut b_buf = BytesMut::new();
                                     let mut b_comp: Option<CompressionConfig> = None;
+                                    let mut pending_b_comp: Option<CompressionConfig> = None;
                                     let mut login_ok = false;
                                     loop {
                                         let Ok(Ok(Some(pkt))) = tokio::time::timeout(
@@ -466,12 +470,17 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                             && let Ok(sc) =
                                                 SetCompression::decode_body(&mut &pkt.payload[..])
                                         {
-                                            b_comp = (sc.threshold.0 >= 0).then_some(
+                                            let comp = (sc.threshold.0 >= 0).then_some(
                                                 CompressionConfig {
                                                     threshold: sc.threshold.0 as usize,
                                                     max_uncompressed_size: live_cfg.max_packet_size,
                                                 },
                                             );
+                                            if matches!(sess.protocol_version, 778 | 779) {
+                                                pending_b_comp = comp;
+                                            } else {
+                                                b_comp = comp;
+                                            }
                                         } else if pkt.id == LoginPluginRequest::ID
                                             && let Ok(req) = LoginPluginRequest::decode_body(
                                                 &mut &pkt.payload[..],
@@ -517,10 +526,15 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                             }
                                         } else if pkt.id == LoginSuccess::ID {
                                             let mut ack_out = BytesMut::new();
+                                            let ack_comp = if matches!(sess.protocol_version, 778 | 779) {
+                                                None
+                                            } else {
+                                                b_comp
+                                            };
                                             if encode_packet_with_compression(
                                                 &LoginAcknowledged,
                                                 &mut ack_out,
-                                                b_comp.map(|c| c.threshold),
+                                                ack_comp.map(|c| c.threshold),
                                             )
                                             .is_ok()
                                                 && super::write_all_deadline(
@@ -531,6 +545,9 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                                 .is_ok()
                                             {
                                                 login_ok = true;
+                                                if matches!(sess.protocol_version, 778 | 779) {
+                                                    b_comp = pending_b_comp;
+                                                }
                                             }
                                             break;
                                         }
@@ -561,6 +578,7 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                         &mut client,
                                         client_state,
                                         client_compression,
+                                        sess.protocol_version,
                                         if limbo_failed {
                                             "Backend unreachable, please rejoin later."
                                         } else {

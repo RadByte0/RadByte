@@ -133,7 +133,7 @@ pub async fn try_silent_reconnect(
         return SilentReconnectResult::Fallback(SilentFallbackReason::BackendError);
     }
     let Some((backend_compression, mut backend_buf)) =
-        complete_backend_login_for_switch(&mut backend, peer_addr, identity, cfg).await
+        complete_backend_login_for_switch(&mut backend, peer_addr, identity, cfg, protocol).await
     else {
         return SilentReconnectResult::Fallback(SilentFallbackReason::BackendError);
     };

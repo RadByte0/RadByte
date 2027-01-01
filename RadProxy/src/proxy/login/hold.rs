@@ -234,11 +234,12 @@ pub(crate) async fn send_hold_disconnect(
     client: &mut EncryptedStream,
     state: WireState,
     compression: Option<CompressionConfig>,
+    protocol_version: i32,
     reason: &str,
 ) {
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
-        send_disconnect_for_state(client, state, compression, reason),
+        send_disconnect_for_state(client, state, compression, protocol_version, reason),
     )
     .await;
 }
@@ -246,6 +247,7 @@ pub(crate) async fn send_hold_disconnect(
 async fn send_hold_chat(
     client: &mut EncryptedStream,
     compression: Option<CompressionConfig>,
+    protocol_version: i32,
     text: &str,
     overlay: bool,
 ) -> Result<()> {
@@ -253,8 +255,16 @@ async fn send_hold_chat(
         content: NbtTag::String(text.to_owned()),
         overlay,
     };
+    let mut body = BytesMut::new();
+    pkt.encode_body(&mut body)?;
     let mut out = BytesMut::new();
-    encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
+    encode_frame_with_compression_level(
+        super::super::play::PlayClientboundIds::for_protocol(protocol_version).system_chat,
+        &body,
+        &mut out,
+        compression.map(|c| c.threshold),
+        None,
+    )?;
     super::write_all_deadline(client, &out).await?;
     Ok(())
 }
@@ -262,6 +272,7 @@ async fn send_hold_chat(
 async fn send_freeze_position(
     client: &mut EncryptedStream,
     compression: Option<CompressionConfig>,
+    protocol_version: i32,
     pos: PlayerHoldPos,
     teleport_id: i32,
 ) -> Result<()> {
@@ -280,8 +291,17 @@ async fn send_freeze_position(
         pitch: pos.pitch,
         flags: 0,
     };
+    let mut body = BytesMut::new();
+    pkt.encode_body(&mut body)?;
     let mut out = BytesMut::new();
-    encode_packet_with_compression(&pkt, &mut out, compression.map(|c| c.threshold))?;
+    encode_frame_with_compression_level(
+        super::super::play::PlayClientboundIds::for_protocol(protocol_version)
+            .synchronize_player_position,
+        &body,
+        &mut out,
+        compression.map(|c| c.threshold),
+        None,
+    )?;
     super::write_all_deadline(client, &out).await?;
     Ok(())
 }
@@ -384,6 +404,7 @@ pub(crate) async fn hold_joining_player_until_backend_ready(
     probes: &BackendProbes,
     metrics: &crate::metrics::ProxyMetrics,
     control_rx: &mut PlayerControlReceiver,
+    protocol_version: i32,
 ) -> JoinHoldResult {
     let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
@@ -447,6 +468,7 @@ pub(crate) async fn hold_joining_player_until_backend_ready(
                 client,
                 client_state,
                 client_compression,
+                protocol_version,
                 if limbo_failed {
                     "Backend unreachable, please rejoin later."
                 } else {
@@ -461,7 +483,7 @@ pub(crate) async fn hold_joining_player_until_backend_ready(
                 match ctrl {
                     Some(PlayerControl::Kick(reason)) => {
                         warn_hold_control_dropped(dropped_controls);
-                        send_hold_disconnect(client, client_state, client_compression, &reason)
+                        send_hold_disconnect(client, client_state, client_compression, protocol_version, &reason)
                             .await;
                         return JoinHoldResult::ClientClosed;
                     }
@@ -561,18 +583,25 @@ pub(crate) async fn hold_joining_player_until_backend_ready(
 async fn remove_hold_bossbar(
     client: &mut EncryptedStream,
     client_compression: Option<CompressionConfig>,
+    protocol_version: i32,
     bossbar_id: uuid::Uuid,
 ) {
-    let mut out = BytesMut::new();
-    let _ = encode_packet_with_compression(
-        &rad_core::packet::play::BossBar {
-            uuid: bossbar_id,
-            action: rad_core::packet::play::BossBarAction::Remove,
-        },
-        &mut out,
-        client_compression.map(|c| c.threshold),
-    );
-    let _ = super::write_all_deadline(client, &out).await;
+    let pkt = rad_core::packet::play::BossBar {
+        uuid: bossbar_id,
+        action: rad_core::packet::play::BossBarAction::Remove,
+    };
+    let mut body = BytesMut::new();
+    if pkt.encode_body(&mut body).is_ok() {
+        let mut out = BytesMut::new();
+        let _ = encode_frame_with_compression_level(
+            super::super::play::PlayClientboundIds::for_protocol(protocol_version).boss_bar,
+            &body,
+            &mut out,
+            client_compression.map(|c| c.threshold),
+            None,
+        );
+        let _ = super::write_all_deadline(client, &out).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,6 +616,7 @@ pub(crate) async fn hold_player_during_restart(
     metrics: &crate::metrics::ProxyMetrics,
     control_rx: &mut PlayerControlReceiver,
     username: &str,
+    protocol_version: i32,
 ) -> HoldResult {
     let _held_guard = HeldSessionGuard::new(metrics);
     let hold_timeout_secs = if cfg.hold.enabled && cfg.hold.max_hold_seconds > 0 {
@@ -600,7 +630,7 @@ pub(crate) async fn hold_player_during_restart(
     } else {
         &cfg.seamless_restart_message
     };
-    if send_hold_chat(client, client_compression, hold_msg, false)
+    if send_hold_chat(client, client_compression, protocol_version, hold_msg, false)
         .await
         .is_err()
     {
@@ -608,7 +638,7 @@ pub(crate) async fn hold_player_during_restart(
     }
     let mut tp_id = 900_000i32;
     if freeze
-        && send_freeze_position(client, client_compression, last_pos, tp_id)
+        && send_freeze_position(client, client_compression, protocol_version, last_pos, tp_id)
             .await
             .is_err()
     {
@@ -670,7 +700,7 @@ pub(crate) async fn hold_player_during_restart(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             if cfg.seamless_restart_bossbar {
-                remove_hold_bossbar(client, client_compression, bossbar_id).await;
+                remove_hold_bossbar(client, client_compression, protocol_version, bossbar_id).await;
             }
             warn_hold_control_dropped(dropped_controls);
             // Timeout is not necessarily final: the caller may still
@@ -686,7 +716,7 @@ pub(crate) async fn hold_player_during_restart(
                         warn_hold_control_dropped(dropped_controls);
                         // Final exit (kicked mid-hold): deliver the
                         // kick reason (Play state in this loop).
-                        send_hold_disconnect(client, WireState::Play, client_compression, &reason)
+                        send_hold_disconnect(client, WireState::Play, client_compression, protocol_version, &reason)
                             .await;
                         return HoldResult::ClientClosed;
                     }
@@ -736,7 +766,7 @@ pub(crate) async fn hold_player_during_restart(
                         {
                             Ok(Ok(stream)) => {
                                 if cfg.seamless_restart_bossbar {
-                                    remove_hold_bossbar(client, client_compression, bossbar_id)
+                                    remove_hold_bossbar(client, client_compression, protocol_version, bossbar_id)
                                         .await;
                                 }
                                 if begin_server_switch(client, read_buf, client_compression, cfg)
@@ -768,7 +798,7 @@ pub(crate) async fn hold_player_during_restart(
                     TcpStream::connect(backend_addr),
                 ).await {
                     if cfg.seamless_restart_bossbar {
-                        remove_hold_bossbar(client, client_compression, bossbar_id).await;
+                        remove_hold_bossbar(client, client_compression, protocol_version, bossbar_id).await;
                     }
                     // Same-backend reconnect: the caller runs
                     // `reconnect::execute_reconnect` (silent replay or
@@ -798,7 +828,7 @@ pub(crate) async fn hold_player_during_restart(
                 ).is_err() || super::write_all_deadline(client, &out).await.is_err() {
                     return HoldResult::ClientClosed;
                 }
-                let _ = send_hold_chat(client, client_compression, &cfg.seamless_restart_message, true).await;
+                let _ = send_hold_chat(client, client_compression, protocol_version, &cfg.seamless_restart_message, true).await;
                 if cfg.seamless_restart_bossbar {
                     let total = cfg.seamless_restart_timeout_secs.max(1) as f32;
                     let rem = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f32();
@@ -834,7 +864,7 @@ pub(crate) async fn hold_player_during_restart(
                                 && (pkt.id == MovePlayerPos::ID || pkt.id == MovePlayerPosRot::ID)
                             {
                                 tp_id = tp_id.wrapping_add(1);
-                                if send_freeze_position(client, client_compression, last_pos, tp_id).await.is_err() {
+                                if send_freeze_position(client, client_compression, protocol_version, last_pos, tp_id).await.is_err() {
                                     return HoldResult::ClientClosed;
                                 }
                             }

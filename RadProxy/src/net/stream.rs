@@ -77,6 +77,24 @@ impl<S> EncryptedStream<S> {
         self.cipher = Some(MinecraftCipher::new(shared_secret));
     }
 
+    /// Enables directional `AES-128-CFB8` (independent encryption and
+    /// decryption keys/IVs) for all subsequent I/O, as used by the 26.4+
+    /// X25519 login flow.
+    pub fn enable_encryption_directional(
+        &mut self,
+        encrypt_key: &[u8; 16],
+        encrypt_iv: &[u8; 16],
+        decrypt_key: &[u8; 16],
+        decrypt_iv: &[u8; 16],
+    ) {
+        self.cipher = Some(MinecraftCipher::new_directional(
+            encrypt_key,
+            encrypt_iv,
+            decrypt_key,
+            decrypt_iv,
+        ));
+    }
+
     /// Decrypts bytes that were already buffered when encryption was enabled
     /// mid-stream. After the peer's `EncryptionResponse`, everything it sent
     /// is ciphertext, including bytes read into a caller buffer before this
