@@ -257,7 +257,9 @@ jobs:
           macos=""
           all=""
           has_asset() {
-            echo "$assets" | grep -qxF "$1"
+            # Here-string (not `echo | grep -q`) avoids the pipefail/SIGPIPE
+            # race shellcheck SC2337 flags.
+            grep -qxF "$1" <<< "$assets"
           }
           for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             if ! has_asset "rad-server-${t}"; then
@@ -277,10 +279,12 @@ jobs:
               all="${all:+$all }$t"
             fi
           done
-          echo "linux=${linux}" >> "$GITHUB_OUTPUT"
-          echo "windows=${windows}" >> "$GITHUB_OUTPUT"
-          echo "macos=${macos}" >> "$GITHUB_OUTPUT"
-          echo "all_targets=${all}" >> "$GITHUB_OUTPUT"
+          {
+            echo "linux=${linux}"
+            echo "windows=${windows}"
+            echo "macos=${macos}"
+            echo "all_targets=${all}"
+          } >> "$GITHUB_OUTPUT"
           if [ -n "$all" ]; then
             echo "any=true" >> "$GITHUB_OUTPUT"
             echo "Missing targets to cross-compile: ${all}"
