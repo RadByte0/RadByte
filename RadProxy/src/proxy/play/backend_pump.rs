@@ -346,13 +346,12 @@ pub(super) async fn process_backend_buf(
 
             // Peek the channel without copying the payload; decode only
             // for channels this proxy actually handles.
-            let plugin_channel = if *backend_state == WireState::Play
-                && pkt.id == cb_ids.custom_payload
-            {
-                peek_plugin_channel(&pkt.payload)
-            } else {
-                None
-            };
+            let plugin_channel =
+                if *backend_state == WireState::Play && pkt.id == cb_ids.custom_payload {
+                    peek_plugin_channel(&pkt.payload)
+                } else {
+                    None
+                };
             if plugin_channel == Some("rp:r") {
                 if let Ok(addr) = backend.peer_addr() {
                     state.backend_probes.mark_restarting(addr);

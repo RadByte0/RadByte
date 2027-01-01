@@ -5644,7 +5644,8 @@ async fn online_mode_264_sends_key_packet_and_checks_integrity_signature() {
             assert_eq!(key_req.public_key.len(), 44, "X25519 SPKI DER");
 
             // Client side of the exchange, derived with RadCore crypto.
-            let client_priv: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+            let client_priv: [u8; 32] =
+                core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
             let client_pub_der =
                 rad_core::crypto::x25519_public_key_der_from_private(&client_priv).to_vec();
             let shared = rad_core::crypto::x25519_shared_secret(&client_priv, &key_req.public_key)
@@ -5682,7 +5683,11 @@ async fn online_mode_264_sends_key_packet_and_checks_integrity_signature() {
             .unwrap()
             .unwrap()
             .expect("proxy must disconnect after key exchange (no Mojang session in tests)");
-            assert_eq!(disc_frame.id, LoginDisconnect::ID, "proto {proto} tamper={tamper}");
+            assert_eq!(
+                disc_frame.id,
+                LoginDisconnect::ID,
+                "proto {proto} tamper={tamper}"
+            );
             let disc: LoginDisconnect = disc_frame.decode_as().unwrap();
             if tamper {
                 assert!(
@@ -5692,7 +5697,8 @@ async fn online_mode_264_sends_key_packet_and_checks_integrity_signature() {
                 );
             } else {
                 assert!(
-                    disc.reason_json.contains("Failed to verify username with Mojang"),
+                    disc.reason_json
+                        .contains("Failed to verify username with Mojang"),
                     "valid signature must reach the Mojang stage: {}",
                     disc.reason_json
                 );
@@ -5737,7 +5743,13 @@ async fn offline_264_login_negotiate_defers_compression_until_ack() {
         assert_eq!(login.username, "Negotiate264");
 
         let mut out = BytesMut::new();
-        encode_packet(&SetCompression { threshold: VarInt(256) }, &mut out).unwrap();
+        encode_packet(
+            &SetCompression {
+                threshold: VarInt(256),
+            },
+            &mut out,
+        )
+        .unwrap();
         encode_packet(
             &LoginSuccess264 {
                 uuid: login.player_uuid,

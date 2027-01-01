@@ -134,11 +134,7 @@ pub(crate) async fn complete_backend_login_for_switch(
                 let mut out = BytesMut::new();
                 // 26.4+: the acknowledgement itself is uncompressed; the
                 // pending compression activates right after it.
-                let ack_compression = if is_264 {
-                    None
-                } else {
-                    backend_compression
-                };
+                let ack_compression = if is_264 { None } else { backend_compression };
                 if encode_packet_with_compression(
                     &LoginAcknowledged,
                     &mut out,

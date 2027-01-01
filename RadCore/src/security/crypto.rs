@@ -103,7 +103,12 @@ impl MinecraftCipher {
     #[must_use]
     pub fn from_snapshot(state: MinecraftCipherState) -> Self {
         let decrypt_key = state.decrypt_key.unwrap_or(state.key);
-        Self::new_directional(&state.key, &state.encrypt_iv, &decrypt_key, &state.decrypt_iv)
+        Self::new_directional(
+            &state.key,
+            &state.encrypt_iv,
+            &decrypt_key,
+            &state.decrypt_iv,
+        )
     }
 
     /// Encrypts `data` in place, advancing the CFB-8 stream state.
@@ -848,18 +853,18 @@ mod tests {
         // Vectors produced by the JDK 25 JCA APIs (KeyAgreement "XDH",
         // KDF "HKDF-SHA256", Mac "HmacSHA256", java.util.Random) following
         // vanilla 26.4.1 `SessionKeyExchange.createSessionKeys`.
-        let server_priv: [u8; 32] = unhex(
-            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-        )
-        .try_into()
-        .unwrap();
+        let server_priv: [u8; 32] =
+            unhex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+                .try_into()
+                .unwrap();
         let server_pub_der = x25519_public_key_der_from_private(&server_priv);
         assert_eq!(
             server_pub_der.as_slice(),
             unhex("302a300506032b656e03210007a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c").as_slice()
         );
-        let client_pub_der =
-            unhex("302a300506032b656e0321005869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b");
+        let client_pub_der = unhex(
+            "302a300506032b656e0321005869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b",
+        );
         let shared = x25519_shared_secret(&server_priv, &client_pub_der).expect("valid keys");
         assert_eq!(
             shared.as_slice(),
@@ -879,8 +884,14 @@ mod tests {
             "AnarchByte",
             &client_pub_der,
         );
-        assert_eq!(keys.stream_a_to_b.as_slice(), unhex("3ca4ebf4c256c3e5f364d758db9f5edf").as_slice());
-        assert_eq!(keys.stream_b_to_a.as_slice(), unhex("32a1a3a95d55f738a671ebfe31252ccd").as_slice());
+        assert_eq!(
+            keys.stream_a_to_b.as_slice(),
+            unhex("3ca4ebf4c256c3e5f364d758db9f5edf").as_slice()
+        );
+        assert_eq!(
+            keys.stream_b_to_a.as_slice(),
+            unhex("32a1a3a95d55f738a671ebfe31252ccd").as_slice()
+        );
         assert_eq!(
             keys.auth_key.as_slice(),
             unhex("22d2bf097b469cea716675879b20950ea55258cc4e20f5744e04eb077de58a05").as_slice()
@@ -936,7 +947,9 @@ mod tests {
             decrypt_iv: enc_iv,
         };
         assert_eq!(
-            MinecraftCipher::from_snapshot(legacy).snapshot().decrypt_key,
+            MinecraftCipher::from_snapshot(legacy)
+                .snapshot()
+                .decrypt_key,
             Some(enc_key)
         );
     }

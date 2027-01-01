@@ -630,17 +630,29 @@ pub(crate) async fn hold_player_during_restart(
     } else {
         &cfg.seamless_restart_message
     };
-    if send_hold_chat(client, client_compression, protocol_version, hold_msg, false)
-        .await
-        .is_err()
+    if send_hold_chat(
+        client,
+        client_compression,
+        protocol_version,
+        hold_msg,
+        false,
+    )
+    .await
+    .is_err()
     {
         return HoldResult::ClientClosed;
     }
     let mut tp_id = 900_000i32;
     if freeze
-        && send_freeze_position(client, client_compression, protocol_version, last_pos, tp_id)
-            .await
-            .is_err()
+        && send_freeze_position(
+            client,
+            client_compression,
+            protocol_version,
+            last_pos,
+            tp_id,
+        )
+        .await
+        .is_err()
     {
         return HoldResult::ClientClosed;
     }

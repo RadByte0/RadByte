@@ -526,11 +526,12 @@ pub async fn resume_adopted_session(sess: super::upgrade::SessionSnapshot, state
                                             }
                                         } else if pkt.id == LoginSuccess::ID {
                                             let mut ack_out = BytesMut::new();
-                                            let ack_comp = if matches!(sess.protocol_version, 778 | 779) {
-                                                None
-                                            } else {
-                                                b_comp
-                                            };
+                                            let ack_comp =
+                                                if matches!(sess.protocol_version, 778 | 779) {
+                                                    None
+                                                } else {
+                                                    b_comp
+                                                };
                                             if encode_packet_with_compression(
                                                 &LoginAcknowledged,
                                                 &mut ack_out,

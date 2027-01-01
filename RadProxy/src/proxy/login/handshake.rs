@@ -138,7 +138,16 @@ pub(crate) async fn authenticate_online_client(
     protocol_version: i32,
 ) -> std::result::Result<PlayerIdentity, TextComponent> {
     if matches!(protocol_version, 778 | 779) {
-        return authenticate_online_client_264(client, read_buf, login, peer_addr, state, cfg, protocol_version).await;
+        return authenticate_online_client_264(
+            client,
+            read_buf,
+            login,
+            peer_addr,
+            state,
+            cfg,
+            protocol_version,
+        )
+        .await;
     }
     let keypair = state
         .keypair
@@ -521,10 +530,8 @@ pub(crate) async fn negotiate_initial_backend_login(
                         {
                             return None;
                         }
-                        pending_client_compression = Some(compression_config(
-                            thresh as usize,
-                            config.max_packet_size,
-                        ));
+                        pending_client_compression =
+                            Some(compression_config(thresh as usize, config.max_packet_size));
                     }
                     let Ok(finished) = frame.decode_as::<LoginSuccess264>() else {
                         return None;

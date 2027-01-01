@@ -632,7 +632,10 @@ mod tests {
         key_req.encode_body(&mut buf).unwrap();
         // Salt is a big-endian i64 on the wire.
         assert_eq!(&buf[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(ClientboundKeyPacket::decode_body(&mut buf).unwrap(), key_req);
+        assert_eq!(
+            ClientboundKeyPacket::decode_body(&mut buf).unwrap(),
+            key_req
+        );
 
         let key_resp = ServerboundKeyPacket {
             client_key: vec![0x30, 0x2A],
