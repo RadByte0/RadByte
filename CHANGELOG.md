@@ -1,3 +1,10 @@
+## [0.18.9] - 2026-12-30
+
+### Fixed
+
+- RadProxy online-mode login now supports Minecraft Java **26.4 / 26.4.1** (778/779): X25519+HKDF key exchange, deferred compression after LoginAcknowledged (26.4+ timing), Mojang hasJoined auth digest, and directional AES-CFB8 cipher setup.
+- RadProxy now maps 26.4/26.4.1 clientbound Play IDs (+1 shift, e.g. KeepAlive, SystemChat, Transfer, Disconnect, BossBar, SynchronizePlayerPosition) and uses 779 reconnect config/play IDs for 778|779.
+- Synthetic Play disconnect/chat/transfer/bossbar/hold packets now use the negotiated protocol's Play IDs instead of hardcoded 26.3 IDs.
 ## [0.18.8] - 2026-12-29
 
 ### Fixed
