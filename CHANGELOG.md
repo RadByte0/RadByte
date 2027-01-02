@@ -1,3 +1,9 @@
+## [0.18.11] - 2027-01-02
+
+### Fixed
+
+- RadProxy now preserves proxy-verified Mojang profile properties (signed textures/cape) in forwarded `LoginSuccess`/`LoginSuccess264` packets, so licensed skins still work when a backend/forwarding mod does not repopulate them.
+
 ## [0.18.10] - 2027-01-02
 
 ### Fixed
