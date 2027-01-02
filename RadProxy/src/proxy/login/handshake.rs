@@ -542,6 +542,14 @@ pub(crate) async fn negotiate_initial_backend_login(
                         } else {
                             0
                         },
+                        // Prefer proxy-verified Mojang properties (signed textures)
+                        // so skins work even when the backend/forwarding mod fails
+                        // to populate LoginSuccess properties.
+                        properties: if identity.properties.is_empty() {
+                            finished.properties
+                        } else {
+                            identity.properties.clone()
+                        },
                         ..finished
                     };
                     let mut out = BytesMut::new();
@@ -599,15 +607,31 @@ pub(crate) async fn negotiate_initial_backend_login(
                         Some(compression_config(thresh as usize, config.max_packet_size));
                 }
                 let mut out = BytesMut::new();
-                if encode_frame_with_compression(
-                    frame.id,
-                    &frame.payload,
-                    &mut out,
-                    client_compression.map(|c| c.threshold),
-                )
-                .is_err()
-                    || super::write_all_deadline(client, &out).await.is_err()
-                {
+                let patched = if !identity.properties.is_empty() {
+                    frame.decode_as::<LoginSuccess>().ok().map(|mut ls| {
+                        ls.properties = identity.properties.clone();
+                        ls
+                    })
+                } else {
+                    None
+                };
+                let write_ok = if let Some(ls) = patched {
+                    encode_packet_with_compression(
+                        &ls,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                    )
+                    .is_ok()
+                } else {
+                    encode_frame_with_compression(
+                        frame.id,
+                        &frame.payload,
+                        &mut out,
+                        client_compression.map(|c| c.threshold),
+                    )
+                    .is_ok()
+                };
+                if !write_ok || super::write_all_deadline(client, &out).await.is_err() {
                     return None;
                 }
                 return Some((client_compression, backend_compression, backend_buf, false));
