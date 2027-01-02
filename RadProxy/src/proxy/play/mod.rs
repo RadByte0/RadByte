@@ -75,7 +75,7 @@ pub(super) fn encode_declare_commands_frame(
     protocol_version: i32,
 ) -> rad_core::error::Result<()> {
     let mut body = BytesMut::new();
-    commands.encode_body(&mut body)?;
+    commands.encode_body_for_protocol(&mut body, protocol_version)?;
     encode_frame_with_compression_level(
         PlayClientboundIds::for_protocol(protocol_version).declare_commands,
         &body,

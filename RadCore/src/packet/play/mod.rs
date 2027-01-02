@@ -578,6 +578,70 @@ impl CommandNode {
             suggestions_type,
         }
     }
+
+    /// Encodes this node's wire body (everything except the packet's node
+    /// count/root index). Used by proxies that append freshly built nodes to a
+    /// byte-preserved backend tree.
+    ///
+    /// Argument encoding is protocol-aware:
+    /// - `777` and earlier: `brigadier:string` (parser id 5) + mode VarInt
+    ///   (`0` = word, `2` = greedy phrase).
+    /// - `778+` (26.4+): alphabetic argument registry where string is split
+    ///   into singleton types `greedy_string` (id 21) and `word` (id 62) with
+    ///   no properties.
+    pub fn encode_wire(&self, buf: &mut impl BufMut, protocol_version: i32) -> Result<()> {
+        let type_bits: u8 = match self.kind {
+            CommandNodeKind::Root => 0x00,
+            CommandNodeKind::Literal { .. } => 0x01,
+            CommandNodeKind::GreedyStringArg { .. } | CommandNodeKind::WordStringArg { .. } => 0x02,
+        };
+        let exec_bit: u8 = if self.executable { 0x04 } else { 0x00 };
+        let suggest_bit: u8 = if self.suggestions_type.is_some()
+            && !matches!(
+                self.kind,
+                CommandNodeKind::Root | CommandNodeKind::Literal { .. }
+            ) {
+            0x10
+        } else {
+            0x00
+        };
+        (type_bits | exec_bit | suggest_bit).encode(buf)?;
+        VarInt(self.children.len() as i32).encode(buf)?;
+        for child in &self.children {
+            child.encode(buf)?;
+        }
+        match &self.kind {
+            CommandNodeKind::Root => {}
+            CommandNodeKind::Literal { name } => write_string(buf, name, 32767)?,
+            CommandNodeKind::WordStringArg { name } => {
+                write_string(buf, name, 32767)?;
+                if protocol_version >= 778 {
+                    // 26.4+ alphabetic registry: `word` singleton (no props).
+                    VarInt(62).encode(buf)?;
+                } else {
+                    VarInt(5).encode(buf)?; // brigadier:string
+                    VarInt(0).encode(buf)?; // SINGLE_WORD
+                }
+                if let Some(ref st) = self.suggestions_type {
+                    write_string(buf, st, 32767)?;
+                }
+            }
+            CommandNodeKind::GreedyStringArg { name } => {
+                write_string(buf, name, 32767)?;
+                if protocol_version >= 778 {
+                    // 26.4+ alphabetic registry: `greedy_string` singleton.
+                    VarInt(21).encode(buf)?;
+                } else {
+                    VarInt(5).encode(buf)?; // brigadier:string
+                    VarInt(2).encode(buf)?; // GREEDY_PHRASE
+                }
+                if let Some(ref st) = self.suggestions_type {
+                    write_string(buf, st, 32767)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Clientbound `Commands` (`DeclareCommands`) packet (`0x10` in Play).
@@ -587,6 +651,24 @@ pub struct DeclareCommands {
     pub nodes: Vec<CommandNode>,
     /// Index of the root node (typically `VarInt(0)`).
     pub root_index: VarInt,
+}
+
+impl DeclareCommands {
+    /// Encodes the packet body for a specific negotiated protocol version.
+    /// Use this instead of [`Packet::encode_body`] when the target client may
+    /// be on 26.4+ (`778+`), where string argument parser IDs differ.
+    pub fn encode_body_for_protocol(
+        &self,
+        buf: &mut impl BufMut,
+        protocol_version: i32,
+    ) -> Result<()> {
+        VarInt(self.nodes.len() as i32).encode(buf)?;
+        for node in &self.nodes {
+            node.encode_wire(buf, protocol_version)?;
+        }
+        self.root_index.encode(buf)?;
+        Ok(())
+    }
 }
 
 impl Packet for DeclareCommands {
@@ -657,53 +739,7 @@ impl Packet for DeclareCommands {
     }
 
     fn encode_body(&self, buf: &mut impl BufMut) -> Result<()> {
-        VarInt(self.nodes.len() as i32).encode(buf)?;
-        for node in &self.nodes {
-            let type_bits: u8 = match node.kind {
-                CommandNodeKind::Root => 0x00,
-                CommandNodeKind::Literal { .. } => 0x01,
-                CommandNodeKind::GreedyStringArg { .. } | CommandNodeKind::WordStringArg { .. } => {
-                    0x02
-                }
-            };
-            let exec_bit: u8 = if node.executable { 0x04 } else { 0x00 };
-            let suggest_bit: u8 = if node.suggestions_type.is_some()
-                && !matches!(
-                    node.kind,
-                    CommandNodeKind::Root | CommandNodeKind::Literal { .. }
-                ) {
-                0x10
-            } else {
-                0x00
-            };
-            (type_bits | exec_bit | suggest_bit).encode(buf)?;
-            VarInt(node.children.len() as i32).encode(buf)?;
-            for child in &node.children {
-                child.encode(buf)?;
-            }
-            match &node.kind {
-                CommandNodeKind::Root => {}
-                CommandNodeKind::Literal { name } => write_string(buf, name, 32767)?,
-                CommandNodeKind::WordStringArg { name } => {
-                    write_string(buf, name, 32767)?;
-                    VarInt(5).encode(buf)?; // brigadier:string
-                    VarInt(0).encode(buf)?; // SINGLE_WORD
-                    if let Some(ref st) = node.suggestions_type {
-                        write_string(buf, st, 32767)?;
-                    }
-                }
-                CommandNodeKind::GreedyStringArg { name } => {
-                    write_string(buf, name, 32767)?;
-                    VarInt(5).encode(buf)?; // brigadier:string
-                    VarInt(2).encode(buf)?; // GREEDY_PHRASE
-                    if let Some(ref st) = node.suggestions_type {
-                        write_string(buf, st, 32767)?;
-                    }
-                }
-            }
-        }
-        self.root_index.encode(buf)?;
-        Ok(())
+        self.encode_body_for_protocol(buf, 777)
     }
 }
 

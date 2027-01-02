@@ -64,7 +64,7 @@ use self::auth::{
 };
 use self::plugin_msg::{
     BungeeRequest, build_proxy_declare_commands, encode_brand_payload, merge_declare_commands,
-    parse_bungee_request, write_bungee_utf,
+    merge_declare_commands_faithful, parse_bungee_request, write_bungee_utf,
 };
 use crate::config::{ForwardingMode, LoadBalanceStrategy, PingPassthroughMode, ProxyConfig};
 use crate::metrics::ProxyMetrics;

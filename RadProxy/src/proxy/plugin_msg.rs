@@ -3,7 +3,7 @@
 
 use bytes::{Buf, BufMut, BytesMut};
 use rad_core::packet::play::{CommandNode, CommandNodeKind, DeclareCommands};
-use rad_core::types::{Encode, VarInt};
+use rad_core::types::{Decode, Encode, VarInt};
 
 /// Parsed BungeeCord plugin message subcommand received from a backend server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,6 +414,126 @@ pub fn merge_declare_commands(mut backend: DeclareCommands, is_admin: bool) -> D
     backend
 }
 
+/// Byte-faithful variant of [`merge_declare_commands`] for protocol trees the
+/// lossy [`DeclareCommands`] struct codec cannot round-trip — in particular
+/// 26.4+ servers whose argument nodes carry rich parser properties
+/// (`integer`, `resource_location`, `time`, modded parsers, …). Decoding and
+/// re-encoding those nodes drops/rewrites their properties and desynchronizes
+/// the client, which then fails with `Failed to decode packet
+/// 'clientbound/minecraft:commands'`.
+///
+/// The original node region is therefore copied byte-for-byte. Only the root
+/// node's child list is rebuilt and the proxy's own simple
+/// literal/`brigadier:string` nodes are appended with shifted indices.
+///
+/// Returns `None` when the packet does not use the vanilla layout this
+/// surgical edit supports (`root_index != 0`, unexpected root flags, or a
+/// truncated body); the caller must then forward the original frame untouched
+/// rather than risk a corrupt rewrite.
+#[must_use]
+pub fn merge_declare_commands_faithful(
+    body: &[u8],
+    is_admin: bool,
+    protocol_version: i32,
+) -> Option<Vec<u8>> {
+    let total = body.len();
+    if total < 2 {
+        return None;
+    }
+
+    // Node count prefix.
+    let mut prefix: &[u8] = body;
+    let node_count = VarInt::decode(&mut prefix).ok()?.0;
+    if node_count <= 0 {
+        return None;
+    }
+    let count_len = total - prefix.len();
+
+    // The trailing root-index VarInt is the packet's final field. Vanilla
+    // always uses root index 0, encoded minimally as a single `0x00` byte.
+    // Anything else is a layout this surgical path does not rewrite.
+    if body[total - 1] != 0x00 {
+        return None;
+    }
+    let root_index_start = total - 1;
+
+    // The first node is the root (root_index == 0). Parse only its simple,
+    // stable layout: flags byte, child VarInt array, optional redirect.
+    let mut root: &[u8] = body.get(count_len..)?;
+    let root_flags = root.first().copied()?;
+    root = root.get(1..)?;
+    if root_flags & 0x03 != 0 {
+        return None; // first node is not Root
+    }
+    // Suggestions (0x10), the 26.4 restricted flag (0x20), or unknown bits
+    // would imply root payload we do not reconstruct.
+    if root_flags & (0x10 | 0x20 | 0x40 | 0x80) != 0 {
+        return None;
+    }
+    let child_count = VarInt::decode(&mut root).ok()?.0;
+    if child_count < 0 {
+        return None;
+    }
+    let mut root_children: Vec<VarInt> = Vec::with_capacity(child_count as usize);
+    for _ in 0..child_count {
+        root_children.push(VarInt::decode(&mut root).ok()?);
+    }
+    let redirect = if root_flags & 0x08 != 0 {
+        Some(VarInt::decode(&mut root).ok()?)
+    } else {
+        None
+    };
+    // Root type 0 has no name/parser/suggestions payload, so the node ends
+    // here.
+    let root_end = total - root.len();
+    if root_end > root_index_start {
+        return None;
+    }
+
+    // Every original node after the root is preserved verbatim.
+    let middle = &body[root_end..root_index_start];
+
+    let proxy = build_proxy_declare_commands(is_admin);
+    let proxy_extra = proxy.nodes.len().checked_sub(1)?;
+    // Proxy node i (i >= 1) maps to count + (i - 1) = i + (count - 1).
+    let offset = node_count - 1;
+
+    let mut root_out = BytesMut::new();
+    root_out.put_u8(root_flags);
+    let new_child_count = root_children.len() + proxy.nodes[0].children.len();
+    VarInt(new_child_count as i32).encode(&mut root_out).ok()?;
+    for child in &root_children {
+        child.encode(&mut root_out).ok()?;
+    }
+    for child in &proxy.nodes[0].children {
+        VarInt(child.0 + offset).encode(&mut root_out).ok()?;
+    }
+    if let Some(redirect) = redirect {
+        redirect.encode(&mut root_out).ok()?;
+    }
+
+    let mut extra = BytesMut::new();
+    for node in proxy.nodes.iter().skip(1) {
+        let mut shifted = node.clone();
+        for child in &mut shifted.children {
+            child.0 += offset;
+        }
+        shifted.encode_wire(&mut extra, protocol_version).ok()?;
+    }
+
+    let mut out =
+        BytesMut::with_capacity(count_len + root_out.len() + middle.len() + extra.len() + 1);
+    VarInt(node_count + proxy_extra as i32)
+        .encode(&mut out)
+        .ok()?;
+    out.extend_from_slice(&root_out);
+    out.extend_from_slice(middle);
+    out.extend_from_slice(&extra);
+    // Root index 0, verbatim minimal encoding.
+    out.put_u8(0x00);
+    Some(out.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +887,142 @@ mod tests {
         buf.put_u16(1);
         buf.put_u8(0xFF);
         assert_eq!(parse_bungee_request(&buf), None);
+    }
+
+    fn put_mc_string(buf: &mut BytesMut, s: &str) {
+        VarInt(s.len() as i32).encode(buf).unwrap();
+        buf.put_slice(s.as_bytes());
+    }
+
+    /// Builds a minimal but rich commands body: root + literal + an argument
+    /// node whose parser properties the lossy struct codec cannot parse.
+    /// Returns `(body, original_nodes_after_root)`.
+    fn rich_commands_body() -> (Vec<u8>, Vec<u8>) {
+        // Root node: flags 0, two children [1, 2].
+        let mut root = BytesMut::new();
+        root.put_u8(0x00);
+        VarInt(2).encode(&mut root).unwrap();
+        VarInt(1).encode(&mut root).unwrap();
+        VarInt(2).encode(&mut root).unwrap();
+
+        // Node 1: literal "help", no children.
+        let mut literal = BytesMut::new();
+        literal.put_u8(0x01);
+        VarInt(0).encode(&mut literal).unwrap();
+        put_mc_string(&mut literal, "help");
+
+        // Node 2: argument "mod_arg" with an unknown parser id and opaque
+        // parser properties (the bytes a lossy parser would desync on).
+        let mut argument = BytesMut::new();
+        argument.put_u8(0x02);
+        VarInt(0).encode(&mut argument).unwrap();
+        put_mc_string(&mut argument, "mod_arg");
+        VarInt(99).encode(&mut argument).unwrap();
+        argument.put_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let middle = {
+            let mut m = BytesMut::new();
+            m.extend_from_slice(&literal);
+            m.extend_from_slice(&argument);
+            m.to_vec()
+        };
+
+        let mut body = BytesMut::new();
+        VarInt(3).encode(&mut body).unwrap();
+        body.extend_from_slice(&root);
+        body.extend_from_slice(&middle);
+        body.put_u8(0x00); // root index 0
+        (body.to_vec(), middle)
+    }
+
+    #[test]
+    fn faithful_merge_preserves_backend_nodes_byte_for_byte() {
+        let (body, middle) = rich_commands_body();
+        let proxy_tree = build_proxy_declare_commands(true);
+        let proxy_extra = proxy_tree.nodes.len() as i32 - 1;
+        let proxy_root_children = proxy_tree.nodes[0].children.len();
+
+        let out = merge_declare_commands_faithful(&body, true, 779)
+            .expect("vanilla root=0 layout must merge");
+
+        // Trailing root index is preserved.
+        assert_eq!(*out.last().unwrap(), 0x00);
+
+        // Every original non-root node survives verbatim, including the
+        // opaque parser properties.
+        assert!(
+            out.windows(middle.len())
+                .any(|window| window == middle.as_slice()),
+            "original node region must be copied byte-for-byte"
+        );
+        assert!(out.windows(4).any(|w| w == [0xDE, 0xAD, 0xBE, 0xEF]));
+
+        // Node count grew by exactly the appended proxy nodes.
+        let mut cursor: &[u8] = &out;
+        let count = VarInt::decode(&mut cursor).unwrap().0;
+        assert_eq!(count, 3 + proxy_extra);
+        let count_len = out.len() - cursor.len();
+
+        // Rebuilt root: same flags, original children first, then proxy ones.
+        let mut root = &out[count_len..];
+        assert_eq!(root[0], 0x00);
+        root = &root[1..];
+        let child_count = VarInt::decode(&mut root).unwrap().0 as usize;
+        assert_eq!(child_count, 2 + proxy_root_children);
+        let first = VarInt::decode(&mut root).unwrap().0;
+        let second = VarInt::decode(&mut root).unwrap().0;
+        assert_eq!((first, second), (1, 2));
+
+        // Proxy command literals are present in the appended region.
+        assert!(out.windows(6).any(|w| w == b"server"));
+        assert!(out.windows(5).any(|w| w == b"glist"));
+
+        // 26.4+ appended argument nodes must use alphabetic parser IDs
+        // (word=62, greedy_string=21), never legacy brigadier:string id 5.
+        // word arg "code": flags=0x06(executable arg), children=0, name, parser=62
+        let word_code = [0x06, 0x00, 0x04, b'c', b'o', b'd', b'e', 62];
+        assert!(
+            out.windows(word_code.len()).any(|w| w == word_code),
+            "expected /lang code word arg to use parser id 62 on 26.4+"
+        );
+        // greedy arg "message": flags=0x06, children=0, name, parser=21
+        let greedy_message = [
+            0x06, 0x00, 0x07, b'm', b'e', b's', b's', b'a', b'g', b'e', 21,
+        ];
+        assert!(
+            out.windows(greedy_message.len())
+                .any(|w| w == greedy_message),
+            "expected /alert message greedy arg to use parser id 21 on 26.4+"
+        );
+        // Must not emit legacy brigadier:string id 5 for these names.
+        let legacy_word = [0x06, 0x00, 0x04, b'c', b'o', b'd', b'e', 5];
+        let legacy_greedy = [
+            0x06, 0x00, 0x07, b'm', b'e', b's', b's', b'a', b'g', b'e', 5,
+        ];
+        assert!(!out.windows(legacy_word.len()).any(|w| w == legacy_word));
+        assert!(!out.windows(legacy_greedy.len()).any(|w| w == legacy_greedy));
+    }
+
+    #[test]
+    fn faithful_merge_refuses_unsupported_layouts() {
+        let (body, _) = rich_commands_body();
+
+        // Non-zero root index (last VarInt != 0): not surgically rewritten.
+        let mut non_zero_root = body.clone();
+        *non_zero_root.last_mut().unwrap() = 0x01;
+        assert!(merge_declare_commands_faithful(&non_zero_root, false, 779).is_none());
+
+        // First node is a literal, not the root.
+        let mut bad_root = BytesMut::new();
+        VarInt(1).encode(&mut bad_root).unwrap();
+        bad_root.put_u8(0x01); // literal flags
+        VarInt(0).encode(&mut bad_root).unwrap();
+        put_mc_string(&mut bad_root, "x");
+        bad_root.put_u8(0x00);
+        assert!(merge_declare_commands_faithful(&bad_root, false, 779).is_none());
+
+        // Truncated / empty bodies.
+        assert!(merge_declare_commands_faithful(&[], false, 779).is_none());
+        assert!(merge_declare_commands_faithful(&[3, 0], false, 779).is_none());
     }
 }

@@ -316,25 +316,43 @@ pub(super) async fn process_backend_buf(
 
             if *backend_state == WireState::Play && pkt.id == cb_ids.declare_commands {
                 *commands_sent = true;
-                if let Ok(backend_cmds) = DeclareCommands::decode_body(&mut &pkt.payload[..]) {
-                    // Live admin state (reload may have granted/revoked
-                    // mid-session); computed only for relevant packets.
-                    let live_is_admin = state
-                        .current_config()
-                        .admins
-                        .contains(&username.to_ascii_lowercase());
+                // Live admin state (reload may have granted/revoked
+                // mid-session); computed only for relevant packets.
+                let live_is_admin = state
+                    .current_config()
+                    .admins
+                    .contains(&username.to_ascii_lowercase());
+
+                // 26.4+ trees contain rich argument parsers the lossy struct
+                // codec cannot round-trip: merge byte-faithfully so backend
+                // nodes keep their exact parser properties. On any refusal
+                // the original frame is forwarded verbatim below.
+                let rewritten_body: Option<Vec<u8>> = if matches!(protocol_version, 778 | 779) {
+                    merge_declare_commands_faithful(&pkt.payload, live_is_admin, protocol_version)
+                } else if let Ok(backend_cmds) = DeclareCommands::decode_body(&mut &pkt.payload[..])
+                {
                     let merged = merge_declare_commands(backend_cmds, live_is_admin);
+                    let mut body = BytesMut::new();
+                    merged
+                        .encode_body_for_protocol(&mut body, protocol_version)
+                        .ok()
+                        .map(|()| body.to_vec())
+                } else {
+                    None
+                };
+
+                if let Some(new_body) = rewritten_body {
                     // Merged replacement breaks the segment (see brand).
                     if !dirty {
                         out.extend_from_slice(&backend_buf[seg_start..consumed]);
                         dirty = true;
                     }
-                    if encode_declare_commands_frame(
-                        &merged,
+                    if encode_frame_with_compression_level(
+                        cb_ids.declare_commands,
+                        &new_body,
                         out,
                         client_compression.map(|c| c.threshold),
                         (cfg.compression_level >= 0).then_some(cfg.compression_level as u32),
-                        protocol_version,
                     )
                     .is_ok()
                     {
