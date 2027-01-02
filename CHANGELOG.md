@@ -1,3 +1,9 @@
+## [0.18.10] - 2027-01-02
+
+### Fixed
+
+- RadProxy no longer corrupts 26.4/26.4.1 `DeclareCommands` trees: backend command nodes are merged byte-faithfully (preserving rich argument parser properties), and proxy-injected string arguments use the 26.4 alphabetic parser IDs (`word`=62, `greedy_string`=21) instead of the legacy `brigadier:string` parser id 5.
+
 ## [0.18.9] - 2027-01-01
 
 ### Fixed
